@@ -1,0 +1,544 @@
+;;; Structural SPIR-V type and constant interner
+;;; Automatically emits `Block`, `Offset`, and `ArrayStride` decorations on all
+;;; buffer/interface structs and arrays.
+
+tgt = ~/core/target
+mids = ~/mir/ids
+mty = ~/mir/types
+mmod = ~/mir/module
+enc = ~/spv/enc
+
+public LayoutMode = enum [/attr/backing U8] {
+    ;;; SSA value / Function-local type (no Block, no Offset/ArrayStride)
+    .value = 0
+    ;;; Member inside an interface block or array (Offset + ArrayStride, NO Block)
+    .member = 1
+    ;;; Outermost interface block (Block + Offset + ArrayStride on nested arrays)
+    .block = 2
+}
+
+public ArrKey = newtype struct {
+    .elem_id: U32 = 0
+    .len: U32 = 0
+    .stride: U32 = 0
+} with
+    instance /hash/Hash Self.
+        hash = fun self.
+            h0 = /hash/fnvMixU32 /hash/fnv_offset self.elem_id
+            h1 = /hash/fnvMixU32 h0 self.len
+            /hash/fnvMixU32 h1 self.stride
+        eql = fun a, b.
+            a.elem_id == b.elem_id and a.len == b.len and a.stride == b.stride
+
+private FnSigEntry = struct {
+    .start: U32 = 0
+    .count: U32 = 0
+    .fn_ty_id: U32 = 0
+}
+
+public TypeCache = fun R: Region -> Type.
+    newtype struct {
+        .void_id: opt U32 = null
+        .bool_id: opt U32 = null
+        .image2d_id: opt U32 = null
+        .sampler_id: opt U32 = null
+        .sampled_image2d_id: opt U32 = null
+
+        .int_map: /mem/HashMap R U32 U32 = (/mem/HashMap R U32 U32).empty
+        .float_map: /mem/HashMap R U16 U32 = (/mem/HashMap R U16 U32).empty
+        .vec_map: /mem/HashMap R U64 U32 = (/mem/HashMap R U64 U32).empty
+        .arr_map: /mem/HashMap R ArrKey U32 = (/mem/HashMap R ArrKey U32).empty
+        .rt_arr_map: /mem/HashMap R U64 U32 = (/mem/HashMap R U64 U32).empty
+        .ptr_map: /mem/HashMap R U64 U32 = (/mem/HashMap R U64 U32).empty
+        .struct_map: /mem/HashMap R U64 U32 = (/mem/HashMap R U64 U32).empty
+        .block_wrap_map: /mem/HashMap R U32 U32 = (/mem/HashMap R U32 U32).empty
+        .fn_words: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .fn_entries: /mem/ArrayList R FnSigEntry = (/mem/ArrayList R FnSigEntry).empty
+
+        .const_true_id: opt U32 = null
+        .const_false_id: opt U32 = null
+        .const_u32_map: /mem/HashMap R U32 U32 = (/mem/HashMap R U32 U32).empty
+        .const_i32_map: /mem/HashMap R I32 U32 = (/mem/HashMap R I32 U32).empty
+        .const_u64_map: /mem/HashMap R U64 U32 = (/mem/HashMap R U64 U32).empty
+        .const_i64_map: /mem/HashMap R I64 U32 = (/mem/HashMap R I64 U32).empty
+        .const_f32_map: /mem/HashMap R U32 U32 = (/mem/HashMap R U32 U32).empty
+        .const_f64_map: /mem/HashMap R U64 U32 = (/mem/HashMap R U64 U32).empty
+        .const_null_map: /mem/HashMap R U32 U32 = (/mem/HashMap R U32 U32).empty
+    } with
+        init = fun () -> Self. Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.int_map.deinit ()
+            self.float_map.deinit ()
+            self.vec_map.deinit ()
+            self.arr_map.deinit ()
+            self.rt_arr_map.deinit ()
+            self.ptr_map.deinit ()
+            self.struct_map.deinit ()
+            self.block_wrap_map.deinit ()
+            self.fn_words.deinit ()
+            self.fn_entries.deinit ()
+            self.const_u32_map.deinit ()
+            self.const_i32_map.deinit ()
+            self.const_u64_map.deinit ()
+            self.const_i64_map.deinit ()
+            self.const_f32_map.deinit ()
+            self.const_f64_map.deinit ()
+            self.const_null_map.deinit ()
+
+        voidType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R) -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.void_id is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit1 .type_void id
+                self.void_id <- id
+                id
+
+        boolType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R) -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.bool_id is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit1 .type_bool id
+                self.bool_id <- id
+                id
+
+        floatType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), bits: U16 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when bits == 16. mb.addCapability .float16
+                when bits == 64. mb.addCapability .float64
+                when bits != 16 and bits != 32 and bits != 64.
+                    /ctrl/fail 'UnsupportedType "unsupported SPIR-V float width"
+                when self.float_map.get bits is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit2 .type_float id (U32 bits)
+                self.float_map.put bits id
+                id
+
+        image2dType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R) -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.image2d_id is val id. return id
+                f32_id = self.floatType mb 32
+                id = mb.freshId ()
+                ;; OpTypeImage %id %f32 2D(1) Depth(0) Arrayed(0) MS(0) Sampled(1) Unknown(0)
+                mb.types_consts_globals.emit8 .type_image id f32_id 1 0 0 0 1 0
+                self.image2d_id <- id
+                id
+
+        samplerType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R) -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.sampler_id is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit1 .type_sampler id
+                self.sampler_id <- id
+                id
+
+        sampledImage2dType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R) -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.sampled_image2d_id is val id. return id
+                img_id = self.image2dType mb
+                id = mb.freshId ()
+                mb.types_consts_globals.emit2 .type_sampled_image id img_id
+                self.sampled_image2d_id <- id
+                id
+
+        intType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), raw_bits: U16, signed: Bool -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                bits : U16 = if raw_bits <= 32. 32
+                    else if raw_bits <= 64. 64
+                    else /ctrl/fail 'UnsupportedType "unsupported SPIR-V integer width"
+                when bits == 64. mb.addCapability .int64
+                s_u32 : U32 = if signed. 1 else 0
+                key = (U32 bits bshl 1) bor s_u32
+                when self.int_map.get key is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit3 .type_int id (U32 bits) s_u32
+                self.int_map.put key id
+                id
+
+        vecType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), elem_id: U32, len: U32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                key = (U64 elem_id bshl 32) bor U64 len
+                when self.vec_map.get key is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit3 .type_vector id elem_id len
+                self.vec_map.put key id
+                id
+
+        constU32 = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), v: U32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.const_u32_map.get v is val id. return id
+                ty = self.intType mb 32 false
+                id = mb.freshId ()
+                mb.types_consts_globals.emit3 .constant ty id v
+                self.const_u32_map.put v id
+                id
+
+        arrayType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), elem_id: U32, len: U32, stride_bytes: opt U32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                key = ArrKey{ .elem_id = elem_id, .len = len, .stride = stride_bytes orelse 0 }
+                when self.arr_map.get key is val id. return id
+                len_const = self.constU32 mb len
+                id = mb.freshId ()
+                mb.types_consts_globals.emit3 .type_array id elem_id len_const
+                when stride_bytes is val sb.
+                    mb.addDecorate1 id .array_stride sb
+                self.arr_map.put key id
+                id
+
+        runtimeArrayType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), elem_id: U32, stride_bytes: opt U32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                key = (U64 elem_id bshl 32) bor U64 (stride_bytes orelse 0)
+                when self.rt_arr_map.get key is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit2 .type_runtime_array id elem_id
+                when stride_bytes is val sb.
+                    mb.addDecorate1 id .array_stride sb
+                self.rt_arr_map.put key id
+                id
+
+        ptrType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), sc: enc/StorageClass, pointee_id: U32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                key = (U64 (U32 sc) bshl 32) bor U64 pointee_id
+                when self.ptr_map.get key is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit3 .type_pointer id (U32 sc) pointee_id
+                self.ptr_map.put key id
+                id
+
+        funcType = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), ret_id: U32, param_ids: ptr $Rp slice U32 -> U32
+            with [
+                /mem/Read Rp
+                /mem/ReadWrite R2
+                /mem/ReadWrite Rmb
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                want_count = 1 + param_ids.len
+                es = self.fn_entries.slice ()
+                ws = self.fn_words.slice ()
+                ei = local USize 0
+                while ei < es.len.
+                    ent = es[ei]
+                    when USize ent.count == want_count and ws[USize ent.start] == ret_id.
+                        same = local true
+                        pi = local USize 0
+                        while pi < param_ids.len.
+                            when ws[USize ent.start + 1 + pi] != param_ids[pi].
+                                same <- false
+                                break
+                            pi <- pi + 1
+                        when same. return ent.fn_ty_id
+                    ei <- ei + 1
+
+                id = mb.freshId ()
+                ops = local (/mem/ArrayList R U32).empty
+                defer ops.deinit ()
+                ops.append id
+                ops.append ret_id
+                when param_ids.len > 0. ops.appendSlice param_ids
+                mb.types_consts_globals.emit .type_function (ops.slice ())
+
+                start = /instr/castWrap U32 (self.fn_words.len ())
+                self.fn_words.append ret_id
+                when param_ids.len > 0. self.fn_words.appendSlice param_ids
+                self.fn_entries.append FnSigEntry{
+                    .start = start
+                    .count = /instr/castWrap U32 want_count
+                    .fn_ty_id = id
+                }
+                id
+
+        ;;; Wraps a single SPIR-V type (e.g. a runtime array or bare scalar) inside a
+        ;;; `Block`-decorated 1-member `OpTypeStruct` with `Offset 0`.
+        wrapInBlockStruct = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), inner_spv_id: U32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.block_wrap_map.get inner_spv_id is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit2 .type_struct id inner_spv_id
+                mb.addDecorate0 id .block
+                mb.addMemberDecorate1 id 0 .offset 0
+                self.block_wrap_map.put inner_spv_id id
+                id
+
+        lowerType = fun self: ptr $R2 Self, mod: ptr $Rmod (mmod/MirModule $Rm), mb: ptr $Rmb (enc/ModuleBuilder R), tid: mids/MirTypeId, is_block: Bool -> U32
+            with [
+                /mem/Read Rm
+                /mem/Read Rmod
+                /mem/ReadWrite R2
+                /mem/ReadWrite Rmb
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                mode : LayoutMode = if is_block. .block else .value
+                self.lowerTypeMode mod mb tid mode
+
+        lowerTypeMode = fun self: ptr $R2 Self, mod: ptr $Rmod (mmod/MirModule $Rm), mb: ptr $Rmb (enc/ModuleBuilder R), tid: mids/MirTypeId, mode: LayoutMode -> U32
+            with [
+                /mem/Read Rm
+                /mem/Read Rmod
+                /mem/ReadWrite R2
+                /mem/ReadWrite Rmb
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                entry = mod.getType tid
+                child_mode : LayoutMode = if mode == .value. .value else .member
+                match entry.kind.
+                    .unit | .never | .opaque_ty => self.voidType mb
+                    .bool_ty => self.boolType mb
+                    .exn_ref => self.intType mb 32 false
+                    .image2d => self.image2dType mb
+                    .sampler => self.samplerType mb
+                    .int_ty it => do
+                        when mode != .value and it.bits < 32.
+                            /ctrl/fail 'UnsupportedType "SPIR-V buffer/interface layouts require >= 32-bit integer members"
+                        self.intType mb it.bits it.signed
+                    .float_ty ft => self.floatType mb (mty/floatBits ft)
+                    .vec_ty v => do
+                        elem_id = self.lowerTypeMode mod mb v.elem .value
+                        self.vecType mb elem_id v.len
+                    .array_ty a => do
+                        elem_id = self.lowerTypeMode mod mb a.elem child_mode
+                        stride : opt U32 = if mode != .value. /instr/castWrap U32 a.stride_bytes else null
+                        self.arrayType mb elem_id (/instr/castWrap U32 a.len) stride
+                    .buffer_ty b => do
+                        elem_entry = mod.getType b.elem
+                        is_desc_handle = match elem_entry.kind.
+                            .image2d | .sampler => true
+                            _ => false
+                        if is_desc_handle.
+                            mb.addCapability .runtime_descriptor_array
+                            elem_id = self.lowerTypeMode mod mb b.elem .value
+                            self.runtimeArrayType mb elem_id null
+                        else
+                            elem_id = self.lowerTypeMode mod mb b.elem .member
+                            bsz = mty/entryByteSize elem_entry
+                            aln = elem_entry.layout.align.toByteUnits ()
+                            stride_u64 = mty/alignForward bsz aln
+                            stride = /instr/castWrap U32 stride_u64
+                            rt_arr = self.runtimeArrayType mb elem_id stride
+                            if tgt/usesPhysicalStorageBuffer mod.target and mode != .block.
+                                mb.addCapability .physical_storage_buffer_addresses
+                                mb.addExtension "SPV_KHR_physical_storage_buffer"
+                                blk_st = self.wrapInBlockStruct mb rt_arr
+                                self.ptrType mb .physical_storage_buffer blk_st
+                            else
+                                rt_arr
+                    .ptr_ty p => do
+                        if tgt/usesPhysicalStorageBuffer mod.target.
+                            mb.addCapability .physical_storage_buffer_addresses
+                            mb.addExtension "SPV_KHR_physical_storage_buffer"
+                            pt_entry = mod.getType p.pointee
+                            is_st = match pt_entry.kind.
+                                .struct_ty _ => true
+                                _ => false
+                            block_pt = if is_st.
+                                self.lowerTypeMode mod mb p.pointee .block
+                            else
+                                self.wrapInBlockStruct mb (self.lowerTypeMode mod mb p.pointee .member)
+                            self.ptrType mb .physical_storage_buffer block_pt
+                        else
+                            pt_id = self.lowerTypeMode mod mb p.pointee .value
+                            self.ptrType mb .function pt_id
+                    .enum_ty e => match e.backing_int.
+                        val bi => self.lowerTypeMode mod mb bi .value
+                        null => self.voidType mb
+                    .optional_ty o => do
+                        if mty/entryIsZeroSized (mod.getType o.payload).
+                            self.boolType mb
+                        else
+                            key = (U64 (tid.toUSize ()) bshl 2) bor U64 (U8 mode)
+                            when self.struct_map.get key is val id. return id
+                            pay_id = self.lowerTypeMode mod mb o.payload child_mode
+                            tag_id = if mode == .value. self.boolType mb else self.intType mb 32 false
+                            id = mb.freshId ()
+                            mb.types_consts_globals.emit3 .type_struct id pay_id tag_id
+                            when mode == .block.
+                                mb.addDecorate0 id .block
+                            when mode != .value.
+                                mb.addMemberDecorate1 id 0 .offset 0
+                                mb.addMemberDecorate1 id 1 .offset (/instr/castWrap U32 (o.tag_byte_offset orelse 0))
+                            self.struct_map.put key id
+                            id
+                    .struct_ty st => do
+                        key = (U64 (tid.toUSize ()) bshl 2) bor U64 (U8 mode)
+                        when self.struct_map.get key is val id. return id
+
+                        flds = mod.types.getStructFields st.fields
+                        ops = local (/mem/ArrayList R U32).empty
+                        defer ops.deinit ()
+                        ;; reserve slot 0 for struct id (filled after lowering children)
+                        ops.append 0
+                        has_rt_array = local false
+                        fi = local USize 0
+                        while fi < flds.len.
+                            fe = mod.getType flds[fi].ty
+                            unless mty/entryIsZeroSized fe.
+                                is_buf = match fe.kind.
+                                    .buffer_ty _ => true
+                                    _ => false
+                                when is_buf and not tgt/usesPhysicalStorageBuffer mod.target.
+                                    has_rt_array <- true
+                                mid = self.lowerTypeMode mod mb flds[fi].ty child_mode
+                                ops.append mid
+                            fi <- fi + 1
+
+                        id = mb.freshId ()
+                        ops[0] <- id
+                        mb.types_consts_globals.emit .type_struct (ops.slice ())
+
+                        when mode == .block or has_rt_array.
+                            mb.addDecorate0 id .block
+                        when mode != .value or has_rt_array.
+                            spv_mi = local U32 0
+                            fj = local USize 0
+                            while fj < flds.len.
+                                unless mty/entryIsZeroSized (mod.getType flds[fj].ty).
+                                    byte_off = /instr/castWrap U32 (flds[fj].bit_offset / 8)
+                                    mb.addMemberDecorate1 id spv_mi .offset byte_off
+                                    spv_mi <- spv_mi + 1
+                                fj <- fj + 1
+
+                        self.struct_map.put key id
+                        id
+                    _ => /ctrl/fail 'UnsupportedType "unsupported MIR type for SPIR-V lowering"
+
+        constBool = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), v: Bool -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                if v.
+                    when self.const_true_id is val id. return id
+                    bty = self.boolType mb
+                    id = mb.freshId ()
+                    mb.types_consts_globals.emit2 .constant_true bty id
+                    self.const_true_id <- id
+                    id
+                else
+                    when self.const_false_id is val id. return id
+                    bty = self.boolType mb
+                    id = mb.freshId ()
+                    mb.types_consts_globals.emit2 .constant_false bty id
+                    self.const_false_id <- id
+                    id
+
+        constI32 = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), v: I32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.const_i32_map.get v is val id. return id
+                ty = self.intType mb 32 true
+                id = mb.freshId ()
+                mb.types_consts_globals.emit3 .constant ty id (/refl/bitCast U32 v)
+                self.const_i32_map.put v id
+                id
+
+        constU64 = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), v: U64 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.const_u64_map.get v is val id. return id
+                ty = self.intType mb 64 false
+                id = mb.freshId ()
+                lo = /instr/castWrap U32 v
+                hi = /instr/castWrap U32 (v bshr 32)
+                mb.types_consts_globals.emit4 .constant ty id lo hi
+                self.const_u64_map.put v id
+                id
+
+        constI64 = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), v: I64 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.const_i64_map.get v is val id. return id
+                ty = self.intType mb 64 true
+                id = mb.freshId ()
+                raw : U64 = /refl/bitCast U64 v
+                lo = /instr/castWrap U32 raw
+                hi = /instr/castWrap U32 (raw bshr 32)
+                mb.types_consts_globals.emit4 .constant ty id lo hi
+                self.const_i64_map.put v id
+                id
+
+        constIntTyped = fun self: ptr $R2 Self, mod: ptr $Rmod (mmod/MirModule $Rm), mb: ptr $Rmb (enc/ModuleBuilder R), tid: mids/MirTypeId, v: I64 -> U32
+            with [
+                /mem/Read Rm
+                /mem/Read Rmod
+                /mem/ReadWrite R2
+                /mem/ReadWrite Rmb
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                entry = mod.getType tid
+                it : mty/IntType = match entry.kind.
+                    .int_ty i => i
+                    .enum_ty e => do
+                        bi = e.backing_int orelse /ctrl/fail 'UnsupportedType "enum without backing int"
+                        be = mod.getType bi
+                        match be.kind.
+                            .int_ty i => i
+                            _ => /ctrl/fail 'UnsupportedType "non-int enum backing type"
+                    _ => /ctrl/fail 'UnsupportedType "expected int or enum type for integer constant"
+                if it.bits <= 32.
+                    if it.signed.
+                        nv = if it.bits < 32.
+                            sh = I64 (64 - it.bits)
+                            (v bshl sh) bshr sh
+                        else
+                            v
+                        self.constI32 mb (/instr/castWrap I32 nv)
+                    else
+                        uv = /refl/bitCast U64 v
+                        nuv = if it.bits < 32. uv band ((U64 1 bshl U64 it.bits) - 1) else uv
+                        self.constU32 mb (/instr/castWrap U32 nuv)
+                else
+                    if it.signed.
+                        nv = if it.bits < 64.
+                            sh = I64 (64 - it.bits)
+                            (v bshl sh) bshr sh
+                        else
+                            v
+                        self.constI64 mb nv
+                    else
+                        uv = /refl/bitCast U64 v
+                        nuv = if it.bits < 64. uv band ((U64 1 bshl U64 it.bits) - 1) else uv
+                        self.constU64 mb nuv
+
+        constF16 = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), v: F32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                ;; Convert F32 -> IEEE-754 binary16 bits and emit `OpConstant %f16` (Crit #26)
+                hbits : U32 = U32 (/refl/bitCast U16 (/refl/convert F16 v))
+                ty = self.floatType mb 16
+                id = mb.freshId ()
+                mb.types_consts_globals.emit3 .constant ty id hbits
+                id
+
+        constF32 = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), v: F32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                bits : U32 = /refl/bitCast U32 v
+                when self.const_f32_map.get bits is val id. return id
+                ty = self.floatType mb 32
+                id = mb.freshId ()
+                mb.types_consts_globals.emit3 .constant ty id bits
+                self.const_f32_map.put bits id
+                id
+
+        constF64 = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), v: F64 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                bits : U64 = /refl/bitCast U64 v
+                when self.const_f64_map.get bits is val id. return id
+                ty = self.floatType mb 64
+                id = mb.freshId ()
+                lo = /instr/castWrap U32 bits
+                hi = /instr/castWrap U32 (bits bshr 32)
+                mb.types_consts_globals.emit4 .constant ty id lo hi
+                self.const_f64_map.put bits id
+                id
+
+        constNull = fun self: ptr $R2 Self, mb: ptr $Rmb (enc/ModuleBuilder R), spv_ty: U32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rmb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.const_null_map.get spv_ty is val id. return id
+                id = mb.freshId ()
+                mb.types_consts_globals.emit2 .constant_null spv_ty id
+                self.const_null_map.put spv_ty id
+                id

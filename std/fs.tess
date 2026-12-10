@@ -1,0 +1,1212 @@
+;;; Split read-only (`FsRead`) and write-only (`FsWrite`) filesystem effects,
+;;; streaming `FileReader`/`FileWriter` adapters discharging `/io/In` and `/io/Out`,
+;;; metadata queries (`stat`/`mtimeNs`), and an in-memory `MemoryFs` virtual filesystem.
+;;;
+;;; ```tess
+;;; demo = fun R: Region -> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+;;;     vfs = local (/fs/MemoryFs R).empty
+;;;     defer vfs.deinit ()
+;;;     vfs.putFile "hello.txt" "world" 1
+;;;     data = vfs.runRead. fun (). /fs/readFile R "hello.txt"
+;;;     defer when data.len > 0. /mem/free data
+;;;     /testing/expect. /str/eql data "world"
+;;; ```
+
+;;; Target-invariant 24-byte stat layout shared with `tess_rt/fs_stat`.
+public RawFileStat = struct {
+    ;;; File size in bytes.
+    .size: U64 = 0
+    ;;; Whole seconds of the last modification timestamp since the Unix epoch.
+    .mtime_sec: I64 = 0
+    ;;; Sub-second nanosecond offset of the last modification timestamp.
+    .mtime_nsec: U32 = 0
+    ;;; Raw entry kind tag (`1` for file, `2` for directory, `3` for symlink, `0` for unknown).
+    .kind: U32 = 0
+}
+
+private host_fs_stat =
+    external "tess_rt"/"fs_stat"
+        fun path_ptr: ptr $R1 buffer U8, path_len: USize, out: ptr $R2 RawFileStat -> I32
+        with [/mem/Read R1, /mem/Write R2, /host/Interop]
+
+private host_fs_lstat =
+    external "tess_rt"/"fs_lstat"
+        fun path_ptr: ptr $R1 buffer U8, path_len: USize, out: ptr $R2 RawFileStat -> I32
+        with [/mem/Read R1, /mem/Write R2, /host/Interop]
+
+private host_fs_open_read =
+    external "tess_rt"/"fs_open_read"
+        fun path_ptr: ptr $R1 buffer U8, path_len: USize, out_handle: ptr $R2 U32 -> I32
+        with [/mem/Read R1, /mem/Write R2, /host/Interop]
+
+private host_fs_open_write =
+    external "tess_rt"/"fs_open_write"
+        fun path_ptr: ptr $R1 buffer U8, path_len: USize, out_handle: ptr $R2 U32 -> I32
+        with [/mem/Read R1, /mem/Write R2, /host/Interop]
+
+private host_fs_read =
+    external "tess_rt"/"fs_read"
+        fun handle: U32, dst_ptr: ptr $R1 buffer U8, dst_len: USize, out_count: ptr $R2 USize -> I32
+        with [/mem/Write R1, /mem/Write R2, /host/Interop]
+
+private host_fs_write =
+    external "tess_rt"/"fs_write"
+        fun handle: U32, data_ptr: ptr $R1 buffer U8, data_len: USize, out_count: ptr $R2 USize -> I32
+        with [/mem/Read R1, /mem/Write R2, /host/Interop]
+
+private host_fs_close =
+    external "tess_rt"/"fs_close"
+        fun handle: U32 -> ()
+        with [/host/Interop]
+
+private host_fs_rename =
+    external "tess_rt"/"fs_rename"
+        fun old_ptr: ptr $R1 buffer U8, old_len: USize, new_ptr: ptr $R2 buffer U8, new_len: USize -> I32
+        with [/mem/Read R1, /mem/Read R2, /host/Interop]
+
+private host_fs_remove =
+    external "tess_rt"/"fs_remove"
+        fun path_ptr: ptr $R buffer U8, path_len: USize -> I32
+        with [/mem/Read R, /host/Interop]
+
+private host_fs_mkdir =
+    external "tess_rt"/"fs_mkdir"
+        fun path_ptr: ptr $R buffer U8, path_len: USize -> I32
+        with [/mem/Read R, /host/Interop]
+
+private host_fs_cwd =
+    external "tess_rt"/"fs_cwd"
+        fun dst_ptr: ptr $R1 buffer U8, dst_len: USize, out_len: ptr $R2 USize -> I32
+        with [/mem/Write R1, /mem/Write R2, /host/Interop]
+
+private host_fs_realpath =
+    external "tess_rt"/"fs_realpath"
+        fun path_ptr: ptr $R1 buffer U8, path_len: USize, dst_ptr: ptr $R2 buffer U8, dst_len: USize, out_len: ptr $R3 USize -> I32
+        with [/mem/Read R1, /mem/Write R2, /mem/Write R3, /host/Interop]
+
+private host_fs_list_dir =
+    external "tess_rt"/"fs_list_dir"
+        fun path_ptr: ptr $R1 buffer U8, path_len: USize, dst_ptr: ptr $R2 buffer U8, dst_len: USize, out_len: ptr $R3 USize -> I32
+        with [/mem/Read R1, /mem/Write R2, /mem/Write R3, /host/Interop]
+
+private host_fs_chmod =
+    external "tess_rt"/"fs_chmod"
+        fun path_ptr: ptr $R buffer U8, path_len: USize, mode: U32 -> I32
+        with [/mem/Read R, /host/Interop]
+
+private host_fs_symlink =
+    external "tess_rt"/"fs_symlink"
+        fun target_ptr: ptr $R1 buffer U8, target_len: USize, link_ptr: ptr $R2 buffer U8, link_len: USize -> I32
+        with [/mem/Read R1, /mem/Read R2, /host/Interop]
+
+;;; Stack-allocated path value allowing region-agnostic `FsRead` and `FsWrite` path arguments.
+public PathBuf = newtype struct {
+    ;;; Fixed-capacity UTF-8 path byte buffer.
+    .data: array 4096 U8 = [U8 0] ** 4096
+    ;;; Active byte length of the stored path.
+    .len: U16 = 0
+} with
+    ;;; Empty zero-length path buffer.
+    empty = Self{}
+
+    ;;; Copy UTF-8 path bytes from `s` into a `PathBuf`, failing with `'PathTooLong` if `s.len > 4096`.
+    fromSlice = fun s: ptr $RP slice U8 -> Self with [/mem/Read RP, /ctrl/Err].
+        /ctrl/assert 'PathTooLong (s.len <= 4096). "path exceeds 4096 bytes"
+        p = local Self{}
+        when s.len > 0.
+            /mem/move p.data[0 ..< s.len] s
+        p.len <- /instr/castWrap U16 s.len
+        p
+
+    ;;; Borrow the active path bytes as a slice in region `R`.
+    slice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
+        n = /instr/castWrap USize self.len
+        self.data[0 ..< n]
+
+;;; Filesystem entry kind returned by `stat` / `lstat`.
+public FileKind = enum {
+    ;;; Entry type is unknown or unsupported.
+    .unknown
+    ;;; Regular file entry.
+    .file
+    ;;; Directory entry.
+    .directory
+    ;;; Symbolic link entry.
+    .symlink
+}
+
+;;; Metadata record describing a filesystem entry's byte size, modification time, and kind.
+public FileStat = struct {
+    ;;; Entry size in bytes.
+    .size: U64 = 0
+    ;;; Last modification time in signed nanoseconds since the Unix epoch.
+    .mtime_ns: I128 = 0
+    ;;; Filesystem entry kind.
+    .kind: FileKind = .unknown
+}
+
+;;; Low-level status code returned by raw `FsRead` / `FsWrite` operations.
+public FsStatus = enum {
+    ;;; Operation completed successfully.
+    .ok
+    ;;; Target path or entry does not exist.
+    .not_found
+    ;;; Operation was denied by OS or sandbox permissions.
+    .permission_denied
+    ;;; Caller-supplied destination buffer was too small for the result.
+    .buffer_too_small
+    ;;; Unclassified I/O or invalid-handle failure occurred.
+    .io_error
+}
+
+;;; Opaque open file descriptor handle used by `FsRead` / `FsWrite` and `FileReader` / `FileWriter`.
+public Handle = newtype U32 with
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+;;; Raw result returned by `FsRead.statRaw` / `FsRead.lstatRaw`.
+public StatResult = struct {
+    ;;; Status code produced by the metadata query.
+    .status: FsStatus = .ok
+    ;;; Entry metadata (valid when `.status == .ok`).
+    .stat: FileStat = {}
+}
+
+;;; Raw result returned by `FsRead.openReadRaw` / `FsWrite.openWriteRaw`.
+public OpenResult = struct {
+    ;;; Status code produced by the open operation.
+    .status: FsStatus = .ok
+    ;;; Opened file handle (valid when `.status == .ok`).
+    .handle: Handle = Handle 0
+}
+
+;;; Raw byte-transfer result returned by `FsRead.readRaw` / `FsWrite.writeRaw` / path-query ops.
+public TransferResult = struct {
+    ;;; Status code produced by the transfer or path query.
+    .status: FsStatus = .ok
+    ;;; Number of bytes transferred, or required buffer length on `.buffer_too_small`.
+    .count: USize = 0
+}
+
+private statusFromCode = fun code: I32 -> FsStatus.
+    if code == 0. .ok
+    else if code == 2. .permission_denied
+    else if code == 3. .buffer_too_small
+    else if code == 4. .not_found
+    else .io_error
+
+private kindFromCode = fun code: U32 -> FileKind.
+    if code == 1. .file
+    else if code == 2. .directory
+    else if code == 3. .symlink
+    else .unknown
+
+private failStatus = fun st: FsStatus, msg: ptr 'Constant slice U8 -> () with [/ctrl/Err].
+    match st.
+        .ok => ()
+        .not_found => /ctrl/fail 'NotFound msg
+        .permission_denied => /ctrl/fail 'PermissionDenied msg
+        .buffer_too_small => /ctrl/fail 'BufferTooSmall msg
+        .io_error => /ctrl/fail 'IoError msg
+
+;;; Read-only ambient filesystem capability targeting buffer region `R`.
+public FsRead = effect R: Region.
+    ;;; Query metadata for `path`, following symbolic links.
+    statRaw : fun path: PathBuf -> StatResult
+    ;;; Query metadata for `path` without following a trailing symbolic link.
+    lstatRaw : fun path: PathBuf -> StatResult
+    ;;; Open `path` for sequential reading and return a raw open result.
+    openReadRaw : fun path: PathBuf -> OpenResult
+    ;;; Read up to `dst.len` bytes from `handle` into `dst`.
+    readRaw : fun handle: Handle, dst: ptr R slice U8 -> TransferResult
+    ;;; Close a read handle previously opened with `openReadRaw`.
+    closeReadRaw : fun handle: Handle -> ()
+    ;;; Write the current working directory path into `dst`.
+    cwdRaw : fun dst: ptr R slice U8 -> TransferResult
+    ;;; Resolve the canonical absolute path of `path` into `dst`.
+    realpathRaw : fun path: PathBuf, dst: ptr R slice U8 -> TransferResult
+    ;;; Write NUL-terminated entry names of directory `path` into `dst`.
+    listDirRaw : fun path: PathBuf, dst: ptr R slice U8 -> TransferResult
+
+;;; Write-only ambient filesystem capability targeting buffer region `R`.
+public FsWrite = effect R: Region.
+    ;;; Create or truncate `path` for sequential writing and return a raw open result.
+    openWriteRaw : fun path: PathBuf -> OpenResult
+    ;;; Write bytes from `data` to `handle` and return the transfer result.
+    writeRaw : fun handle: Handle, data: ptr R slice U8 -> TransferResult
+    ;;; Close a write handle previously opened with `openWriteRaw`.
+    closeWriteRaw : fun handle: Handle -> ()
+    ;;; Rename or move `old_path` to `new_path`.
+    renameRaw : fun old_path: PathBuf, new_path: PathBuf -> FsStatus
+    ;;; Delete the file, symlink, or empty directory at `path`.
+    removeRaw : fun path: PathBuf -> FsStatus
+    ;;; Create directory `path` and any missing parent directories.
+    mkdirRaw : fun path: PathBuf -> FsStatus
+
+;;; Streaming read-only file handle backed by ambient `FsRead R`.
+public FileReader = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying open read file handle.
+        .handle: Handle = Handle 0
+        ;;; Caller-supplied scratch slice in region `R` used for cross-region reads.
+        .buf: ptr R slice U8
+    } with
+        ;;; Construct a `FileReader` from an open `handle` and scratch slice `buf`.
+        init = fun handle: Handle, buf: ptr R slice U8 -> Self.
+            { .handle = handle, .buf = buf }
+
+        ;;; Close the underlying read file handle.
+        close = fun self: Self -> () with [FsRead R].
+            (FsRead R).closeReadRaw self.handle
+
+        ;;; Zero-copy read directly into a slice in region `R`.
+        readInto = fun self: Self, dst: ptr R slice U8 -> USize
+            with [/mem/Write R, FsRead R, /ctrl/Err].
+                res = (FsRead R).readRaw self.handle dst
+                failStatus res.status "failed to read from file"
+                res.count
+
+        ;;; Read bytes into a slice in any region `Ro`.
+        read = fun self: Self, out_buf: ptr $Ro slice U8 -> USize
+            with [/mem/ReadWrite R, /mem/Write Ro, FsRead R, /ctrl/Err].
+                when out_buf.len == 0 or self.buf.len == 0. return 0
+                want = /math/min out_buf.len self.buf.len
+                tmp_r = self.buf[0 ..< want]
+                res = (FsRead R).readRaw self.handle tmp_r
+                failStatus res.status "failed to read from file"
+                when res.count > 0.
+                    /mem/move out_buf[0 ..< res.count] tmp_r[0 ..< res.count]
+                res.count
+
+        ;;; Read repeatedly into `out_buf` until full or EOF, returning total bytes read.
+        readAll = fun self: Self, out_buf: ptr $Ro slice U8 -> USize
+            with [/mem/ReadWrite R, /mem/Write Ro, FsRead R, /ctrl/Err].
+                total = local USize 0
+                while total < out_buf.len.
+                    n = self.read out_buf[total ..< out_buf.len]
+                    when n == 0. break
+                    total <- total + n
+                total
+
+        ;;; Read a single byte from the file, returning `null` at EOF.
+        readByte = fun self: Self -> opt U8
+            with [/mem/ReadWrite R, FsRead R, /ctrl/Err].
+                tmp = local [U8 0]
+                if self.read tmp[0 ..< 1] == 0. null else tmp[0]
+
+        ;;; Discharge ambient `/io/In Tag` by reading chunks from this file reader.
+        runIn = fun self: Self, Tag: Symbol, body: fun () -> $O with [/io/In Tag, ...$Rest] -> O
+            with [/mem/ReadWrite R, FsRead R, /ctrl/Err, ...Rest].
+                body () where
+                    (/io/In Tag).readChunk max_len => do
+                        want = /math/min (USize max_len) 64
+                        ch = local /io/Chunk{}
+                        when want > 0.
+                            got = self.read ch.data[0 ..< want]
+                            ch.len <- /instr/castWrap U8 (/math/min got want)
+                        ch
+
+;;; Streaming write-only file handle backed by ambient `FsWrite R`.
+public FileWriter = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying open write file handle.
+        .handle: Handle = Handle 0
+        ;;; Caller-supplied scratch slice in region `R` used for cross-region writes.
+        .buf: ptr R slice U8
+    } with
+        ;;; Construct a `FileWriter` from an open `handle` and scratch slice `buf`.
+        init = fun handle: Handle, buf: ptr R slice U8 -> Self.
+            { .handle = handle, .buf = buf }
+
+        ;;; Close the underlying write file handle.
+        close = fun self: Self -> () with [FsWrite R].
+            (FsWrite R).closeWriteRaw self.handle
+
+        ;;; Zero-copy write directly from a slice in region `R`.
+        writeFrom = fun self: Self, data: ptr R slice U8 -> USize
+            with [/mem/Read R, FsWrite R, /ctrl/Err].
+                res = (FsWrite R).writeRaw self.handle data
+                failStatus res.status "failed to write to file"
+                res.count
+
+        ;;; Write bytes from a slice in any region `Rs`.
+        write = fun self: Self, bytes: ptr $Rs slice U8 -> USize
+            with [/mem/ReadWrite R, /mem/Read Rs, FsWrite R, /ctrl/Err].
+                when bytes.len == 0 or self.buf.len == 0. return 0
+                want = /math/min bytes.len self.buf.len
+                tmp_r = self.buf[0 ..< want]
+                /mem/move tmp_r bytes[0 ..< want]
+                res = (FsWrite R).writeRaw self.handle tmp_r
+                failStatus res.status "failed to write to file"
+                res.count
+
+        ;;; Write all bytes in `bytes` to the file, looping across partial writes.
+        writeAll = fun self: Self, bytes: ptr $Rs slice U8 -> ()
+            with [/mem/ReadWrite R, /mem/Read Rs, FsWrite R, /ctrl/Err].
+                written = local USize 0
+                while written < bytes.len.
+                    n = self.write bytes[written ..< bytes.len]
+                    when n == 0. break
+                    written <- written + n
+
+        ;;; Discharge ambient `/io/Out Tag` by writing chunks to this file writer.
+        runOut = fun self: Self, Tag: Symbol, body: fun () -> $O with [/io/Out Tag, ...$Rest] -> O
+            with [/mem/ReadWrite R, FsWrite R, /ctrl/Err, ...Rest].
+                body () where
+                    (/io/Out Tag).writeChunk ch => do
+                        c = local ch
+                        n = /math/min (USize c.len) 64
+                        when n > 0.
+                            self.writeAll c.data[0 ..< n]
+
+;;; Query file metadata (`size`, `mtime_ns`, `kind`) via ambient `FsRead R`.
+public stat = fun R: Region, path: ptr $RP slice U8 -> FileStat
+    with [/mem/Read RP, FsRead R, /ctrl/Err].
+        res = (FsRead R).statRaw (PathBuf.fromSlice path)
+        failStatus res.status "failed to stat file"
+        res.stat
+
+;;; Query file metadata without following a trailing symbolic link via ambient `FsRead R`.
+public lstat = fun R: Region, path: ptr $RP slice U8 -> FileStat
+    with [/mem/Read RP, FsRead R, /ctrl/Err].
+        res = (FsRead R).lstatRaw (PathBuf.fromSlice path)
+        failStatus res.status "failed to lstat file"
+        res.stat
+
+;;; Return `true` when `path` exists and is readable via ambient `FsRead R`.
+public exists = fun R: Region, path: ptr $RP slice U8 -> Bool
+    with [/mem/Read RP, FsRead R].
+        do
+            stat R path
+            true
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+
+;;; Query file modification timestamp in signed 128-bit nanoseconds via ambient `FsRead R`.
+public mtimeNs = fun R: Region, path: ptr $RP slice U8 -> I128
+    with [/mem/Read RP, FsRead R, /ctrl/Err].
+        (stat R path).mtime_ns
+
+;;; Open a streaming read-only `FileReader R` backed by caller scratch slice `buf`.
+public openRead = fun R: Region, path: ptr $RP slice U8, buf: ptr R slice U8 -> FileReader R
+    with [/mem/Read RP, FsRead R, /ctrl/Err].
+        res = (FsRead R).openReadRaw (PathBuf.fromSlice path)
+        failStatus res.status "failed to open file for reading"
+        (FileReader R).init res.handle buf
+
+;;; Run `body` with an open `FileReader R`, closing the file on normal or error exit.
+public withReader = fun
+    R: Region
+    path: ptr $RP slice U8
+    buf: ptr R slice U8
+    body: fun r: FileReader R -> $O with [...$Rest]
+-> O with [/mem/Read RP, FsRead R, /ctrl/Err, ...Rest].
+    fr = openRead R path buf
+    defer fr.close ()
+    body fr
+
+;;; Read an entire file into a newly allocated `ptr R slice U8` via ambient `/mem/Alloc R` and `FsRead R`.
+;;; The caller owns the returned slice and frees it via `/mem/free`.
+public readFile = fun R: Region, path: ptr $RP slice U8 -> ptr R slice U8
+    with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, FsRead R, /ctrl/Err].
+        pbuf = PathBuf.fromSlice path
+        st_res = (FsRead R).statRaw pbuf
+        failStatus st_res.status "failed to stat file"
+
+        open_res = (FsRead R).openReadRaw pbuf
+        failStatus open_res.status "failed to open file for reading"
+        h = open_res.handle
+        defer (FsRead R).closeReadRaw h
+
+        when st_res.stat.size == 0.
+            ;; Virtual files (e.g. /proc/*) may report size 0: stream until EOF.
+            acc = local (/mem/ArrayList R U8).empty
+            unwind defer acc.deinit ()
+            chunk = /mem/alloc R U8 4096
+            defer /mem/free chunk
+            loop do
+                r_res = (FsRead R).readRaw h chunk
+                failStatus r_res.status "failed to read file"
+                when r_res.count == 0. break
+                acc.appendSlice chunk[0 ..< r_res.count]
+            n = acc.len ()
+            when n == 0.
+                acc.deinit ()
+                return /mem/emptySlice R U8
+            out = /mem/alloc R U8 n
+            /mem/move out (acc.slice ())
+            acc.deinit ()
+            return out
+
+        cap = /instr/castWrap USize st_res.stat.size
+        buf = /mem/alloc R U8 cap
+        unwind defer /mem/free buf
+
+        pos = local USize 0
+        while pos < buf.len.
+            r_res = (FsRead R).readRaw h buf[pos ..< buf.len]
+            failStatus r_res.status "failed to read file"
+            when r_res.count == 0. break
+            pos <- pos + r_res.count
+
+        if pos == 0.
+            /mem/free buf
+            /mem/emptySlice R U8
+        else if pos < buf.len. /mem/realloc buf pos
+        else buf
+
+;;; Open a streaming write-only `FileWriter R` backed by caller scratch slice `buf`.
+public openWrite = fun R: Region, path: ptr $RP slice U8, buf: ptr R slice U8 -> FileWriter R
+    with [/mem/Read RP, FsWrite R, /ctrl/Err].
+        res = (FsWrite R).openWriteRaw (PathBuf.fromSlice path)
+        failStatus res.status "failed to open file for writing"
+        (FileWriter R).init res.handle buf
+
+;;; Run `body` with an open `FileWriter R`, closing the file on normal or error exit.
+public withWriter = fun
+    R: Region
+    path: ptr $RP slice U8
+    buf: ptr R slice U8
+    body: fun w: FileWriter R -> $O with [...$Rest]
+-> O with [/mem/Read RP, FsWrite R, /ctrl/Err, ...Rest].
+    fw = openWrite R path buf
+    defer fw.close ()
+    body fw
+
+;;; Write an entire slice `ptr R slice U8` to `path` via ambient `FsWrite R`.
+public writeFile = fun path: ptr $RP slice U8, data: ptr $R slice U8 -> ()
+    with [/mem/Read RP, /mem/Read R, FsWrite R, /ctrl/Err].
+        open_res = (FsWrite R).openWriteRaw (PathBuf.fromSlice path)
+        failStatus open_res.status "failed to open file for writing"
+        h = open_res.handle
+        defer (FsWrite R).closeWriteRaw h
+
+        pos = local USize 0
+        while pos < data.len.
+            w_res = (FsWrite R).writeRaw h data[pos ..< data.len]
+            failStatus w_res.status "failed to write file"
+            when w_res.count == 0.
+                /ctrl/fail 'IoError "short write to file"
+            pos <- pos + w_res.count
+
+;;; Write bytes from any region `RD` (such as a `'Constant` string literal) using ambient `/mem/Alloc R` and `FsWrite R`.
+public writeBytes = fun R: Region, path: ptr $RP slice U8, data: ptr $RD slice U8 -> ()
+    with [/mem/Read RP, /mem/Read RD, /mem/ReadWrite R, /mem/Alloc R, FsWrite R, /ctrl/Err].
+        buf = /mem/alloc R U8 data.len
+        defer /mem/free buf
+        when data.len > 0.
+            /mem/move buf data
+        writeFile path buf
+
+;;; Atomically rename `old_path` to `new_path` via ambient `FsWrite R`.
+public rename = fun R: Region, old_path: ptr $R1 slice U8, new_path: ptr $R2 slice U8 -> ()
+    with [/mem/Read R1, /mem/Read R2, FsWrite R, /ctrl/Err].
+        st = (FsWrite R).renameRaw (PathBuf.fromSlice old_path) (PathBuf.fromSlice new_path)
+        failStatus st "failed to rename file"
+
+;;; Remove the file, symlink, or empty directory at `path` via ambient `FsWrite R`.
+public remove = fun R: Region, path: ptr $RP slice U8 -> ()
+    with [/mem/Read RP, FsWrite R, /ctrl/Err].
+        st = (FsWrite R).removeRaw (PathBuf.fromSlice path)
+        failStatus st "failed to remove file"
+
+;;; Create directory `path` (including any missing parent directories) via ambient `FsWrite R`.
+public mkdir = fun R: Region, path: ptr $RP slice U8 -> ()
+    with [/mem/Read RP, FsWrite R, /ctrl/Err].
+        st = (FsWrite R).mkdirRaw (PathBuf.fromSlice path)
+        failStatus st "failed to create directory"
+
+;;; Set POSIX file permission bits (for example `0o755` = `493`) on `path`.
+public chmod = fun path: ptr $RP slice U8, mode: U32 -> ()
+    with [/mem/Read RP, /host/Interop, /ctrl/Err].
+        when not /host/sandboxCanWrite path.
+            /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
+        when host_fs_chmod path.ptr path.len mode != 0.
+            /ctrl/fail 'IoError "failed to chmod file"
+
+;;; Mark `path` as executable (`0o755`).
+public setExecutable = fun path: ptr $RP slice U8 -> ()
+    with [/mem/Read RP, /host/Interop, /ctrl/Err].
+        chmod path (U32 493)
+
+;;; Create (or replace) a symbolic link at `link_path` pointing to `target`.
+public symlink = fun target: ptr $RT slice U8, link_path: ptr $RL slice U8 -> ()
+    with [/mem/Read RT, /mem/Read RL, /host/Interop, /ctrl/Err].
+        when not /host/sandboxCanWrite link_path.
+            /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
+        when host_fs_symlink target.ptr target.len link_path.ptr link_path.len != 0.
+            /ctrl/fail 'IoError "failed to create symlink"
+
+;;; Copy a single file from `src` to `dst`, creating missing parent directories as needed.
+public copyFile = fun R: Region, src: ptr $RS slice U8, dst: ptr $RD slice U8 -> ()
+    with [
+        /mem/Read RS
+        /mem/Read RD
+        /mem/ReadWrite R
+        /mem/Alloc R
+        FsRead R
+        FsWrite R
+        /ctrl/Err
+    ].
+        data = readFile R src
+        defer when data.len > 0. /mem/free data
+        parent = pathDirname dst
+        when parent.len > 0 and not /str/eql parent ".".
+            (mkdir R parent) catch ()
+        writeFile dst data
+
+;;; Recursively remove a file, symlink, or directory tree without following symlinks, returning `true` if removed.
+public removeTree = fun R: Region, path: ptr $RP slice U8 -> Bool
+    with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, FsRead R, FsWrite R, /ctrl/Err].
+        st_opt : opt FileStat = (lstat R path) catch null
+        when st_opt is val st, st.kind == .directory.
+            packed_opt : opt ptr R slice U8 = (readDirPacked R path) catch null
+            when packed_opt is val packed.
+                defer when packed.len > 0. /mem/free packed
+                it = local dirIter packed
+                while true.
+                    name = it.next () orelse break
+                    when name.len > 0 and not /str/eql name "." and not /str/eql name "..".
+                        child = pathJoin R path name
+                        defer /mem/free child
+                        _ = removeTree R child
+        (remove R path) catch return false
+        true
+
+;;; Recursively copy directory contents from `src_dir` into `dst_dir`.
+public copyDirRecursive = fun R: Region, src_dir: ptr $RS slice U8, dst_dir: ptr $RD slice U8 -> ()
+    with [
+        /mem/Read RS
+        /mem/Read RD
+        /mem/ReadWrite R
+        /mem/Alloc R
+        FsRead R
+        FsWrite R
+        /ctrl/Err
+    ].
+        mkdir R dst_dir
+        packed = readDirPacked R src_dir
+        defer when packed.len > 0. /mem/free packed
+        it = local dirIter packed
+        while true.
+            name = it.next () orelse break
+            when name.len > 0 and not /str/eql name "." and not /str/eql name "..".
+                src_child = pathJoin R src_dir name
+                defer /mem/free src_child
+                dst_child = pathJoin R dst_dir name
+                defer /mem/free dst_child
+                cst = stat R src_child
+                if cst.kind == .directory.
+                    copyDirRecursive R src_child dst_child
+                else when cst.kind == .file.
+                    copyFile R src_child dst_child
+
+;;; Query the current working directory into an allocated slice in region `R` via ambient `FsRead R`.
+public cwd = fun R: Region -> ptr R slice U8
+    with [/mem/ReadWrite R, /mem/Alloc R, FsRead R, /ctrl/Err].
+        buf = local /mem/alloc R U8 256
+        unwind defer /mem/free buf
+        res = local (FsRead R).cwdRaw buf
+        when res.status == .buffer_too_small.
+            needed = res.count
+            buf <- /mem/realloc buf needed
+            res <- (FsRead R).cwdRaw buf
+        failStatus res.status "failed to get current working directory"
+        if res.count < buf.len. /mem/realloc buf res.count
+        else buf
+
+;;; Resolve the canonical absolute path of `path` into an allocated slice in region `R` via ambient `FsRead R`.
+public realpath = fun R: Region, path: ptr $RP slice U8 -> ptr R slice U8
+    with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, FsRead R, /ctrl/Err].
+        pbuf = PathBuf.fromSlice path
+        buf = local /mem/alloc R U8 256
+        unwind defer /mem/free buf
+        res = local (FsRead R).realpathRaw pbuf buf
+        when res.status == .buffer_too_small.
+            needed = res.count
+            buf <- /mem/realloc buf needed
+            res <- (FsRead R).realpathRaw pbuf buf
+        failStatus res.status "failed to resolve realpath"
+        if res.count < buf.len. /mem/realloc buf res.count
+        else buf
+
+;;; Read directory entry names packed as NUL-terminated UTF-8 strings in region `R` via ambient `FsRead R`.
+;;; Iterate over the returned slice with `DirIter`.
+public readDirPacked = fun R: Region, path: ptr $RP slice U8 -> ptr R slice U8
+    with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, FsRead R, /ctrl/Err].
+        pbuf = PathBuf.fromSlice path
+        buf = local /mem/alloc R U8 1024
+        unwind defer /mem/free buf
+        res = local (FsRead R).listDirRaw pbuf buf
+        when res.status == .buffer_too_small.
+            needed = res.count
+            buf <- /mem/realloc buf needed
+            res <- (FsRead R).listDirRaw pbuf buf
+        failStatus res.status "failed to list directory"
+        if res.count == 0.
+            /mem/free buf
+            /mem/emptySlice R U8
+        else if res.count < buf.len.
+            /mem/realloc buf res.count
+        else buf
+
+;;; Zero-allocation iterator over a NUL-delimited packed directory listing returned by `readDirPacked`.
+public DirIter = fun R: Region -> Type.
+    newtype struct {
+        ;;; Backing slice of NUL-terminated UTF-8 entry names.
+        .packed: ptr R slice U8
+        ;;; Current byte cursor within `.packed`.
+        .pos: USize = 0
+    } with
+        ;;; Construct a `DirIter` positioned at the start of `packed`.
+        init = fun packed: ptr R slice U8 -> Self.
+            { .packed = packed }
+
+        ;;; Return the next directory entry name slice, or `null` when exhausted.
+        next = fun self: ptr $R2 Self -> opt ptr R slice U8
+            with [/mem/ReadWrite R2, /mem/Read R].
+                when self.pos >= self.packed.len. return null
+                start = self.pos
+                i = local start
+                while i < self.packed.len, self.packed[i] != 0.
+                    i <- i + 1
+                end = i
+                self.pos <- if i < self.packed.len. i + 1 else i
+                self.packed[start ..< end]
+
+;;; Construct a `DirIter R` over a NUL-separated byte buffer returned by `readDirPacked`.
+public dirIter = fun packed: ptr $R slice U8 -> DirIter R.
+    (DirIter R).init packed
+
+;;; Returns `true` if `path` is an absolute POSIX or Windows path.
+public pathIsAbsolute = fun path: ptr $R slice U8 -> Bool
+    with [/mem/Read R].
+        when path.len > 0 and (path[0] == '/' or path[0] == '\\'). return true
+        when path.len >= 3, path[1] == ':' and (path[2] == '/' or path[2] == '\\').
+            c = path[0]
+            return (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z')
+        false
+
+;;; Return the parent directory portion of `path` (empty slice if `path` has no directory separator).
+public pathDirname = fun path: ptr $R slice U8 -> ptr R slice U8
+    with [/mem/Read R].
+        end = local path.len
+        while end > 1, path[end - 1] == '/' or path[end - 1] == '\\'.
+            end <- end - 1
+        i = local end
+        while i > 0.
+            i <- i - 1
+            when path[i] == '/' or path[i] == '\\'.
+                return if i == 0. path[0 ..< 1] else path[0 ..< i]
+        path[0 ..< 0]
+
+;;; Return the final path component (filename) of `path`.
+public pathBasename = fun path: ptr $R slice U8 -> ptr R slice U8
+    with [/mem/Read R].
+        end = local path.len
+        while end > 1, path[end - 1] == '/' or path[end - 1] == '\\'.
+            end <- end - 1
+        i = local end
+        while i > 0.
+            i <- i - 1
+            when path[i] == '/' or path[i] == '\\'.
+                return path[i + 1 ..< end]
+        path[0 ..< end]
+
+;;; Return the file extension including leading `.` (or empty slice if none).
+public pathExtension = fun path: ptr $R slice U8 -> ptr R slice U8
+    with [/mem/Read R].
+        base = pathBasename path
+        i = local base.len
+        while i > 0.
+            i <- i - 1
+            when base[i] == '.'.
+                return if i == 0. base[0 ..< 0] else base[i ..< base.len]
+        base[0 ..< 0]
+
+;;; Allocate and return the joined path `a/b` in region `R` (returns a copy of `b` if `b` is absolute).
+public pathJoin = fun R: Region, a: ptr $R1 slice U8, b: ptr $R2 slice U8 -> ptr R slice U8
+    with [/mem/Read R1, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when a.len == 0 or pathIsAbsolute b.
+            out = /mem/alloc R U8 b.len
+            when b.len > 0. /mem/move out b
+            return out
+        when b.len == 0.
+            out = /mem/alloc R U8 a.len
+            when a.len > 0. /mem/move out a
+            return out
+        a_end = local a.len
+        while a_end > 1, a[a_end - 1] == '/' or a[a_end - 1] == '\\'.
+            a_end <- a_end - 1
+        need_sep = a[a_end - 1] != '/' and a[a_end - 1] != '\\'
+        total = a_end + (if need_sep. USize 1 else USize 0) + b.len
+        out = /mem/alloc R U8 total
+        /mem/move out[0 ..< a_end] a[0 ..< a_end]
+        off = local a_end
+        when need_sep.
+            out[off] <- '/'
+            off <- off + 1
+        /mem/move out[off ..< total] b
+        out
+
+;;; Host filesystem read-only handler backed by `tess_rt/fs_*` across any region `R` on Wasm32 and native targets.
+public HostFsRead = fun R: Region -> Type.
+    newtype () with
+        ;;; Execute `body` with `FsRead R` discharged against the host filesystem.
+        run = fun self: Self, body: fun () -> $O with [FsRead R, ...$Rest] -> O
+            with [/mem/Write R, /host/Interop, ...Rest].
+                body () where
+                    (FsRead R).statRaw pbuf => do
+                        p = local pbuf
+                        ps = p.slice ()
+                        unless /host/sandboxCanRead ps.
+                            return { .status = .permission_denied }
+                        raw = local RawFileStat{}
+                        rc = host_fs_stat ps.ptr ps.len @raw
+                        if rc == 0.
+                            {
+                                .status = .ok
+                                .stat = {
+                                    .size = raw.size
+                                    .mtime_ns = I128 raw.mtime_sec * I128 1_000_000_000 + I128 raw.mtime_nsec
+                                    .kind = kindFromCode raw.kind
+                                }
+                            }
+                        else
+                            { .status = statusFromCode rc }
+
+                    (FsRead R).lstatRaw pbuf => do
+                        p = local pbuf
+                        ps = p.slice ()
+                        unless /host/sandboxCanRead ps.
+                            return { .status = .permission_denied }
+                        raw = local RawFileStat{}
+                        rc = host_fs_lstat ps.ptr ps.len @raw
+                        if rc == 0.
+                            {
+                                .status = .ok
+                                .stat = {
+                                    .size = raw.size
+                                    .mtime_ns = I128 raw.mtime_sec * I128 1_000_000_000 + I128 raw.mtime_nsec
+                                    .kind = kindFromCode raw.kind
+                                }
+                            }
+                        else
+                            { .status = statusFromCode rc }
+
+                    (FsRead R).openReadRaw pbuf => do
+                        p = local pbuf
+                        ps = p.slice ()
+                        unless /host/sandboxCanRead ps.
+                            return { .status = .permission_denied }
+                        h = local U32 0
+                        rc = host_fs_open_read ps.ptr ps.len @h
+                        { .status = statusFromCode rc, .handle = Handle h }
+
+                    (FsRead R).readRaw h dst => do
+                        when dst.len == 0. return { .status = .ok, .count = 0 }
+                        tmp = local [U8 0] ** 4096
+                        want = /math/min dst.len 4096
+                        tmp_sl = tmp[0 ..< want]
+                        cnt = local USize 0
+                        rc = host_fs_read (U32 h) tmp_sl.ptr tmp_sl.len @cnt
+                        when rc == 0, cnt > 0.
+                            /mem/move dst[0 ..< cnt] tmp_sl[0 ..< cnt]
+                        { .status = statusFromCode rc, .count = cnt }
+
+                    (FsRead R).closeReadRaw h => host_fs_close (U32 h)
+
+                    (FsRead R).cwdRaw dst => do
+                        unless /host/sandboxCanRead ".".
+                            return { .status = .permission_denied }
+                        cnt = local USize 0
+                        rc = host_fs_cwd dst.ptr dst.len @cnt
+                        { .status = statusFromCode rc, .count = cnt }
+
+                    (FsRead R).realpathRaw pbuf dst => do
+                        p = local pbuf
+                        ps = p.slice ()
+                        unless /host/sandboxCanRead ps.
+                            return { .status = .permission_denied }
+                        cnt = local USize 0
+                        rc = host_fs_realpath ps.ptr ps.len dst.ptr dst.len @cnt
+                        { .status = statusFromCode rc, .count = cnt }
+
+                    (FsRead R).listDirRaw pbuf dst => do
+                        p = local pbuf
+                        ps = p.slice ()
+                        unless /host/sandboxCanRead ps.
+                            return { .status = .permission_denied }
+                        cnt = local USize 0
+                        rc = host_fs_list_dir ps.ptr ps.len dst.ptr dst.len @cnt
+                        { .status = statusFromCode rc, .count = cnt }
+
+;;; Construct a `HostFsRead R` handler targeting region `R`.
+public hostFsRead = fun R: Region -> HostFsRead R.
+    (HostFsRead R) ()
+
+;;; Host filesystem write-only handler backed by `tess_rt/fs_*` across any region `R` on Wasm32 and native targets.
+public HostFsWrite = fun R: Region -> Type.
+    newtype () with
+        ;;; Execute `body` with `FsWrite R` discharged against the host filesystem.
+        run = fun self: Self, body: fun () -> $O with [FsWrite R, ...$Rest] -> O
+            with [/mem/Read R, /host/Interop, ...Rest].
+                body () where
+                    (FsWrite R).openWriteRaw pbuf => do
+                        p = local pbuf
+                        ps = p.slice ()
+                        unless /host/sandboxCanWrite ps.
+                            return { .status = .permission_denied }
+                        h = local U32 0
+                        rc = host_fs_open_write ps.ptr ps.len @h
+                        { .status = statusFromCode rc, .handle = Handle h }
+
+                    (FsWrite R).writeRaw h data => do
+                        when data.len == 0. return { .status = .ok, .count = 0 }
+                        tmp = local [U8 0] ** 4096
+                        want = /math/min data.len 4096
+                        tmp_sl = tmp[0 ..< want]
+                        /mem/move tmp_sl data[0 ..< want]
+                        cnt = local USize 0
+                        rc = host_fs_write (U32 h) tmp_sl.ptr tmp_sl.len @cnt
+                        { .status = statusFromCode rc, .count = cnt }
+
+                    (FsWrite R).closeWriteRaw h => host_fs_close (U32 h)
+
+                    (FsWrite R).renameRaw old_pb new_pb => do
+                        p1 = local old_pb
+                        p2 = local new_pb
+                        s1 = p1.slice ()
+                        s2 = p2.slice ()
+                        unless /host/sandboxCanWrite s1 and /host/sandboxCanWrite s2.
+                            return .permission_denied
+                        statusFromCode (host_fs_rename s1.ptr s1.len s2.ptr s2.len)
+
+                    (FsWrite R).removeRaw pb => do
+                        p = local pb
+                        ps = p.slice ()
+                        unless /host/sandboxCanWrite ps.
+                            return .permission_denied
+                        statusFromCode (host_fs_remove ps.ptr ps.len)
+
+                    (FsWrite R).mkdirRaw pb => do
+                        p = local pb
+                        ps = p.slice ()
+                        when ps.len == 0. return .io_error
+                        unless /host/sandboxCanWrite ps.
+                            return .permission_denied
+                        ;; Create intermediate path prefixes (`mkdir -p`) in pure Tess.
+                        i = local USize 1
+                        while i < ps.len.
+                            when ps[i] == '/' or ps[i] == '\\'.
+                                pref = ps[0 ..< i]
+                                _ = host_fs_mkdir pref.ptr pref.len
+                            i <- i + 1
+                        statusFromCode (host_fs_mkdir ps.ptr ps.len)
+
+;;; Construct a `HostFsWrite R` handler targeting region `R`.
+public hostFsWrite = fun R: Region -> HostFsWrite R.
+    (HostFsWrite R) ()
+
+;;; In-memory virtual filesystem (`MemoryFs R`) providing separate read-only and write-only handlers.
+public MemoryFs = fun R: Region -> Type.
+    Entry = struct {
+        .path: PathBuf = PathBuf.empty
+        .data: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .mtime_ns: I128 = 1
+        .deleted: Bool = false
+    }
+    OpenSlot = struct {
+        .active: Bool = false
+        .is_write: Bool = false
+        .entry_idx: USize = 0
+        .cursor: USize = 0
+    }
+
+    newtype struct {
+        ;;; Stored virtual file entries.
+        .entries: /mem/ArrayList R Entry = (/mem/ArrayList R Entry).empty
+        ;;; Fixed table of active open file handle slots.
+        .slots: array 16 OpenSlot = [OpenSlot{}] ** 16
+        ;;; Monotonic virtual modification-time clock in nanoseconds.
+        .clock_ns: I128 = 1000
+    } with
+        ;;; Empty in-memory filesystem with no files.
+        empty = Self{}
+
+        ;;; Release all stored file buffers and entry metadata in region `R`.
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                i = local USize 0
+                n = self.entries.len ()
+                while i < n.
+                    ep = self.entries.getPtr i catch unreachable
+                    ep.data.deinit ()
+                    i <- i + 1
+                self.entries.deinit ()
+
+        ;;; Return the entry index for live file `path`, or `null` if not found.
+        findEntry = fun self: ptr $R2 Self, path: ptr $RP slice U8 -> opt USize
+            with [/mem/Read R2, /mem/Read R, /mem/Read RP].
+                i = local USize 0
+                n = self.entries.len ()
+                while i < n.
+                    ep = self.entries.getPtr i catch unreachable
+                    when not ep.deleted, /mem/eql (ep.path.slice ()) path.
+                        return i
+                    i <- i + 1
+                null
+
+        ;;; Insert or overwrite virtual file `path` with `data` and modification timestamp `mtime_ns`.
+        putFile = fun self: ptr $R2 Self, path: ptr $RP slice U8, data: ptr $RD slice U8, mtime_ns: I128 -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Read RP
+                /mem/Read RD
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                when self.findEntry path is val idx.
+                    ep = self.entries.getPtr idx catch unreachable
+                    ep.data.clear ()
+                    ep.data.appendSlice data
+                    ep.mtime_ns <- mtime_ns
+                    return
+                pbuf = PathBuf.fromSlice path
+                list = local (/mem/ArrayList R U8).empty
+                list.appendSlice data
+                self.entries.append {
+                    .path = pbuf
+                    .data = list
+                    .mtime_ns = mtime_ns
+                }
+
+        ;;; Allocate a free open-handle slot for `entry_idx`, returning `null` if all 16 slots are in use.
+        allocSlot = fun self: ptr $R2 Self, entry_idx: USize, is_write: Bool -> opt Handle
+            with [/mem/ReadWrite R2].
+                i = local USize 0
+                while i < 16.
+                    unless self.slots[i].active.
+                        self.slots[i] <- {
+                            .active = true
+                            .is_write = is_write
+                            .entry_idx = entry_idx
+                        }
+                        return Handle (/instr/castWrap U32 (i + 1))
+                    i <- i + 1
+                null
+
+        ;;; Discharge read-only `FsRead R` against this in-memory filesystem.
+        runRead = fun self: ptr $R2 Self, body: fun () -> $O with [FsRead R, ...$Rest] -> O
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, ...Rest].
+                body () where
+                    (FsRead R).statRaw pbuf => do
+                        p = local pbuf
+                        match self.findEntry (p.slice ()).
+                            null => { .status = .not_found }
+                            val idx => do
+                                ep = self.entries.getPtr idx catch unreachable
+                                {
+                                    .status = .ok
+                                    .stat = {
+                                        .size = /instr/castWrap U64 (ep.data.len ())
+                                        .mtime_ns = ep.mtime_ns
+                                        .kind = .file
+                                    }
+                                }
+
+                    (FsRead R).lstatRaw pbuf => do
+                        p = local pbuf
+                        match self.findEntry (p.slice ()).
+                            null => { .status = .not_found }
+                            val idx => do
+                                ep = self.entries.getPtr idx catch unreachable
+                                {
+                                    .status = .ok
+                                    .stat = {
+                                        .size = /instr/castWrap U64 (ep.data.len ())
+                                        .mtime_ns = ep.mtime_ns
+                                        .kind = .file
+                                    }
+                                }
+
+                    (FsRead R).openReadRaw pbuf => do
+                        p = local pbuf
+                        match self.findEntry (p.slice ()).
+                            null => { .status = .not_found }
+                            val idx => match self.allocSlot idx false.
+                                null => { .status = .io_error }
+                                val h => { .status = .ok, .handle = h }
+
+                    (FsRead R).readRaw h dst => do
+                        raw_h = U32 h
+                        when raw_h == 0 or raw_h > 16. return { .status = .io_error }
+                        sidx = /instr/castWrap USize (raw_h - 1)
+                        slot = self.slots[sidx]
+                        when not slot.active or slot.is_write. return { .status = .io_error }
+                        ep = self.entries.getPtr slot.entry_idx catch unreachable
+                        src_all = ep.data.slice ()
+                        when slot.cursor >= src_all.len. return { .status = .ok }
+                        n = /math/min (src_all.len - slot.cursor) dst.len
+                        when n > 0.
+                            /mem/move dst[0 ..< n] src_all[slot.cursor ..< slot.cursor + n]
+                            self.slots[sidx].cursor <- slot.cursor + n
+                        { .status = .ok, .count = n }
+
+                    (FsRead R).closeReadRaw h => do
+                        raw_h = U32 h
+                        when raw_h > 0, raw_h <= 16.
+                            sidx = /instr/castWrap USize (raw_h - 1)
+                            self.slots[sidx].active <- false
+
+                    (FsRead R).cwdRaw dst => do
+                        when dst.len < 1. return { .status = .buffer_too_small, .count = 1 }
+                        dst[0] <- '/'
+                        { .status = .ok, .count = 1 }
+
+                    (FsRead R).realpathRaw pbuf dst => do
+                        p = local pbuf
+                        sl = p.slice ()
+                        when sl.len > dst.len. return { .status = .buffer_too_small, .count = sl.len }
+                        when sl.len > 0. /mem/move dst[0 ..< sl.len] sl
+                        { .status = .ok, .count = sl.len }
+
+                    (FsRead R).listDirRaw pbuf dst => do
+                        p = local pbuf
+                        raw_dir = p.slice ()
+                        dir_len = local raw_dir.len
+                        while
+                            dir_len > 1
+                            raw_dir[dir_len - 1] == '/' or raw_dir[dir_len - 1] == '\\'
+                        .
+                            dir_len <- dir_len - 1
+                        dir = raw_dir[0 ..< dir_len]
+                        is_root = dir.len == 0 or (dir.len == 1 and (dir[0] == '.' or dir[0] == '/'))
+                        total = local USize 0
+                        overflow = local false
+                        i = local USize 0
+                        n = self.entries.len ()
+                        while i < n.
+                            ep = self.entries.getPtr i catch unreachable
+                            unless ep.deleted.
+                                esl = ep.path.slice ()
+                                rest_start = local USize 0
+                                matched = local false
+                                if is_root.
+                                    matched <- true
+                                    when esl.len > 0, esl[0] == '/'. rest_start <- 1
+                                else when esl.len > dir.len, /mem/eql esl[0 ..< dir.len] dir, (esl[dir.len] == '/' or esl[dir.len] == '\\').
+                                    matched <- true
+                                    rest_start <- dir.len + 1
+                                when matched, rest_start < esl.len.
+                                    end = local rest_start
+                                    while end < esl.len, esl[end] != '/', esl[end] != '\\'.
+                                        end <- end + 1
+                                    child = esl[rest_start ..< end]
+                                    when child.len > 0.
+                                        dup = local false
+                                        unless overflow.
+                                            pos = local USize 0
+                                            while pos < total.
+                                                s0 : USize = pos
+                                                while pos < total, dst[pos] != 0. pos <- pos + 1
+                                                when /mem/eql dst[s0 ..< pos] child.
+                                                    dup <- true
+                                                    break
+                                                when pos < total. pos <- pos + 1
+                                        unless dup.
+                                            if not overflow and total + child.len + 1 <= dst.len.
+                                                /mem/move dst[total ..< total + child.len] child
+                                                dst[total + child.len] <- 0
+                                            else
+                                                overflow <- true
+                                            total <- total + child.len + 1
+                            i <- i + 1
+                        { .status = if overflow. .buffer_too_small else .ok, .count = total }
+
+        ;;; Discharge write-only `FsWrite R` against this in-memory filesystem.
+        runWrite = fun self: ptr $R2 Self, body: fun () -> $O with [FsWrite R, ...$Rest] -> O
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, ...Rest].
+                body () where
+                    (FsWrite R).openWriteRaw pbuf => do
+                        p = local pbuf
+                        self.clock_ns <- self.clock_ns + 1
+                        ts = self.clock_ns
+                        entry_idx = local USize 0
+                        ok_entry = local true
+                        match self.findEntry (p.slice ()).
+                            val idx => do
+                                ep = self.entries.getPtr idx catch unreachable
+                                ep.data.clear ()
+                                ep.mtime_ns <- ts
+                                entry_idx <- idx
+                            null => do
+                                ok_add = do
+                                    self.entries.append {
+                                        .path = pbuf
+                                        .data = (/mem/ArrayList R U8).empty
+                                        .mtime_ns = ts
+                                    }
+                                    true
+                                where
+                                    /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+                                if ok_add. entry_idx <- self.entries.len () - 1
+                                else ok_entry <- false
+                        if not ok_entry.
+                            { .status = .io_error }
+                        else match self.allocSlot entry_idx true.
+                            null => { .status = .io_error }
+                            val h => { .status = .ok, .handle = h }
+
+                    (FsWrite R).writeRaw h data => do
+                        raw_h = U32 h
+                        when raw_h == 0 or raw_h > 16. return { .status = .io_error }
+                        sidx = /instr/castWrap USize (raw_h - 1)
+                        slot = self.slots[sidx]
+                        when not slot.active or not slot.is_write. return { .status = .io_error }
+                        ep = self.entries.getPtr slot.entry_idx catch unreachable
+                        ok_w = do
+                            ep.data.appendSlice data
+                            true
+                        where
+                            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+                        unless ok_w. return { .status = .io_error }
+                        { .status = .ok, .count = data.len }
+
+                    (FsWrite R).closeWriteRaw h => do
+                        raw_h = U32 h
+                        when raw_h > 0, raw_h <= 16.
+                            sidx = /instr/castWrap USize (raw_h - 1)
+                            self.slots[sidx].active <- false
+
+                    (FsWrite R).renameRaw old_pb new_pb => do
+                        p1 = local old_pb
+                        p2 = local new_pb
+                        match self.findEntry (p1.slice ()).
+                            null => .not_found
+                            val src_idx => do
+                                when
+                                    self.findEntry (p2.slice ()) is val dst_idx
+                                    dst_idx != src_idx
+                                .
+                                    dp = self.entries.getPtr dst_idx catch unreachable
+                                    dp.data.clear ()
+                                    dp.deleted <- true
+                                sp = self.entries.getPtr src_idx catch unreachable
+                                sp.path <- new_pb
+                                self.clock_ns <- self.clock_ns + 1
+                                sp.mtime_ns <- self.clock_ns
+                                .ok
+
+                    (FsWrite R).removeRaw pb => do
+                        p = local pb
+                        match self.findEntry (p.slice ()).
+                            null => .not_found
+                            val idx => do
+                                ep = self.entries.getPtr idx catch unreachable
+                                ep.data.clear ()
+                                ep.deleted <- true
+                                .ok
+
+                    (FsWrite R).mkdirRaw _ => .ok

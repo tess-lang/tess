@@ -1,0 +1,983 @@
+;;; Zero-dependency core driver unit tests.
+;;; Covers SHA-256 streaming & framed fields, ModuleMeta JSON wire compatibility,
+;;; two-level `.tess-cache/` lookup/store/invalidation, file watcher snapshots & UTC timestamps,
+;;; CLI flag parsing, REPL line-editor history round-trip, StubRuntime backend, and
+;;; `/time/*` + `/host/isTty` primitives.
+;;;
+;;; NOTE: Only imports zero-dependency core modules (no Wasmtime FFI / `libtess_wasmtime.a`).
+
+proj = ~/core/project
+tgt = ~/core/target
+dg = ~/core/diag
+sha = ~/driver/sha256
+mm = ~/driver/module_meta
+cache = ~/driver/cache
+watch = ~/driver/watch
+cli = ~/driver/cli
+nat = ~/driver/native
+rstub = ~/driver/runtime_stub
+rif = ~/driver/runtime_iface
+le = ~/driver/line_edit
+docgen = ~/driver/docgen
+emb = ~/embed
+chem = ~/c/header_emit
+
+private removeTree = fun R: Region, path: ptr $Rp slice U8 -> ()
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /fs/FsWrite R, /ctrl/Err].
+        st_opt : opt /fs/FileStat = (/fs/stat R path) catch null
+        st = st_opt orelse return
+        when st.kind == .directory.
+            packed_opt : opt ptr R slice U8 = (/fs/readDirPacked R path) catch null
+            when packed_opt is val packed.
+                defer when packed.len > 0. /mem/free packed
+                it = local /fs/dirIter packed
+                while true.
+                    name = it.next () orelse break
+                    when name.len > 0 and not /str/eql name "." and not /str/eql name "..".
+                        child = local proj/resolveJoin R path name
+                        defer child.deinit ()
+                        removeTree R (child.slice ())
+        (/fs/remove R path) catch ()
+
+test sha256_streaming_and_fields = fun () -> () with [/mem/ReadWrite 'C, /ctrl/Err, /host/Interop].
+    ;; Exact FIPS 180-4 / NIST SHA-256 vectors
+    h_empty = local sha/hashHex ""
+    /testing/expectEqualStrings "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" (h_empty[0 ..< 64])
+
+    h_abc = local sha/hashHex "abc"
+    /testing/expectEqualStrings "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" (h_abc[0 ..< 64])
+
+    ;; 448-bit (56-byte boundary triggers extra padding block)
+    msg448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    h448 = local sha/hashHex msg448
+    /testing/expectEqualStrings "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" (h448[0 ..< 64])
+
+    ;; 896-bit (112-byte multi-block NIST vector)
+    msg896 = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    expected896 = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+    h896 = local sha/hashHex msg896
+    /testing/expectEqualStrings expected896 (h896[0 ..< 64])
+
+    ;; Multi-block streaming with irregular chunk sizes matches single-shot & raw digest bytes
+    hs = local sha/Hasher.init ()
+    hs.updateByte msg896[0]
+    hs.update msg896[1 ..< 8]
+    hs.update msg896[8 ..< 72]
+    hs.update msg896[72 ..< 111]
+    hs.updateByte msg896[111]
+    h896_stream = local hs.finalHex ()
+    /testing/expectEqualStrings expected896 (h896_stream[0 ..< 64])
+
+    hs_raw = local sha/Hasher.init ()
+    hs_raw.update msg896
+    dig = local hs_raw.final ()
+    /testing/expectEqual (U8 0xcf) dig[0]
+    /testing/expectEqual (U8 0x5b) dig[1]
+    /testing/expectEqual (U8 0x16) dig[2]
+    /testing/expectEqual (U8 0xd1) dig[31]
+
+    ;; updateU32Le encodes little-endian bytes [0x01, 0x02, 0x03, 0x04]
+    hu1 = local sha/Hasher.init ()
+    hu1.updateU32Le 0x04030201
+    dh_u1 = local hu1.finalHex ()
+
+    le_bytes = local (array 4 U8) [0x01, 0x02, 0x03, 0x04]
+    hu2 = local sha/Hasher.init ()
+    hu2.update (le_bytes[0 ..< 4])
+    dh_u2 = local hu2.finalHex ()
+    /testing/expectEqualStrings (dh_u1[0 ..< 64]) (dh_u2[0 ..< 64])
+
+    ;; updateField encodes 4-byte LE length prefix followed by payload
+    hf1 = local sha/Hasher.init ()
+    hf1.updateField "hello"
+    dh_f1 = local hf1.finalHex ()
+
+    hf2 = local sha/Hasher.init ()
+    hf2.updateU32Le 5
+    hf2.update "hello"
+    dh_f2 = local hf2.finalHex ()
+    /testing/expectEqualStrings (dh_f1[0 ..< 64]) (dh_f2[0 ..< 64])
+
+    ;; Domain separation: updateField ("ab", "c") != updateField ("a", "bc")
+    hsep1 = local sha/Hasher.init ()
+    hsep1.updateField "ab"
+    hsep1.updateField "c"
+    d_sep1 = local hsep1.finalHex ()
+
+    hsep2 = local sha/Hasher.init ()
+    hsep2.updateField "a"
+    hsep2.updateField "bc"
+    d_sep2 = local hsep2.finalHex ()
+    /testing/expect. not /str/eql (d_sep1[0 ..< 64]) (d_sep2[0 ..< 64])
+
+    ;; updateOptField: present value = tag 1 + length-prefixed payload
+    ho_some1 = local sha/Hasher.init ()
+    some_val : opt ptr 'Constant slice U8 = "xyz"
+    ho_some1.updateOptField some_val
+    d_some1 = local ho_some1.finalHex ()
+
+    ho_some2 = local sha/Hasher.init ()
+    ho_some2.updateByte 1
+    ho_some2.updateField "xyz"
+    d_some2 = local ho_some2.finalHex ()
+    /testing/expectEqualStrings (d_some1[0 ..< 64]) (d_some2[0 ..< 64])
+
+    ;; updateOptField: null = tag 0, distinct from present empty string ""
+    ho_none1 = local sha/Hasher.init ()
+    none_val : opt ptr 'Constant slice U8 = null
+    ho_none1.updateOptField none_val
+    d_none1 = local ho_none1.finalHex ()
+
+    ho_none2 = local sha/Hasher.init ()
+    ho_none2.updateByte 0
+    d_none2 = local ho_none2.finalHex ()
+    /testing/expectEqualStrings (d_none1[0 ..< 64]) (d_none2[0 ..< 64])
+
+    ho_empty = local sha/Hasher.init ()
+    empty_some : opt ptr 'Constant slice U8 = ""
+    ho_empty.updateOptField empty_some
+    d_empty = local ho_empty.finalHex ()
+    /testing/expect. not /str/eql (d_none1[0 ..< 64]) (d_empty[0 ..< 64])
+
+test module_meta_stage0_wire_compat = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    /c/c_allocator.run. fun ().
+        ;; Build rich ModuleMeta with exports, imports, globals, and tags
+        meta = local (mm/ModuleMeta 'C).empty
+        defer meta.deinit ()
+
+        exp1 = local (mm/ExportFunc 'C).empty
+        exp1_ok = local false
+        defer when not exp1_ok. exp1.deinit ()
+        exp1.name.appendSlice "main"
+        exp1.is_entry <- true
+        exp1.wasm_params.append .i32
+        exp1.wasm_params.append .i64
+        exp1.wasm_results.append .i32
+        exp1.param_reprs.append .scalar
+        exp1.param_reprs.append .scalar
+        exp1.param_types.append mm/TypeDesc{ .kind = .int, .signed = true, .bits = 32 }
+        exp1.param_types.append mm/TypeDesc{ .kind = .int, .signed = false, .bits = 64 }
+        exp1.result_repr <- .scalar
+        exp1.result_type <- mm/TypeDesc{ .kind = .int, .signed = true, .bits = 32 }
+        meta.exports.append exp1
+        exp1_ok <- true
+
+        exp2 = local (mm/ExportFunc 'C).empty
+        exp2_ok = local false
+        defer when not exp2_ok. exp2.deinit ()
+        exp2.name.appendSlice "__tess_test_demo"
+        exp2.is_test <- true
+        exp2.has_sret <- true
+        exp2.wasm_params.append .i32
+        exp2.param_reprs.append .pair
+        exp2.param_types.append mm/TypeDesc{ .kind = .slice, .bits = 64, .is_byte_slice = true }
+        exp2.result_repr <- .indirect_mem
+        exp2.result_type <- mm/TypeDesc{ .kind = .other }
+        meta.exports.append exp2
+        exp2_ok <- true
+
+        imp1 = local (mm/ImportFunc 'C).empty
+        imp1_ok = local false
+        defer when not imp1_ok. imp1.deinit ()
+        imp1.module.appendSlice "tess_rt"
+        imp1.symbol.appendSlice "stdout_write"
+        imp1.wasm_params.append .i32
+        imp1.wasm_params.append .i32
+        imp1.handler <- .stdout_write
+        imp1.mem_export.appendSlice "memory"
+        imp1.param_type <- mm/TypeDesc{ .kind = .slice, .bits = 64, .is_byte_slice = true }
+        meta.imports.append imp1
+        imp1_ok <- true
+
+        imp2 = local (mm/ImportFunc 'C).empty
+        imp2_ok = local false
+        defer when not imp2_ok. imp2.deinit ()
+        imp2.module.appendSlice "tess_rt"
+        imp2.symbol.appendSlice "vmem_map_0"
+        imp2.wasm_params.append .i32
+        imp2.wasm_results.append .i32
+        imp2.handler <- .vmem_map
+        imp2.mem_export.appendSlice "arena"
+        imp2.param_type <- mm/TypeDesc{ .kind = .ptr, .bits = 32 }
+        meta.imports.append imp2
+        imp2_ok <- true
+
+        gd1 = local (mm/GlobalDesc 'C).empty
+        gd1_ok = local false
+        defer when not gd1_ok. gd1.deinit ()
+        gd1.name.appendSlice "counter"
+        gd1.ty <- mm/TypeDesc{ .kind = .int, .signed = false, .bits = 64 }
+        meta.globals.append gd1
+        gd1_ok <- true
+
+        td1 = local (mm/TagDesc 'C).empty
+        td1_ok = local false
+        defer when not td1_ok. td1.deinit ()
+        td1.export_name.appendSlice "__tag_Error"
+        td1.display_name.appendSlice "Error"
+        td1.is_error_string <- true
+        meta.tags.append td1
+        td1_ok <- true
+
+        td2 = local (mm/TagDesc 'C).empty
+        td2_ok = local false
+        defer when not td2_ok. td2.deinit ()
+        td2.export_name.appendSlice "__tag_Custom"
+        td2.display_name.appendSlice "Custom"
+        td2.is_error_string <- false
+        meta.tags.append td2
+        td2_ok <- true
+
+        ;; Round-trip toJson -> fromJson -> toJson
+        json1 = local (/mem/ArrayList 'C U8).empty
+        defer json1.deinit ()
+        mm/toJson @meta @json1
+
+        decoded = local mm/fromJson 'C (json1.slice ())
+        defer decoded.deinit ()
+
+        json2 = local (/mem/ArrayList 'C U8).empty
+        defer json2.deinit ()
+        mm/toJson @decoded @json2
+        /testing/expectEqualStrings (json1.slice ()) (json2.slice ())
+
+        ;; Verify findExport on present & absent symbols
+        found_main = decoded.findExport "main" orelse /ctrl/fail 'TestFailed "missing main export"
+        /testing/expect found_main.is_entry
+        /testing/expect. not found_main.is_test
+        /testing/expect. not found_main.has_sret
+        /testing/expectEqual (USize 2) (found_main.wasm_params.len ())
+        /testing/expect. found_main.wasm_params[0] == .i32
+        /testing/expect. found_main.wasm_params[1] == .i64
+        /testing/expectEqual (USize 1) (found_main.wasm_results.len ())
+        /testing/expect. found_main.result_repr == .scalar
+        /testing/expectEqual (U16 32) found_main.result_type.bits
+
+        found_test = decoded.findExport "__tess_test_demo" orelse /ctrl/fail 'TestFailed "missing test export"
+        /testing/expect. not found_test.is_entry
+        /testing/expect found_test.is_test
+        /testing/expect found_test.has_sret
+        /testing/expect. found_test.result_repr == .indirect_mem
+        /testing/expect. found_test.result_type.kind == .other
+
+        /testing/expect. decoded.findExport "does_not_exist" == null
+
+        ;; Verify imports, globals, tags
+        /testing/expectEqual (USize 2) (decoded.imports.len ())
+        ims = decoded.imports.slice ()
+        /testing/expect. ims[0].handler == .stdout_write
+        /testing/expectEqualStrings "memory" (ims[0].mem_export.slice ())
+        /testing/expect ims[0].param_type.is_byte_slice
+        /testing/expect. ims[1].handler == .vmem_map
+        /testing/expectEqualStrings "arena" (ims[1].mem_export.slice ())
+
+        /testing/expectEqual (USize 1) (decoded.globals.len ())
+        gs = decoded.globals.slice ()
+        /testing/expectEqualStrings "counter" (gs[0].name.slice ())
+        /testing/expect. gs[0].ty.kind == .int
+        /testing/expect. not gs[0].ty.signed
+        /testing/expectEqual (U16 64) gs[0].ty.bits
+
+        /testing/expectEqual (USize 2) (decoded.tags.len ())
+        ts = decoded.tags.slice ()
+        /testing/expectEqualStrings "__tag_Error" (ts[0].export_name.slice ())
+        /testing/expect ts[0].is_error_string
+        /testing/expectEqualStrings "__tag_Custom" (ts[1].export_name.slice ())
+        /testing/expect. not ts[1].is_error_string
+
+        ;; wire-format JSON with exports/imports/globals/tags + unknown fields + omitted optional fields
+        stage0_json = "{\"schema_version\":99,\"exports\":[{\"name\":\"compute\",\"is_entry\":true,\"is_test\":false,\"has_sret\":false,\"wasm_params\":[\"f64\"],\"wasm_results\":[\"f32\"],\"param_reprs\":[\"scalar\"],\"param_types\":[{\"kind\":\"float\",\"signed\":true,\"bits\":64,\"is_byte_slice\":false,\"extra_td\":1}],\"result_repr\":\"scalar\",\"result_type\":{\"kind\":\"float\",\"signed\":true,\"bits\":32,\"is_byte_slice\":false},\"future_export_field\":\"ignored\"},{\"name\":\"minimal_fn\"}],\"imports\":[{\"module\":\"env\",\"symbol\":\"console_log\",\"wasm_params\":[\"i32\",\"i32\"],\"wasm_results\":[],\"handler\":\"console_log\",\"mem_export\":\"memory\",\"param_type\":{\"kind\":\"slice\",\"signed\":false,\"bits\":64,\"is_byte_slice\":true}},{\"module\":\"tess_rt\",\"symbol\":\"clock_now\"}],\"globals\":[{\"name\":\"seed\",\"ty\":{\"kind\":\"int\",\"signed\":true,\"bits\":32,\"is_byte_slice\":false},\"extra_g\":false}],\"tags\":[{\"export_name\":\"__tag_Reject\",\"display_name\":\"Reject\",\"is_error_string\":false,\"extra_t\":[]}]}"
+
+        s0 = local mm/fromJson 'C stage0_json
+        defer s0.deinit ()
+
+        c_exp = s0.findExport "compute" orelse /ctrl/fail 'TestFailed "missing Stage 0 compute export"
+        /testing/expect c_exp.is_entry
+        /testing/expectEqual (USize 1) (c_exp.wasm_params.len ())
+        /testing/expect. c_exp.wasm_params[0] == .f64
+        /testing/expectEqual (USize 1) (c_exp.wasm_results.len ())
+        /testing/expect. c_exp.wasm_results[0] == .f32
+        /testing/expect. c_exp.result_type.kind == .float
+        /testing/expectEqual (U16 32) c_exp.result_type.bits
+
+        min_exp = s0.findExport "minimal_fn" orelse /ctrl/fail 'TestFailed "missing Stage 0 minimal_fn export"
+        /testing/expect. not min_exp.is_entry
+        /testing/expect. not min_exp.is_test
+        /testing/expect. min_exp.result_repr == .void
+        /testing/expect. min_exp.result_type.kind == .unit
+
+        s0_ims = s0.imports.slice ()
+        /testing/expectEqual (USize 2) s0_ims.len
+        /testing/expect. s0_ims[0].handler == .console_log
+        /testing/expectEqualStrings "console_log" (s0_ims[0].symbol.slice ())
+        /testing/expect. s0_ims[1].handler == .extended
+        /testing/expectEqualStrings "memory" (s0_ims[1].mem_export.slice ())
+
+        s0_gs = s0.globals.slice ()
+        /testing/expectEqual (USize 1) s0_gs.len
+        /testing/expectEqualStrings "seed" (s0_gs[0].name.slice ())
+        /testing/expect s0_gs[0].ty.signed
+        /testing/expectEqual (U16 32) s0_gs[0].ty.bits
+
+        s0_ts = s0.tags.slice ()
+        /testing/expectEqual (USize 1) s0_ts.len
+        /testing/expectEqualStrings "__tag_Reject" (s0_ts[0].export_name.slice ())
+        /testing/expectEqualStrings "Reject" (s0_ts[0].display_name.slice ())
+        /testing/expect. not s0_ts[0].is_error_string
+
+test cache_hit_and_invalidation = fun () -> () with [/mem/ReadWrite 'C, /ctrl/Err, /host/Interop].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                root_dir = "/tmp/tessc_m11_cache_test"
+                cache_dir = "/tmp/tessc_m11_cache_test/.tess-cache"
+                dep_file = "/tmp/tessc_m11_cache_test/dep.tess"
+
+                removeTree 'C root_dir
+                /fs/mkdir 'C root_dir
+                defer (removeTree 'C root_dir) catch ()
+
+                ;; Verify resolveCacheDir with a Manifest (respects $TESS_CACHE_DIR if set, else <root_dir>/.tess-cache)
+                man = local (proj/Manifest 'C){}
+                defer man.deinit ()
+                man.root_dir.appendSlice root_dir
+
+                env_override : opt ptr 'Constant slice U8 = (/host/envGet "TESS_CACHE_DIR") catch null
+                resolved_opt = cache/resolveCacheDir 'C @man
+                match resolved_opt.
+                    null => /testing/expect false
+                    val r_val => do
+                        r_buf = local r_val
+                        defer r_buf.deinit ()
+                        if env_override is val ed, ed.len > 0.
+                            /testing/expectEqualStrings ed (r_buf.slice ())
+                        else
+                            /testing/expectEqualStrings cache_dir (r_buf.slice ())
+
+                ;; Also exercise global fallback path (manifest = null)
+                no_man : opt ptr 'C (proj/Manifest 'C) = null
+                global_opt = cache/resolveCacheDir 'C no_man
+                when global_opt is val g_val.
+                    g_buf = local g_val
+                    defer g_buf.deinit ()
+                    /testing/expect. g_buf.len () > 0
+
+                ;; Create transitive dependency file
+                /fs/writeBytes 'C dep_file "public v : I32 = 10\n"
+
+                inputs = local (cache/KeyInputs 'Constant){
+                    .compiler_version = "0.1.0"
+                    .target_name = "wasm32"
+                    .mode = .debug
+                    .safety = .safe
+                    .stack_size_bytes = 65536
+                    .extra_heap_pages = 1
+                    .export_tags = true
+                    .root_source_bytes = "public main = fun () -> I32. ~/dep/v\n"
+                }
+
+                ;; Initial lookupWasm & lookupArtifact both miss
+                match cache/lookupWasm 'C cache_dir inputs.
+                    null => ()
+                    val u => do
+                        ub = local u
+                        ub.deinit ()
+                        /testing/expect false
+
+                match cache/lookupArtifact 'C cache_dir inputs.
+                    null => ()
+                    val u => do
+                        ua = local u
+                        ua.deinit ()
+                        /testing/expect false
+
+                ;; Store artifact (Wasm bytes + ModuleMeta + transitive dep)
+                fake_wasm = local (array 8 U8) [0x00, U8 'a', U8 's', U8 'm', 0x01, 0x00, 0x00, 0x00]
+                fake_sl = fake_wasm[0 ..< 8]
+                dep_arr = local (array 1 (ptr 'Constant slice U8)) [dep_file]
+
+                meta_in = local (mm/ModuleMeta 'C).empty
+                defer meta_in.deinit ()
+                exp_in = local (mm/ExportFunc 'C).empty
+                exp_ok = local false
+                defer when not exp_ok. exp_in.deinit ()
+                exp_in.name.appendSlice "main"
+                exp_in.is_entry <- true
+                exp_in.result_repr <- .scalar
+                exp_in.result_type <- mm/TypeDesc{ .kind = .int, .signed = true, .bits = 32 }
+                meta_in.exports.append exp_in
+                exp_ok <- true
+
+                cache/storeArtifact 'C cache_dir inputs (dep_arr[0 ..< 1]) fake_sl @meta_in
+
+                ;; lookupWasm hits with identical bytes
+                match cache/lookupWasm 'C cache_dir inputs.
+                    null => /testing/expect false
+                    val hit_val => do
+                        hit = local hit_val
+                        defer hit.deinit ()
+                        /testing/expect. /mem/eql (hit.slice ()) fake_sl
+
+                ;; lookupArtifact hits with identical bytes and deserialized ModuleMeta
+                match cache/lookupArtifact 'C cache_dir inputs.
+                    null => /testing/expect false
+                    val art_val => do
+                        art = local art_val
+                        defer art.deinit ()
+                        /testing/expect. /mem/eql (art.wasm_bytes.slice ()) fake_sl
+                        exp_hit = art.meta.findExport "main" orelse /ctrl/fail 'TestFailed "cached meta missing main"
+                        /testing/expect exp_hit.is_entry
+                        /testing/expectEqual (U16 32) exp_hit.result_type.bits
+
+                ;; Config change (`debug` -> `release_fast`) invalidates both lookups
+                inputs.mode <- .release_fast
+                match cache/lookupWasm 'C cache_dir inputs.
+                    null => ()
+                    val u => do
+                        ub = local u
+                        ub.deinit ()
+                        /testing/expect false
+                match cache/lookupArtifact 'C cache_dir inputs.
+                    null => ()
+                    val u => do
+                        ua = local u
+                        ua.deinit ()
+                        /testing/expect false
+
+                ;; Restoring `.debug` hits again
+                inputs.mode <- .debug
+                match cache/lookupWasm 'C cache_dir inputs.
+                    null => /testing/expect false
+                    val hit_val => do
+                        hit = local hit_val
+                        defer hit.deinit ()
+                        /testing/expect. /mem/eql (hit.slice ()) fake_sl
+
+                ;; Editing transitive dependency invalidates both lookups
+                /fs/writeBytes 'C dep_file "public v : I32 = 999\n"
+                match cache/lookupWasm 'C cache_dir inputs.
+                    null => ()
+                    val u => do
+                        ub = local u
+                        ub.deinit ()
+                        /testing/expect false
+                match cache/lookupArtifact 'C cache_dir inputs.
+                    null => ()
+                    val u => do
+                        ua = local u
+                        ua.deinit ()
+                        /testing/expect false
+
+test watch_snapshot_and_timestamp = fun () -> () with [/mem/ReadWrite 'C, /ctrl/Err, /host/Interop].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                dir = "/tmp/tessc_m11_watch_test"
+                f1 = "/tmp/tessc_m11_watch_test/alpha.tess"
+                f2 = "/tmp/tessc_m11_watch_test/beta.tess"
+
+                removeTree 'C dir
+                /fs/mkdir 'C dir
+                defer (removeTree 'C dir) catch ()
+
+                /fs/writeBytes 'C f1 "x = 1\n"
+
+                ;; Initial snapshot: tracks alpha.tess, reports no changes
+                snap1 = local (watch/Snapshot 'C).empty
+                defer snap1.deinit ()
+                snap1.addDirTessFiles dir
+                /testing/expect. snap1.containsFile f1
+                /testing/expect. not snap1.containsFile f2
+                /testing/expect. not snap1.hasChanges ()
+
+                ;; File edit detected
+                /fs/writeBytes 'C f1 "x = 123456789\n"
+                /testing/expect. snap1.hasChanges ()
+
+                ;; New `.tess` file creation detected
+                snap2 = local (watch/Snapshot 'C).empty
+                defer snap2.deinit ()
+                snap2.addDirTessFiles dir
+                /testing/expect. not snap2.hasChanges ()
+
+                /fs/writeBytes 'C f2 "y = 42\n"
+                /testing/expect. snap2.hasChanges ()
+
+                ;; File deletion detected
+                snap3 = local (watch/Snapshot 'C).empty
+                defer snap3.deinit ()
+                snap3.addDirTessFiles dir
+                /testing/expect. snap3.containsFile f2
+                /testing/expect. not snap3.hasChanges ()
+
+                /fs/remove 'C f2
+                /testing/expect. snap3.hasChanges ()
+
+                ;; formatTimestamp produces valid `HH:MM:SS`
+                ts = local (array 8 U8) ([U8 0] ** 8)
+                watch/formatTimestamp @ts
+                /testing/expectEqual (U8 ':') ts[2]
+                /testing/expectEqual (U8 ':') ts[5]
+                /testing/expect. ts[0] >= U8 '0' and ts[0] <= U8 '9'
+                /testing/expect. ts[1] >= U8 '0' and ts[1] <= U8 '9'
+                /testing/expect. ts[3] >= U8 '0' and ts[3] <= U8 '9'
+                /testing/expect. ts[4] >= U8 '0' and ts[4] <= U8 '9'
+                /testing/expect. ts[6] >= U8 '0' and ts[6] <= U8 '9'
+                /testing/expect. ts[7] >= U8 '0' and ts[7] <= U8 '9'
+                hh = (ts[0] - U8 '0') * 10 + (ts[1] - U8 '0')
+                mm_v = (ts[3] - U8 '0') * 10 + (ts[4] - U8 '0')
+                ss = (ts[6] - U8 '0') * 10 + (ts[7] - U8 '0')
+                /testing/expect. hh < 24
+                /testing/expect. mm_v < 60
+                /testing/expect. ss < 60
+
+test cli_parse_driver_flags = fun () -> () with [/mem/ReadWrite 'C, /ctrl/Err, /host/Interop].
+    /c/c_allocator.run. fun ().
+        ;; Case 1: `watch check --no-clear foo.tess`
+        a1 = local (array 4 (ptr 'Constant slice U8)) ["watch", "check", "--no-clear", "foo.tess"]
+        r1 = local cli/parseArgsSlice 'C (a1[0 ..< 4])
+        defer r1.deinit ()
+        /testing/expectEqual (I32 0) r1.exit_code
+        /testing/expect. r1.opts.cmd == .check
+        /testing/expect r1.opts.watch_mode
+        /testing/expect r1.opts.watch_no_clear
+        match r1.opts.input_path.
+            val p => /testing/expectEqualStrings "foo.tess" p
+            null => /testing/expect false
+
+        ;; Case 2: `build -w --no-cache foo.tess`
+        a2 = local (array 4 (ptr 'Constant slice U8)) ["build", "-w", "--no-cache", "foo.tess"]
+        r2 = local cli/parseArgsSlice 'C (a2[0 ..< 4])
+        defer r2.deinit ()
+        /testing/expectEqual (I32 0) r2.exit_code
+        /testing/expect. r2.opts.cmd == .build
+        /testing/expect r2.opts.watch_mode
+        /testing/expect r2.opts.no_cache
+        match r2.opts.input_path.
+            val p => /testing/expectEqualStrings "foo.tess" p
+            null => /testing/expect false
+
+        ;; Case 3: `run --target=wasm32 --entry=foo --set=x=1 --allow-read=a,b --allow-write --allow-env=K1,K2 --allow-all bar.tess -- arg1 arg2`
+        a3 = local ((array 12 (ptr 'Constant slice U8)) [
+            "run"
+            "--target=wasm32"
+            "--entry=foo"
+            "--set=x=1"
+            "--allow-read=a,b"
+            "--allow-write"
+            "--allow-env=K1,K2"
+            "--allow-all"
+            "bar.tess"
+            "--"
+            "arg1"
+            "arg2"
+        ])
+        r3 = local cli/parseArgsSlice 'C (a3[0 ..< 12])
+        defer r3.deinit ()
+        /testing/expectEqual (I32 0) r3.exit_code
+        /testing/expect. r3.opts.cmd == .run
+        match r3.opts.explicit_target.
+            val t => /testing/expect (t.arch == .wasm32)
+            null => /testing/expect false
+        match r3.opts.entry_name.
+            val en => /testing/expectEqualStrings "foo" en
+            null => /testing/expect false
+        /testing/expectEqual (USize 1) (r3.opts.global_overrides.len ())
+        /testing/expectEqualStrings "x=1" r3.opts.global_overrides[0]
+        /testing/expectEqual (USize 2) (r3.opts.allow_read_paths.len ())
+        /testing/expectEqualStrings "a" r3.opts.allow_read_paths[0]
+        /testing/expectEqualStrings "b" r3.opts.allow_read_paths[1]
+        /testing/expect r3.opts.allow_write_all
+        /testing/expectEqual (USize 2) (r3.opts.allow_env_keys.len ())
+        /testing/expectEqualStrings "K1" r3.opts.allow_env_keys[0]
+        /testing/expectEqualStrings "K2" r3.opts.allow_env_keys[1]
+        /testing/expect r3.opts.allow_all
+        match r3.opts.input_path.
+            val p => /testing/expectEqualStrings "bar.tess" p
+            null => /testing/expect false
+        /testing/expectEqual (USize 2) (r3.opts.entry_args.len ())
+        /testing/expectEqualStrings "arg1" r3.opts.entry_args[0]
+        /testing/expectEqualStrings "arg2" r3.opts.entry_args[1]
+
+        ;; Case 4: `dump wat foo.tess`
+        a4 = local (array 3 (ptr 'Constant slice U8)) ["dump", "wat", "foo.tess"]
+        r4 = local cli/parseArgsSlice 'C (a4[0 ..< 3])
+        defer r4.deinit ()
+        /testing/expectEqual (I32 0) r4.exit_code
+        /testing/expect. r4.opts.cmd == .dump
+        /testing/expect. r4.opts.dump_stage == .wat
+        match r4.opts.input_path.
+            val p => /testing/expectEqualStrings "foo.tess" p
+            null => /testing/expect false
+
+        ;; Case 5: `repl --load a.tess --load=b.tess --no-history`
+        a5 = local (array 5 (ptr 'Constant slice U8)) ["repl", "--load", "a.tess", "--load=b.tess", "--no-history"]
+        r5 = local cli/parseArgsSlice 'C (a5[0 ..< 5])
+        defer r5.deinit ()
+        /testing/expectEqual (I32 0) r5.exit_code
+        /testing/expect. r5.opts.cmd == .repl
+        /testing/expectEqual (USize 2) (r5.opts.repl_loads.len ())
+        /testing/expectEqualStrings "a.tess" r5.opts.repl_loads[0]
+        /testing/expectEqualStrings "b.tess" r5.opts.repl_loads[1]
+        /testing/expect r5.opts.repl_no_history
+
+test line_edit_history_roundtrip = fun () -> () with [/mem/ReadWrite 'C, /ctrl/Err, /host/Interop].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                dir = "/tmp/tessc_m11_hist_test"
+                hist_path = "/tmp/tessc_m11_hist_test/repl_history"
+
+                removeTree 'C dir
+                defer (removeTree 'C dir) catch ()
+
+                ed = local (le/LineEditor 'C).init ()
+                defer ed.deinit ()
+
+                ;; Empty lines are ignored
+                ed.addHistory ""
+                /testing/expectEqual (USize 0) (ed.history.len ())
+
+                ;; Consecutive duplicates are deduplicated, non-consecutive duplicates kept
+                ed.addHistory "1 + 2"
+                ed.addHistory "1 + 2"
+                /testing/expectEqual (USize 1) (ed.history.len ())
+
+                ed.addHistory "x = 42"
+                ed.addHistory "x = 42"
+                ed.addHistory "1 + 2"
+                /testing/expectEqual (USize 3) (ed.history.len ())
+
+                ;; Save creates parent dir & writes lines
+                ed.saveHistory hist_path
+
+                ;; Reload into fresh LineEditor and verify exact sequence
+                ed2 = local (le/LineEditor 'C).init ()
+                defer ed2.deinit ()
+                ed2.loadHistory hist_path
+
+                /testing/expectEqual (USize 3) (ed2.history.len ())
+                hsl = ed2.history.slice ()
+                /testing/expectEqualStrings "1 + 2" (hsl[0].slice ())
+                /testing/expectEqualStrings "x = 42" (hsl[1].slice ())
+                /testing/expectEqualStrings "1 + 2" (hsl[2].slice ())
+
+test host_time_and_isatty = fun () -> () with [/mem/ReadWrite 'C, /ctrl/Err, /host/Interop].
+    ;; Wall-clock UTC nanoseconds since epoch
+    w0 = /time/wallNowNs ()
+    /testing/expect. w0 > 0
+
+    ;; Sleep via sleepMs and verify monotonic clock does not go backwards
+    m0 = /host/clockNow ()
+    /time/sleepMs 1
+    m1 = /host/clockNow ()
+    /testing/expect. m1 >= m0
+
+    ;; Sleep via Duration.fromMs
+    d = /time/Duration.fromMs 1
+    /testing/expectEqual (I128 1) (d.asMs ())
+    /testing/expectEqual (I128 1_000_000) (d.asNs ())
+    /time/sleep d
+    m2 = /host/clockNow ()
+    /testing/expect. m2 >= m1
+
+    ;; Wall clock remains positive
+    w1 = /time/wallNowNs ()
+    /testing/expect. w1 > 0
+
+    ;; /host/isTty returns a valid Bool without trapping (works for both TTY and pipe stdin)
+    tty0 = /host/isTty 0
+    /testing/expect. tty0 or not tty0
+
+test runtime_stub_interface = fun () -> () with [/ctrl/Err, /host/Interop].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            use rstub/stub_backend
+            rt = rstub/StubRuntime.init ()
+            /testing/expect. not rt.isEnabled ()
+
+            wat_out = local (/mem/ArrayList 'Test U8).empty
+            defer wat_out.deinit ()
+            err_out = local (/mem/ArrayList 'Test U8).empty
+            defer err_out.deinit ()
+            empty_wasm = /mem/emptySlice 'Constant U8
+            ok = rt.printWat 'Test empty_wasm @wat_out @err_out
+            /testing/expect. not ok
+            /testing/expect. err_out.len () > 0
+
+test is_builtin_namespace_complete = fun () -> () with [/ctrl/Err].
+    /testing/expect. proj/isBuiltinNamespace "instr"
+    /testing/expect. proj/isBuiltinNamespace "refl"
+    /testing/expect. proj/isBuiltinNamespace "attr"
+    /testing/expect. proj/isBuiltinNamespace "ctrl"
+    /testing/expect. proj/isBuiltinNamespace "mem"
+    /testing/expect. proj/isBuiltinNamespace "host"
+    /testing/expect. proj/isBuiltinNamespace "ops"
+    /testing/expect. proj/isBuiltinNamespace "unsafe"
+    /testing/expect. proj/isBuiltinNamespace "math"
+    /testing/expect. proj/isBuiltinNamespace "str"
+    /testing/expect. proj/isBuiltinNamespace "io"
+    /testing/expect. proj/isBuiltinNamespace "build"
+    /testing/expect. proj/isBuiltinNamespace "testing"
+    /testing/expect. proj/isBuiltinNamespace "comptime"
+    /testing/expect. proj/isBuiltinNamespace "bits"
+    /testing/expect. proj/isBuiltinNamespace "hash"
+    /testing/expect. proj/isBuiltinNamespace "c"
+    /testing/expect. proj/isBuiltinNamespace "gpu"
+    /testing/expect. proj/isBuiltinNamespace "fs"
+    /testing/expect. proj/isBuiltinNamespace "time"
+    /testing/expect. proj/isBuiltinNamespace "json"
+    /testing/expect. proj/isBuiltinNamespace "process"
+    /testing/expectFalse (proj/isBuiltinNamespace "mylib")
+    /testing/expectFalse (proj/isBuiltinNamespace "mosaic")
+    /testing/expectFalse (proj/isBuiltinNamespace "")
+
+test cli_parse_windows_target_and_flags = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    /c/c_allocator.run. fun ().
+        a1 = local (array 3 (ptr 'Constant slice U8)) ["build", "--target=x86_64-windows", "foo.tess"]
+        r1 = local cli/parseArgsSlice 'C (a1[0 ..< 3])
+        defer r1.deinit ()
+        /testing/expectEqual (I32 0) r1.exit_code
+        match r1.opts.explicit_target.
+            val t => do
+                /testing/expect (t.arch == .x86_64)
+                /testing/expect (t.os == .windows)
+                /testing/expect (tgt/isWindows t)
+                /testing/expectEqualStrings "amd64_win" (tgt/qbeTargetFlag t)
+            null => /testing/expect false
+
+        match tgt/parseTarget "windows".
+            val t2 => /testing/expectEqualStrings "amd64_win" (tgt/qbeTargetFlag t2)
+            null => /testing/expect false
+
+test qbe_amd64_win_tls_asm_emission = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    when /host/os () == .windows. return
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                (/process/hostProcess 'C).run. fun ().
+                    unless nat/isQbeAvailable 'C. return
+                    qbe_spec = local nat/resolveQbeSpec 'C
+                    defer qbe_spec.deinit ()
+
+                    ssa_path = local nat/makeTempPath 'C "tess_win_tls_" 0
+                    defer ssa_path.deinit ()
+                    ssa_path.appendSlice ".ssa"
+                    defer (/fs/remove 'C (ssa_path.slice ())) catch ()
+
+                    asm_path = local nat/makeTempPath 'C "tess_win_tls_" 1
+                    defer asm_path.deinit ()
+                    asm_path.appendSlice ".s"
+                    defer (/fs/remove 'C (asm_path.slice ())) catch ()
+
+                    ssa = "export thread data $tess_ev_heads = align 8 { z 32 }\nexport function l $read_ev(l %slot) {\n@start\n    %off =l mul %slot, 8\n    %p =l add thread $tess_ev_heads, %off\n    %v =l loadl %p\n    ret %v\n}\nexport function l $addr_ev() {\n@start\n    %p =l add thread $tess_ev_heads, 16\n    ret %p\n}\n"
+                    /fs/writeBytes 'C (ssa_path.slice ()) ssa
+
+                    cmd = local qbe_spec.initCommand ()
+                    defer cmd.deinit ()
+                    cmd.arg "-t"
+                    cmd.arg "amd64_win"
+                    cmd.arg "-o"
+                    cmd.arg (asm_path.slice ())
+                    cmd.arg (ssa_path.slice ())
+                    cap = local cmd.runCaptureSized 65536
+                    defer cap.deinit ()
+                    /testing/expectEqual (I32 0) cap.exit_code
+
+                    asm_bytes = /fs/readFile 'C (asm_path.slice ())
+                    defer when asm_bytes.len > 0. /mem/free asm_bytes
+                    /testing/expect. /str/contains asm_bytes ".section .tls$,\"dw\""
+                    /testing/expect. /str/contains asm_bytes "_tls_index(%rip)"
+                    /testing/expect. /str/contains asm_bytes "%gs:88"
+                    /testing/expect. /str/contains asm_bytes "tess_ev_heads@SECREL32"
+                    /testing/expect. /str/contains asm_bytes "tess_ev_heads@SECREL32+16"
+                    /testing/expect. not /str/contains asm_bytes "@tpoff"
+                    /testing/expect. not /str/contains asm_bytes "%fs:"
+
+test cli_parse_doc_and_docgen_filtering = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    /c/c_allocator.run. fun ().
+        ;; Verify CLI flag parsing for `tess doc`
+        a1 = local (array 7 (ptr 'Constant slice U8)) [
+            "doc"
+            "--stdlib"
+            "--include-protected"
+            "--title"
+            "My API"
+            "-o"
+            "out_docs"
+        ]
+        r1 = local cli/parseArgsSlice 'C (a1[0 ..< 7])
+        defer r1.deinit ()
+        /testing/expectEqual (I32 0) r1.exit_code
+        /testing/expect (r1.opts.cmd == .doc)
+        /testing/expect r1.opts.doc_stdlib
+        /testing/expect r1.opts.doc_include_protected
+        /testing/expectFalse r1.opts.doc_include_private
+        /testing/expectEqualStrings "My API" (r1.opts.doc_title orelse "")
+        /testing/expectEqualStrings "out_docs" (r1.opts.out_path orelse "")
+
+        ;; Unknown flag rejected by `tess doc`
+        a_bad = local (array 2 (ptr 'Constant slice U8)) ["doc", "--unknown-doc-flag"]
+        r_bad = local cli/parseArgsSlice 'C (a_bad[0 ..< 2])
+        defer r_bad.deinit ()
+        /testing/expectEqual (I32 2) r_bad.exit_code
+
+        ;; Verify docgen rendering, members/methods extraction, and visibility filtering
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                tmp_root = "/tmp/tess_doc_unit_test"
+                removeTree 'C tmp_root
+                defer (removeTree 'C tmp_root) catch ()
+                /fs/mkdir 'C tmp_root
+
+                sample_path = "/tmp/tess_doc_unit_test/sample.tess"
+                sample_src = ";;; Sample module summary.\n\n;;; A 2D counter.\npublic Counter = newtype struct {\n    ;;; Current count.\n    .count: I32 = 0\n} with\n    ;;; Read current count.\n    get = fun self: Self -> I32.\n        self.count\n\n;;; Package-only helper.\nprotected pkgHelper = fun x: I32 -> I32. x + 1\n\n;;; Private helper.\nprivate privHelper = fun x: I32 -> I32. x + 2\n\ntest internal_check = fun () -> ().\n    ()\n"
+                /fs/writeBytes 'C sample_path sample_src
+
+                out_pub = "/tmp/tess_doc_unit_test/pub.md"
+                d_args = local (array 4 (ptr 'Constant slice U8)) ["doc", "-o", out_pub, sample_path]
+                dr = local cli/parseArgsSlice 'C (d_args[0 ..< 4])
+                defer dr.deinit ()
+                /testing/expectEqual (I32 0) dr.exit_code
+                rc1 = docgen/cmdDoc @dr.opts null dg/RenderOptions{}
+                /testing/expectEqual (I32 0) rc1
+
+                pub_md = /fs/readFile 'C out_pub
+                defer when pub_md.len > 0. /mem/free pub_md
+                /testing/expect. /str/contains pub_md "Sample module summary."
+                /testing/expect. /str/contains pub_md "### `Counter`"
+                /testing/expect. /str/contains pub_md "A 2D counter."
+                /testing/expect. /str/contains pub_md "`.count`"
+                /testing/expect. /str/contains pub_md "`get`"
+                /testing/expect. not /str/contains pub_md "pkgHelper"
+                /testing/expect. not /str/contains pub_md "privHelper"
+                /testing/expect. not /str/contains pub_md "internal_check"
+
+                ;; With `--include-protected`: includes protected, excludes private and test
+                out_prot = "/tmp/tess_doc_unit_test/prot.md"
+                d_args2 = local (array 5 (ptr 'Constant slice U8)) ["doc", "--include-protected", "-o", out_prot, sample_path]
+                dr2 = local cli/parseArgsSlice 'C (d_args2[0 ..< 5])
+                defer dr2.deinit ()
+                rc2 = docgen/cmdDoc @dr2.opts null dg/RenderOptions{}
+                /testing/expectEqual (I32 0) rc2
+                prot_md = /fs/readFile 'C out_prot
+                defer when prot_md.len > 0. /mem/free prot_md
+                /testing/expect. /str/contains prot_md "pkgHelper"
+                /testing/expect. not /str/contains prot_md "privHelper"
+                /testing/expect. not /str/contains prot_md "internal_check"
+
+                ;; With `--include-private`: includes private & protected, still excludes test
+                out_priv = "/tmp/tess_doc_unit_test/priv.md"
+                d_args3 = local (array 5 (ptr 'Constant slice U8)) ["doc", "--include-private", "-o", out_priv, sample_path]
+                dr3 = local cli/parseArgsSlice 'C (d_args3[0 ..< 5])
+                defer dr3.deinit ()
+                rc3 = docgen/cmdDoc @dr3.opts null dg/RenderOptions{}
+                /testing/expectEqual (I32 0) rc3
+                priv_md = /fs/readFile 'C out_priv
+                defer when priv_md.len > 0. /mem/free priv_md
+                /testing/expect. /str/contains priv_md "pkgHelper"
+                /testing/expect. /str/contains priv_md "privHelper"
+                /testing/expect. not /str/contains priv_md "internal_check"
+
+test emit_library_flags_and_builtin_namespaces = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    /c/c_allocator.run. fun ().
+        ;; Built-in namespaces include thread, async, and unicode
+        /testing/expect. proj/isBuiltinNamespace "thread"
+        /testing/expect. proj/isBuiltinNamespace "async"
+        /testing/expect. proj/isBuiltinNamespace "unicode"
+        /testing/expect. not proj/isBuiltinNamespace "my_custom_pkg"
+
+        ;; `--emit=staticlib` and `--emit-header=...`
+        a1 = local (array 5 (ptr 'Constant slice U8)) ["build", "--target=native", "--emit=staticlib", "--emit-header=out/foo.h", "lib.tess"]
+        r1 = local cli/parseArgsSlice 'C (a1[0 ..< 5])
+        defer r1.deinit ()
+        /testing/expectEqual (I32 0) r1.exit_code
+        /testing/expect. r1.opts.emit_kind == .static_lib
+        /testing/expect. r1.opts.emit_header
+        /testing/expectEqualStrings "out/foo.h" (r1.opts.emit_header_path orelse "")
+
+        ;; `--emit sharedlib` with bare `--emit-header`
+        a2 = local (array 5 (ptr 'Constant slice U8)) ["build", "--emit", "sharedlib", "--emit-header", "lib.tess"]
+        r2 = local cli/parseArgsSlice 'C (a2[0 ..< 5])
+        defer r2.deinit ()
+        /testing/expectEqual (I32 0) r2.exit_code
+        /testing/expect. r2.opts.emit_kind == .shared_lib
+        /testing/expect. r2.opts.emit_header
+        /testing/expect. r2.opts.emit_header_path == null
+
+        ;; Invalid `--emit` value is rejected
+        a_bad = local (array 3 (ptr 'Constant slice U8)) ["build", "--emit=bogus", "lib.tess"]
+        r_bad = local cli/parseArgsSlice 'C (a_bad[0 ..< 3])
+        defer r_bad.deinit ()
+        /testing/expectEqual (I32 2) r_bad.exit_code
+
+test embed_inprocess_compiler_wasm_spv_and_fmt = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            comp = local (emb/Compiler 'C).init ()
+            defer comp.deinit ()
+            comp.setStdlibRoot "std"
+
+            ;; Compile Wasm32 source + ABI manifest in-process
+            wasm_src = "public add = fun a: I32, b: I32 -> I32.\n    a + b\n"
+            wa = local comp.compileWasmSource "inline_add.tess" wasm_src
+            defer wa.deinit ()
+            /testing/expect. wa.ok
+            /testing/expectEqual (U32 0) wa.error_count
+            /testing/expect. wa.binary.len () > 8
+            ;; Wasm magic bytes `\0asm`
+            /testing/expectEqual (U8 0x00) wa.binary[0]
+            /testing/expectEqual (U8 0x61) wa.binary[1]
+            /testing/expectEqual (U8 0x73) wa.binary[2]
+            /testing/expectEqual (U8 0x6d) wa.binary[3]
+            /testing/expect. /str/contains (wa.manifest.slice ()) "\"add\""
+
+            ;; Compile SPIR-V shader + reflection manifest in-process
+            spv_src = "public vs = fun () -> () with [/attr/stage .vertex].\n    ()\n"
+            sa = local comp.compileSpvSource "inline_vs.tess" spv_src
+            defer sa.deinit ()
+            /testing/expect. sa.ok
+            /testing/expect. sa.binary.len () >= 20
+            ;; SPIR-V little-endian magic 0x07230203
+            /testing/expectEqual (U8 0x03) sa.binary[0]
+            /testing/expectEqual (U8 0x02) sa.binary[1]
+            /testing/expectEqual (U8 0x23) sa.binary[2]
+            /testing/expectEqual (U8 0x07) sa.binary[3]
+            /testing/expect. /str/contains (sa.manifest.slice ()) "\"vs\""
+
+            ;; Syntax/type error reports diagnostics cleanly
+            bad = local comp.checkSource "bad.tess" "public f = fun x: I32 -> I32. true\n"
+            defer bad.deinit ()
+            /testing/expect. not bad.ok
+            /testing/expect. bad.error_count > 0
+            /testing/expect. bad.diagnostics.len () > 0
+
+            ;; In-process formatting (normalizes spacing)
+            fmt_res = local comp.formatSource "public   x   =   1 + 2\n"
+            defer fmt_res.deinit ()
+            /testing/expect. fmt_res.ok
+            /testing/expectEqualStrings "public x = 1 + 2\n" (fmt_res.binary.slice ())

@@ -1,0 +1,634 @@
+;;; Top-level MIR -> C11 module emitter
+
+mids = ~/mir/ids
+mty = ~/mir/types
+mmod = ~/mir/module
+eha = ~/mir/opt/eh_analysis
+qty = ~/qbe/types
+cty = ~/runtime/c_types
+ert = ~/runtime/embed_rt
+ce = ~/c/const_emit
+cfe = ~/c/func_emit
+
+public CEmitOptions = fun Rh: Region -> Type.
+    newtype struct {
+        .emit_main_wrapper: Bool = false
+        .emit_test_runner_main: Bool = false
+        .emit_tess_rt: Bool = true
+        .emit_static_asserts: Bool = true
+        .fragment_mode: Bool = false
+        .soft_rt_c: ptr Rh slice U8 = /mem/emptySlice Rh U8
+        .c_headers: ptr Rh slice (ptr Rh slice U8) = /mem/emptySlice Rh (ptr Rh slice U8)
+    }
+
+private isStdLibCSym = fun s: ptr $Rs slice U8 -> Bool with [/mem/Read Rs].
+    when /str/eql s "strlen" or /str/eql s "strcmp" or /str/eql s "strncmp" or /str/eql s "strcpy". return true
+    when /str/eql s "strncpy" or /str/eql s "memcpy" or /str/eql s "memmove" or /str/eql s "memset". return true
+    when /str/eql s "memcmp" or /str/eql s "malloc" or /str/eql s "calloc" or /str/eql s "realloc". return true
+    when /str/eql s "free" or /str/eql s "atoi" or /str/eql s "atol" or /str/eql s "strtol". return true
+    when /str/eql s "strtoul" or /str/eql s "exit" or /str/eql s "abort" or /str/eql s "qsort". return true
+    when /str/eql s "bsearch" or /str/eql s "getenv" or /str/eql s "abs" or /str/eql s "labs". return true
+    when /str/eql s "sin" or /str/eql s "cos" or /str/eql s "tan" or /str/eql s "sqrt". return true
+    when /str/eql s "pow" or /str/eql s "fabs" or /str/eql s "floor" or /str/eql s "ceil". return true
+    when /str/eql s "round" or /str/eql s "trunc" or /str/eql s "exp" or /str/eql s "log". return true
+    when /str/eql s "fmod" or /str/eql s "fmin" or /str/eql s "fmax" or /str/eql s "fma". return true
+    when /str/eql s "puts" or /str/eql s "printf" or /str/eql s "snprintf" or /str/eql s "fopen". return true
+    /str/eql s "fclose" or /str/eql s "fread" or /str/eql s "fwrite" or /str/eql s "fflush"
+
+private emitDataSegments = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    segs = mod.data_segments.slice ()
+    when segs.len == 0. return
+    out.appendSlice "\n/* ---- Static Data Segments ---- */\n"
+    i = local USize 0
+    while i < segs.len.
+        d = segs[i]
+        qual = if d.read_only. "static const " else "static "
+        align_b = d.alignment.toByteUnits ()
+        bytes = mod.data_bytes.getSlice d.bytes
+        out.appendSlice qual
+        out.appendSlice "_Alignas("
+        qty/writeU64 out align_b
+        out.appendSlice ") uint8_t "
+        mod.writeSymPrefix out
+        out.appendSlice "data_"
+        qty/writeUSize out i
+        if bytes.len == 0.
+            out.appendSlice "[1] = { 0 };\n"
+        else
+            out.append (U8 '[')
+            qty/writeUSize out bytes.len
+            out.appendSlice "] = {"
+            bi = local USize 0
+            while bi < bytes.len.
+                when bi > 0. out.append (U8 ',')
+                when bi % 16 == 0. out.appendSlice "\n  "
+                out.appendSlice "0x"
+                ce/writeHexByte out bytes[bi]
+                out.append (U8 'u')
+                bi <- bi + 1
+            out.appendSlice "\n};\n"
+        i <- i + 1
+
+private emitCStaticScalarInit = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    g: mmod/MirGlobal
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    match g.init.
+        .zero => out.appendSlice " = { 0 }"
+        .const_val cid => do
+            entry = mod.getType g.ty
+            match mod.getConst cid.
+                .bool_val bv => out.appendSlice (if bv. " = true" else " = false")
+                .null_val => out.appendSlice " = NULL"
+                .int_val ii => do
+                    out.appendSlice " = ("
+                    cty/writeCType mod g.ty out
+                    out.appendSlice ")"
+                    ce/emitIntConstExpr mod g.ty (mod.getConstInt ii) out
+                .float_val fi => do
+                    match entry.kind.
+                        .float_ty ft => do
+                            out.appendSlice " = "
+                            ce/emitFloatConstExpr ft (mod.getConstFloat fi) out
+                        _ => ()
+                _ => ()
+        _ => ()
+
+private emitGlobalDecls = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    uses_cont: Bool
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    gs = mod.globals.slice ()
+    when gs.len == 0 and mod.ev_slot_count == 0. return
+    out.appendSlice "\n/* ---- Globals ---- */\n"
+    i = local USize 0
+    while i < gs.len.
+        g = gs[i]
+        when g.ev_slot == null and not qty/isVoidType mod g.ty.
+            gid = mids/GlobalId.fromUSize i
+            align_b = (mod.getType g.ty).layout.align.toByteUnits ()
+            unless mmod/isNativeCExport g.export_spec.
+                out.appendSlice "static "
+            out.appendSlice "_Alignas("
+            qty/writeU64 out align_b
+            out.appendSlice ") "
+            cty/writeCType mod g.ty out
+            out.append (U8 ' ')
+            qty/writeGlobalSym mod interner gid out
+            when qty/canStaticInitScalarGlobal mod g.
+                emitCStaticScalarInit mod g out
+            out.appendSlice ";\n"
+        i <- i + 1
+    when mod.ev_slot_count > 0.
+        out.appendSlice "TESS_RT_TLS void* tess_ev_heads["
+        qty/writeU32 out mod.ev_slot_count
+        out.appendSlice "];\n"
+        when uses_cont.
+            out.appendSlice "static void* tess_ev_heads_addr(void) { return (void*)tess_ev_heads; }\n"
+
+private emitFunctionDecls = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    has_c_headers: Bool
+    skip_external: Bool
+    can_unwind: ptr $Rcu slice Bool
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rcu
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    fs = mod.functions.slice ()
+    when fs.len == 0. return
+    out.appendSlice "\n/* ---- Function Declarations ---- */\n"
+    i = local USize 0
+    while i < fs.len.
+        fid = mids/FuncId.fromUSize i
+        fp = mod.getFuncPtr fid
+        skip = if fp.body_kind == .external.
+            if skip_external. true
+            else
+                mname = interner.get fp.external_spec.module_name
+                if /str/eql mname "tess_rt".
+                    true
+                else if /str/eql mname "c".
+                    has_c_headers or isStdLibCSym (interner.get fp.external_spec.symbol_name)
+                else false
+        else false
+        unless skip.
+            cty/writeFuncProtoWithLinkage mod interner fid fp false false can_unwind[i] out
+            out.appendSlice ";\n"
+        i <- i + 1
+
+private emitContTrampolines = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    can_unwind: ptr $Rcu slice Bool
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rcu
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    n_fn = mod.functions.len ()
+    seen = local (/mem/ArrayList Ra Bool).empty
+    defer seen.deinit ()
+    seen.ensureCapacity n_fn
+    i0 = local USize 0
+    while i0 < n_fn.
+        seen.append false
+        i0 <- i0 + 1
+
+    any = local false
+    fs = mod.functions.slice ()
+    fi = local USize 0
+    while fi < fs.len.
+        when fs[fi].body_kind == .defined.
+            when fs[fi].defined_body is val bp.
+                insts = bp.insts.slice ()
+                ii = local USize 0
+                while ii < insts.len.
+                    when insts[ii].op is .cont_new target.
+                        tidx = target.toUSize ()
+                        unless seen[tidx].
+                            (seen.slice ())[tidx] <- true
+                            any <- true
+                    ii <- ii + 1
+        fi <- fi + 1
+    unless any. return
+
+    out.appendSlice "\n/* ---- Continuation Entry Trampolines ---- */\n"
+    seen_sl = seen.slice ()
+    ti = local USize 0
+    while ti < seen_sl.len.
+        when seen_sl[ti].
+            fid = mids/FuncId.fromUSize ti
+            tf = mod.getFuncPtr fid
+            ptys = mod.types.getTypeList tf.sig.params
+            unwinds = can_unwind[ti]
+            rsc = qty/storageClass mod tf.sig.result
+            out.appendSlice "TESS_RT_API uint8_t tess_cont_tramp_f"
+            qty/writeUSize out ti
+            out.appendSlice "(tess_cont_t* _c) {\n    size_t _off = 0u;\n"
+            pi = local USize 0
+            while pi < ptys.len.
+                pt = ptys[pi]
+                unless qty/isVoidType mod pt.
+                    out.appendSlice "    "
+                    cty/writeCType mod pt out
+                    out.appendSlice " _a"
+                    qty/writeUSize out pi
+                    out.appendSlice "; memcpy(&_a"
+                    qty/writeUSize out pi
+                    out.appendSlice ", _c->bind_buf + _off, sizeof(_a"
+                    qty/writeUSize out pi
+                    out.appendSlice ")); _off += sizeof(_a"
+                    qty/writeUSize out pi
+                    out.appendSlice ");\n"
+                pi <- pi + 1
+            out.appendSlice "    (void)_off;\n"
+            if not unwinds.
+                if rsc != .void_sc.
+                    out.appendSlice "    "
+                    cty/writeCType mod tf.sig.result out
+                    out.appendSlice " _ret = "
+                else
+                    out.appendSlice "    "
+                qty/writeFuncSym mod interner fid out
+                out.append (U8 '(')
+                emitted = local false
+                pi2 = local USize 0
+                while pi2 < ptys.len.
+                    unless qty/isVoidType mod ptys[pi2].
+                        when emitted. out.appendSlice ", "
+                        out.appendSlice "_a"
+                        qty/writeUSize out pi2
+                        emitted <- true
+                    pi2 <- pi2 + 1
+                out.appendSlice ");\n"
+                if rsc != .void_sc.
+                    out.appendSlice "    if (sizeof(_ret) > sizeof(_c->xfer)) tess_trap();\n    memcpy(_c->xfer, &_ret, sizeof(_ret));\n    _c->xfer_size = sizeof(_ret);\n"
+                else
+                    out.appendSlice "    _c->xfer_size = 0u;\n"
+                out.appendSlice "    return 0u;\n}\n"
+            else
+                match rsc.
+                    .void_sc => do
+                        out.appendSlice "    if ("
+                        qty/writeFuncSym mod interner fid out
+                        out.append (U8 '(')
+                        emitted = local false
+                        pi2 = local USize 0
+                        while pi2 < ptys.len.
+                            unless qty/isVoidType mod ptys[pi2].
+                                when emitted. out.appendSlice ", "
+                                out.appendSlice "_a"
+                                qty/writeUSize out pi2
+                                emitted <- true
+                            pi2 <- pi2 + 1
+                        out.appendSlice ")) return 1u;\n    _c->xfer_size = 0u;\n    return 0u;\n}\n"
+                    .scalar => do
+                        out.appendSlice "    "
+                        cty/writeEhRetCType mod tf.sig.result out
+                        out.appendSlice " _r = "
+                        qty/writeFuncSym mod interner fid out
+                        out.append (U8 '(')
+                        emitted = local false
+                        pi2 = local USize 0
+                        while pi2 < ptys.len.
+                            unless qty/isVoidType mod ptys[pi2].
+                                when emitted. out.appendSlice ", "
+                                out.appendSlice "_a"
+                                qty/writeUSize out pi2
+                                emitted <- true
+                            pi2 <- pi2 + 1
+                        out.appendSlice ");\n    if (_r.unwound) return 1u;\n    "
+                        cty/writeCType mod tf.sig.result out
+                        out.appendSlice " _ret = "
+                        cty/writeScalarFromEhVal mod tf.sig.result "_r.val" out
+                        out.appendSlice ";\n    if (sizeof(_ret) > sizeof(_c->xfer)) tess_trap();\n    memcpy(_c->xfer, &_ret, sizeof(_ret));\n    _c->xfer_size = sizeof(_ret);\n    return 0u;\n}\n"
+                    .aggregate => do
+                        out.appendSlice "    "
+                        cty/writeCType mod tf.sig.result out
+                        out.appendSlice " _ret;\n    if ("
+                        qty/writeFuncSym mod interner fid out
+                        out.appendSlice "(&_ret"
+                        pi2 = local USize 0
+                        while pi2 < ptys.len.
+                            unless qty/isVoidType mod ptys[pi2].
+                                out.appendSlice ", _a"
+                                qty/writeUSize out pi2
+                            pi2 <- pi2 + 1
+                        out.appendSlice ")) return 1u;\n    if (sizeof(_ret) > sizeof(_c->xfer)) tess_trap();\n    memcpy(_c->xfer, &_ret, sizeof(_ret));\n    _c->xfer_size = sizeof(_ret);\n    return 0u;\n}\n"
+        ti <- ti + 1
+
+private emitGlobalInit = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    uses_cont: Bool
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    out.appendSlice "\nstatic int tess_globals_inited = 0;\nstatic void tess_init_globals(void) {\n    if (tess_globals_inited) return;\n    tess_globals_inited = 1;\n"
+    when uses_cont and mod.ev_slot_count > 0.
+        out.appendSlice "    tess_rt_set_ev_provider(tess_ev_heads_addr, "
+        qty/writeU32 out mod.ev_slot_count
+        out.appendSlice "u);\n"
+    gs = mod.globals.slice ()
+    i = local USize 0
+    while i < gs.len.
+        g = gs[i]
+        when
+            g.ev_slot == null
+            not qty/isVoidType mod g.ty
+            not qty/canStaticInitScalarGlobal mod g
+        .
+            gid = mids/GlobalId.fromUSize i
+            gname = local (/mem/ArrayList Ra U8).empty
+            defer gname.deinit ()
+            qty/writeGlobalSym mod interner gid @gname
+            gn = gname.slice ()
+            match g.init.
+                .zero => do
+                    out.appendSlice "    memset(&"
+                    out.appendSlice gn
+                    out.appendSlice ", 0, sizeof("
+                    out.appendSlice gn
+                    out.appendSlice "));\n"
+                .undef => do
+                    out.appendSlice "    memset(&"
+                    out.appendSlice gn
+                    out.appendSlice (if mod.safety == .safe. ", 0xaa, sizeof(" else ", 0x00, sizeof(")
+                    out.appendSlice gn
+                    out.appendSlice "));\n"
+                .const_val cid => ce/emitConstInitStmt mod interner cid g.ty gn 1 out
+                .data_segment did => do
+                    bytes = mod.getDataBytes did
+                    if bytes.len > 0.
+                        out.appendSlice "    memcpy(&"
+                        out.appendSlice gn
+                        out.appendSlice ", "
+                        mod.writeSymPrefix out
+                        out.appendSlice "data_"
+                        qty/writeU32 out (did.raw ())
+                        out.appendSlice ", "
+                        qty/writeUSize out bytes.len
+                        out.appendSlice "u);\n"
+                    else
+                        out.appendSlice "    memset(&"
+                        out.appendSlice gn
+                        out.appendSlice ", 0, sizeof("
+                        out.appendSlice gn
+                        out.appendSlice "));\n"
+        i <- i + 1
+    out.appendSlice "}\n"
+
+private findEntryFunc = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+-> opt mids/FuncId with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rd, /mem/Read Ri].
+    when mod.entry_func is val ef. return ef
+    fs = mod.functions.slice ()
+    i = local USize 0
+    while i < fs.len.
+        when fs[i].body_kind == .defined and /str/eql (interner.get fs[i].name) "main".
+            return mids/FuncId.fromUSize i
+        i <- i + 1
+    null
+
+private emitMainWrapper = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    can_unwind: ptr $Rcu slice Bool
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rcu
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    fid = findEntryFunc mod interner orelse return
+    f = mod.getFuncPtr fid
+    unwinds = can_unwind[fid.toUSize ()]
+    rsc = qty/storageClass mod f.sig.result
+    out.appendSlice "\nint main(int argc, char** argv) {\n    tess_rt_set_args(argc, argv);\n    tess_init_globals();\n"
+    if not unwinds.
+        if rsc == .void_sc.
+            out.appendSlice "    "
+            qty/writeFuncSym mod interner fid out
+            out.appendSlice "();\n    return 0;\n}\n"
+        else if qty/intBits mod f.sig.result != null.
+            out.appendSlice "    return (int)"
+            qty/writeFuncSym mod interner fid out
+            out.appendSlice "();\n}\n"
+        else
+            out.appendSlice "    (void)"
+            qty/writeFuncSym mod interner fid out
+            out.appendSlice "();\n    return 0;\n}\n"
+    else
+        match rsc.
+            .void_sc => do
+                out.appendSlice "    if ("
+                qty/writeFuncSym mod interner fid out
+                out.appendSlice "()) tess_trap();\n    return 0;\n}\n"
+            .scalar => do
+                out.appendSlice "    "
+                cty/writeEhRetCType mod f.sig.result out
+                out.appendSlice " _r = "
+                qty/writeFuncSym mod interner fid out
+                out.appendSlice "();\n    if (_r.unwound) tess_trap();\n"
+                if qty/intBits mod f.sig.result != null.
+                    out.appendSlice "    return (int)_r.val;\n}\n"
+                else
+                    out.appendSlice "    return 0;\n}\n"
+            .aggregate => do
+                out.appendSlice "    "
+                cty/writeCType mod f.sig.result out
+                out.appendSlice " _r;\n    if ("
+                qty/writeFuncSym mod interner fid out
+                out.appendSlice "(&_r)) tess_trap();\n    return 0;\n}\n"
+
+private writeCEscapedString = fun s: ptr $Rs slice U8, out: ptr $Ro (/mem/ArrayList $Ra U8) -> ()
+    with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        hex = "0123456789abcdef"
+        i = local USize 0
+        while i < s.len.
+            b = s[i]
+            if b == '"' or b == '\\'.
+                out.append (U8 '\\')
+                out.append b
+            else if b == '\n'.
+                out.appendSlice "\\n"
+            else if b == '\r'.
+                out.appendSlice "\\r"
+            else if b == '\t'.
+                out.appendSlice "\\t"
+            else if b < 0x20 or b >= 0x7F.
+                out.appendSlice "\\x"
+                out.append hex[USize (b bshr 4)]
+                out.append hex[USize (b band 0xF)]
+            else
+                out.append b
+            i <- i + 1
+
+private emitTestRunnerMain = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    can_unwind: ptr $Rcu slice Bool
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rcu
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    out.appendSlice "\nint main(int argc, char** argv) {\n    tess_rt_set_args(argc, argv);\n    tess_init_globals();\n    const char* target = (argc > 1) ? argv[1] : NULL;\n    int failures = 0;\n    int ran = 0;\n"
+    fs = mod.functions.slice ()
+    i = local USize 0
+    while i < fs.len.
+        when fs[i].body_kind == .defined and fs[i].visibility == .test_vis.
+            fid = mids/FuncId.fromUSize i
+            name = interner.get fs[i].name
+            out.appendSlice "    if (!target || strcmp(target, \""
+            writeCEscapedString name out
+            out.appendSlice "\") == 0) {\n        ran = 1;\n        failures += "
+            out.appendSlice (if can_unwind[i]. "tess_run_one_test_eh(" else "tess_run_one_test(")
+            qty/writeFuncSym mod interner fid out
+            out.appendSlice ", \""
+            writeCEscapedString name out
+            out.appendSlice "\");\n    }\n"
+        i <- i + 1
+    out.appendSlice "    if (target && !ran) {\n        fprintf(stderr, \"unknown test '%s'\\n\", target);\n        return 2;\n    }\n    return failures == 0 ? 0 : 1;\n}\n"
+
+public emitModule = fun
+    Ra: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    opts: CEmitOptions $Rh
+-> /mem/ArrayList Ra U8 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rh
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList Ra U8).empty
+    unwind defer out.deinit ()
+
+    can_unwind = local eha/computeCanUnwindModule Ra mod
+    defer can_unwind.deinit ()
+    cu_sl = can_unwind.slice ()
+
+    ;; Single-TU static C11 runtime header & implementation (omitted in fragment mode)
+    uses_cont = cty/moduleUsesContinuations mod
+    if opts.fragment_mode.
+        out.appendSlice "\n/* ---- Tess-Implemented Soft Runtime (compiled from runtime/soft_*.tess) ---- */\n"
+    else
+        out.appendSlice "/* Generated by Tess MIR -> C11 Backend */\n#define TESS_RT_STATIC 1\n"
+        when uses_cont.
+            out.appendSlice "#define TESS_RT_ENABLE_FIBERS 1\n"
+        out.appendSlice ert/tess_rt_h
+        hi = local USize 0
+        while hi < opts.c_headers.len.
+            hdr = opts.c_headers[hi]
+            when hdr.len > 0.
+                if hdr[0] == U8 '<' or hdr[0] == U8 '"'.
+                    out.appendSlice "#include "
+                    out.appendSlice hdr
+                    out.append (U8 '\n')
+                else
+                    out.appendSlice "#include \""
+                    out.appendSlice hdr
+                    out.appendSlice "\"\n"
+            hi <- hi + 1
+        out.append (U8 '\n')
+        out.appendSlice ert/tess_rt_c
+        out.append (U8 '\n')
+        when opts.soft_rt_c.len > 0.
+            out.appendSlice opts.soft_rt_c
+            out.append (U8 '\n')
+
+    ;; Topologically sorted C typedefs
+    cty/emitCTypeDefs mod @out opts.emit_static_asserts
+
+    ;; Static data segments
+    emitDataSegments mod @out
+
+    ;; Global variable storage declarations
+    emitGlobalDecls mod interner uses_cont @out
+
+    ;; Function forward declarations
+    emitFunctionDecls mod interner (opts.c_headers.len > 0) opts.fragment_mode cu_sl @out
+
+    ;; Continuation entry trampolines
+    when uses_cont.
+        emitContTrampolines mod interner cu_sl @out
+
+    ;; Global initializer function
+    unless opts.fragment_mode.
+        emitGlobalInit mod interner uses_cont @out
+
+    ;; Defined function bodies
+    out.appendSlice "\n/* ---- Function Definitions ---- */\n"
+    fs = mod.functions.slice ()
+    fi = local USize 0
+    while fi < fs.len.
+        when fs[fi].body_kind == .defined.
+            fid = mids/FuncId.fromUSize fi
+            fp = mod.getFuncPtr fid
+            cfe/emitFunction mod interner fid fp cu_sl @out
+        fi <- fi + 1
+
+    ;; Optional main wrapper or library auto-init constructor
+    unless opts.fragment_mode.
+        if opts.emit_test_runner_main.
+            emitTestRunnerMain mod interner cu_sl @out
+        else if opts.emit_main_wrapper and not qty/hasNativeCExportFuncNamed mod interner "main".
+            emitMainWrapper mod interner cu_sl @out
+        else when not opts.emit_main_wrapper and not opts.emit_test_runner_main.
+            when qty/hasRuntimeInitGlobals mod or (uses_cont and mod.ev_slot_count > 0).
+                out.appendSlice "\n#if defined(__GNUC__) || defined(__clang__)\n__attribute__((constructor))\nstatic void tess_lib_auto_init(void) {\n    tess_init_globals();\n}\n#endif\n"
+
+    out

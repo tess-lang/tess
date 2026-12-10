@@ -1,0 +1,1012 @@
+;;; Algebraic byte-stream effects (`In Tag`, `Out Tag`), buffered stream transformers,
+;;; concrete host/memory handles, and value formatting (`Format`).
+;;;
+;;; ```tess
+;;; greet = fun name: ptr $R slice U8, count: U32 -> () with [/mem/Read R, /io/Out 'Log].
+;;;     /io/write 'Log "hello, "
+;;;     /io/write 'Log name
+;;;     /io/write 'Log " #"
+;;;     /io/printVal 'Log count
+;;;
+;;; demo = fun () -> () with [/ctrl/Err].
+;;;     buf = local [U8 0] ** 64
+;;;     stream = local /io/fixedBufferStream buf[0 ..< 64]
+;;;     stream.runOut 'Log. fun (). greet "tess" 1
+;;;     /testing/expect. /str/eql (stream.getWritten ()) "hello, tess #1"
+;;; ```
+
+private host_stdout_write =
+    external "tess_rt"/"stdout_write"
+        fun data: ptr $R buffer U8, len: USize -> ()
+        with [/mem/Read R, /host/Interop]
+
+private host_stderr_write =
+    external "tess_rt"/"stderr_write"
+        fun data: ptr $R buffer U8, len: USize -> ()
+        with [/mem/Read R, /host/Interop]
+
+;;; Fixed-size stack byte chunk allowing region-agnostic `In Tag` / `Out Tag` effect operations.
+public Chunk = struct {
+    ;;; Fixed-capacity 64-byte payload storage.
+    .data: array 64 U8 = [U8 0] ** 64
+    ;;; Number of valid payload bytes in `.data` (at most 64).
+    .len: U8 = 0
+}
+
+;;; Ambient read-only byte-stream effect tagged by `Tag` (e.g. `In 'Stdin`).
+public In = effect Tag: Symbol.
+    ;;; Read up to `max_len` bytes (capped at 64) from the stream, returning an empty chunk at EOF.
+    readChunk : fun max_len: U8 -> Chunk
+
+;;; Ambient write-only byte-stream effect tagged by `Tag` (e.g. `Out 'Stdout`, `Out 'Stderr`, `Out 'Log`, `Out 'Fmt`).
+public Out = effect Tag: Symbol.
+    ;;; Write the active bytes of `chunk` to the output stream.
+    writeChunk : fun chunk: Chunk -> ()
+
+;;; Write a byte slice from any region `R` to ambient `Out Tag`.
+public write = fun Tag: Symbol, s: ptr $R slice U8 -> ()
+    with [/mem/Read R, Out Tag].
+        pos = local USize 0
+        while pos < s.len.
+            n = /math/min (s.len - pos) 64
+            ch = local Chunk{}
+            /mem/move ch.data[0 ..< n] s[pos ..< pos + n]
+            ch.len <- /instr/castWrap U8 n
+            (Out Tag).writeChunk ch
+            pos <- pos + n
+
+;;; Write a single byte to ambient `Out Tag`.
+public writeByte = fun Tag: Symbol, b: U8 -> ()
+    with [Out Tag].
+        ch = local Chunk{}
+        ch.data[0] <- b
+        ch.len <- 1
+        (Out Tag).writeChunk ch
+
+;;; Write a byte slice followed by `\n` to ambient `Out Tag`.
+public writeLine = fun Tag: Symbol, s: ptr $R slice U8 -> ()
+    with [/mem/Read R, Out Tag].
+        write Tag s
+        write Tag "\n"
+
+;;; Write a decimal signed 64-bit integer to ambient `Out Tag`.
+public writeInt = fun Tag: Symbol, v: I64 -> ()
+    with [Out Tag].
+        buf = local [U8 0] ** 24
+        out = /str/formatInt buf[0 ..< 24] v catch unreachable
+        write Tag out
+
+;;; Write a decimal unsigned 64-bit integer to ambient `Out Tag`.
+public writeUInt = fun Tag: Symbol, v: U64 -> ()
+    with [Out Tag].
+        buf = local [U8 0] ** 24
+        out = /str/formatUInt buf[0 ..< 24] v catch unreachable
+        write Tag out
+
+;;; Write a lowercase hexadecimal unsigned 64-bit integer to ambient `Out Tag`.
+public writeHex = fun Tag: Symbol, v: U64 -> ()
+    with [Out Tag].
+        buf = local [U8 0] ** 16
+        out = /str/formatHex buf[0 ..< 16] v catch unreachable
+        write Tag out
+
+;;; Write a 64-bit floating-point number to ambient `Out Tag`.
+public writeF64 = fun Tag: Symbol, v: F64 -> ()
+    with [Out Tag].
+        buf = local [U8 0] ** 64
+        out = /str/formatF64 buf[0 ..< 64] v catch unreachable
+        write Tag out
+
+;;; Write byte `b` repeated `count` times to ambient `Out Tag`.
+public writeRepeat = fun Tag: Symbol, b: U8, count: USize -> ()
+    with [Out Tag].
+        rem = local count
+        while rem > 0.
+            n = /math/min rem 64
+            ch = local Chunk{ .len = /instr/castWrap U8 n }
+            /mem/fill ch.data[0 ..< n] b
+            (Out Tag).writeChunk ch
+            rem <- rem - n
+
+;;; Write `count` ASCII space bytes to ambient `Out Tag`.
+public writeSpaces = fun Tag: Symbol, count: USize -> ()
+    with [Out Tag].
+        writeRepeat Tag ' ' count
+
+;;; Read bytes from ambient `In Tag` into a slice in any region `R`.
+public read = fun Tag: Symbol, dst: ptr $R slice U8 -> USize
+    with [/mem/Write R, In Tag].
+        when dst.len == 0. return 0
+        want = /instr/castWrap U8 (/math/min dst.len 64)
+        ch = local (In Tag).readChunk want
+        n = /math/min (USize ch.len) dst.len
+        when n > 0.
+            /mem/move dst[0 ..< n] ch.data[0 ..< n]
+        n
+
+;;; Read until `dst` is full or ambient `In Tag` reaches EOF; returns total bytes read.
+public readAll = fun Tag: Symbol, dst: ptr $R slice U8 -> USize
+    with [/mem/Write R, In Tag].
+        total = local USize 0
+        while total < dst.len.
+            n = read Tag dst[total ..< dst.len]
+            when n == 0. break
+            total <- total + n
+        total
+
+;;; Read exactly `dst.len` bytes from ambient `In Tag`, unwinding `/ctrl/Reject` on premature EOF.
+public readNoEof = fun Tag: Symbol, dst: ptr $R slice U8 -> ()
+    with [/mem/Write R, /ctrl/Reject, In Tag].
+        when readAll Tag dst < dst.len. unwind ()
+
+;;; Read a single byte from ambient `In Tag`, returning `null` at EOF.
+public readByte = fun Tag: Symbol -> opt U8
+    with [In Tag].
+        ch = (In Tag).readChunk 1
+        if ch.len == 0. null else ch.data[0]
+
+;;; Drain ambient `In Tag` to EOF into a newly allocated slice in region `R` via `/mem/Alloc R`.
+public readAllAlloc = fun R: Region, Tag: Symbol -> ptr R slice U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, In Tag].
+        out = local (/mem/ArrayList R U8).empty
+        defer out.deinit ()
+        chunk = local [U8 0] ** 1024
+        loop do
+            n = read Tag chunk[0 ..< 1024]
+            when n == 0. break
+            out.appendSlice chunk[0 ..< n]
+        res = /mem/alloc R U8 (out.len ())
+        when res.len > 0.
+            /mem/move res (out.slice ())
+        res
+
+private fmtInt = fun v: I64 -> () with [Out 'Fmt].
+    writeInt 'Fmt v
+
+private fmtUInt = fun v: U64 -> () with [Out 'Fmt].
+    writeUInt 'Fmt v
+
+private fmtI256 = fun v: I256 -> () with [Out 'Fmt].
+    buf = local [U8 0] ** 80
+    out = /str/formatI256 buf[0 ..< 80] v catch unreachable
+    write 'Fmt out
+
+private fmtU256 = fun v: U256 -> () with [Out 'Fmt].
+    buf = local [U8 0] ** 80
+    out = /str/formatU256 buf[0 ..< 80] v catch unreachable
+    write 'Fmt out
+
+private fmtF64 = fun v: F64 -> () with [Out 'Fmt].
+    writeF64 'Fmt v
+
+;;; Zero-allocation value formatting interface emitting UTF-8 bytes to ambient `Out 'Fmt`.
+public Format = interface.
+    ;;; Additional effects required by `format` beyond `Out 'Fmt`.
+    Effects : Row = []
+
+    ;;; Format `self` as UTF-8 bytes into ambient `Out 'Fmt`.
+    format : fun self: Self -> () with [Out 'Fmt, ...Effects]
+with
+    instance Format ().
+        format = fun self. write 'Fmt "()"
+    instance Format Bool.
+        format = fun self. if self. write 'Fmt "true" else write 'Fmt "false"
+    instance Format U8.
+        format = fun self. fmtUInt (U64 self)
+    instance Format U16.
+        format = fun self. fmtUInt (U64 self)
+    instance Format U32.
+        format = fun self. fmtUInt (U64 self)
+    instance Format U64.
+        format = fun self. fmtUInt self
+    instance Format USize.
+        format = fun self. fmtUInt (U64 self)
+    instance Format U128.
+        format = fun self. fmtU256 (U256 self)
+    instance Format U256.
+        format = fun self. fmtU256 self
+    instance Format I8.
+        format = fun self. fmtInt (I64 self)
+    instance Format I16.
+        format = fun self. fmtInt (I64 self)
+    instance Format I32.
+        format = fun self. fmtInt (I64 self)
+    instance Format I64.
+        format = fun self. fmtInt self
+    instance Format ISize.
+        format = fun self. fmtInt (I64 self)
+    instance Format I128.
+        format = fun self. fmtI256 (I256 self)
+    instance Format I256.
+        format = fun self. fmtI256 self
+    instance Format F16.
+        format = fun self. fmtF64 (/refl/convert F64 self)
+    instance Format F32.
+        format = fun self. fmtF64 (/refl/convert F64 self)
+    instance Format F64.
+        format = fun self. fmtF64 self
+    instance Format F128.
+        format = fun self. fmtF64 (/refl/convert F64 self)
+    instance Format (ptr $R slice U8).
+        Effects = [/mem/Read R]
+        format = fun self. write 'Fmt self
+    instance Format (opt $T) with [Format T].
+        Effects = (Format T).Effects
+        format = fun self.
+            match self.
+                null => write 'Fmt "null"
+                val v => (Format T).format v
+
+    ;;; Derive a structural `/io/Format` instance for any struct, tagged union, enum, or newtype.
+    derive = fun T: Type -> Format T.
+        deriveStruct = fun S: Type, show_name: Bool -> Format S.
+            instance Format S with [...(/refl/mapRow (/refl/fields S) (fun f. Format f.ty))].
+                Effects = /refl/mapRow (/refl/fields S) (fun f. (Format f.ty).Effects)
+                format = fun self.
+                    when show_name.
+                        write 'Fmt (/refl/typeName S)
+                        write 'Fmt " "
+                    write 'Fmt "{ "
+                    first = local true
+                    erase while f in /refl/fields S.
+                        unless first. write 'Fmt ", "
+                        first <- false
+                        write 'Fmt "."
+                        write 'Fmt (/refl/strify f.name)
+                        write 'Fmt " = "
+                        (Format f.ty).format (/refl/field self f)
+                    write 'Fmt " }"
+
+        deriveUnion = fun U: Type -> Format U.
+            instance Format U with [...(/refl/mapRow (/refl/variants U) (fun v. Format v.ty))].
+                Effects = /refl/mapRow (/refl/variants U) (fun v. (Format v.ty).Effects)
+                format = fun self.
+                    erase while v in /refl/variants U.
+                        when /refl/asVariant self v is val pv.
+                            write 'Fmt "."
+                            write 'Fmt (/refl/strify v.name)
+                            when v.ty != (() : Type).
+                                write 'Fmt " "
+                                (Format v.ty).format pv
+                            break
+
+        deriveEnum = fun E: Type -> Format E.
+            instance Format E.
+                format = fun self.
+                    write 'Fmt "."
+                    write 'Fmt (/refl/tagName self)
+
+        deriveWrap = fun W: Type -> Format W.
+            instance Format W with [Format (/refl/underlying W)].
+                Effects = (Format (/refl/underlying W)).Effects
+                format = fun self.
+                    write 'Fmt (/refl/typeName W)
+                    write 'Fmt "("
+                    (Format (/refl/underlying W)).format (/refl/convert (/refl/underlying W) self)
+                    write 'Fmt ")"
+
+        match /refl/typeInfo T.
+            .struct_info _ => deriveStruct T false
+            .union_info ui => if ui.is_tagged. deriveUnion T else undefined
+            .enum_info _ => deriveEnum T
+            .newtype_info ni => match /refl/typeInfo ni.underlying.
+                .struct_info _ => deriveStruct T true
+                .union_info ui => if ui.is_tagged. deriveUnion T else undefined
+                .enum_info _ => deriveEnum T
+                .int_info _ | .float_info _ | .bool _ | .unit _ | .ptr_info _ | .opt_info _ | .newtype_info _ => deriveWrap T
+                _ => undefined
+            _ => undefined
+
+;;; Alias for `/io/Format.derive`.
+public deriveFormat = Format.derive
+
+;;; Format value `v` to ambient `Out Tag`.
+public printVal = fun Tag: Symbol, v: (T: impl Format) -> ()
+    with [Out Tag, ...(Format T).Effects].
+        v.format () where
+            (Out 'Fmt).writeChunk ch => (Out Tag).writeChunk ch
+
+;;; Format value `v` followed by `\n` to ambient `Out Tag`.
+public printlnVal = fun Tag: Symbol, v: (T: impl Format) -> ()
+    with [Out Tag, ...(Format T).Effects].
+        printVal Tag v
+        write Tag "\n"
+
+;;; Direct host standard output stream handle.
+public Stdout = newtype () with
+    ;;; Write `bytes` directly to host `stdout` and return `bytes.len`.
+    write = fun self: Self, bytes: ptr $R slice U8 -> USize
+        with [/mem/Read R, /host/Interop].
+            host_stdout_write bytes.ptr bytes.len
+            bytes.len
+
+    ;;; Write all bytes in `bytes` directly to host `stdout`.
+    writeAll = fun self: Self, bytes: ptr $R slice U8 -> ()
+        with [/mem/Read R, /host/Interop].
+            host_stdout_write bytes.ptr bytes.len
+
+    ;;; Write a single byte `b` directly to host `stdout`.
+    writeByte = fun self: Self, b: U8 -> () with [/host/Interop].
+        arr = local [b]
+        host_stdout_write arr[0 ..< 1].ptr 1
+
+    ;;; Write signed 64-bit integer `v` in decimal directly to host `stdout`.
+    writeInt = fun self: Self, v: I64 -> () with [/host/Interop].
+        buf = local [U8 0] ** 24
+        out = /str/formatInt buf[0 ..< 24] v catch unreachable
+        self.writeAll out
+
+    ;;; Write unsigned 64-bit integer `v` in decimal directly to host `stdout`.
+    writeUInt = fun self: Self, v: U64 -> () with [/host/Interop].
+        buf = local [U8 0] ** 24
+        out = /str/formatUInt buf[0 ..< 24] v catch unreachable
+        self.writeAll out
+
+    ;;; Write unsigned 64-bit integer `v` in lowercase hexadecimal directly to host `stdout`.
+    writeHex = fun self: Self, v: U64 -> () with [/host/Interop].
+        buf = local [U8 0] ** 16
+        out = /str/formatHex buf[0 ..< 16] v catch unreachable
+        self.writeAll out
+
+    ;;; Write 64-bit floating-point value `v` directly to host `stdout`.
+    writeF64 = fun self: Self, v: F64 -> () with [/host/Interop].
+        buf = local [U8 0] ** 64
+        out = /str/formatF64 buf[0 ..< 64] v catch unreachable
+        self.writeAll out
+
+    ;;; Write byte slice `s` directly to host `stdout`.
+    print = fun self: Self, s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+        self.writeAll s
+
+    ;;; Write byte slice `s` followed by `\n` directly to host `stdout`.
+    println = fun self: Self, s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+        self.writeAll s
+        self.writeAll "\n"
+
+    ;;; Format `v` using its `Format` instance directly to host `stdout`.
+    printVal = fun self: Self, v: (T: impl Format) -> ()
+        with [/host/Interop, ...(Format T).Effects].
+            self.runOut 'Fmt. fun (). v.format ()
+
+    ;;; Format `v` followed by `\n` directly to host `stdout`.
+    printlnVal = fun self: Self, v: (T: impl Format) -> ()
+        with [/host/Interop, ...(Format T).Effects].
+            self.printVal v
+            self.writeAll "\n"
+
+    ;;; Discharge ambient `Out Tag` by forwarding written chunks directly to host `stdout`.
+    runOut = fun self: Self, Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+        with [/host/Interop, ...Rest].
+            body () where
+                (Out Tag).writeChunk ch => do
+                    c = local ch
+                    n = /math/min (USize c.len) 64
+                    when n > 0.
+                        host_stdout_write c.data[0 ..< n].ptr n
+
+;;; Direct host standard error stream handle.
+public Stderr = newtype () with
+    ;;; Write `bytes` directly to host `stderr` and return `bytes.len`.
+    write = fun self: Self, bytes: ptr $R slice U8 -> USize
+        with [/mem/Read R, /host/Interop].
+            host_stderr_write bytes.ptr bytes.len
+            bytes.len
+
+    ;;; Write all bytes in `bytes` directly to host `stderr`.
+    writeAll = fun self: Self, bytes: ptr $R slice U8 -> ()
+        with [/mem/Read R, /host/Interop].
+            host_stderr_write bytes.ptr bytes.len
+
+    ;;; Write a single byte `b` directly to host `stderr`.
+    writeByte = fun self: Self, b: U8 -> () with [/host/Interop].
+        arr = local [b]
+        host_stderr_write arr[0 ..< 1].ptr 1
+
+    ;;; Write signed 64-bit integer `v` in decimal directly to host `stderr`.
+    writeInt = fun self: Self, v: I64 -> () with [/host/Interop].
+        buf = local [U8 0] ** 24
+        out = /str/formatInt buf[0 ..< 24] v catch unreachable
+        self.writeAll out
+
+    ;;; Write unsigned 64-bit integer `v` in decimal directly to host `stderr`.
+    writeUInt = fun self: Self, v: U64 -> () with [/host/Interop].
+        buf = local [U8 0] ** 24
+        out = /str/formatUInt buf[0 ..< 24] v catch unreachable
+        self.writeAll out
+
+    ;;; Write unsigned 64-bit integer `v` in lowercase hexadecimal directly to host `stderr`.
+    writeHex = fun self: Self, v: U64 -> () with [/host/Interop].
+        buf = local [U8 0] ** 16
+        out = /str/formatHex buf[0 ..< 16] v catch unreachable
+        self.writeAll out
+
+    ;;; Write 64-bit floating-point value `v` directly to host `stderr`.
+    writeF64 = fun self: Self, v: F64 -> () with [/host/Interop].
+        buf = local [U8 0] ** 64
+        out = /str/formatF64 buf[0 ..< 64] v catch unreachable
+        self.writeAll out
+
+    ;;; Write byte slice `s` directly to host `stderr`.
+    print = fun self: Self, s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+        self.writeAll s
+
+    ;;; Write byte slice `s` followed by `\n` directly to host `stderr`.
+    println = fun self: Self, s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+        self.writeAll s
+        self.writeAll "\n"
+
+    ;;; Format `v` using its `Format` instance directly to host `stderr`.
+    printVal = fun self: Self, v: (T: impl Format) -> ()
+        with [/host/Interop, ...(Format T).Effects].
+            self.runOut 'Fmt. fun (). v.format ()
+
+    ;;; Format `v` followed by `\n` directly to host `stderr`.
+    printlnVal = fun self: Self, v: (T: impl Format) -> ()
+        with [/host/Interop, ...(Format T).Effects].
+            self.printVal v
+            self.writeAll "\n"
+
+    ;;; Discharge ambient `Out Tag` by forwarding written chunks directly to host `stderr`.
+    runOut = fun self: Self, Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+        with [/host/Interop, ...Rest].
+            body () where
+                (Out Tag).writeChunk ch => do
+                    c = local ch
+                    n = /math/min (USize c.len) 64
+                    when n > 0.
+                        host_stderr_write c.data[0 ..< n].ptr n
+
+;;; Direct host standard input stream handle.
+public Stdin = newtype () with
+    ;;; Read up to `buf.len` bytes directly from host `stdin` and return the count read.
+    read = fun self: Self, buf: ptr $R slice U8 -> USize
+        with [/mem/ReadWrite R, /host/Interop].
+            /host/stdinRead buf
+
+    ;;; Read repeatedly from host `stdin` until `buf` is full or EOF, returning total bytes read.
+    readAll = fun self: Self, buf: ptr $R slice U8 -> USize
+        with [/mem/ReadWrite R, /host/Interop].
+            total = local USize 0
+            while total < buf.len.
+                n = self.read buf[total ..< buf.len]
+                when n == 0. break
+                total <- total + n
+            total
+
+    ;;; Read a single byte directly from host `stdin`, returning `null` at EOF.
+    readByte = fun self: Self -> opt U8 with [/host/Interop].
+        tmp = local [U8 0]
+        if self.read tmp[0 ..< 1] == 0. null else tmp[0]
+
+    ;;; Discharge ambient `In Tag` by reading chunks directly from host `stdin`.
+    runIn = fun self: Self, Tag: Symbol, body: fun () -> $O with [In Tag, ...$Rest] -> O
+        with [/host/Interop, ...Rest].
+            body () where
+                (In Tag).readChunk max_len => do
+                    want = /math/min (USize max_len) 64
+                    ch = local Chunk{}
+                    when want > 0.
+                        got = /host/stdinRead ch.data[0 ..< want]
+                        ch.len <- /instr/castWrap U8 (/math/min got want)
+                    ch
+
+;;; Pre-instantiated direct host `stdout` handle.
+public stdout : Stdout = Stdout ()
+;;; Pre-instantiated direct host `stderr` handle.
+public stderr : Stderr = Stderr ()
+;;; Pre-instantiated direct host `stdin` handle.
+public stdin : Stdin = Stdin ()
+
+;;; Write a byte slice directly to host `stdout`.
+public print = fun s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+    stdout.writeAll s
+
+;;; Write a byte slice followed by `\n` directly to host `stdout`.
+public println = fun s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+    stdout.println s
+
+;;; Discharge `Out Tag` to direct host `stdout`.
+public withStdout = fun Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+    with [/host/Interop, ...Rest].
+        stdout.runOut Tag body
+
+;;; Discharge `Out Tag` to direct host `stderr`.
+public withStderr = fun Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+    with [/host/Interop, ...Rest].
+        stderr.runOut Tag body
+
+;;; Discharge `In Tag` from direct host `stdin`.
+public withStdin = fun Tag: Symbol, body: fun () -> $O with [In Tag, ...$Rest] -> O
+    with [/host/Interop, ...Rest].
+        stdin.runIn Tag body
+
+;;; In-memory fixed buffer stream over `ptr RBuf slice U8`.
+public FixedBufferStream = fun RBuf: Region -> Type.
+    newtype struct {
+        ;;; Backing fixed-capacity byte slice in region `RBuf`.
+        .buffer: ptr RBuf slice U8
+        ;;; Current read/write byte cursor offset within `.buffer`.
+        .pos: USize = 0
+    } with
+        ;;; Construct a `FixedBufferStream` positioned at offset 0 of `buf`.
+        init = fun buf: ptr RBuf slice U8 -> Self.
+            { .buffer = buf }
+
+        ;;; Reset the stream cursor back to offset 0.
+        reset = fun self: ptr $R2 Self -> () with [/mem/Write R2].
+            self.pos <- 0
+
+        ;;; Return the prefix slice of bytes written so far (`buffer[0 ..< pos]`).
+        getWritten = fun self: ptr $R2 Self -> ptr RBuf slice U8 with [/mem/Read R2].
+            self.buffer[0 ..< self.pos]
+
+        ;;; Copy as many bytes from `bytes` as fit in the remaining buffer, returning the count written.
+        write = fun self: ptr $R2 Self, bytes: ptr $Rs slice U8 -> USize
+            with [/mem/ReadWrite R2, /mem/Write RBuf, /mem/Read Rs].
+                avail = self.buffer.len - self.pos
+                n = /math/min avail bytes.len
+                when n > 0.
+                    /mem/move self.buffer[self.pos ..< self.pos + n] bytes[0 ..< n]
+                    self.pos <- self.pos + n
+                n
+
+        ;;; Write bytes from `bytes` up to remaining buffer capacity, silently truncating on overflow.
+        writeAll = fun self: ptr $R2 Self, bytes: ptr $Rs slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/Write RBuf, /mem/Read Rs].
+                _ = self.write bytes
+
+        ;;; Write all bytes from `bytes`, failing with `'WriteZero` if the buffer fills before completion.
+        writeAllChecked = fun self: ptr $R2 Self, bytes: ptr $Rs slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/Write RBuf, /mem/Read Rs, /ctrl/Err].
+                written = local USize 0
+                while written < bytes.len.
+                    n = self.write bytes[written ..< bytes.len]
+                    when n == 0. /ctrl/fail 'WriteZero "fixed buffer stream is full"
+                    written <- written + n
+
+        ;;; Write a single byte `b` if buffer space remains.
+        writeByte = fun self: ptr $R2 Self, b: U8 -> ()
+            with [/mem/ReadWrite R2, /mem/Write RBuf].
+                arr = local [b]
+                _ = self.write arr[0 ..< 1]
+
+        ;;; Read up to `out_buf.len` unread bytes from the buffer and return the count read.
+        read = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> USize
+            with [/mem/ReadWrite R2, /mem/Read RBuf, /mem/Write Ro].
+                avail = self.buffer.len - self.pos
+                n = /math/min avail out_buf.len
+                when n > 0.
+                    /mem/move out_buf[0 ..< n] self.buffer[self.pos ..< self.pos + n]
+                    self.pos <- self.pos + n
+                n
+
+        ;;; Read unread bytes into `out_buf` until full or buffer end, returning total bytes read.
+        readAll = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> USize
+            with [/mem/ReadWrite R2, /mem/Read RBuf, /mem/Write Ro].
+                self.read out_buf
+
+        ;;; Read exactly `out_buf.len` bytes from the buffer, unwinding `/ctrl/Reject` on premature end.
+        readNoEof = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/Read RBuf, /mem/Write Ro, /ctrl/Reject].
+                when self.read out_buf < out_buf.len. unwind ()
+
+        ;;; Read the next byte from the buffer, returning `null` at end of buffer.
+        readByte = fun self: ptr $R2 Self -> opt U8
+            with [/mem/ReadWrite R2, /mem/Read RBuf].
+                when self.pos >= self.buffer.len. return null
+                b = self.buffer[self.pos]
+                self.pos <- self.pos + 1
+                b
+
+        ;;; Discharge ambient `Out Tag` by appending chunks into this buffer stream.
+        runOut = fun self: ptr $R2 Self, Tag: Symbol, body: fun () -> $O with [
+            Out Tag
+            ...$Rest
+        ] -> O
+            with [/mem/ReadWrite R2, /mem/Write RBuf, ...Rest].
+                body () where
+                    (Out Tag).writeChunk ch => do
+                        c = local ch
+                        n = /math/min (USize c.len) 64
+                        when n > 0.
+                            _ = self.write c.data[0 ..< n]
+
+        ;;; Discharge ambient `In Tag` by reading chunks from this buffer stream.
+        runIn = fun self: ptr $R2 Self, Tag: Symbol, body: fun () -> $O with [In Tag, ...$Rest] -> O
+            with [/mem/ReadWrite R2, /mem/Read RBuf, ...Rest].
+                body () where
+                    (In Tag).readChunk max_len => do
+                        want = /math/min (USize max_len) 64
+                        ch = local Chunk{}
+                        when want > 0.
+                            got = self.read ch.data[0 ..< want]
+                            ch.len <- /instr/castWrap U8 (/math/min got want)
+                        ch
+
+;;; Construct a `FixedBufferStream RBuf` over caller-provided slice `buf`.
+public fixedBufferStream = fun buf: ptr $RBuf slice U8 -> FixedBufferStream RBuf.
+    (FixedBufferStream RBuf).init buf
+
+;;; Discharge `In Tag` from an immutable byte slice `src`.
+public withSliceIn = fun
+    Tag: Symbol
+    src: ptr $Rs slice U8
+    body: fun () -> $O with [In Tag, ...$Rest]
+-> O with [/mem/Read Rs, ...Rest].
+    fbs = local fixedBufferStream src
+    fbs.runIn Tag body
+
+;;; Growable byte writer appending into a caller-owned `/mem/ArrayList RList U8`.
+public ArrayListWriter = fun RList: Region, RPtr: Region -> Type.
+    newtype struct {
+        ;;; Target byte list receiving appended writes.
+        .list: ptr RPtr (/mem/ArrayList RList U8)
+    } with
+        ;;; Construct an `ArrayListWriter` targeting `list`.
+        init = fun list: ptr RPtr (/mem/ArrayList RList U8) -> Self.
+            { .list = list }
+
+        ;;; Append `bytes` to the underlying list and return `bytes.len`.
+        write = fun self: Self, bytes: ptr $Rs slice U8 -> USize
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RPtr
+                /mem/ReadWrite RList
+                /mem/Alloc RList
+                /ctrl/Err
+            ].
+                self.list.appendSlice bytes
+                bytes.len
+
+        ;;; Append all bytes in `bytes` to the underlying list.
+        writeAll = fun self: Self, bytes: ptr $Rs slice U8 -> ()
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RPtr
+                /mem/ReadWrite RList
+                /mem/Alloc RList
+                /ctrl/Err
+            ].
+                self.list.appendSlice bytes
+
+        ;;; Append a single byte `b` to the underlying list.
+        writeByte = fun self: Self, b: U8 -> ()
+            with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err].
+                self.list.append b
+
+        ;;; Append signed 64-bit integer `v` formatted in decimal to the underlying list.
+        writeInt = fun self: Self, v: I64 -> ()
+            with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err].
+                buf = local [U8 0] ** 24
+                out = /str/formatInt buf[0 ..< 24] v catch unreachable
+                self.list.appendSlice out
+
+        ;;; Append unsigned 64-bit integer `v` formatted in decimal to the underlying list.
+        writeUInt = fun self: Self, v: U64 -> ()
+            with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err].
+                buf = local [U8 0] ** 24
+                out = /str/formatUInt buf[0 ..< 24] v catch unreachable
+                self.list.appendSlice out
+
+        ;;; Append unsigned 64-bit integer `v` formatted in lowercase hexadecimal to the underlying list.
+        writeHex = fun self: Self, v: U64 -> ()
+            with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err].
+                buf = local [U8 0] ** 16
+                out = /str/formatHex buf[0 ..< 16] v catch unreachable
+                self.list.appendSlice out
+
+        ;;; Append 64-bit floating-point value `v` to the underlying list.
+        writeF64 = fun self: Self, v: F64 -> ()
+            with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err].
+                buf = local [U8 0] ** 64
+                out = /str/formatF64 buf[0 ..< 64] v catch unreachable
+                self.list.appendSlice out
+
+        ;;; Append byte `b` repeated `count` times to the underlying list.
+        writeRepeat = fun self: Self, b: U8, count: USize -> ()
+            with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err].
+                i = local USize 0
+                while i < count.
+                    self.list.append b
+                    i <- i + 1
+
+        ;;; Append `count` ASCII space bytes to the underlying list.
+        writeSpaces = fun self: Self, count: USize -> ()
+            with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err].
+                self.writeRepeat ' ' count
+
+        ;;; Append byte slice `s` to the underlying list.
+        print = fun self: Self, s: ptr $Rs slice U8 -> ()
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RPtr
+                /mem/ReadWrite RList
+                /mem/Alloc RList
+                /ctrl/Err
+            ].
+                self.list.appendSlice s
+
+        ;;; Append byte slice `s` followed by `\n` to the underlying list.
+        println = fun self: Self, s: ptr $Rs slice U8 -> ()
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RPtr
+                /mem/ReadWrite RList
+                /mem/Alloc RList
+                /ctrl/Err
+            ].
+                self.list.appendSlice s
+                self.list.append '\n'
+
+        ;;; Format `v` using its `Format` instance and append the output to the underlying list.
+        printVal = fun self: Self, v: (T: impl Format) -> ()
+            with [
+                /mem/ReadWrite RPtr
+                /mem/ReadWrite RList
+                /mem/Alloc RList
+                /ctrl/Err
+                ...(Format T).Effects
+            ].
+                self.runOut 'Fmt. fun (). v.format ()
+
+        ;;; Format `v` followed by `\n` and append the output to the underlying list.
+        printlnVal = fun self: Self, v: (T: impl Format) -> ()
+            with [
+                /mem/ReadWrite RPtr
+                /mem/ReadWrite RList
+                /mem/Alloc RList
+                /ctrl/Err
+                ...(Format T).Effects
+            ].
+                self.printVal v
+                self.list.append '\n'
+
+        ;;; Discharge ambient `Out Tag` by appending written chunks to the underlying list.
+        runOut = fun self: Self, Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+            with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err, ...Rest].
+                body () where
+                    (Out Tag).writeChunk ch => do
+                        c = local ch
+                        n = /math/min (USize c.len) 64
+                        when n > 0.
+                            self.list.appendSlice c.data[0 ..< n]
+
+;;; Construct an `ArrayListWriter` appending written bytes to `list`.
+public arrayListWriter = fun list: ptr $RPtr (/mem/ArrayList $RList U8) -> ArrayListWriter RList RPtr.
+    (ArrayListWriter RList RPtr).init list
+
+;;; Discharge `Out Tag` by appending written bytes into `list`.
+public withArrayListOut = fun
+    Tag: Symbol
+    list: ptr $RPtr (/mem/ArrayList $RList U8)
+    body: fun () -> $O with [Out Tag, ...$Rest]
+-> O with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err, ...Rest].
+    (arrayListWriter list).runOut Tag body
+
+;;; Format any `Format` value into a newly allocated byte slice in region `R` via ambient `/mem/Alloc R`.
+public toStringAlloc = fun R: Region, v: (T: impl Format) -> ptr R slice U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...(Format T).Effects].
+        out = local (/mem/ArrayList R U8).empty
+        defer out.deinit ()
+        withArrayListOut 'Fmt @out. fun (). v.format ()
+        res = /mem/alloc R U8 (out.len ())
+        when res.len > 0.
+            /mem/move res (out.slice ())
+        res
+
+private writeAmbient = write
+private readAmbient = read
+
+;;; Buffered output adapter batching writes into a caller-provided slice `ptr RBuf slice U8`
+;;; before flushing to ambient `Out Tag`.
+public BufWriter = fun RBuf: Region, Tag: Symbol -> Type.
+    newtype struct {
+        ;;; Caller-supplied scratch slice holding buffered output bytes.
+        .buf: ptr RBuf slice U8
+        ;;; Number of unflushed bytes currently stored in `.buf`.
+        .pos: USize = 0
+    } with
+        ;;; Construct a `BufWriter` backed by scratch slice `buf`.
+        init = fun buf: ptr RBuf slice U8 -> Self.
+            { .buf = buf }
+
+        ;;; Return the number of unflushed bytes currently buffered.
+        buffered = fun self: ptr $R2 Self -> USize with [/mem/Read R2].
+            self.pos
+
+        ;;; Flush all buffered bytes to ambient `Out Tag` and reset the buffer position.
+        flush = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/Read RBuf, Out Tag].
+                when self.pos > 0.
+                    writeAmbient Tag self.buf[0 ..< self.pos]
+                    self.pos <- 0
+
+        ;;; Write all bytes in `bytes` through the buffer, flushing to ambient `Out Tag` as needed.
+        writeAll = fun self: ptr $R2 Self, bytes: ptr $Rs slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Read Rs, Out Tag].
+                when bytes.len == 0. return
+                when self.buf.len == 0.
+                    writeAmbient Tag bytes
+                    return
+                when bytes.len <= self.buf.len - self.pos.
+                    /mem/move self.buf[self.pos ..< self.pos + bytes.len] bytes
+                    self.pos <- self.pos + bytes.len
+                    return
+                self.flush ()
+                when bytes.len >= self.buf.len.
+                    writeAmbient Tag bytes
+                    return
+                /mem/move self.buf[0 ..< bytes.len] bytes
+                self.pos <- bytes.len
+
+        ;;; Discharge ambient `Out InnerTag` through this buffered writer, flushing on exit.
+        runOut = fun self: ptr $R2 Self, InnerTag: Symbol, body: fun () -> $O with [
+            Out InnerTag
+            ...$Rest
+        ] -> O
+            with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, Out Tag, ...Rest].
+                defer self.flush ()
+                body () where
+                    (Out InnerTag).writeChunk ch => do
+                        c = local ch
+                        n = /math/min (USize c.len) 64
+                        when n > 0.
+                            self.writeAll c.data[0 ..< n]
+
+;;; Construct a `BufWriter` flushing to `Out Tag` with scratch buffer `buf`.
+public bufWriter = fun Tag: Symbol, buf: ptr $RBuf slice U8 -> BufWriter RBuf Tag.
+    (BufWriter RBuf Tag).init buf
+
+;;; Buffered input adapter filling from ambient `In Tag` into a caller-provided slice `ptr RBuf slice U8`.
+public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
+    newtype struct {
+        ;;; Caller-supplied scratch slice holding prefetched input bytes.
+        .buf: ptr RBuf slice U8
+        ;;; Index of the first unread byte in `.buf`.
+        .start: USize = 0
+        ;;; Exclusive end index of valid buffered bytes in `.buf`.
+        .end: USize = 0
+    } with
+        ;;; Construct a `BufReader` backed by scratch slice `buf`.
+        init = fun buf: ptr RBuf slice U8 -> Self.
+            { .buf = buf }
+
+        ;;; Return the number of unread bytes currently buffered.
+        buffered = fun self: ptr $R2 Self -> USize with [/mem/Read R2].
+            self.end - self.start
+
+        ;;; Refill the internal buffer from ambient `In Tag` when empty, returning available byte count.
+        fill = fun self: ptr $R2 Self -> USize
+            with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, In Tag].
+                when self.start < self.end. return self.end - self.start
+                self.start <- 0
+                n = readAmbient Tag self.buf
+                self.end <- n
+                n
+
+        ;;; Read up to `out_buf.len` bytes from the buffer or underlying `In Tag`, returning the count read.
+        read = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> USize
+            with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Write Ro, In Tag].
+                when out_buf.len == 0. return 0
+                when self.start < self.end.
+                    n = /math/min (self.end - self.start) out_buf.len
+                    /mem/move out_buf[0 ..< n] self.buf[self.start ..< self.start + n]
+                    self.start <- self.start + n
+                    return n
+                when self.buf.len == 0 or out_buf.len >= self.buf.len.
+                    return readAmbient Tag out_buf
+                filled = self.fill ()
+                when filled == 0. return 0
+                n = /math/min filled out_buf.len
+                /mem/move out_buf[0 ..< n] self.buf[0 ..< n]
+                self.start <- n
+                n
+
+        ;;; Read repeatedly into `out_buf` until full or EOF, returning total bytes read.
+        readAll = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> USize
+            with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Write Ro, In Tag].
+                total = local USize 0
+                while total < out_buf.len.
+                    n = self.read out_buf[total ..< out_buf.len]
+                    when n == 0. break
+                    total <- total + n
+                total
+
+        ;;; Read exactly `out_buf.len` bytes, unwinding `/ctrl/Reject` on premature EOF.
+        readNoEof = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Write Ro, /ctrl/Reject, In Tag].
+                when self.readAll out_buf < out_buf.len. unwind ()
+
+        ;;; Read a single byte from the buffered stream, returning `null` at EOF.
+        readByte = fun self: ptr $R2 Self -> opt U8
+            with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, In Tag].
+                tmp = local [U8 0]
+                if self.read tmp[0 ..< 1] == 0. null else tmp[0]
+
+        ;;; Read one line (up to `\n`, stripping trailing `\n` and `\r\n`) into `dst`;
+        ;;; returns `null` at clean EOF, or unwinds `/ctrl/Reject` if the line exceeds `dst.len`.
+        readLine = fun self: ptr $R2 Self, dst: ptr $RDst slice U8 -> opt ptr RDst slice U8
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite RBuf
+                /mem/ReadWrite RDst
+                /ctrl/Reject
+                In Tag
+            ].
+                out_len = local USize 0
+                saw_any = local false
+                pending_cr = local false
+                loop do
+                    when self.start >= self.end.
+                        when self.fill () == 0.
+                            unless saw_any. return null
+                            when pending_cr.
+                                when out_len >= dst.len. unwind ()
+                                dst[out_len] <- '\r'
+                                out_len <- out_len + 1
+                            break
+                    saw_any <- true
+                    b = self.buf[self.start]
+                    self.start <- self.start + 1
+                    when b == '\n'.
+                        pending_cr <- false
+                        break
+                    when pending_cr.
+                        when out_len >= dst.len. unwind ()
+                        dst[out_len] <- '\r'
+                        out_len <- out_len + 1
+                        pending_cr <- false
+                    if b == '\r'.
+                        pending_cr <- true
+                    else
+                        when out_len >= dst.len. unwind ()
+                        dst[out_len] <- b
+                        out_len <- out_len + 1
+                dst[0 ..< out_len]
+
+        ;;; Discharge ambient `In InnerTag` by reading chunks through this buffered reader.
+        runIn = fun self: ptr $R2 Self, InnerTag: Symbol, body: fun () -> $O with [
+            In InnerTag
+            ...$Rest
+        ] -> O
+            with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, In Tag, ...Rest].
+                body () where
+                    (In InnerTag).readChunk max_len => do
+                        want = /math/min (USize max_len) 64
+                        ch = local Chunk{}
+                        when want > 0.
+                            got = self.read ch.data[0 ..< want]
+                            ch.len <- /instr/castWrap U8 (/math/min got want)
+                        ch
+
+;;; Construct a `BufReader` reading from `In Tag` with scratch buffer `buf`.
+public bufReader = fun Tag: Symbol, buf: ptr $RBuf slice U8 -> BufReader RBuf Tag.
+    (BufReader RBuf Tag).init buf
+
+;;; Host handler discharging `Out 'Stdout` into direct host `stdout`.
+public HostStdout = newtype () with
+    ;;; Execute `body` with `Out 'Stdout` discharged to host `stdout`.
+    run = fun self: Self, body: fun () -> $O with [Out 'Stdout, ...$Rest] -> O
+        with [/host/Interop, ...Rest].
+            stdout.runOut 'Stdout body
+
+;;; Host handler discharging `Out 'Stderr` into direct host `stderr`.
+public HostStderr = newtype () with
+    ;;; Execute `body` with `Out 'Stderr` discharged to host `stderr`.
+    run = fun self: Self, body: fun () -> $O with [Out 'Stderr, ...$Rest] -> O
+        with [/host/Interop, ...Rest].
+            stderr.runOut 'Stderr body
+
+;;; Host handler discharging `In 'Stdin` from direct host `stdin`.
+public HostStdin = newtype () with
+    ;;; Execute `body` with `In 'Stdin` discharged from host `stdin`.
+    run = fun self: Self, body: fun () -> $O with [In 'Stdin, ...$Rest] -> O
+        with [/host/Interop, ...Rest].
+            stdin.runIn 'Stdin body
+
+;;; Pre-instantiated `HostStdout` handler.
+public host_stdout : HostStdout = HostStdout ()
+;;; Pre-instantiated `HostStderr` handler.
+public host_stderr : HostStderr = HostStderr ()
+;;; Pre-instantiated `HostStdin` handler.
+public host_stdin : HostStdin = HostStdin ()

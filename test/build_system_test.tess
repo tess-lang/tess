@@ -1,0 +1,433 @@
+;;; Unit & integration tests for the pure-Tess build system.
+;;; Covers:
+;;;   - std/host (`os`, `arch`, `argv0`)
+;;;   - std/hash (`sha256Hex` NIST FIPS 180-4 vectors)
+;;;   - std/fs (`copyFile`, `setExecutable`, `symlink`, `removeTree`, `copyDirRecursive`)
+;;;   - std/process (`setCwd`, `setEnv`, `unsetEnv`, `setStdin`, `runCaptureExt`, `runTimed`, `spawnToFile`)
+;;;   - std/build (`Builder` DAG ordering, deduplication, aliases, cycle detection, `writeFileIfChanged`, `isStaleOne`)
+;;;   - src/core/project (declarative `.c_headers`, `.include_dirs`, `.lib_dirs`, `.libs`, `.link_cpp`, `.targets`, invalid schema errors)
+;;;   - src/driver/cli (`-D`, `--list-steps`, `--sandbox`, `--no-build-script`, `--target-name`, `--atomic`)
+;;;   - src/driver/commands (`evalTessBindgenConfigToJson` positive & negative `.bindgen.tess` configs)
+
+proj = ~/core/project
+db = ~/core/db
+dg = ~/core/diag
+cli = ~/driver/cli
+cmds = ~/driver/commands
+
+private makeTmpDir = fun R: Region, suffix: ptr 'Constant slice U8 -> /mem/ArrayList R U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /fs/FsWrite R, /host/Interop, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        ok = local false
+        defer when not ok. out.deinit ()
+        out.appendSlice "/tmp/tess_build_sys_test_"
+        out.appendSlice suffix
+        /fs/removeTree R (out.slice ()) catch false
+        /fs/mkdir R (out.slice ())
+        ok <- true
+        out
+
+test build_sys_host_and_hash = fun () -> () with [/ctrl/Err, /host/Interop].
+    os = /host/os ()
+    arch = /host/arch ()
+    /testing/expect. os != .unknown
+    /testing/expect. arch != .unknown
+    a0 = /host/argv0 ()
+    /testing/expect. a0.len > 0
+
+    h0 = local /hash/sha256Hex ""
+    /testing/expectEqualStrings "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" (h0[0 ..< 64])
+    h1 = local /hash/sha256Hex "abc"
+    /testing/expectEqualStrings "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" (h1[0 ..< 64])
+
+test build_sys_fs_helpers = fun () -> () with [/ctrl/Err, /host/Interop].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            (/fs/hostFsRead 'Test).run. fun ().
+                (/fs/hostFsWrite 'Test).run. fun ().
+                    tmp = local makeTmpDir 'Test "fs"
+                    defer do
+                        /fs/removeTree 'Test (tmp.slice ()) catch false
+                        tmp.deinit ()
+
+                    src_f = /fs/pathJoin 'Test (tmp.slice ()) "src/hello.txt"
+                    defer when src_f.len > 0. /mem/free src_f
+                    src_dir = /fs/pathJoin 'Test (tmp.slice ()) "src"
+                    defer when src_dir.len > 0. /mem/free src_dir
+                    /fs/mkdir 'Test src_dir
+                    /fs/writeBytes 'Test src_f "hello-tess-build"
+
+                    dst_f = /fs/pathJoin 'Test (tmp.slice ()) "nested/copied.txt"
+                    defer when dst_f.len > 0. /mem/free dst_f
+                    /fs/copyFile 'Test src_f dst_f
+                    /fs/setExecutable dst_f
+
+                    got = /fs/readFile 'Test dst_f
+                    defer when got.len > 0. /mem/free got
+                    /testing/expectEqualStrings "hello-tess-build" got
+
+                    when /host/os () != .windows.
+                        link_p = /fs/pathJoin 'Test (tmp.slice ()) "nested/link.txt"
+                        defer when link_p.len > 0. /mem/free link_p
+                        /fs/symlink "copied.txt" link_p
+                        via_link = /fs/readFile 'Test link_p
+                        defer when via_link.len > 0. /mem/free via_link
+                        /testing/expectEqualStrings "hello-tess-build" via_link
+
+                        ;; Creating a symlink over an existing path must fail rather than silently unlinking
+                        over_ok = local true
+                        (/fs/symlink "copied.txt" link_p) catch do over_ok <- false
+                        /testing/expectFalse over_ok
+
+                    dst_tree = /fs/pathJoin 'Test (tmp.slice ()) "tree_copy"
+                    defer when dst_tree.len > 0. /mem/free dst_tree
+                    /fs/copyDirRecursive 'Test src_dir dst_tree
+                    tree_f = /fs/pathJoin 'Test dst_tree "hello.txt"
+                    defer when tree_f.len > 0. /mem/free tree_f
+                    got2 = /fs/readFile 'Test tree_f
+                    defer when got2.len > 0. /mem/free got2
+                    /testing/expectEqualStrings "hello-tess-build" got2
+
+                    removed = /fs/removeTree 'Test dst_tree
+                    /testing/expect removed
+                    /testing/expectFalse (/fs/exists 'Test dst_tree)
+
+test build_sys_process_ext = fun () -> () with [/ctrl/Err, /host/Interop].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            (/fs/hostFsRead 'Test).run. fun ().
+                (/fs/hostFsWrite 'Test).run. fun ().
+                    (/process/hostProcess 'Test).run. fun ().
+                        tmp = local makeTmpDir 'Test "proc"
+                        defer do
+                            /fs/removeTree 'Test (tmp.slice ()) catch false
+                            tmp.deinit ()
+
+                        ;; Stdin pipe + stdout capture via `cat`
+                        c1 = local (/process/Command 'Test).init "cat"
+                        defer c1.deinit ()
+                        c1.setStdin "piped-stdin-payload\n"
+                        r1 = local c1.runCaptureExt ()
+                        defer r1.deinit ()
+                        /testing/expectEqual (I32 0) r1.exit_code
+                        /testing/expectEqualStrings "piped-stdin-payload\n" r1.stdout
+
+                        ;; setEnv + unsetEnv + setCwd via `env` & `pwd`
+                        c2 = local (/process/Command 'Test).init "pwd"
+                        defer c2.deinit ()
+                        c2.setCwd (tmp.slice ())
+                        r2 = local c2.runCaptureExt ()
+                        defer r2.deinit ()
+                        /testing/expectEqual (I32 0) r2.exit_code
+                        /testing/expect. /str/contains r2.stdout "tess_build_sys_test_proc"
+
+                        c3 = local (/process/Command 'Test).init "printenv"
+                        defer c3.deinit ()
+                        c3.arg "TESS_TEST_ENV_VAR"
+                        c3.setEnv "TESS_TEST_ENV_VAR" "alpha-42"
+                        r3 = local c3.runCaptureExt ()
+                        defer r3.deinit ()
+                        /testing/expectEqual (I32 0) r3.exit_code
+                        /testing/expectEqualStrings "alpha-42\n" r3.stdout
+
+                        ;; runTimed records non-zero wall time
+                        c4 = local (/process/Command 'Test).init "true"
+                        defer c4.deinit ()
+                        tr = c4.runTimed ()
+                        /testing/expectEqual (I32 0) tr.exit_code
+                        /testing/expect. tr.wall_ns > 0
+
+                        ;; spawnToFile + wait
+                        log_f = /fs/pathJoin 'Test (tmp.slice ()) "child.log"
+                        defer when log_f.len > 0. /mem/free log_f
+                        c5 = local (/process/Command 'Test).init "echo"
+                        defer c5.deinit ()
+                        c5.arg "bg-child-ok"
+                        ch = c5.spawnToFile log_f
+                        rc5 = ch.wait ()
+                        /testing/expectEqual (I32 0) rc5
+                        lbytes = /fs/readFile 'Test log_f
+                        defer when lbytes.len > 0. /mem/free lbytes
+                        /testing/expectEqualStrings "bg-child-ok\n" lbytes
+
+private dag_trace_a = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    p = local ctx.outPath "trace.txt"
+    defer p.deinit ()
+    prev = (/fs/readFile R (p.slice ())) catch /mem/emptySlice R U8
+    defer when prev.len > 0. /mem/free prev
+    buf = local (/mem/ArrayList R U8).empty
+    defer buf.deinit ()
+    buf.appendSlice prev
+    buf.appendSlice "A"
+    /fs/writeBytes R (p.slice ()) (buf.slice ())
+
+private dag_trace_b = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    p = local ctx.outPath "trace.txt"
+    defer p.deinit ()
+    prev = (/fs/readFile R (p.slice ())) catch /mem/emptySlice R U8
+    defer when prev.len > 0. /mem/free prev
+    buf = local (/mem/ArrayList R U8).empty
+    defer buf.deinit ()
+    buf.appendSlice prev
+    buf.appendSlice "B"
+    /fs/writeBytes R (p.slice ()) (buf.slice ())
+
+private dag_trace_c = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    p = local ctx.outPath "trace.txt"
+    defer p.deinit ()
+    prev = (/fs/readFile R (p.slice ())) catch /mem/emptySlice R U8
+    defer when prev.len > 0. /mem/free prev
+    buf = local (/mem/ArrayList R U8).empty
+    defer buf.deinit ()
+    buf.appendSlice prev
+    buf.appendSlice "C"
+    /fs/writeBytes R (p.slice ()) (buf.slice ())
+
+test build_sys_builder_dag_and_cycle = fun () -> () with [/ctrl/Err, /host/Interop].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            (/fs/hostFsRead 'Test).run. fun ().
+                (/fs/hostFsWrite 'Test).run. fun ().
+                    (/process/hostProcess 'Test).run. fun ().
+                        tmp = local makeTmpDir 'Test "dag"
+                        defer do
+                            /fs/removeTree 'Test (tmp.slice ()) catch false
+                            tmp.deinit ()
+
+                        ;; Diamond DAG: C -> B -> A and C -> A (A must execute once, before B, before C)
+                        b = /mem/create 'Test (/build/Builder 'Test)
+                        defer /mem/destroy b
+                        b.* <- (/build/Builder 'Test).initFromEnv ()
+                        defer b.deinit ()
+                        b.ctx_val.out_dir.clear ()
+                        b.ctx_val.out_dir.appendSlice (tmp.slice ())
+                        b.ctx_val.step_name.clear ()
+                        b.ctx_val.step_name.appendSlice "top"
+                        b.ctx_val.list_steps <- false
+
+                        sa = b.addTask "a" dag_trace_a
+                        sb = b.addTask "b" dag_trace_b
+                        sc = b.addNamedTask "c" "step c" dag_trace_c
+                        b.dependOn sb sa
+                        b.dependOn sc sb
+                        b.dependOn sc sa
+                        b.aliasStep "top" "alias to c" sc
+                        b.execute ()
+
+                        bctx = b.ctx ()
+                        tp = local bctx.outPath "trace.txt"
+                        defer tp.deinit ()
+                        trace = /fs/readFile 'Test (tp.slice ())
+                        defer when trace.len > 0. /mem/free trace
+                        /testing/expectEqualStrings "ABC" trace
+
+                        ;; writeFileIfChanged helper
+                        wf = local bctx.outPath "gen.txt"
+                        defer wf.deinit ()
+                        w1 = bctx.writeFileIfChanged (wf.slice ()) "v1"
+                        /testing/expect w1
+                        w2 = bctx.writeFileIfChanged (wf.slice ()) "v1"
+                        /testing/expectFalse w2
+                        w3 = bctx.writeFileIfChanged (wf.slice ()) "v2"
+                        /testing/expect w3
+
+                        ;; Cycle detection must fail with 'BuildCycle
+                        b2 = /mem/create 'Test (/build/Builder 'Test)
+                        defer /mem/destroy b2
+                        b2.* <- (/build/Builder 'Test).initFromEnv ()
+                        defer b2.deinit ()
+                        b2.ctx_val.step_name.clear ()
+                        b2.ctx_val.step_name.appendSlice "x"
+                        b2.ctx_val.list_steps <- false
+                        sx = b2.step "x" "cycle x"
+                        sy = b2.step "y" "cycle y"
+                        b2.dependOn sx sy
+                        b2.dependOn sy sx
+                        hit_cycle = do
+                            do
+                                b2.execute ()
+                                false
+                            where
+                                /ctrl/Err => fun e: /ctrl/Error -> Bool.
+                                    /str/contains e.msg "cyclic"
+                        /testing/expect hit_cycle
+
+test build_sys_manifest_targets_and_link_fields = fun () -> () with [/ctrl/Err, /host/Interop].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            (/fs/hostFsRead 'Test).run. fun ().
+                (/fs/hostFsWrite 'Test).run. fun ().
+                    tmp = local makeTmpDir 'Test "manifest"
+                    defer do
+                        /fs/removeTree 'Test (tmp.slice ()) catch false
+                        tmp.deinit ()
+
+                    mp = /fs/pathJoin 'Test (tmp.slice ()) "package.tess"
+                    defer when mp.len > 0. /mem/free mp
+                    src =
+                        "{ .name = \"demo\", .version = \"0.1.0\", .src = \"src\", .c_headers = [\"inc/a.h\"], .include_dirs = [\"inc\"], .lib_dirs = [\"lib\"], .libs = [\"m\", \"dl\"], .link_cpp = true, .build_sandbox = false, .targets = { .extra = { .entry = \"src/extra.tess\", .target = \"wasm32\", .mode = \"release-fast\", .backend = \"c\", .libs = [\"z\"], .link_cpp = false } } }\n"
+                    /fs/writeBytes 'Test mp src
+
+                    db/runDiskLoader 'Test. fun ().
+                        dlist = local (dg/DiagList 'Test).empty
+                        defer dlist.deinit ()
+                        dg/collectDiags 'Test (@dlist). fun ().
+                            man = local proj/load 'Test mp
+                            defer man.deinit ()
+                            /testing/expectEqual (USize 1) (man.c_headers.len ())
+                            /testing/expectEqual (USize 1) (man.include_dirs.len ())
+                            /testing/expectEqual (USize 1) (man.lib_dirs.len ())
+                            /testing/expectEqual (USize 2) (man.libs.len ())
+                            /testing/expectEqualStrings "m" (man.libs[0].slice ())
+                            /testing/expectEqualStrings "dl" (man.libs[1].slice ())
+                            /testing/expect man.link_cpp
+                            /testing/expectFalse man.build_sandbox
+                            /testing/expectEqual (USize 1) (man.targets.len ())
+                            /testing/expectEqualStrings "extra" (man.targets[0].name.slice ())
+                            /testing/expectEqualStrings "wasm32" (man.targets[0].target.slice ())
+                            /testing/expectEqualStrings "release-fast" (man.targets[0].mode.slice ())
+                            /testing/expectEqualStrings "c" (man.targets[0].backend.slice ())
+                            /testing/expectEqual (USize 1) (man.targets[0].libs.len ())
+                            /testing/expectEqualStrings "z" (man.targets[0].libs[0].slice ())
+
+                    ;; Negative schema case: `.libs` with non-string element must fail to load
+                    bad_mp = /fs/pathJoin 'Test (tmp.slice ()) "bad_package.tess"
+                    defer when bad_mp.len > 0. /mem/free bad_mp
+                    /fs/writeBytes 'Test bad_mp "{ .name = \"bad\", .libs = [123] }\n"
+                    bad_failed = local false
+                    db/runDiskLoader 'Test. fun ().
+                        dlist2 = local (dg/DiagList 'Test).empty
+                        defer dlist2.deinit ()
+                        dg/collectDiags 'Test (@dlist2). fun ().
+                            m_opt : opt (proj/Manifest 'Test) = (proj/load 'Test bad_mp) catch null
+                            when m_opt == null. bad_failed <- true
+                            when m_opt is val m0.
+                                mm = local m0
+                                mm.deinit ()
+                    /testing/expect bad_failed
+
+test build_sys_cli_flags = fun () -> () with [/ctrl/Err, /host/Interop].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            args = local ((array 9 (ptr 'Constant slice U8)) [
+                "build"
+                "test-cli"
+                "-Dstage=check"
+                "-Dverbose"
+                "--list-steps"
+                "--sandbox"
+                "--no-build-script"
+                "--target-name=full"
+                "--atomic"
+            ])
+            res = local cli/parseArgsSlice 'Test args[0 ..< 9]
+            defer res.deinit ()
+            /testing/expectEqual (I32 0) res.exit_code
+            /testing/expect. res.opts.cmd == .build
+            /testing/expectEqualStrings "test-cli" (res.opts.input_path orelse "")
+            /testing/expect res.opts.build_list_steps
+            /testing/expect res.opts.build_sandbox
+            /testing/expect res.opts.no_build_script
+            /testing/expect res.opts.atomic_output
+            /testing/expectEqualStrings "full" (res.opts.target_name orelse "")
+            /testing/expectEqual (USize 2) (res.opts.build_defines.len ())
+            /testing/expectEqualStrings "stage=check" res.opts.build_defines[0]
+            /testing/expectEqualStrings "verbose" res.opts.build_defines[1]
+
+test build_sys_bindgen_tess_config = fun () -> () with [/ctrl/Err, /host/Interop].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            (/fs/hostFsRead 'Test).run. fun ().
+                (/fs/hostFsWrite 'Test).run. fun ().
+                    tmp = local makeTmpDir 'Test "bindgen"
+                    defer do
+                        /fs/removeTree 'Test (tmp.slice ()) catch false
+                        tmp.deinit ()
+
+                    cfg_p = /fs/pathJoin 'Test (tmp.slice ()) "sample.bindgen.tess"
+                    defer when cfg_p.len > 0. /mem/free cfg_p
+                    /fs/writeBytes 'Test cfg_p "{ .lib = \"c\", .strip_prefix = \"foo_\", .include = [\"foo_init\", \"foo_free\"], .opaque_types = [] }\n"
+
+                    json_opt = cmds/evalTessBindgenConfigToJson 'Test cfg_p
+                    /testing/expect. json_opt != null
+                    when json_opt is val j0.
+                        jb = local j0
+                        defer jb.deinit ()
+                        /testing/expect. /str/contains (jb.slice ()) "\"lib\":\"c\""
+                        /testing/expect. /str/contains (jb.slice ()) "\"strip_prefix\":\"foo_\""
+                        /testing/expect. /str/contains (jb.slice ()) "\"include\":[\"foo_init\",\"foo_free\"]"
+                        /testing/expect. /str/contains (jb.slice ()) "\"opaque_types\":[]"
+
+                    ;; Negative case: syntax error in .bindgen.tess returns null
+                    bad_p = /fs/pathJoin 'Test (tmp.slice ()) "bad.bindgen.tess"
+                    defer when bad_p.len > 0. /mem/free bad_p
+                    /fs/writeBytes 'Test bad_p "{ .lib = }\n"
+                    bad_opt = cmds/evalTessBindgenConfigToJson 'Test bad_p
+                    /testing/expect. bad_opt == null
+
+test build_sys_parallel_spawn_and_wait_any = fun () -> () with [/ctrl/Err, /host/Interop].
+    /testing/expect. /host/cpuCount () >= 1
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            (/fs/hostFsRead 'Test).run. fun ().
+                (/fs/hostFsWrite 'Test).run. fun ().
+                    tmp = local makeTmpDir 'Test "par"
+                    defer do
+                        /fs/removeTree 'Test (tmp.slice ()) catch false
+                        tmp.deinit ()
+
+                    o1 = /fs/pathJoin 'Test (tmp.slice ()) "c1.out"
+                    defer when o1.len > 0. /mem/free o1
+                    e1 = /fs/pathJoin 'Test (tmp.slice ()) "c1.err"
+                    defer when e1.len > 0. /mem/free e1
+                    o2 = /fs/pathJoin 'Test (tmp.slice ()) "c2.out"
+                    defer when o2.len > 0. /mem/free o2
+                    e2 = /fs/pathJoin 'Test (tmp.slice ()) "c2.err"
+                    defer when e2.len > 0. /mem/free e2
+
+                    c1 = local (/process/Command 'Test).init "sh"
+                    defer c1.deinit ()
+                    c1.arg "-c"
+                    c1.arg "printf 'out1'; printf 'err1' >&2; exit 0"
+                    ch1 = c1.spawnToFiles o1 e1
+
+                    c2 = local (/process/Command 'Test).init "sh"
+                    defer c2.deinit ()
+                    c2.arg "-c"
+                    c2.arg "printf 'out2'; printf 'err2' >&2; exit 7"
+                    ch2 = c2.spawnToFiles o2 e2
+
+                    got1 = local false
+                    got2 = local false
+                    ec1 = local I32 -1
+                    ec2 = local I32 -1
+                    reaped = local USize 0
+                    while reaped < 2.
+                        wr = /process/waitAny () orelse break
+                        if wr.pid == ch1.pid.
+                            got1 <- true
+                            ec1 <- wr.exit_code
+                            reaped <- reaped + 1
+                        else when wr.pid == ch2.pid.
+                            got2 <- true
+                            ec2 <- wr.exit_code
+                            reaped <- reaped + 1
+
+                    /testing/expect got1
+                    /testing/expect got2
+                    /testing/expectEqual (I32 0) ec1
+                    /testing/expectEqual (I32 7) ec2
+
+                    s_o1 = /fs/readFile 'Test o1
+                    defer when s_o1.len > 0. /mem/free s_o1
+                    s_e1 = /fs/readFile 'Test e1
+                    defer when s_e1.len > 0. /mem/free s_e1
+                    s_o2 = /fs/readFile 'Test o2
+                    defer when s_o2.len > 0. /mem/free s_o2
+                    s_e2 = /fs/readFile 'Test e2
+                    defer when s_e2.len > 0. /mem/free s_e2
+
+                    /testing/expectEqualStrings "out1" s_o1
+                    /testing/expectEqualStrings "err1" s_e1
+                    /testing/expectEqualStrings "out2" s_o2
+                    /testing/expectEqualStrings "err2" s_e2

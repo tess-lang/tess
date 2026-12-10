@@ -1,0 +1,2134 @@
+;;; LSP project session, snapshot cache, manifest discovery, virtual module sync,
+;;; transitive eviction, and document analysis pipeline (`~/lsp/session`).
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+db = ~/core/db
+tgt = ~/core/target
+proj = ~/core/project
+tm = ~/ir/term
+irmod = ~/ir/module
+sidx = ~/sema/semantic_index
+elab = ~/sema/elab/elab
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+pos = ~/lsp/position
+proto = ~/lsp/protocol
+ds = ~/lsp/doc_store
+
+;;; Maximum estimated heap footprint per `ProjectSession` before resetting it cleanly (256 MiB).
+public max_arena_bytes : USize = 256 * 1024 * 1024
+
+private trimEndSep = fun s: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read Rs].
+    n = local s.len
+    while n > 0, s[n - 1] == U8 '/' or s[n - 1] == U8 '\\'.
+        n <- n - 1
+    s[0 ..< n]
+
+private isAbsolutePath = fun p: ptr $Rs slice U8 -> Bool with [/mem/Read Rs].
+    when p.len == 0. return false
+    when p[0] == U8 '/' or p[0] == U8 '\\'. return true
+    when
+        p.len >= 3
+        /str/isAlpha p[0]
+        p[1] == U8 ':'
+        p[2] == U8 '/' or p[2] == U8 '\\'
+    .
+        return true
+    false
+
+private parseManifestTarget = fun t_str: ptr $Rs slice U8 -> opt tgt/Target with [/mem/Read Rs].
+    when tgt/parseTarget t_str is val t. return t
+    when /str/eql t_str "wasm". return tgt/target_wasm32
+    when /str/eql t_str "spirv". return tgt/target_spirv64
+    null
+
+private cloneBytes = fun
+    R: Region
+    s: ptr $Rs slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    when s.len > 0. out.appendSlice s
+    out
+
+private appendUniqueString = fun
+    list: ptr $Rl (/mem/ArrayList $R (/mem/ArrayList R U8))
+    item: ptr $Rs slice U8
+-> () with [/mem/Read Rs, /mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    xs = list.slice ()
+    i = local USize 0
+    while i < xs.len.
+        when /str/eql (xs[i].slice ()) item. return
+        i <- i + 1
+    copy = cloneBytes R item
+    list.append copy
+
+;;; Frees every owned string buffer in a list and the list's backing array.
+public deinitStringList = fun
+    list: ptr $Rl (/mem/ArrayList $R (/mem/ArrayList R U8))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    xs = list.slice ()
+    i = local USize 0
+    while i < xs.len.
+        xs[i].deinit ()
+        i <- i + 1
+    list.deinit ()
+
+;;; Frees every `proto/Diagnostic R` entry in a list and the list's backing array.
+public deinitDiagnostics = fun
+    list: ptr $Rl (/mem/ArrayList $R (proto/Diagnostic R))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    xs = list.slice ()
+    i = local USize 0
+    while i < xs.len.
+        xs[i].deinit ()
+        i <- i + 1
+    list.deinit ()
+
+private isAllocError = fun e: /ctrl/Error -> Bool.
+    /str/startsWith e.msg "allocat" or /str/contains e.msg "out of memory"
+
+;;; Builds a column-accurate LSP diagnostic when `SourceFile.init` rejects invalid UTF-8 or tabs.
+public makeEncodingDiagnostic = fun
+    R: Region
+    content: ptr $Rc slice U8
+    err: /ctrl/Error
+    encoding: pos/Encoding
+-> proto/Diagnostic R with [/mem/Read Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    d = local (proto/Diagnostic R){
+        .severity = proto/sev_error
+        .source_const = "tess"
+    }
+    unwind defer d.deinit ()
+
+    match sp/validateSourceBytes content.
+        val ve => do
+            start_pos = pos/rawByteOffsetToPosition content ve.offset encoding
+            end_off = /math/min (ve.offset + 1) content.len
+            end_pos = pos/rawByteOffsetToPosition content end_off encoding
+            d.range <- pos/Range{ .start = start_pos, .end = end_pos }
+            match ve.kind.
+                .tab_character => d.message.appendSlice "tab characters are not allowed in Tess source files; use spaces for indentation"
+                .invalid_utf8 => d.message.appendSlice "invalid UTF-8 source encoding"
+        null => do
+            d.range <- pos/Range{}
+            if /str/contains err.msg "UTF-8".
+                d.message.appendSlice "invalid UTF-8 source encoding"
+            else
+                d.message.appendSlice err.msg
+    d
+
+;;; Returns `true` when `doc` has a filesystem path whose basename is `"package.tess"`.
+public isManifestDoc = fun
+    doc: ptr $RDp (ds/Document $RD)
+-> Bool with [/mem/Read RDp, /mem/Read RD].
+    p = doc.pathSlice () orelse return false
+    /str/eql (proj/baseName p) proj/manifest_filename
+
+;;; Returns `true` when `doc` is a single-expression compile-time data file (`package.tess` or `*.bindgen.tess`).
+public isComptimeExprPath = fun
+    doc: ptr $RDp (ds/Document $RD)
+-> Bool with [/mem/Read RDp, /mem/Read RD].
+    p = doc.pathSlice () orelse return false
+    base = proj/baseName p
+    /str/eql base proj/manifest_filename or /str/endsWith base ".bindgen.tess"
+
+;;; Returns `true` when `doc` has a filesystem path that exists on disk with byte-identical contents.
+public docBytesMatchDisk = fun
+    R: Region
+    doc: ptr $RDp (ds/Document $RD)
+-> Bool with [/mem/Read RDp, /mem/Read RD, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R].
+    path = doc.pathSlice () orelse return false
+    bytes_opt: opt ptr R slice U8 = do
+        /fs/readFile R path
+    where
+        /ctrl/Unwind _ => null
+    bytes = bytes_opt orelse return false
+    defer /mem/free bytes
+    /str/eql bytes (doc.textSlice ())
+
+public Config = fun R: Region -> Type.
+    newtype struct {
+        .package_root: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_package_root: Bool = false
+        .stdlib_root: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_stdlib_root: Bool = false
+        .package_name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_package_name: Bool = false
+        .frontend_only: Bool = false
+        .mir_on_open: Bool = false
+        .mir_on_save: Bool = true
+        .target: tgt/Target = tgt/target_wasm32
+        .explicit_target: Bool = false
+        .safety: tgt/SafetyMode = .safe
+        .explicit_safety: Bool = false
+        .version: ptr 'Constant slice U8 = "0.1.0"
+    } with
+        empty = Self{}
+
+        init = fun () -> Self.
+            Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.package_root.deinit ()
+            self.stdlib_root.deinit ()
+            self.package_name.deinit ()
+
+        setPackageRoot = fun self: ptr $R2 Self, path: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                trimmed = trimEndSep (/str/trim path)
+                self.package_root.clear ()
+                self.package_root.appendSlice trimmed
+                self.has_package_root <- trimmed.len > 0
+
+        setStdlibRoot = fun self: ptr $R2 Self, path: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                trimmed = trimEndSep (/str/trim path)
+                self.stdlib_root.clear ()
+                self.stdlib_root.appendSlice trimmed
+                self.has_stdlib_root <- trimmed.len > 0
+
+        setPackageName = fun self: ptr $R2 Self, name: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.package_name.clear ()
+                self.package_name.appendSlice name
+                self.has_package_name <- name.len > 0
+
+        packageRootSlice = fun self: ptr $R2 Self -> opt ptr R slice U8
+            with [/mem/Read R2, /mem/Read R].
+                if self.has_package_root. self.package_root.slice () else null
+
+        stdlibRootSlice = fun self: ptr $R2 Self -> opt ptr R slice U8
+            with [/mem/Read R2, /mem/Read R].
+                if self.has_stdlib_root. self.stdlib_root.slice () else null
+
+        packageNameSlice = fun self: ptr $R2 Self -> opt ptr R slice U8
+            with [/mem/Read R2, /mem/Read R].
+                if self.has_package_name. self.package_name.slice () else null
+
+public ResolvedProject = fun R: Region -> Type.
+    newtype struct {
+        .pkg_root: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .stdlib_root: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_stdlib_root: Bool = false
+        .pkg_name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_pkg_name: Bool = false
+        .target: tgt/Target = tgt/target_wasm32
+        .safety: tgt/SafetyMode = .safe
+        .manifest: opt ptr R (proj/Manifest R) = null
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.pkg_root.deinit ()
+            self.stdlib_root.deinit ()
+            self.pkg_name.deinit ()
+
+        pkgRootSlice = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2, /mem/Read R].
+            self.pkg_root.slice ()
+
+        stdlibRootSlice = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2, /mem/Read R].
+            self.stdlib_root.slice ()
+
+        pkgNameSlice = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2, /mem/Read R].
+            self.pkg_name.slice ()
+
+public ProjectSession = fun R: Region -> Type.
+    newtype struct {
+        .id: U64 = 0
+        .key: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .db: db/CompilerDb R = (db/CompilerDb R){}
+        .db_inited: Bool = false
+    } with
+        init = fun id: U64, key_slice: ptr $Rk slice U8, target: tgt/Target -> Self
+            with [/mem/Read Rk, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                k = local (/mem/ArrayList R U8).empty
+                unwind defer k.deinit ()
+                k.appendSlice key_slice
+                cdb = (db/CompilerDb R).init target
+                Self{
+                    .id = id
+                    .key = k
+                    .db = cdb
+                    .db_inited = true
+                }
+
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                when self.db_inited.
+                    self.db.deinit ()
+                    self.db_inited <- false
+                self.key.deinit ()
+
+        keySlice = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2, /mem/Read R].
+            self.key.slice ()
+
+        exceedsMemoryCap = fun self: ptr $R2 Self -> Bool with [/mem/Read R2, /mem/Read R].
+            self.db.approxMemoryBytes () > max_arena_bytes
+
+public CachedSnapshot = fun R: Region -> Type.
+    newtype struct {
+        .uri: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .doc_version: I64 = 0
+        .mir_checked_version: opt I64 = null
+        .session_id: U64 = 0
+        .stale: Bool = false
+        .source_id: ids/SourceId = ids/SourceId.invalid
+        .sidx: sidx/SemanticIndex R = (sidx/SemanticIndex R).empty
+        .deps: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                self.uri.deinit ()
+                self.sidx.deinit ()
+                self.deps.deinit ()
+
+        uriSlice = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2, /mem/Read R].
+            self.uri.slice ()
+
+        hasDep = fun self: ptr $R2 Self, dep_id: ids/NameId -> Bool with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            xs = self.deps.slice ()
+            i = local USize 0
+            while i < xs.len.
+                when xs[i] == dep_id. return true
+                i <- i + 1
+            false
+
+private ManifestDirEntry = fun R: Region -> Type.
+    newtype struct {
+        .dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .manifest: opt ptr R (proj/Manifest R) = null
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.dir.deinit ()
+
+private FailedDocVersion = fun R: Region -> Type.
+    newtype struct {
+        .uri: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .version: I64 = 0
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.uri.deinit ()
+
+private buildSessionKey = fun
+    R: Region
+    resolved: ptr $Rp (ResolvedProject R)
+-> /mem/ArrayList R U8 with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.appendSlice (resolved.pkgRootSlice ())
+    out.append (U8 0)
+    when resolved.has_stdlib_root.
+        out.appendSlice (resolved.stdlibRootSlice ())
+    out.append (U8 0)
+    out.appendSlice (tgt/archName resolved.target.arch)
+    out.append (U8 '-')
+    out.appendSlice (tgt/osName resolved.target.os)
+    out.append (U8 0)
+    when resolved.has_pkg_name.
+        out.appendSlice (resolved.pkgNameSlice ())
+    out
+
+;;; Registers an open buffer into `cdb.virtual_modules` under `mod_path`, reusing the existing
+;;; `SourceId` (and AST cache) when contents are unchanged, and gracefully skipping bad encodings.
+private registerVirtualIfChanged = fun
+    cdb: ptr $Rdb (db/CompilerDb $R)
+    mod_path: ptr $Rp slice U8
+    content: ptr $Rc slice U8
+-> () with [
+    /mem/Read Rp
+    /mem/Read Rc
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    path_id = cdb.intern mod_path
+    when cdb.source_by_path.get path_id is val prev_sid.
+        prev_sf = cdb.sourcePtr prev_sid
+        when /str/eql (prev_sf.contentSlice ()) content.
+            cdb.virtual_modules.put path_id prev_sid
+            return
+    sid_opt: opt ids/SourceId = do
+        cdb.updateSource mod_path content
+    where
+        /ctrl/Unwind e => do
+            when isAllocError e. unwind e
+            null
+    when sid_opt is val sid.
+        cdb.virtual_modules.put path_id sid
+
+;;; Deduplicates `deps` and expands it via BFS over `cdb.module_meta` to include all transitive imports.
+private collectTransitiveDeps = fun
+    cdb: ptr $Rdb (db/CompilerDb $R)
+    deps: ptr $Rd (/mem/ArrayList R ids/NameId)
+-> () with [/mem/Read Rdb, /mem/ReadWrite Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    seen = local (/mem/HashMap R /mem/InternId Bool).empty
+    defer seen.deinit ()
+
+    orig_len = deps.len ()
+    write_idx = local USize 0
+    read_idx = local USize 0
+    while read_idx < orig_len.
+        id = deps[read_idx]
+        unless seen.contains id.
+            seen.put id true
+            when write_idx != read_idx.
+                sl = deps.slice ()
+                sl[write_idx] <- id
+            write_idx <- write_idx + 1
+        read_idx <- read_idx + 1
+    deps.truncate write_idx
+
+    q = local USize 0
+    while q < deps.len ().
+        cur_id = deps[q]
+        q <- q + 1
+        when cdb.module_by_path.get cur_id is val midx.
+            when USize midx < cdb.module_meta.len ().
+                mp = cdb.module_meta.getPtr (USize midx) catch continue
+                when mp.alive.
+                    imps = mp.direct_imports.slice ()
+                    ii = local USize 0
+                    while ii < imps.len.
+                        imp_id = imps[ii]
+                        unless seen.contains imp_id.
+                            seen.put imp_id true
+                            deps.append imp_id
+                        ii <- ii + 1
+
+private mapDiagSeverity = fun sev: dg/Severity -> U8.
+    match sev.
+        .fail => proto/sev_error
+        .warn => proto/sev_warning
+        .note => proto/sev_info
+        .debug => proto/sev_hint
+
+private computeDocCanonicalPath = fun
+    R: Region
+    doc: ptr $RDp (ds/Document $RD)
+    resolved: ptr $Rp (ResolvedProject R)
+-> opt (/mem/ArrayList R U8) with [
+    /mem/Read RDp
+    /mem/Read RD
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when resolved.has_stdlib_root.
+        when ds/canonicalStdlibModulePath R doc (resolved.stdlibRootSlice ()) is val cur_std.
+            return cur_std
+    when ds/canonicalModulePath R doc (resolved.pkgRootSlice ()) is val cur_mod.
+        return cur_mod
+    when resolved.manifest is val pm.
+        deps = pm.deps.slice ()
+        di = local USize 0
+        while di < deps.len.
+            when ds/canonicalDepModulePath R doc (deps[di].name.slice ()) (deps[di].src_dir.slice ()) is val cur_dep.
+                return cur_dep
+            di <- di + 1
+    null
+
+public SessionManager = fun R: Region -> Type.
+    newtype struct {
+        .workspace_root: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_workspace_root: Bool = false
+        .workspace_roots: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .owned_stdlib_root: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_owned_stdlib_root: Bool = false
+        .next_session_id: U64 = 1
+        .manifests: /mem/ArrayList R (ptr R (proj/Manifest R)) = (/mem/ArrayList R (ptr R (proj/Manifest R))).empty
+        .manifest_by_dir: /mem/ArrayList R (ManifestDirEntry R) = (/mem/ArrayList R (ManifestDirEntry R)).empty
+        .sessions: /mem/ArrayList R (ptr R (ProjectSession R)) = (/mem/ArrayList R (ptr R (ProjectSession R))).empty
+        .snapshots: /mem/ArrayList R (ptr R (CachedSnapshot R)) = (/mem/ArrayList R (ptr R (CachedSnapshot R))).empty
+        .failed_versions: /mem/ArrayList R (FailedDocVersion R) = (/mem/ArrayList R (FailedDocVersion R)).empty
+        .pending_logs: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .logged_failed_manifests: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    } with
+        empty = Self{}
+
+        init = fun () -> Self.
+            Self{}
+
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                self.clearAll ()
+                deinitStringList @self.logged_failed_manifests
+                deinitStringList @self.pending_logs
+                self.failed_versions.deinit ()
+                self.snapshots.deinit ()
+                self.sessions.deinit ()
+                self.manifest_by_dir.deinit ()
+                self.manifests.deinit ()
+                deinitStringList @self.workspace_roots
+                self.workspace_root.deinit ()
+                self.owned_stdlib_root.deinit ()
+
+        setWorkspaceRoot = fun self: ptr $R2 Self, path: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                trimmed = trimEndSep (/str/trim path)
+                self.workspace_root.clear ()
+                self.workspace_root.appendSlice trimmed
+                self.has_workspace_root <- trimmed.len > 0
+                when trimmed.len > 0.
+                    appendUniqueString @self.workspace_roots trimmed
+
+        addWorkspaceRoot = fun self: ptr $R2 Self, path: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                trimmed = trimEndSep (/str/trim path)
+                when trimmed.len == 0. return
+                unless self.has_workspace_root.
+                    self.workspace_root.clear ()
+                    self.workspace_root.appendSlice trimmed
+                    self.has_workspace_root <- true
+                appendUniqueString @self.workspace_roots trimmed
+
+        removeWorkspaceRoot = fun self: ptr $R2 Self, path: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                trimmed = trimEndSep (/str/trim path)
+                rs = self.workspace_roots.slice ()
+                i = local USize 0
+                while i < rs.len.
+                    when /str/eql (rs[i].slice ()) trimmed.
+                        rs[i].deinit ()
+                        j = local i
+                        while j + 1 < rs.len.
+                            rs[j] <- rs[j + 1]
+                            j <- j + 1
+                        self.workspace_roots.truncate (rs.len - 1)
+                        break
+                    i <- i + 1
+                when self.has_workspace_root, /str/eql (self.workspace_root.slice ()) trimmed.
+                    self.workspace_root.clear ()
+                    if self.workspace_roots.len () > 0.
+                        self.workspace_root.appendSlice (self.workspace_roots[0].slice ()) catch ()
+                        self.has_workspace_root <- self.workspace_root.len () > 0
+                    else
+                        self.has_workspace_root <- false
+
+        matchingWorkspaceRoot = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> opt ptr R slice U8
+            with [/mem/Read Rp, /mem/Read R2, /mem/Read R].
+                best = local (opt ptr R slice U8) null
+                best_len = local USize 0
+                rs = self.workspace_roots.slice ()
+                i = local USize 0
+                while i < rs.len.
+                    r = rs[i].slice ()
+                    when r.len > best_len, /str/startsWith path r.
+                        when path.len == r.len or path[r.len] == U8 '/' or path[r.len] == U8 '\\'.
+                            best <- r
+                            best_len <- r.len
+                    i <- i + 1
+                when best != null. return best
+                if self.has_workspace_root. self.workspace_root.slice () else null
+
+        workspaceRootSlice = fun self: ptr $R2 Self -> opt ptr R slice U8
+            with [/mem/Read R2, /mem/Read R].
+                if self.has_workspace_root. self.workspace_root.slice () else null
+
+        setOwnedStdlibRoot = fun self: ptr $R2 Self, raw: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                trimmed = trimEndSep (/str/trim raw)
+                self.owned_stdlib_root.clear ()
+                when trimmed.len > 0.
+                    self.owned_stdlib_root.appendSlice trimmed
+                self.has_owned_stdlib_root <- trimmed.len > 0
+
+        recordFailedVersion = fun self: ptr $R2 Self, uri: ptr $RU slice U8, version: I64 -> ()
+            with [/mem/Read RU, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                fs = self.failed_versions.slice ()
+                i = local USize 0
+                while i < fs.len.
+                    when /str/eql (fs[i].uri.slice ()) uri.
+                        fs[i].version <- version
+                        return
+                    i <- i + 1
+                entry = local (FailedDocVersion R){
+                    .uri = cloneBytes R uri
+                    .version = version
+                }
+                unwind defer entry.deinit ()
+                self.failed_versions.append entry
+
+        clearFailedVersion = fun self: ptr $R2 Self, uri: ptr $RU slice U8 -> ()
+            with [/mem/Read RU, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                fs = self.failed_versions.slice ()
+                i = local USize 0
+                while i < fs.len.
+                    when /str/eql (fs[i].uri.slice ()) uri.
+                        fs[i].deinit ()
+                        j = local i
+                        while j + 1 < fs.len.
+                            fs[j] <- fs[j + 1]
+                            j <- j + 1
+                        self.failed_versions.truncate (fs.len - 1)
+                        return
+                    i <- i + 1
+
+        hasFailedVersion = fun self: ptr $R2 Self, doc: ptr $RDp (ds/Document $RD) -> Bool
+            with [/mem/Read R2, /mem/Read R, /mem/Read RDp, /mem/Read RD].
+                uri = doc.uriSlice ()
+                fs = self.failed_versions.slice ()
+                i = local USize 0
+                while i < fs.len.
+                    when /str/eql (fs[i].uri.slice ()) uri.
+                        return fs[i].version == doc.version
+                    i <- i + 1
+                false
+
+        clearAllSnapshots = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                fs = self.failed_versions.slice ()
+                fi = local USize 0
+                while fi < fs.len.
+                    fs[fi].deinit ()
+                    fi <- fi + 1
+                self.failed_versions.clear ()
+                snaps = self.snapshots.slice ()
+                i = local USize 0
+                while i < snaps.len.
+                    sp_p = snaps[i]
+                    sp_p.deinit ()
+                    /mem/destroy sp_p
+                    i <- i + 1
+                self.snapshots.clear ()
+
+        clearAllSessions = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                self.clearAllSnapshots ()
+                sesss = self.sessions.slice ()
+                i = local USize 0
+                while i < sesss.len.
+                    sp_p = sesss[i]
+                    sp_p.deinit ()
+                    /mem/destroy sp_p
+                    i <- i + 1
+                self.sessions.clear ()
+
+        clearProjectCache = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                dirs = self.manifest_by_dir.slice ()
+                di = local USize 0
+                while di < dirs.len.
+                    dirs[di].deinit ()
+                    di <- di + 1
+                self.manifest_by_dir.clear ()
+
+                ms = self.manifests.slice ()
+                mi = local USize 0
+                while mi < ms.len.
+                    mp = ms[mi]
+                    mp.deinit ()
+                    /mem/destroy mp
+                    mi <- mi + 1
+                self.manifests.clear ()
+
+                lfm = self.logged_failed_manifests.slice ()
+                li = local USize 0
+                while li < lfm.len.
+                    lfm[li].deinit ()
+                    li <- li + 1
+                self.logged_failed_manifests.clear ()
+
+                pl = self.pending_logs.slice ()
+                pi = local USize 0
+                while pi < pl.len.
+                    pl[pi].deinit ()
+                    pi <- pi + 1
+                self.pending_logs.clear ()
+
+        hasLoggedFailedManifest = fun self: ptr $R2 Self, mpath: ptr $Rp slice U8 -> Bool
+            with [/mem/Read Rp, /mem/Read R2, /mem/Read R].
+                xs = self.logged_failed_manifests.slice ()
+                i = local USize 0
+                while i < xs.len.
+                    when /str/eql (xs[i].slice ()) mpath. return true
+                    i <- i + 1
+                false
+
+        ;;; Drops all snapshots, project sessions, and cached manifests (e.g. on `package.tess` edit or config change).
+        clearAll = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                self.clearAllSessions ()
+                self.clearProjectCache ()
+
+        ;;; Resolves effective stdlib root with priority:
+        ;;; `owned_stdlib_root` > `config.stdlib_root` > auto-detected `<workspace_root>/std` (probing `std/ctrl.tess`).
+        ;;; Relative paths are resolved against `workspace_root` when set.
+        effectiveStdlibRoot = fun
+            self: ptr $R2 Self
+            config: ptr $RCp (Config $RC)
+        -> opt (/mem/ArrayList R U8)
+            with [
+                /mem/Read R2
+                /mem/Read RCp
+                /mem/Read RC
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                raw_buf = local (/mem/ArrayList R U8).empty
+                defer raw_buf.deinit ()
+                has_raw = local false
+                if self.has_owned_stdlib_root.
+                    raw_buf.appendSlice (self.owned_stdlib_root.slice ())
+                    has_raw <- true
+                else when config.has_stdlib_root.
+                    raw_buf.appendSlice (config.stdlib_root.slice ())
+                    has_raw <- true
+
+                when has_raw.
+                    trimmed = trimEndSep (/str/trim (raw_buf.slice ()))
+                    when trimmed.len > 0.
+                        if not isAbsolutePath trimmed and self.has_workspace_root.
+                            return proj/resolveJoin R (self.workspace_root.slice ()) trimmed
+                        else
+                            return cloneBytes R trimmed
+
+                when self.has_workspace_root.
+                    trimmed_wr = trimEndSep (self.workspace_root.slice ())
+                    when trimmed_wr.len > 0.
+                        probe = local (/mem/ArrayList R U8).empty
+                        defer probe.deinit ()
+                        probe.appendSlice trimmed_wr
+                        probe.appendSlice "/std/ctrl.tess"
+                        when /fs/exists R (probe.slice ()).
+                            out = local (/mem/ArrayList R U8).empty
+                            unwind defer out.deinit ()
+                            out.appendSlice trimmed_wr
+                            out.appendSlice "/std"
+                            return out
+                null
+
+        ;;; Discovers and loads `package.tess` walking upward from `start_dir`, caching hits and negative misses.
+        resolveManifestForDir = fun
+            self: ptr $R2 Self
+            start_dir: ptr $Rs slice U8
+        -> opt ptr R (proj/Manifest R)
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                dirs = self.manifest_by_dir.slice ()
+                di = local USize 0
+                while di < dirs.len.
+                    when /str/eql (dirs[di].dir.slice ()) start_dir.
+                        return dirs[di].manifest
+                    di <- di + 1
+
+                found_ptr = local (opt ptr R (proj/Manifest R)) null
+
+                mpath_opt = db/runDiskLoader R. fun ().
+                    res: opt (/mem/ArrayList R U8) = do
+                        proj/discover R start_dir
+                    where
+                        /ctrl/Unwind _ => null
+                    res
+
+                when mpath_opt is val mp_val.
+                    mpath = local mp_val
+                    defer mpath.deinit ()
+                    mp_slice = mpath.slice ()
+
+                    ;; Reuse already-loaded manifest at this canonical path if present
+                    ms = self.manifests.slice ()
+                    mi = local USize 0
+                    while mi < ms.len.
+                        when /str/eql (ms[mi].manifest_path.slice ()) mp_slice.
+                            found_ptr <- ms[mi]
+                            break
+                        mi <- mi + 1
+
+                    when found_ptr == null.
+                        m_dlist = local (dg/DiagList R).empty
+                        defer m_dlist.deinit ()
+                        m_err_msg = local (/mem/ArrayList R U8).empty
+                        defer m_err_msg.deinit ()
+                        loaded_opt = db/runDiskLoader R. fun ().
+                            dg/collectDiags R (@m_dlist). fun ().
+                                res: opt (proj/Manifest R) = do
+                                    proj/load R mp_slice
+                                where
+                                    /ctrl/Unwind e => do
+                                        when m_dlist.len () == 0.
+                                            m_err_msg.appendSlice e.msg catch ()
+                                        null
+                                res
+                        match loaded_opt.
+                            val loaded => do
+                                boxed = /mem/create R (proj/Manifest R)
+                                boxed.* <- loaded
+                                unwind defer do
+                                    boxed.deinit ()
+                                    /mem/destroy boxed
+                                self.manifests.append boxed
+                                found_ptr <- boxed
+                            null => do
+                                unless self.hasLoggedFailedManifest mp_slice.
+                                    appendUniqueString @self.logged_failed_manifests mp_slice
+                                    lbuf = local (/mem/ArrayList R U8).empty
+                                    unwind defer lbuf.deinit ()
+                                    if m_dlist.len () > 0.
+                                        ds = m_dlist.items ()
+                                        first_msg = ds[0].msgSlice ()
+                                        if /str/contains first_msg mp_slice.
+                                            lbuf.appendSlice first_msg
+                                        else
+                                            lbuf.appendSlice "failed to load manifest '"
+                                            lbuf.appendSlice mp_slice
+                                            lbuf.appendSlice "': "
+                                            lbuf.appendSlice first_msg
+                                    else
+                                        lbuf.appendSlice "failed to load manifest '"
+                                        lbuf.appendSlice mp_slice
+                                        if m_err_msg.len () > 0.
+                                            lbuf.appendSlice "': "
+                                            lbuf.appendSlice (m_err_msg.slice ())
+                                        else
+                                            lbuf.append (U8 '\'')
+                                    self.pending_logs.append lbuf
+
+                entry = local (ManifestDirEntry R){
+                    .dir = cloneBytes R start_dir
+                    .manifest = found_ptr
+                }
+                unwind defer entry.deinit ()
+                self.manifest_by_dir.append entry
+                found_ptr
+
+        ;;; Resolves project settings (`pkg_root`, `stdlib_root`, `pkg_name`, `target`, `safety`, optional manifest) for `doc`.
+        resolveProjectForDoc = fun
+            self: ptr $R2 Self
+            config: ptr $RCp (Config $RC)
+            doc: ptr $RDp (ds/Document $RD)
+        -> ResolvedProject R
+            with [
+                /mem/ReadWrite R2
+                /mem/Read RCp
+                /mem/Read RC
+                /mem/Read RDp
+                /mem/Read RD
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                manifest = local (opt ptr R (proj/Manifest R)) null
+                if doc.pathSlice () is val dp.
+                    match proj/dirName dp.
+                        val sd => manifest <- self.resolveManifestForDir sd
+                        null => manifest <- self.resolveManifestForDir "."
+                else when self.has_workspace_root.
+                    manifest <- self.resolveManifestForDir (self.workspace_root.slice ())
+
+                pkg_root = local (/mem/ArrayList R U8).empty
+                unwind defer pkg_root.deinit ()
+                if config.has_package_root.
+                    pkg_root.appendSlice (trimEndSep (config.package_root.slice ()))
+                else if manifest is val pm.
+                    pkg_root.appendSlice (trimEndSep (pm.src_dir.slice ()))
+                else if doc.pathSlice () is val dp, self.matchingWorkspaceRoot dp is val wr.
+                    pkg_root.appendSlice wr
+                else if self.has_workspace_root.
+                    pkg_root.appendSlice (trimEndSep (self.workspace_root.slice ()))
+                else if doc.pathSlice () is val dp.
+                    match proj/dirName dp.
+                        val sd => pkg_root.appendSlice (trimEndSep sd)
+                        null => pkg_root.append (U8 '.')
+                else
+                    pkg_root.append (U8 '.')
+
+                stdlib_buf = local (/mem/ArrayList R U8).empty
+                unwind defer stdlib_buf.deinit ()
+                has_stdlib = local false
+                when self.effectiveStdlibRoot config is val sr.
+                    stdlib_buf <- sr
+                    has_stdlib <- stdlib_buf.len () > 0
+
+                pkg_name = local (/mem/ArrayList R U8).empty
+                unwind defer pkg_name.deinit ()
+                has_pkg_name = local false
+                if config.has_package_name.
+                    pkg_name.appendSlice (config.package_name.slice ())
+                    has_pkg_name <- pkg_name.len () > 0
+                else when manifest is val pm.
+                    pkg_name.appendSlice (pm.name.slice ())
+                    has_pkg_name <- pkg_name.len () > 0
+
+                target = local config.target
+                unless config.explicit_target.
+                    when manifest is val pm.
+                        when pm.has_target.
+                            when parseManifestTarget (pm.target.slice ()) is val parsed_t.
+                                target <- parsed_t
+
+                safety = local config.safety
+                unless config.explicit_safety.
+                    when manifest is val pm.
+                        when pm.has_mode.
+                            ms = pm.mode.slice ()
+                            if /str/eql ms "release-fast" or /str/eql ms "release_fast".
+                                safety <- .unchecked
+                            else when /str/eql ms "debug" or /str/eql ms "release-safe" or /str/eql ms "release_safe".
+                                safety <- .safe
+
+                (ResolvedProject R){
+                    .pkg_root = pkg_root
+                    .stdlib_root = stdlib_buf
+                    .has_stdlib_root = has_stdlib
+                    .pkg_name = pkg_name
+                    .has_pkg_name = has_pkg_name
+                    .target = target
+                    .safety = safety
+                    .manifest = manifest
+                }
+
+        findSessionById = fun self: ptr $R2 Self, session_id: U64 -> opt ptr R (ProjectSession R)
+            with [/mem/Read R2, /mem/Read R].
+                sesss = self.sessions.slice ()
+                i = local USize 0
+                while i < sesss.len.
+                    when sesss[i].id == session_id. return sesss[i]
+                    i <- i + 1
+                null
+
+        dropSnapshot = fun self: ptr $R2 Self, uri: ptr $RU slice U8 -> ()
+            with [/mem/Read RU, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                self.clearFailedVersion uri
+                snaps = self.snapshots.slice ()
+                i = local USize 0
+                while i < snaps.len.
+                    sp_p = snaps[i]
+                    when /str/eql (sp_p.uriSlice ()) uri.
+                        sp_p.deinit ()
+                        /mem/destroy sp_p
+                        j = local i
+                        while j + 1 < snaps.len.
+                            snaps[j] <- snaps[j + 1]
+                            j <- j + 1
+                        self.snapshots.truncate (snaps.len - 1)
+                        return
+                    i <- i + 1
+
+        dropSnapshotsForSession = fun self: ptr $R2 Self, session_id: U64 -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                snaps = self.snapshots.slice ()
+                write_idx = local USize 0
+                read_idx = local USize 0
+                while read_idx < snaps.len.
+                    sp_p = snaps[read_idx]
+                    if sp_p.session_id == session_id.
+                        sp_p.deinit ()
+                        /mem/destroy sp_p
+                    else
+                        when write_idx != read_idx.
+                            snaps[write_idx] <- sp_p
+                        write_idx <- write_idx + 1
+                    read_idx <- read_idx + 1
+                self.snapshots.truncate write_idx
+
+        storeSnapshot = fun self: ptr $R2 Self, snap: ptr R (CachedSnapshot R) -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.clearFailedVersion (snap.uriSlice ())
+                snaps = self.snapshots.slice ()
+                i = local USize 0
+                while i < snaps.len.
+                    when /str/eql (snaps[i].uriSlice ()) (snap.uriSlice ()).
+                        old = snaps[i]
+                        old.deinit ()
+                        /mem/destroy old
+                        snaps[i] <- snap
+                        return
+                    i <- i + 1
+                self.snapshots.append snap
+
+        getAnySnapshot = fun
+            self: ptr $R2 Self
+            doc: ptr $RDp (ds/Document $RD)
+        -> opt ptr R (CachedSnapshot R) with [
+            /mem/Read R2
+            /mem/Read R
+            /mem/Read RDp
+            /mem/Read RD
+        ].
+            target_uri = doc.uriSlice ()
+            snaps = self.snapshots.slice ()
+            i = local USize 0
+            while i < snaps.len.
+                when /str/eql (snaps[i].uriSlice ()) target_uri.
+                    return snaps[i]
+                i <- i + 1
+            null
+
+        getFreshSnapshot = fun
+            self: ptr $R2 Self
+            doc: ptr $RDp (ds/Document $RD)
+        -> opt ptr R (CachedSnapshot R) with [
+            /mem/Read R2
+            /mem/Read R
+            /mem/Read RDp
+            /mem/Read RD
+        ].
+            snap = self.getAnySnapshot doc orelse return null
+            when snap.stale or snap.doc_version != doc.version. return null
+            snap
+
+        ;;; Looks up or creates a `ProjectSession` for `resolved`.
+        ;;; If an existing session exceeds the 256 MiB cap, drops its snapshots and recreates it fresh.
+        getOrCreateSessionForResolved = fun
+            self: ptr $R2 Self
+            resolved: ptr $Rp (ResolvedProject R)
+        -> ptr R (ProjectSession R)
+            with [/mem/ReadWrite R2, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                key_buf = local buildSessionKey R resolved
+                defer key_buf.deinit ()
+                key_sl = key_buf.slice ()
+
+                sesss = self.sessions.slice ()
+                i = local USize 0
+                while i < sesss.len.
+                    existing = sesss[i]
+                    when /str/eql (existing.keySlice ()) key_sl.
+                        if not existing.exceedsMemoryCap ().
+                            existing.db.safety <- resolved.safety
+                            return existing
+                        else
+                            ;; reset overgrown session cleanly (drop snapshots referencing it first)
+                            self.dropSnapshotsForSession existing.id
+                            existing.deinit ()
+                            /mem/destroy existing
+                            j = local i
+                            while j + 1 < sesss.len.
+                                sesss[j] <- sesss[j + 1]
+                                j <- j + 1
+                            self.sessions.truncate (sesss.len - 1)
+                            break
+                    i <- i + 1
+
+                sid = self.next_session_id
+                self.next_session_id <- sid + 1
+
+                sess = /mem/create R (ProjectSession R)
+                sess.* <- (ProjectSession R).init sid key_sl resolved.target
+                unwind defer do
+                    sess.deinit ()
+                    /mem/destroy sess
+
+                sess.db.safety <- resolved.safety
+                when resolved.manifest is val pm.
+                    pm.applyToDb @sess.db
+                sess.db.setPackageRoot (resolved.pkgRootSlice ())
+                when resolved.has_stdlib_root.
+                    sess.db.setStdlibRoot (resolved.stdlibRootSlice ())
+                when resolved.has_pkg_name.
+                    sess.db.setPackageName (resolved.pkgNameSlice ())
+
+                self.sessions.append sess
+                sess
+
+        getOrCreateSession = fun
+            self: ptr $R2 Self
+            config: ptr $RCp (Config $RC)
+            doc: ptr $RDp (ds/Document $RD)
+        -> ptr R (ProjectSession R)
+            with [
+                /mem/ReadWrite R2
+                /mem/Read RCp
+                /mem/Read RC
+                /mem/Read RDp
+                /mem/Read RD
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                resolved = local self.resolveProjectForDoc config doc
+                defer resolved.deinit ()
+                self.getOrCreateSessionForResolved @resolved
+
+        ;;; Registers all currently open documents into `session.db.virtual_modules` under their canonical
+        ;;; `~/...`, stdlib `/...`, and local dependency `/<dep>/...` paths so unsaved cross-file edits
+        ;;; are immediately visible during elaboration, and removes `exclude_canonical_opt` from `module_by_path`.
+        syncVirtualModules = fun
+            self: ptr $R2 Self
+            session: ptr R (ProjectSession R)
+            docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+            resolved: ptr $Rp (ResolvedProject R)
+            exclude_canonical_opt: opt ptr $Re slice U8
+        -> () with [
+            /mem/Read R2
+            /mem/Read RDocsPtr
+            /mem/Read RDocs
+            /mem/Read Rp
+            /mem/Read Re
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self
+            session.db.clearVirtualModules ()
+
+            when exclude_canonical_opt is val excl.
+                when excl.len > 0.
+                    when session.db.interner.lookup excl is val excl_id.
+                        session.db.evictSingleModule excl_id
+
+            pkg_root = resolved.pkgRootSlice ()
+            open_docs = docs.docsSlice ()
+            i = local USize 0
+            while i < open_docs.len.
+                other = open_docs[i]
+                other_text = other.textSlice ()
+
+                when ds/canonicalModulePath R other pkg_root is val c_val.
+                    canon = local c_val
+                    defer canon.deinit ()
+                    registerVirtualIfChanged @session.db (canon.slice ()) other_text
+
+                when resolved.has_stdlib_root.
+                    when ds/canonicalStdlibModulePath R other (resolved.stdlibRootSlice ()) is val s_val.
+                        std_canon = local s_val
+                        defer std_canon.deinit ()
+                        registerVirtualIfChanged @session.db (std_canon.slice ()) other_text
+
+                when resolved.manifest is val pm.
+                    deps = pm.deps.slice ()
+                    di = local USize 0
+                    while di < deps.len.
+                        when ds/canonicalDepModulePath R other (deps[di].name.slice ()) (deps[di].src_dir.slice ()) is val d_val.
+                            dep_canon = local d_val
+                            defer dep_canon.deinit ()
+                            registerVirtualIfChanged @session.db (dep_canon.slice ()) other_text
+                        di <- di + 1
+                i <- i + 1
+
+        ;;; Collects all canonical paths (`~/...`, stdlib `/...`, local dep `/<dep>/...`) for `doc`.
+        collectDocCanonicalPaths = fun
+            self: ptr $R2 Self
+            config: ptr $RCp (Config $RC)
+            doc: ptr $RDp (ds/Document $RD)
+            out: ptr $Ro (/mem/ArrayList R (/mem/ArrayList R U8))
+        -> () with [
+            /mem/ReadWrite R2
+            /mem/Read RCp
+            /mem/Read RC
+            /mem/Read RDp
+            /mem/Read RD
+            /mem/ReadWrite Ro
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /ctrl/Err
+        ].
+            resolved = local self.resolveProjectForDoc config doc
+            defer resolved.deinit ()
+
+            when ds/canonicalModulePath R doc (resolved.pkgRootSlice ()) is val c_val.
+                canon = local c_val
+                defer canon.deinit ()
+                appendUniqueString out (canon.slice ())
+
+            when resolved.has_stdlib_root.
+                when ds/canonicalStdlibModulePath R doc (resolved.stdlibRootSlice ()) is val s_val.
+                    std_canon = local s_val
+                    defer std_canon.deinit ()
+                    appendUniqueString out (std_canon.slice ())
+
+            ms = self.manifests.slice ()
+            mi = local USize 0
+            while mi < ms.len.
+                deps = ms[mi].deps.slice ()
+                di = local USize 0
+                while di < deps.len.
+                    when ds/canonicalDepModulePath R doc (deps[di].name.slice ()) (deps[di].src_dir.slice ()) is val d_val.
+                        dep_canon = local d_val
+                        defer dep_canon.deinit ()
+                        appendUniqueString out (dep_canon.slice ())
+                    di <- di + 1
+                mi <- mi + 1
+
+        ;;; Evicts `doc` and all transitively dependent modules across every `ProjectSession`,
+        ;;; marks any affected `CachedSnapshot` as `stale = true`, and (when `affected_out` is provided)
+        ;;; appends the URIs of other open documents whose snapshots depend on any affected module.
+        invalidateDocInSessions = fun
+            self: ptr $R2 Self
+            config: ptr $RCp (Config $RC)
+            docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+            doc: ptr $RDp (ds/Document $RD)
+            affected_out: opt ptr $Ro (/mem/ArrayList R (/mem/ArrayList R U8))
+        -> () with [
+            /mem/ReadWrite R2
+            /mem/Read RCp
+            /mem/Read RC
+            /mem/Read RDocsPtr
+            /mem/Read RDocs
+            /mem/Read RDp
+            /mem/Read RD
+            /mem/ReadWrite Ro
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /ctrl/Err
+        ].
+            when self.getAnySnapshot doc is val own_snap.
+                own_snap.stale <- true
+
+            seed_paths = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+            defer deinitStringList @seed_paths
+            self.collectDocCanonicalPaths config doc @seed_paths
+            when seed_paths.len () == 0. return
+
+            all_affected = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+            defer deinitStringList @all_affected
+            seeds = seed_paths.slice ()
+            si = local USize 0
+            while si < seeds.len.
+                appendUniqueString @all_affected (seeds[si].slice ())
+                si <- si + 1
+
+            ;; Run transitive eviction across every active session
+            sesss = self.sessions.slice ()
+            sidx_i = local USize 0
+            while sidx_i < sesss.len.
+                sess = sesss[sidx_i]
+                sess_seeds = local (/mem/ArrayList R ids/NameId).empty
+                defer sess_seeds.deinit ()
+                k = local USize 0
+                while k < seeds.len.
+                    when sess.db.interner.lookup (seeds[k].slice ()) is val pid.
+                        sess_seeds.append pid
+                    k <- k + 1
+                when sess_seeds.len () > 0.
+                    evicted_ids = local (/mem/ArrayList R ids/NameId).empty
+                    defer evicted_ids.deinit ()
+                    sess.db.evictModules (sess_seeds.slice ()) @evicted_ids
+                    evs = evicted_ids.slice ()
+                    ei = local USize 0
+                    while ei < evs.len.
+                        appendUniqueString @all_affected (sess.db.nameSlice evs[ei])
+                        ei <- ei + 1
+                sidx_i <- sidx_i + 1
+
+            ;; Mark dependent snapshots stale and collect dependent open-doc URIs
+            doc_uri = doc.uriSlice ()
+            affs = all_affected.slice ()
+            snaps = self.snapshots.slice ()
+            ni = local USize 0
+            while ni < snaps.len.
+                snap = snaps[ni]
+                depends = local false
+                match self.findSessionById snap.session_id.
+                    null => do
+                        snap.stale <- true
+                    val sess => do
+                        ai = local USize 0
+                        while ai < affs.len.
+                            when sess.db.interner.lookup (affs[ai].slice ()) is val ap_id.
+                                when snap.hasDep ap_id.
+                                    depends <- true
+                                    break
+                            ai <- ai + 1
+                when depends.
+                    snap.stale <- true
+                    when affected_out is val out_uris.
+                        su = snap.uriSlice ()
+                        when not /str/eql su doc_uri, docs.get su != null.
+                            appendUniqueString out_uris su
+                ni <- ni + 1
+
+        ;;; Resolves a `SourceId` within `session` to an LSP `file://` URI, or returns `null` for
+        ;;; unbound embedded stdlib modules / non-existent virtual sources.
+        sourceIdToUri = fun
+            self: ptr $R2 Self
+            session: ptr R (ProjectSession R)
+            config: ptr $RCp (Config $RC)
+            docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+            doc_uri: ptr $RU slice U8
+            resolved: ptr $Rp (ResolvedProject R)
+            sid: ids/SourceId
+        -> opt (/mem/ArrayList R U8)
+            with [
+                /mem/Read R2
+                /mem/Read RCp
+                /mem/Read RC
+                /mem/Read RDocsPtr
+                /mem/Read RDocs
+                /mem/Read RU
+                /mem/Read Rp
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                self
+                config
+                when not sid.isValid () or sid.toUSize () >= session.db.sources.len (). return null
+                sf = session.db.sourcePtr sid
+                src_name = sf.nameSlice ()
+                when src_name.len == 0. return null
+
+                when /str/startsWith src_name "file://".
+                    return cloneBytes R src_name
+
+                when /str/eql src_name doc_uri.
+                    return cloneBytes R doc_uri
+
+                when docs.get doc_uri is val fallback_doc.
+                    when fallback_doc.pathSlice () is val fp, /str/eql src_name fp.
+                        return cloneBytes R (fallback_doc.uriSlice ())
+
+                ;; Check canonical `~/...` package module path
+                when /str/startsWith src_name "~/".
+                    pkg_root = resolved.pkgRootSlice ()
+                    open_docs = docs.docsSlice ()
+                    i = local USize 0
+                    while i < open_docs.len.
+                        d = open_docs[i]
+                        when ds/canonicalModulePath R d pkg_root is val c_val.
+                            canon = local c_val
+                            defer canon.deinit ()
+                            when /str/eql (canon.slice ()) src_name.
+                                return cloneBytes R (d.uriSlice ())
+                        i <- i + 1
+                    full = local (/mem/ArrayList R U8).empty
+                    defer full.deinit ()
+                    full.appendSlice (trimEndSep pkg_root)
+                    full.append (U8 '/')
+                    full.appendSlice src_name[2 ..< src_name.len]
+                    full.appendSlice ".tess"
+                    return pos/pathToUri R (full.slice ())
+
+                ;; Check canonical `/...` dependency or stdlib module path
+                when /str/startsWith src_name "/", not /str/endsWith src_name ".tess".
+                    rel = src_name[1 ..< src_name.len]
+                    when resolved.manifest is val pm.
+                        first_slash = /str/indexOfByte rel (U8 '/')
+                        pkg_seg = match first_slash.
+                            val s => rel[0 ..< s]
+                            null => rel
+                        deps = pm.deps.slice ()
+                        di = local USize 0
+                        while di < deps.len.
+                            dep = @deps[di]
+                            when /str/eql (dep.name.slice ()) pkg_seg.
+                                ;; Check open docs belonging to this dependency package
+                                open_docs = docs.docsSlice ()
+                                oi = local USize 0
+                                while oi < open_docs.len.
+                                    d = open_docs[oi]
+                                    when ds/canonicalDepModulePath R d (dep.name.slice ()) (dep.src_dir.slice ()) is val dc_val.
+                                        dc = local dc_val
+                                        defer dc.deinit ()
+                                        when /str/eql (dc.slice ()) src_name.
+                                            return cloneBytes R (d.uriSlice ())
+                                    oi <- oi + 1
+                                dep_file = local (/mem/ArrayList R U8).empty
+                                defer dep_file.deinit ()
+                                dep_file.appendSlice (trimEndSep (dep.src_dir.slice ()))
+                                match first_slash.
+                                    val s => do
+                                        dep_file.append (U8 '/')
+                                        dep_file.appendSlice rel[(s + 1) ..< rel.len]
+                                        dep_file.appendSlice ".tess"
+                                    null => dep_file.appendSlice "/lib.tess"
+                                when /fs/exists R (dep_file.slice ()).
+                                    return pos/pathToUri R (dep_file.slice ())
+                            di <- di + 1
+
+                    when resolved.has_stdlib_root.
+                        sroot = resolved.stdlibRootSlice ()
+                        open_docs = docs.docsSlice ()
+                        oi = local USize 0
+                        while oi < open_docs.len.
+                            d = open_docs[oi]
+                            when ds/canonicalStdlibModulePath R d sroot is val sc_val.
+                                sc = local sc_val
+                                defer sc.deinit ()
+                                when /str/eql (sc.slice ()) src_name.
+                                    return cloneBytes R (d.uriSlice ())
+                            oi <- oi + 1
+                        when rel.len > 0.
+                            std_file = local (/mem/ArrayList R U8).empty
+                            defer std_file.deinit ()
+                            std_file.appendSlice (trimEndSep sroot)
+                            std_file.append (U8 '/')
+                            std_file.appendSlice rel
+                            std_file.appendSlice ".tess"
+                            when /fs/exists R (std_file.slice ()).
+                                return pos/pathToUri R (std_file.slice ())
+
+                    ;; If an actual non-.tess file exists at `src_name`, convert it; otherwise treat as unbound stdlib/virtual
+                    when /fs/exists R src_name.
+                        return pos/pathToUri R src_name
+                    return null
+
+                when docs.getByPath src_name is val open_d.
+                    return cloneBytes R (open_d.uriSlice ())
+
+                pos/pathToUri R src_name
+
+        ;;; Evicts a closed disk path (e.g. from `workspace/didChangeWatchedFiles`) across all active sessions,
+        ;;; marks affected snapshots stale, and appends affected open-doc URIs to `affected_out`.
+        invalidateDiskPathInSessions = fun
+            self: ptr $R2 Self
+            docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+            file_path: ptr $RP slice U8
+            affected_out: opt ptr $Ro (/mem/ArrayList R (/mem/ArrayList R U8))
+        -> () with [
+            /mem/ReadWrite R2
+            /mem/Read RDocsPtr
+            /mem/Read RDocs
+            /mem/Read RP
+            /mem/ReadWrite Ro
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            all_affected = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+            defer deinitStringList @all_affected
+
+            sesss = self.sessions.slice ()
+            si = local USize 0
+            while si < sesss.len.
+                sess = sesss[si]
+                sess.db.evictSourceByPath file_path
+                seeds = local (/mem/ArrayList R ids/NameId).empty
+                defer seeds.deinit ()
+
+                ;; Check package root, stdlib root, and dep roots for canonical path (normalizing `\` and drive case)
+                norm_fp = local (/mem/ArrayList R U8).empty
+                defer norm_fp.deinit ()
+                nfi = local USize 0
+                while nfi < file_path.len.
+                    ch = file_path[nfi]
+                    if ch == U8 '\\'. norm_fp.append (U8 '/')
+                    else if nfi == 0 and file_path.len >= 2 and file_path[1] == U8 ':' and ch >= U8 'A' and ch <= U8 'Z'.
+                        norm_fp.append (ch + 32)
+                    else norm_fp.append ch
+                    nfi <- nfi + 1
+                nfp = norm_fp.slice ()
+
+                when sess.db.has_package_root.
+                    raw_pr = trimEndSep (sess.db.packageRootSlice ())
+                    norm_pr = local (/mem/ArrayList R U8).empty
+                    defer norm_pr.deinit ()
+                    pri = local USize 0
+                    while pri < raw_pr.len.
+                        ch = raw_pr[pri]
+                        if ch == U8 '\\'. norm_pr.append (U8 '/')
+                        else if pri == 0 and raw_pr.len >= 2 and raw_pr[1] == U8 ':' and ch >= U8 'A' and ch <= U8 'Z'.
+                            norm_pr.append (ch + 32)
+                        else norm_pr.append ch
+                        pri <- pri + 1
+                    pkg_root = norm_pr.slice ()
+                    when
+                        pkg_root.len > 0
+                        /str/endsWith nfp ".tess"
+                        /str/startsWith nfp pkg_root
+                        nfp.len > pkg_root.len + 6
+                    .
+                        when nfp[pkg_root.len] == U8 '/'.
+                            cbuf = local (/mem/ArrayList R U8).empty
+                            defer cbuf.deinit ()
+                            cbuf.appendSlice "~/"
+                            cbuf.appendSlice nfp[(pkg_root.len + 1) ..< (nfp.len - 5)]
+                            when sess.db.interner.lookup (cbuf.slice ()) is val pid.
+                                seeds.append pid
+                                appendUniqueString @all_affected (cbuf.slice ())
+
+                when sess.db.has_stdlib_root.
+                    raw_sr = trimEndSep (sess.db.stdlibRootSlice ())
+                    norm_sr = local (/mem/ArrayList R U8).empty
+                    defer norm_sr.deinit ()
+                    sri = local USize 0
+                    while sri < raw_sr.len.
+                        ch = raw_sr[sri]
+                        if ch == U8 '\\'. norm_sr.append (U8 '/')
+                        else if sri == 0 and raw_sr.len >= 2 and raw_sr[1] == U8 ':' and ch >= U8 'A' and ch <= U8 'Z'.
+                            norm_sr.append (ch + 32)
+                        else norm_sr.append ch
+                        sri <- sri + 1
+                    sroot = norm_sr.slice ()
+                    when
+                        sroot.len > 0
+                        /str/endsWith nfp ".tess"
+                        /str/startsWith nfp sroot
+                        nfp.len > sroot.len + 6
+                    .
+                        when nfp[sroot.len] == U8 '/'.
+                            cbuf = local (/mem/ArrayList R U8).empty
+                            defer cbuf.deinit ()
+                            cbuf.append (U8 '/')
+                            cbuf.appendSlice nfp[(sroot.len + 1) ..< (nfp.len - 5)]
+                            when sess.db.interner.lookup (cbuf.slice ()) is val pid.
+                                seeds.append pid
+                                appendUniqueString @all_affected (cbuf.slice ())
+
+                ms = self.manifests.slice ()
+                mi = local USize 0
+                while mi < ms.len.
+                    pm = ms[mi]
+                    deps = pm.deps.slice ()
+                    di = local USize 0
+                    while di < deps.len.
+                        dep = @deps[di]
+                        raw_dr = trimEndSep (dep.src_dir.slice ())
+                        norm_dr = local (/mem/ArrayList R U8).empty
+                        defer norm_dr.deinit ()
+                        dri = local USize 0
+                        while dri < raw_dr.len.
+                            ch = raw_dr[dri]
+                            if ch == U8 '\\'. norm_dr.append (U8 '/')
+                            else if dri == 0 and raw_dr.len >= 2 and raw_dr[1] == U8 ':' and ch >= U8 'A' and ch <= U8 'Z'.
+                                norm_dr.append (ch + 32)
+                            else norm_dr.append ch
+                            dri <- dri + 1
+                        droot = norm_dr.slice ()
+                        when
+                            droot.len > 0
+                            /str/endsWith nfp ".tess"
+                            /str/startsWith nfp droot
+                            nfp.len > droot.len + 6
+                        .
+                            when nfp[droot.len] == U8 '/'.
+                                rel = nfp[(droot.len + 1) ..< (nfp.len - 5)]
+                                cbuf = local (/mem/ArrayList R U8).empty
+                                defer cbuf.deinit ()
+                                cbuf.append (U8 '/')
+                                cbuf.appendSlice (dep.name.slice ())
+                                unless /str/eql rel "lib".
+                                    cbuf.append (U8 '/')
+                                    cbuf.appendSlice rel
+                                when sess.db.interner.lookup (cbuf.slice ()) is val pid.
+                                    seeds.append pid
+                                    appendUniqueString @all_affected (cbuf.slice ())
+                        di <- di + 1
+                    mi <- mi + 1
+
+                when seeds.len () > 0.
+                    ev_ids = local (/mem/ArrayList R ids/NameId).empty
+                    defer ev_ids.deinit ()
+                    sess.db.evictModules (seeds.slice ()) @ev_ids
+                    evs = ev_ids.slice ()
+                    ei = local USize 0
+                    while ei < evs.len.
+                        appendUniqueString @all_affected (sess.db.nameSlice evs[ei])
+                        ei <- ei + 1
+                si <- si + 1
+
+            when all_affected.len () == 0. return
+            affs = all_affected.slice ()
+            snaps = self.snapshots.slice ()
+            ni = local USize 0
+            while ni < snaps.len.
+                snap = snaps[ni]
+                depends = local false
+                match self.findSessionById snap.session_id.
+                    null => snap.stale <- true
+                    val sess => do
+                        ai = local USize 0
+                        while ai < affs.len.
+                            when sess.db.interner.lookup (affs[ai].slice ()) is val ap_id.
+                                when snap.hasDep ap_id.
+                                    depends <- true
+                                    break
+                            ai <- ai + 1
+                when depends.
+                    snap.stale <- true
+                    when affected_out is val out_uris.
+                        su = snap.uriSlice ()
+                        when docs.get su != null.
+                            appendUniqueString out_uris su
+                ni <- ni + 1
+
+        appendConvertedDiags = fun
+            self: ptr $R2 Self
+            session: ptr R (ProjectSession R)
+            config: ptr $RCp (Config $RC)
+            docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+            doc_uri: ptr $RU slice U8
+            resolved: ptr $Rp (ResolvedProject R)
+            cur_sid: ids/SourceId
+            dlist: ptr $Rdl (dg/DiagList R)
+            encoding: pos/Encoding
+            diags_out: ptr $ROutPtr (/mem/ArrayList $ROut (proto/Diagnostic ROut))
+        -> () with [
+            /mem/Read R2
+            /mem/Read RCp
+            /mem/Read RC
+            /mem/Read RDocsPtr
+            /mem/Read RDocs
+            /mem/Read RU
+            /mem/Read Rp
+            /mem/ReadWrite Rdl
+            /mem/ReadWrite ROutPtr
+            /mem/ReadWrite ROut
+            /mem/Alloc ROut
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /ctrl/Err
+        ].
+            dlist.dedupInPlace ()
+            cur_sf = session.db.sourcePtr cur_sid
+            items = dlist.items ()
+            max_diags : USize = 200
+            emitted = local USize 0
+            i = local USize 0
+            while i < items.len and emitted < max_diags.
+                d = @items[i]
+                diag_sf_opt: opt ptr R (sp/SourceFile R) =
+                    if
+                        d.loc.source.isValid ()
+                        d.loc.source.toUSize () < session.db.sources.len ()
+                    .
+                        session.db.sourcePtr d.loc.source
+                    else
+                        null
+                is_same_source = match diag_sf_opt.
+                    null => true
+                    val dsf => d.loc.source == cur_sid or /str/eql (dsf.nameSlice ()) (cur_sf.nameSlice ())
+
+                ;; Suppress cross-file warnings so importing a module never pins its warnings at 0:0
+                when not is_same_source and d.severity == .warn.
+                    i <- i + 1
+                    continue
+
+                ;; Attach `.note` diagnostics as `relatedInformation` on the preceding diagnostic when possible
+                when d.severity == .note and diags_out.len () > 0.
+                    prev_idx = diags_out.len () - 1
+                    prev_ptr = diags_out.getPtr prev_idx catch unreachable
+                    note_sf = diag_sf_opt orelse cur_sf
+                    note_uri_opt : opt (/mem/ArrayList R U8) = if is_same_source. cloneBytes R doc_uri
+                        else self.sourceIdToUri session config docs doc_uri resolved d.loc.source
+                    when note_uri_opt is val nu_val.
+                        note_uri = local nu_val
+                        defer note_uri.deinit ()
+                        rel = local (proto/DiagnosticRelatedInformation ROut){
+                            .location = (proto/Location ROut){
+                                .range = pos/sourceSpanToLspRange note_sf d.loc.span encoding
+                            }
+                        }
+                        unwind defer rel.deinit ()
+                        rel.location.uri.appendSlice (note_uri.slice ())
+                        rel.message.appendSlice (d.msgSlice ())
+                        prev_ptr.related_information.append rel
+                        i <- i + 1
+                        continue
+
+                out_d = local (proto/Diagnostic ROut){
+                    .severity = mapDiagSeverity d.severity
+                    .code = dg/effectiveErrorCode d.code d.severity "elaboration"
+                    .source_const = "tess"
+                }
+                unwind defer out_d.deinit ()
+
+                if is_same_source.
+                    sf_rng = diag_sf_opt orelse cur_sf
+                    out_d.range <- pos/sourceSpanToLspRange sf_rng d.loc.span encoding
+                    out_d.message.appendSlice (d.msgSlice ())
+                else
+                    dsf = diag_sf_opt orelse cur_sf
+                    diag_src_name = dsf.nameSlice ()
+                    out_d.range <- pos/Range{}
+                    out_d.message.appendSlice "in imported module '"
+                    out_d.message.appendSlice diag_src_name
+                    out_d.message.appendSlice "': "
+                    out_d.message.appendSlice (d.msgSlice ())
+
+                    when self.sourceIdToUri session config docs doc_uri resolved d.loc.source is val uri_val.
+                        other_uri = local uri_val
+                        defer other_uri.deinit ()
+                        other_range = pos/sourceSpanToLspRange dsf d.loc.span encoding
+                        rel = local (proto/DiagnosticRelatedInformation ROut){
+                            .location = (proto/Location ROut){
+                                .range = other_range
+                            }
+                        }
+                        unwind defer rel.deinit ()
+                        rel.location.uri.appendSlice (other_uri.slice ())
+                        rel_prefix = if d.severity == .warn. "warning originated in '" else "error originated in '"
+                        rel.message.appendSlice rel_prefix
+                        rel.message.appendSlice diag_src_name
+                        rel.message.append (U8 '\'')
+                        out_d.related_information.append rel
+
+                diags_out.append out_d
+                emitted <- emitted + 1
+                i <- i + 1
+
+        ;;; Shared analysis driver used by both `analyzeDocument` (full diagnostics + optional MIR lowering)
+        ;;; and `getOrBuildSnapshot` (frontend-only snapshot refresh without MIR lowering or diagnostic conversion).
+        analyzeInternal = fun
+            self: ptr $R2 Self
+            config: ptr $RCp (Config $RC)
+            docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+            doc: ptr $RDp (ds/Document $RD)
+            encoding: pos/Encoding
+            run_mir: Bool
+            diags_out: opt ptr $ROutPtr (/mem/ArrayList $ROut (proto/Diagnostic ROut))
+        -> opt ptr R (CachedSnapshot R)
+            with [
+                /mem/ReadWrite R2
+                /mem/Read RCp
+                /mem/Read RC
+                /mem/Read RDocsPtr
+                /mem/Read RDocs
+                /mem/Read RDp
+                /mem/Read RD
+                /mem/ReadWrite ROutPtr
+                /mem/ReadWrite ROut
+                /mem/Alloc ROut
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                ;; Resolve project, obtain session, and sync open virtual modules
+                resolved = local self.resolveProjectForDoc config doc
+                defer resolved.deinit ()
+                sess = self.getOrCreateSessionForResolved @resolved
+
+                cur_mod_buf = local (/mem/ArrayList R U8).empty
+                defer cur_mod_buf.deinit ()
+                has_cur_mod = local false
+                when computeDocCanonicalPath R doc @resolved is val cm.
+                    cur_mod_buf <- cm
+                    has_cur_mod <- cur_mod_buf.len () > 0
+
+                excl_opt: opt ptr R slice U8 = if has_cur_mod. cur_mod_buf.slice () else null
+                self.syncVirtualModules sess docs @resolved excl_opt
+
+                ;; Create `SourceFile` via `updateSource` (preserving healthy snapshot on encoding/tab errors)
+                src_label = doc.pathSlice () orelse doc.uriSlice ()
+                doc_text = doc.textSlice ()
+                sid_opt: opt ids/SourceId = do
+                    sess.db.updateSource src_label doc_text
+                where
+                    /ctrl/Unwind e => do
+                        when isAllocError e. unwind e
+                        when diags_out is val dout.
+                            dout.append (makeEncodingDiagnostic ROut doc_text e encoding)
+                        null
+                sid = sid_opt orelse do
+                    self.recordFailedVersion (doc.uriSlice ()) doc.version
+                    return null
+
+                dlist = local (dg/DiagList R).empty
+                defer dlist.deinit ()
+
+                ;; Parse + reduce AST (preserving healthy snapshot on parse error)
+                parse_ok = local true
+                is_single_table_root = local false
+                parse_fallback = local (/mem/ArrayList R U8).empty
+                defer parse_fallback.deinit ()
+                dg/collectDiags R (@dlist). fun ().
+                    do
+                        ast_p = sess.db.getOrParseAst sid
+                        rs = ast_p.roots.slice ()
+                        when rs.len == 1, (ast_p.nodeAt rs[0]).kind is .table _.
+                            is_single_table_root <- true
+                    where
+                        /ctrl/Unwind e => do
+                            when isAllocError e. unwind e
+                            parse_ok <- false
+                            when dlist.len () == 0.
+                                parse_fallback.appendSlice "parse failed: " catch ()
+                                parse_fallback.appendSlice e.msg catch ()
+
+                unless parse_ok.
+                    self.recordFailedVersion (doc.uriSlice ()) doc.version
+                    when diags_out is val dout.
+                        when dlist.len () == 0 and parse_fallback.len () > 0.
+                            dlist.push .fail 0 sp/SourceSpan{ .source = sid, .span = sp/span_sentinel } (parse_fallback.slice ())
+                        self.appendConvertedDiags sess config docs (doc.uriSlice ()) @resolved sid @dlist encoding dout
+                    return null
+
+                is_comptime_doc = isComptimeExprPath doc or is_single_table_root
+
+                ;; Elaborate + typecheck with SemanticIndex, error recovery, overlay loader, and transitive deps
+                snap = /mem/create R (CachedSnapshot R)
+                snap.* <- (CachedSnapshot R){
+                    .doc_version = doc.version
+                    .session_id = sess.id
+                    .stale = false
+                    .source_id = sid
+                }
+                snap_owned = local true
+                defer when snap_owned.
+                    snap.deinit ()
+                    /mem/destroy snap
+                snap.uri.appendSlice (doc.uriSlice ())
+
+                mod_path_id = if has_cur_mod. sess.db.intern (cur_mod_buf.slice ()) else tm/invalid_name
+                pkg_name_id = if resolved.has_pkg_name.
+                    sess.db.intern (resolved.pkgNameSlice ())
+                else
+                    sess.db.package_name
+
+                ir_mod_opt = local (opt (irmod/IrModule R)) null
+                ir_mod_owned = local true
+                defer when ir_mod_owned, ir_mod_opt is val m.
+                    ml = local m
+                    ml.deinit ()
+                elab_failed = local false
+                elab_fallback = local (/mem/ArrayList R U8).empty
+                defer elab_fallback.deinit ()
+
+                ds/runOverlayLoader R docs. fun ().
+                    dg/collectDiags R (@dlist). fun ().
+                        do
+                            if is_comptime_doc.
+                                _ = elab/evaluateComptimeExprIndexed R @sess.db sid mod_path_id pkg_name_id @snap.sidx true @snap.deps
+                            else
+                                m = elab/elaborateSourceIndexed R @sess.db sid mod_path_id pkg_name_id true @snap.sidx true @snap.deps
+                                ir_mod_opt <- m
+                        where
+                            /ctrl/Unwind e => do
+                                when isAllocError e. unwind e
+                                elab_failed <- true
+                                when dlist.len () == 0.
+                                    elab_fallback.appendSlice "elaboration failed: " catch ()
+                                    elab_fallback.appendSlice e.msg catch ()
+
+                ;; Cache analyzed open module back into `sess.db` (with stripped defs-only SemanticIndex)
+                ;; so other open documents importing it get an instant cache hit instead of re-elaborating.
+                cached_mod_ptr = local (opt ptr R (irmod/IrModule R)) null
+                when has_cur_mod and not is_comptime_doc, ir_mod_opt is val im_val.
+                    cached_sidx_ptr = /mem/create R (sidx/SemanticIndex R)
+                    cached_sidx_ptr.* <- (sidx/SemanticIndex R).empty
+                    cs_owned = local true
+                    defer when cs_owned.
+                        cached_sidx_ptr.deinit ()
+                        /mem/destroy cached_sidx_ptr
+                    cached_sidx_ptr.importDefsFrom @snap.sidx
+                    cached_mod_ptr <- sess.db.storeLoadedModuleWithMeta mod_path_id im_val cached_sidx_ptr (snap.deps.slice ())
+                    cs_owned <- false
+                    ir_mod_owned <- false
+
+                collectTransitiveDeps @sess.db @snap.deps
+
+                ;; Store/update CachedSnapshot even if elaboration had partial errors
+                self.storeSnapshot snap
+                snap_owned <- false
+
+                ;; Optional MIR lowering when frontend succeeded cleanly (skipped for comptime-expr docs)
+                when
+                    run_mir
+                    not config.frontend_only
+                    not is_comptime_doc
+                    not elab_failed
+                    not dlist.hasErrors ()
+                .
+                    lower_mod_ptr : opt ptr R (irmod/IrModule R) = match cached_mod_ptr.
+                        val cm => cm
+                        null => null
+                    if lower_mod_ptr is val imp.
+                        unless imp.has_errors.
+                            lower_opts = lctx/LowerOptions{
+                                .target = resolved.target
+                                .safety = resolved.safety
+                                .include_tests = false
+                                .source_id = sid
+                            }
+                            lower_fallback = local (/mem/ArrayList R U8).empty
+                            defer lower_fallback.deinit ()
+                            dg/collectDiags R (@dlist). fun ().
+                                do
+                                    mm = local mlow/lowerModule R R @sess.db imp lower_opts
+                                    mm.deinit ()
+                                where
+                                    /ctrl/Unwind e => do
+                                        when isAllocError e. unwind e
+                                        unless dlist.hasErrors ().
+                                            lower_fallback.appendSlice "lowering failed: " catch ()
+                                            lower_fallback.appendSlice e.msg catch ()
+                            when lower_fallback.len () > 0.
+                                dlist.push .fail 0 sp/SourceSpan{ .source = sid, .span = sp/span_sentinel } (lower_fallback.slice ())
+                            snap.mir_checked_version <- doc.version
+                    else when ir_mod_opt is val im.
+                        im_view = local im
+                        unless im_view.has_errors.
+                            lower_opts = lctx/LowerOptions{
+                                .target = resolved.target
+                                .safety = resolved.safety
+                                .include_tests = false
+                                .source_id = sid
+                            }
+                            lower_fallback = local (/mem/ArrayList R U8).empty
+                            defer lower_fallback.deinit ()
+                            dg/collectDiags R (@dlist). fun ().
+                                do
+                                    mm = local mlow/lowerModule R R @sess.db @im_view lower_opts
+                                    mm.deinit ()
+                                where
+                                    /ctrl/Unwind e => do
+                                        when isAllocError e. unwind e
+                                        unless dlist.hasErrors ().
+                                            lower_fallback.appendSlice "lowering failed: " catch ()
+                                            lower_fallback.appendSlice e.msg catch ()
+                            when lower_fallback.len () > 0.
+                                dlist.push .fail 0 sp/SourceSpan{ .source = sid, .span = sp/span_sentinel } (lower_fallback.slice ())
+                            snap.mir_checked_version <- doc.version
+
+                ;; Convert collected diagnostics into LSP diagnostics
+                when diags_out is val dout.
+                    when dlist.len () == 0 and elab_fallback.len () > 0.
+                        dlist.push .fail 0 sp/SourceSpan{ .source = sid, .span = sp/span_sentinel } (elab_fallback.slice ())
+                    self.appendConvertedDiags sess config docs (doc.uriSlice ()) @resolved sid @dlist encoding dout
+
+                snap
+
+        ;;; Full document analysis with explicit `run_mir` toggle.
+        analyzeDocumentWithMir = fun
+            self: ptr $R2 Self
+            config: ptr $RCp (Config $RC)
+            docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+            doc: ptr $RDp (ds/Document $RD)
+            encoding: pos/Encoding
+            run_mir: Bool
+            diags_out: ptr $ROutPtr (/mem/ArrayList $ROut (proto/Diagnostic ROut))
+        -> () with [
+            /mem/ReadWrite R2
+            /mem/Read RCp
+            /mem/Read RC
+            /mem/Read RDocsPtr
+            /mem/Read RDocs
+            /mem/Read RDp
+            /mem/Read RD
+            /mem/ReadWrite ROutPtr
+            /mem/ReadWrite ROut
+            /mem/Alloc ROut
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /ctrl/Err
+        ].
+            _ = self.analyzeInternal config docs doc encoding run_mir diags_out
+
+        ;;; Full document analysis (with MIR lowering enabled when clean and `not config.frontend_only`).
+        analyzeDocument = fun
+            self: ptr $R2 Self
+            config: ptr $RCp (Config $RC)
+            docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+            doc: ptr $RDp (ds/Document $RD)
+            encoding: pos/Encoding
+            diags_out: ptr $ROutPtr (/mem/ArrayList $ROut (proto/Diagnostic ROut))
+        -> () with [
+            /mem/ReadWrite R2
+            /mem/Read RCp
+            /mem/Read RC
+            /mem/Read RDocsPtr
+            /mem/Read RDocs
+            /mem/Read RDp
+            /mem/Read RD
+            /mem/ReadWrite ROutPtr
+            /mem/ReadWrite ROut
+            /mem/Alloc ROut
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /ctrl/Err
+        ].
+            _ = self.analyzeInternal config docs doc encoding true diags_out
+
+        ;;; Returns a fresh `CachedSnapshot` for `doc` if valid (`doc_version == doc.version and not stale`),
+        ;;; otherwise returns the last healthy snapshot if this version already failed parsing,
+        ;;; or runs frontend analysis (discarding diagnostics) and returns the newly cached snapshot.
+        getOrBuildSnapshot = fun
+            self: ptr $R2 Self
+            config: ptr $RCp (Config $RC)
+            docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+            doc: ptr $RDp (ds/Document $RD)
+            encoding: pos/Encoding
+        -> opt ptr R (CachedSnapshot R)
+            with [
+                /mem/ReadWrite R2
+                /mem/Read RCp
+                /mem/Read RC
+                /mem/Read RDocsPtr
+                /mem/Read RDocs
+                /mem/Read RDp
+                /mem/Read RD
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                when self.getFreshSnapshot doc is val existing.
+                    return existing
+                when self.hasFailedVersion doc.
+                    return self.getAnySnapshot doc
+                no_diags: opt ptr R (/mem/ArrayList R (proto/Diagnostic R)) = null
+                self.analyzeInternal config docs doc encoding false no_diags
+
+        docMatchesDisk = fun
+            self: ptr $R2 Self
+            doc: ptr $RDp (ds/Document $RD)
+        -> Bool with [
+            /mem/Read R2
+            /mem/Read RDp
+            /mem/Read RD
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+        ].
+            self
+            docBytesMatchDisk R doc
+
+        isManifestPath = fun
+            self: ptr $R2 Self
+            doc: ptr $RDp (ds/Document $RD)
+        -> Bool with [/mem/Read R2, /mem/Read RDp, /mem/Read RD].
+            self
+            isManifestDoc doc
+
+test session_stdlib_root_and_manifest_resolution = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        mfs = local (/fs/MemoryFs 'C).empty
+        defer mfs.deinit ()
+        mfs.putFile "/repo/std/ctrl.tess" "public x = I32 1\n" 10
+        mfs.putFile "/repo/app/package.tess" "{ .name = \"demo\", .src = \"src\", .target = \"x86_64\", .mode = \"release-fast\" }\n" 10
+        mfs.putFile "/repo/app/src/main.tess" "public main = fun () -> I32. I32 0\n" 10
+
+        mfs.runRead. fun ().
+            sm = local (SessionManager 'C).init ()
+            defer sm.deinit ()
+            sm.setWorkspaceRoot "/repo"
+
+            cfg = local (Config 'C).init ()
+            defer cfg.deinit ()
+
+            ;; Auto-detect `<workspace_root>/std` via `std/ctrl.tess`
+            auto_opt = sm.effectiveStdlibRoot @cfg
+            match auto_opt.
+                null => /testing/expect false
+                val av => do
+                    a = local av
+                    defer a.deinit ()
+                    /testing/expect. /str/eql (a.slice ()) "/repo/std"
+
+            ;; Config relative stdlib_root resolves against workspace_root
+            cfg.setStdlibRoot "custom_std/"
+            cfg_opt = sm.effectiveStdlibRoot @cfg
+            match cfg_opt.
+                null => /testing/expect false
+                val cv => do
+                    c = local cv
+                    defer c.deinit ()
+                    /testing/expect. /str/eql (c.slice ()) "/repo/custom_std"
+
+            ;; Owned stdlib root takes priority over config
+            sm.setOwnedStdlibRoot "  /opt/tess/std/  "
+            own_opt = sm.effectiveStdlibRoot @cfg
+            match own_opt.
+                null => /testing/expect false
+                val ov => do
+                    o = local ov
+                    defer o.deinit ()
+                    /testing/expect. /str/eql (o.slice ()) "/opt/tess/std"
+
+            ;; Manifest discovery + target/safety mode resolution + docMatchesDisk + isManifestPath
+            docs = local (ds/DocumentStore 'C).init ()
+            defer docs.deinit ()
+            doc = docs.open "file:///repo/app/src/main.tess" 1 "public main = fun () -> I32. I32 0\n"
+            /testing/expect. sm.docMatchesDisk doc
+            /testing/expectFalse (sm.isManifestPath doc)
+
+            mdoc = docs.open "file:///repo/app/package.tess" 1 "{}\n"
+            /testing/expect. sm.isManifestPath mdoc
+            /testing/expectFalse (sm.docMatchesDisk mdoc)
+
+            proj_r = local sm.resolveProjectForDoc @cfg doc
+            defer proj_r.deinit ()
+            /testing/expect. /str/eql (proj_r.pkgRootSlice ()) "/repo/app/src"
+            /testing/expect. /str/eql (proj_r.pkgNameSlice ()) "demo"
+            /testing/expect. proj_r.target.arch == .x86_64
+            /testing/expect. proj_r.safety == .unchecked
+
+test session_analyze_overlay_invalidation_and_diagnostics = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        mfs = local (/fs/MemoryFs 'C).empty
+        defer mfs.deinit ()
+        mfs.putFile "/proj/util.tess" "public val_a : I32 = 10\n" 10
+        mfs.putFile "/proj/main.tess" "u = ~/util\npublic res : I32 = u/val_a\n" 10
+
+        mfs.runRead. fun ().
+            sm = local (SessionManager 'C).init ()
+            defer sm.deinit ()
+            sm.setWorkspaceRoot "/proj"
+
+            cfg = local (Config 'C).init ()
+            defer cfg.deinit ()
+            cfg.setPackageRoot "/proj"
+
+            docs = local (ds/DocumentStore 'C).init ()
+            defer docs.deinit ()
+            util_doc = docs.open "file:///proj/util.tess" 1 "public val_a : I32 = 42\n"
+            main_doc = docs.open "file:///proj/main.tess" 1 "u = ~/util\npublic res : I32 = u/val_a\n"
+
+            ;; Analyze clean main.tess
+            diags1 = local (/mem/ArrayList 'C (proto/Diagnostic 'C)).empty
+            defer deinitDiagnostics @diags1
+            sm.analyzeDocument @cfg @docs main_doc .utf16 @diags1
+            /testing/expectEqual (USize 0) (diags1.len ())
+            snap1 = sm.getFreshSnapshot main_doc orelse unreachable
+            /testing/expect. snap1.deps.len () >= 1
+
+            ;; edit util.tess to break its type and verify transitive invalidation reports main.tess
+            chg_bad = local [
+                (ds/ContentChange 'Constant){
+                    .range = null
+                    .text = "public val_a : I32 = true\n"
+                }
+            ]
+            docs.change "file:///proj/util.tess" 2 chg_bad[0 ..< 1] .utf16
+            stale_uris = local (/mem/ArrayList 'C (/mem/ArrayList 'C U8)).empty
+            defer deinitStringList @stale_uris
+            sm.invalidateDocInSessions @cfg @docs util_doc @stale_uris
+            /testing/expectEqual (USize 1) (stale_uris.len ())
+            /testing/expect. /str/eql (stale_uris[0].slice ()) "file:///proj/main.tess"
+            /testing/expect. sm.getFreshSnapshot main_doc == null
+
+            ;; re-analyzing main.tess surfaces imported-module diagnostic with relatedInformation
+            diags2 = local (/mem/ArrayList 'C (proto/Diagnostic 'C)).empty
+            defer deinitDiagnostics @diags2
+            sm.analyzeDocument @cfg @docs main_doc .utf16 @diags2
+            /testing/expect. diags2.len () >= 1
+            /testing/expect. /str/startsWith (diags2[0].message.slice ()) "in imported module '~/util': "
+            /testing/expect. diags2[0].related_information.len () >= 1
+            /testing/expect. /str/eql (diags2[0].related_information[0].location.uri.slice ()) "file:///proj/util.tess"
+
+            ;; tab encoding error reports exact column without dropping previous snapshot
+            chg_tab = local [
+                (ds/ContentChange 'Constant){
+                    .range = null
+                    .text = "x = 1\n\ty = 2\n"
+                }
+            ]
+            docs.change "file:///proj/main.tess" 2 chg_tab[0 ..< 1] .utf16
+            diags3 = local (/mem/ArrayList 'C (proto/Diagnostic 'C)).empty
+            defer deinitDiagnostics @diags3
+            sm.analyzeDocument @cfg @docs main_doc .utf16 @diags3
+            /testing/expectEqual (USize 1) (diags3.len ())
+            /testing/expectEqual (U32 1) diags3[0].range.start.line
+            /testing/expectEqual (U32 0) diags3[0].range.start.character
+            /testing/expectEqual (U32 1) diags3[0].range.end.character
+            /testing/expect. sm.getAnySnapshot main_doc != null

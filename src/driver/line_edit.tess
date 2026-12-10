@@ -1,0 +1,487 @@
+;;; Pure-Tess terminal line editor for `tess repl`
+;;; Supports POSIX raw mode (`tcgetattr`/`tcsetattr`), ANSI/CSI cursor editing,
+;;; 500-entry history persistence, Tab completion, and clean non-TTY piped mode.
+
+private host_term_raw_enter = external "tess_rt"/"term_raw_enter" fun () -> I32 with [/host/Interop]
+private host_term_raw_exit = external "tess_rt"/"term_raw_exit" fun () -> () with [/host/Interop]
+
+public ReadStatus = enum {
+    .line
+    .eof
+    .interrupted
+}
+
+public ReadLineResult = fun R: Region -> Type.
+    newtype struct {
+        .status: ReadStatus = .eof
+        .text: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        empty = Self{}
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.text.deinit ()
+
+private isUnsupportedTerm = fun () -> Bool with [/host/Interop].
+    t_opt : opt ptr 'Constant slice U8 = (/host/envGet "TERM") catch null
+    t = t_opt orelse return true
+    /str/eql t "dumb" or /str/eql t "cons25" or /str/eql t "emacs"
+
+private readOneByte = fun () -> opt U8 with [/host/Interop].
+    b = local (array 1 U8) [0]
+    n = /host/stdinRead (b[0 ..< 1])
+    if n == 0. null else b[0]
+
+private readNoTtyLine = fun R: Region -> ReadLineResult R
+    with [/mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        ok = local false
+        defer when not ok. out.deinit ()
+        got_any = local false
+        loop do
+            match readOneByte ().
+                null => do
+                    unless got_any.
+                        ok <- true
+                        return (ReadLineResult R){ .status = .eof, .text = out }
+                    break ()
+                val ch => do
+                    got_any <- true
+                    when ch == 10. break ()
+                    when ch != 13.
+                        out.append ch
+        ok <- true
+        (ReadLineResult R){ .status = .line, .text = out }
+
+private refreshLine = fun
+    prompt: ptr $Rp slice U8
+    buf: ptr $Rb slice U8
+    pos: USize
+-> () with [/mem/Read Rp, /mem/Read Rb, /host/Interop].
+    ;; Move to column 0, write prompt + buffer, clear to end of line, position cursor
+    /io/stdout.writeAll "\r"
+    /io/stdout.writeAll prompt
+    /io/stdout.writeAll buf
+    /io/stdout.writeAll "\x1b[0K"
+    target_col = prompt.len + pos
+    /io/stdout.writeAll "\r"
+    when target_col > 0.
+        /io/stdout.writeAll "\x1b["
+        /io/stdout.writeUInt (U64 target_col)
+        /io/stdout.writeAll "C"
+
+private commonPrefixLen = fun cands: ptr $Rc (/mem/ArrayList $R (/mem/ArrayList R U8)) -> USize
+    with [/mem/ReadWrite Rc, /mem/ReadWrite R].
+        when cands.len () == 0. return 0
+        csl = cands.slice ()
+        first = csl[0].slice ()
+        best = local first.len
+        i = local USize 1
+        while i < csl.len.
+            cur = csl[i].slice ()
+            lim = if cur.len < best. cur.len else best
+            k = local USize 0
+            while k < lim and first[k] == cur[k].
+                k <- k + 1
+            best <- k
+            i <- i + 1
+        best
+
+public LineEditor = fun R: Region -> Type.
+    newtype struct {
+        .is_tty: Bool = false
+        .raw_supported: Bool = false
+        .history: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .history_max: USize = 500
+    } with
+        init = fun () -> Self with [/host/Interop].
+            tty = /host/isTty 0
+            raw_ok = tty and not isUnsupportedTerm ()
+            Self{
+                .is_tty = tty
+                .raw_supported = raw_ok
+                .../refl/defaults
+            }
+
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            hsl = self.history.slice ()
+            i = local USize 0
+            while i < hsl.len.
+                hsl[i].deinit ()
+                i <- i + 1
+            self.history.deinit ()
+
+        addHistory = fun self: ptr $Rs Self, line: ptr $Rl slice U8 -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rl, /ctrl/Err].
+                when line.len == 0. return
+                ;; Skip consecutive duplicates
+                when self.history.len () > 0.
+                    hsl = self.history.slice ()
+                    last = hsl[hsl.len - 1].slice ()
+                    when /str/eql last line. return
+                ;; Trim oldest if over max
+                when self.history.len () >= self.history_max and self.history.len () > 0.
+                    hsl = self.history.slice ()
+                    hsl[0].deinit ()
+                    k = local USize 1
+                    while k < hsl.len.
+                        hsl[k - 1] <- hsl[k]
+                        k <- k + 1
+                    _ = self.history.pop ()
+                copy = local (/mem/ArrayList R U8).empty
+                ok = local false
+                defer when not ok. copy.deinit ()
+                copy.appendSlice line
+                self.history.append copy
+                ok <- true
+
+        loadHistory = fun self: ptr $Rs Self, path: ptr $Rp slice U8 -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rp, /fs/FsRead R].
+                raw_opt : opt ptr R slice U8 = (/fs/readFile R path) catch null
+                raw = raw_opt orelse return
+                defer /mem/free raw
+                start = local USize 0
+                i = local USize 0
+                while i <= raw.len.
+                    when i == raw.len or raw[i] == 10.
+                        end_i = local i
+                        when end_i > start and raw[end_i - 1] == 13.
+                            end_i <- end_i - 1
+                        when end_i > start.
+                            self.addHistory raw[start ..< end_i] catch ()
+                        start <- i + 1
+                    i <- i + 1
+
+        saveHistory = fun self: ptr $Rs Self, path: ptr $Rp slice U8 -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rp, /fs/FsWrite R].
+                when self.history.len () == 0. return
+                ;; Create parent dir if possible
+                pdir = /fs/pathDirname path
+                when pdir.len > 0.
+                    /fs/mkdir R pdir catch ()
+                buf = local (/mem/ArrayList R U8).empty
+                defer buf.deinit ()
+                (do
+                    hsl = self.history.slice ()
+                    i = local USize 0
+                    while i < hsl.len.
+                        buf.appendSlice (hsl[i].slice ())
+                        buf.append 10
+                        i <- i + 1
+                    /fs/writeFile path (buf.slice ())) catch ()
+
+        ;;; Reads one line using raw-mode editing (when TTY + supported TERM) or fallback cooked/pipe mode.
+        readLine = fun
+            self: ptr $Rs Self
+            prompt: ptr $Rp slice U8
+            complete_fn: fun buf_sl: ptr R slice U8, out: ptr R (/mem/ArrayList R (/mem/ArrayList R U8)) -> ()
+                with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err]
+        -> ReadLineResult R
+            with [
+                /mem/ReadWrite Rs
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /mem/Read Rp
+                /mem/ReadWrite 'C
+                /host/Interop
+                /ctrl/Err
+            ].
+                unless self.is_tty.
+                    return readNoTtyLine R
+                unless self.raw_supported.
+                    /io/stdout.writeAll prompt
+                    return readNoTtyLine R
+
+                when host_term_raw_enter () != 0.
+                    /io/stdout.writeAll prompt
+                    return readNoTtyLine R
+                defer host_term_raw_exit ()
+
+                buf = local (/mem/ArrayList R U8).empty
+                ok = local false
+                defer when not ok. buf.deinit ()
+
+                saved_cur = local (/mem/ArrayList R U8).empty
+                defer saved_cur.deinit ()
+
+                pos = local USize 0
+                hist_idx = local self.history.len ()
+                refreshLine prompt (buf.slice ()) pos
+
+                loop do
+                    b_opt = readOneByte ()
+                    ch = b_opt orelse do
+                        /io/stdout.writeAll "\r\n"
+                        ok <- true
+                        return (ReadLineResult R){ .status = .eof, .text = buf }
+
+                    ;; Enter (\r or \n)
+                    when ch == 13 or ch == 10.
+                        /io/stdout.writeAll "\r\n"
+                        ok <- true
+                        return (ReadLineResult R){ .status = .line, .text = buf }
+
+                    ;; Ctrl-C (0x03)
+                    when ch == 3.
+                        /io/stdout.writeAll "^C\r\n"
+                        ok <- true
+                        return (ReadLineResult R){ .status = .interrupted, .text = buf }
+
+                    ;; Ctrl-D (0x04): EOF on empty line, delete-char otherwise
+                    when ch == 4.
+                        if buf.len () == 0.
+                            /io/stdout.writeAll "\r\n"
+                            ok <- true
+                            return (ReadLineResult R){ .status = .eof, .text = buf }
+                        else when pos < buf.len ().
+                            bsl = buf.slice ()
+                            k = local pos
+                            while k + 1 < bsl.len.
+                                bsl[k] <- bsl[k + 1]
+                                k <- k + 1
+                            buf.pop ()
+                            refreshLine prompt (buf.slice ()) pos
+                        continue
+
+                    ;; Backspace (0x7f or 0x08)
+                    when ch == 127 or ch == 8.
+                        when pos > 0.
+                            bsl = buf.slice ()
+                            k = local pos - 1
+                            while k + 1 < bsl.len.
+                                bsl[k] <- bsl[k + 1]
+                                k <- k + 1
+                            buf.pop ()
+                            pos <- pos - 1
+                            refreshLine prompt (buf.slice ()) pos
+                        continue
+
+                    ;; Tab (0x09): completion
+                    when ch == 9.
+                        cands = /mem/create R (/mem/ArrayList R (/mem/ArrayList R U8))
+                        cands.* <- (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                        defer do
+                            csl = cands.slice ()
+                            ci = local USize 0
+                            while ci < csl.len.
+                                csl[ci].deinit ()
+                                ci <- ci + 1
+                            cands.deinit ()
+                            /mem/destroy cands
+                        complete_fn (buf.slice ()) cands catch ()
+                        csl = cands.slice ()
+                        if csl.len == 1.
+                            buf.clear ()
+                            buf.appendSlice (csl[0].slice ())
+                            pos <- buf.len ()
+                            refreshLine prompt (buf.slice ()) pos
+                        else when csl.len > 1.
+                            plen = commonPrefixLen cands
+                            if plen > buf.len ().
+                                buf.clear ()
+                                buf.appendSlice ((csl[0].slice ())[0 ..< plen])
+                                pos <- buf.len ()
+                                refreshLine prompt (buf.slice ()) pos
+                            else
+                                /io/stdout.writeAll "\r\n"
+                                ci = local USize 0
+                                while ci < csl.len.
+                                    when ci > 0. /io/stdout.writeAll "  "
+                                    /io/stdout.writeAll (csl[ci].slice ())
+                                    ci <- ci + 1
+                                /io/stdout.writeAll "\r\n"
+                                refreshLine prompt (buf.slice ()) pos
+                        continue
+
+                    ;; Ctrl-A (home), Ctrl-E (end), Ctrl-B (left), Ctrl-F (right)
+                    when ch == 1.
+                        pos <- 0
+                        refreshLine prompt (buf.slice ()) pos
+                        continue
+                    when ch == 5.
+                        pos <- buf.len ()
+                        refreshLine prompt (buf.slice ()) pos
+                        continue
+                    when ch == 2.
+                        when pos > 0. pos <- pos - 1
+                        refreshLine prompt (buf.slice ()) pos
+                        continue
+                    when ch == 6.
+                        when pos < buf.len (). pos <- pos + 1
+                        refreshLine prompt (buf.slice ()) pos
+                        continue
+
+                    ;; Ctrl-U (clear line), Ctrl-K (kill to end), Ctrl-L (clear screen), Ctrl-W (delete prev word)
+                    when ch == 21.
+                        buf.clear ()
+                        pos <- 0
+                        refreshLine prompt (buf.slice ()) pos
+                        continue
+                    when ch == 11.
+                        while buf.len () > pos.
+                            _ = buf.pop ()
+                        refreshLine prompt (buf.slice ()) pos
+                        continue
+                    when ch == 12.
+                        /io/stdout.writeAll "\x1b[2J\x1b[H"
+                        refreshLine prompt (buf.slice ()) pos
+                        continue
+                    when ch == 23.
+                        old_pos : USize = pos
+                        bsl = buf.slice ()
+                        while pos > 0 and bsl[pos - 1] == U8 ' '.
+                            pos <- pos - 1
+                        while pos > 0 and bsl[pos - 1] != U8 ' '.
+                            pos <- pos - 1
+                        diff = old_pos - pos
+                        when diff > 0.
+                            k = local pos
+                            while k + diff < bsl.len.
+                                bsl[k] <- bsl[k + diff]
+                                k <- k + 1
+                            d = local USize 0
+                            while d < diff.
+                                buf.pop ()
+                                d <- d + 1
+                            refreshLine prompt (buf.slice ()) pos
+                        continue
+
+                    ;; Ctrl-P (16) / Ctrl-N (14): history up / down
+                    when ch == 16 or ch == 14.
+                        hsl = self.history.slice ()
+                        if ch == 16.
+                            when hist_idx > 0.
+                                when hist_idx == hsl.len.
+                                    saved_cur.clear ()
+                                    saved_cur.appendSlice (buf.slice ())
+                                hist_idx <- hist_idx - 1
+                                buf.clear ()
+                                buf.appendSlice (hsl[hist_idx].slice ())
+                                pos <- buf.len ()
+                                refreshLine prompt (buf.slice ()) pos
+                        else
+                            when hist_idx < hsl.len.
+                                hist_idx <- hist_idx + 1
+                                buf.clear ()
+                                if hist_idx == hsl.len.
+                                    buf.appendSlice (saved_cur.slice ())
+                                else
+                                    buf.appendSlice (hsl[hist_idx].slice ())
+                                pos <- buf.len ()
+                                refreshLine prompt (buf.slice ()) pos
+                        continue
+
+                    ;; Escape sequence (CSI arrows / Home / End / Delete)
+                    when ch == 27.
+                        s1_opt = readOneByte ()
+                        when s1_opt is val s1, s1 == U8 '['.
+                            s2_opt = readOneByte ()
+                            when s2_opt is val s2.
+                                hsl = self.history.slice ()
+                                if s2 == U8 'A'.
+                                    ;; Up arrow -> history prev
+                                    when hist_idx > 0.
+                                        when hist_idx == hsl.len.
+                                            saved_cur.clear ()
+                                            saved_cur.appendSlice (buf.slice ())
+                                        hist_idx <- hist_idx - 1
+                                        buf.clear ()
+                                        buf.appendSlice (hsl[hist_idx].slice ())
+                                        pos <- buf.len ()
+                                        refreshLine prompt (buf.slice ()) pos
+                                else if s2 == U8 'B'.
+                                    ;; Down arrow -> history next
+                                    when hist_idx < hsl.len.
+                                        hist_idx <- hist_idx + 1
+                                        buf.clear ()
+                                        if hist_idx == hsl.len.
+                                            buf.appendSlice (saved_cur.slice ())
+                                        else
+                                            buf.appendSlice (hsl[hist_idx].slice ())
+                                        pos <- buf.len ()
+                                        refreshLine prompt (buf.slice ()) pos
+                                else if s2 == U8 'C'.
+                                    when pos < buf.len (). pos <- pos + 1
+                                    refreshLine prompt (buf.slice ()) pos
+                                else if s2 == U8 'D'.
+                                    when pos > 0. pos <- pos - 1
+                                    refreshLine prompt (buf.slice ()) pos
+                                else if s2 == U8 'H'.
+                                    pos <- 0
+                                    refreshLine prompt (buf.slice ()) pos
+                                else if s2 == U8 'F'.
+                                    pos <- buf.len ()
+                                    refreshLine prompt (buf.slice ()) pos
+                                else when s2 == U8 '3'.
+                                    ;; Delete key: ESC [ 3 ~
+                                    s3_opt = readOneByte ()
+                                    when s3_opt is val s3, s3 == U8 '~', pos < buf.len ().
+                                        bsl = buf.slice ()
+                                        k = local pos
+                                        while k + 1 < bsl.len.
+                                            bsl[k] <- bsl[k + 1]
+                                            k <- k + 1
+                                        buf.pop ()
+                                        refreshLine prompt (buf.slice ()) pos
+                        continue
+
+                    ;; Printable ASCII / UTF-8 continuation bytes
+                    when ch >= 32.
+                        if pos == buf.len ().
+                            buf.append ch
+                        else
+                            buf.append 0
+                            bsl = buf.slice ()
+                            k = local bsl.len - 1
+                            while k > pos.
+                                bsl[k] <- bsl[k - 1]
+                                k <- k - 1
+                            bsl[pos] <- ch
+                        pos <- pos + 1
+                        refreshLine prompt (buf.slice ()) pos
+
+                ok <- true
+                (ReadLineResult R){ .status = .eof, .text = buf }
+
+;;; Resolves persistent REPL history path:
+;;; `$TESS_REPL_HISTORY` > `$XDG_STATE_HOME/tess/repl_history` > `$HOME/.tess_history`
+public resolveHistoryPath = fun R: Region -> opt (/mem/ArrayList R U8)
+    with [/mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        ov_opt : opt ptr 'Constant slice U8 = (/host/envGet "TESS_REPL_HISTORY") catch null
+        when ov_opt is val ov, ov.len > 0.
+            b = local (/mem/ArrayList R U8).empty
+            ok = local false
+            defer when not ok. b.deinit ()
+            b.appendSlice ov
+            ok <- true
+            return b
+
+        xdg_opt : opt ptr 'Constant slice U8 = (/host/envGet "XDG_STATE_HOME") catch null
+        when xdg_opt is val xdg, xdg.len > 0.
+            b = local (/mem/ArrayList R U8).empty
+            ok = local false
+            defer when not ok. b.deinit ()
+            b.appendSlice xdg
+            when xdg[xdg.len - 1] != U8 '/'. b.append (U8 '/')
+            b.appendSlice "tess/repl_history"
+            ok <- true
+            return b
+
+        home_opt : opt ptr 'Constant slice U8 = (/host/envGet "HOME") catch null
+        when home_opt is val home, home.len > 0.
+            b = local (/mem/ArrayList R U8).empty
+            ok = local false
+            defer when not ok. b.deinit ()
+            b.appendSlice home
+            when home[home.len - 1] != U8 '/'. b.append (U8 '/')
+            b.appendSlice ".tess_history"
+            ok <- true
+            return b
+
+        null

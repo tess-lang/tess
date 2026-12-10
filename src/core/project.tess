@@ -1,0 +1,1031 @@
+;;; Project discovery and Tier-1 declarative `package.tess` manifest loader
+;;;
+;;; `package.tess` is a bare structural table `{ ... }` evaluated purely at compile time
+;;; via the compiler's NbE engine (`elab/evaluateManifestTable`), with zero runtime dependency.
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+db = ~/core/db
+tgt = ~/core/target
+tm = ~/ir/term
+elab = ~/sema/elab/elab
+
+public manifest_filename : ptr 'Constant slice U8 = "package.tess"
+
+;;; Built-in compiler namespaces under `/` that user dependencies cannot shadow
+public isBuiltinNamespace = fun name: ptr $Rs slice U8 -> Bool with [/mem/Read Rs].
+    /str/eql name "instr"
+        or /str/eql name "refl"
+        or /str/eql name "attr"
+        or /str/eql name "ctrl"
+        or /str/eql name "mem"
+        or /str/eql name "host"
+        or /str/eql name "ops"
+        or /str/eql name "unsafe"
+        or /str/eql name "math"
+        or /str/eql name "str"
+        or /str/eql name "io"
+        or /str/eql name "build"
+        or /str/eql name "testing"
+        or /str/eql name "comptime"
+        or /str/eql name "bits"
+        or /str/eql name "hash"
+        or /str/eql name "c"
+        or /str/eql name "gpu"
+        or /str/eql name "fs"
+        or /str/eql name "time"
+        or /str/eql name "json"
+        or /str/eql name "process"
+        or /str/eql name "thread"
+        or /str/eql name "async"
+        or /str/eql name "unicode"
+
+public trimTrailingSep = fun p: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read Rs].
+    n = local p.len
+    while n > 1 and (p[n - 1] == '/' or p[n - 1] == '\\').
+        n <- n - 1
+    p[0 ..< n]
+
+public dirName = fun p_in: ptr $Rs slice U8 -> opt ptr Rs slice U8 with [/mem/Read Rs].
+    p = trimTrailingSep p_in
+    when p.len == 0. return null
+    when p.len == 1 and (p[0] == '/' or p[0] == '\\'). return null
+    i = local p.len
+    while i > 0.
+        i <- i - 1
+        when p[i] == '/' or p[i] == '\\'.
+            when i == 0. return p[0 ..< 1]
+            return p[0 ..< i]
+    null
+
+public baseName = fun p_in: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read Rs].
+    p = trimTrailingSep p_in
+    when p.len == 0. return p
+    i = local p.len
+    while i > 0.
+        i <- i - 1
+        when p[i] == '/' or p[i] == '\\'.
+            return p[(i + 1) ..< p.len]
+    p
+
+public normalizePath = fun
+    R: Region
+    path: ptr $Rs slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    when path.len == 0.
+        out.append '.'
+        return out
+
+    is_abs = path[0] == '/' or path[0] == '\\'
+    seg_starts = local (/mem/ArrayList R USize).empty
+    seg_lens = local (/mem/ArrayList R USize).empty
+    defer do
+        seg_starts.deinit ()
+        seg_lens.deinit ()
+
+    pos = local USize 0
+    while pos < path.len.
+        while pos < path.len and (path[pos] == '/' or path[pos] == '\\').
+            pos <- pos + 1
+        start : USize = pos
+        while pos < path.len and path[pos] != '/' and path[pos] != '\\'.
+            pos <- pos + 1
+        slen = pos - start
+        when slen == 0. continue
+        seg = path[start ..< pos]
+        if /str/eql seg ".".
+            ()
+        else if /str/eql seg "..".
+            cnt = seg_starts.len ()
+            if cnt > 0.
+                prev_st = seg_starts[cnt - 1]
+                prev_ln = seg_lens[cnt - 1]
+                if not /str/eql path[prev_st ..< (prev_st + prev_ln)] "..".
+                    seg_starts.pop ()
+                    _ = seg_lens.pop ()
+                else when not is_abs.
+                    seg_starts.append start
+                    seg_lens.append slen
+            else when not is_abs.
+                seg_starts.append start
+                seg_lens.append slen
+        else
+            seg_starts.append start
+            seg_lens.append slen
+
+    when is_abs. out.append '/'
+    n = seg_starts.len ()
+    i = local USize 0
+    while i < n.
+        when i > 0. out.append '/'
+        st = seg_starts[i]
+        ln = seg_lens[i]
+        out.appendSlice path[st ..< (st + ln)]
+        i <- i + 1
+    when out.len () == 0. out.append '.'
+    out
+
+public resolveJoin = fun
+    R: Region
+    base: ptr $Ra slice U8
+    rel: ptr $Rb slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Ra, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when rel.len > 0 and (rel[0] == '/' or rel[0] == '\\').
+        return normalizePath R rel
+    raw = local (/mem/ArrayList R U8).empty
+    defer raw.deinit ()
+    when base.len > 0 and not /str/eql base ".".
+        raw.appendSlice (trimTrailingSep base)
+        when raw.len () > 0 and raw[raw.len () - 1] != '/'.
+            raw.append '/'
+    raw.appendSlice rel
+    normalizePath R (raw.slice ())
+
+public DepPackage = fun R: Region -> Type.
+    newtype struct {
+        .name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .root_dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .src_dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .package_name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.name.deinit ()
+            self.root_dir.deinit ()
+            self.src_dir.deinit ()
+            self.package_name.deinit ()
+
+private deinitStrList = fun list: ptr $Rl (/mem/ArrayList $R (/mem/ArrayList R U8)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        sl = list.slice ()
+        i = local USize 0
+        while i < sl.len.
+            sl[i].deinit ()
+            i <- i + 1
+        list.deinit ()
+
+public NamedTarget = fun R: Region -> Type.
+    newtype struct {
+        .name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .entry_path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_entry: Bool = false
+        .target: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_target: Bool = false
+        .backend: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_backend: Bool = false
+        .kind: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_kind: Bool = false
+        .mode: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_mode: Bool = false
+        .stack_size: opt U32 = null
+        .extra_heap_pages: opt U32 = null
+        .c_headers: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .include_dirs: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .lib_dirs: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .libs: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .link_cpp: Bool = false
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.name.deinit ()
+            self.entry_path.deinit ()
+            self.target.deinit ()
+            self.backend.deinit ()
+            self.kind.deinit ()
+            self.mode.deinit ()
+            deinitStrList @self.c_headers
+            deinitStrList @self.include_dirs
+            deinitStrList @self.lib_dirs
+            deinitStrList @self.libs
+
+public Manifest = fun R: Region -> Type.
+    newtype struct {
+        .manifest_path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .root_dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .version: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .src_rel: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .src_dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .entry_path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .build_script: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_build_script: Bool = false
+        .build_sandbox: Bool = false
+        .out_dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .target: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_target: Bool = false
+        .backend: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_backend: Bool = false
+        .kind: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_kind: Bool = false
+        .mode: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_mode: Bool = false
+        .stack_size: opt U32 = null
+        .extra_heap_pages: opt U32 = null
+        .c_headers: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .include_dirs: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .lib_dirs: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .libs: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .link_cpp: Bool = false
+        .targets: /mem/ArrayList R (NamedTarget R) = (/mem/ArrayList R (NamedTarget R)).empty
+        .deps: /mem/ArrayList R (DepPackage R) = (/mem/ArrayList R (DepPackage R)).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.manifest_path.deinit ()
+            self.root_dir.deinit ()
+            self.name.deinit ()
+            self.version.deinit ()
+            self.src_rel.deinit ()
+            self.src_dir.deinit ()
+            self.entry_path.deinit ()
+            self.build_script.deinit ()
+            self.out_dir.deinit ()
+            self.target.deinit ()
+            self.backend.deinit ()
+            self.kind.deinit ()
+            self.mode.deinit ()
+            deinitStrList @self.c_headers
+            deinitStrList @self.include_dirs
+            deinitStrList @self.lib_dirs
+            deinitStrList @self.libs
+            ts = self.targets.slice ()
+            ti = local USize 0
+            while ti < ts.len.
+                ts[ti].deinit ()
+                ti <- ti + 1
+            self.targets.deinit ()
+            ds = self.deps.slice ()
+            i = local USize 0
+            while i < ds.len.
+                ds[i].deinit ()
+                i <- i + 1
+            self.deps.deinit ()
+
+        findTarget = fun self: ptr $R2 Self, tname: ptr $Rn slice U8 -> opt USize
+            with [/mem/Read R2, /mem/Read R, /mem/Read Rn].
+                ts = self.targets.slice ()
+                i = local USize 0
+                while i < ts.len.
+                    when /str/eql (ts[i].name.slice ()) tname. return i
+                    i <- i + 1
+                null
+
+        ;;; Configure a `CompilerDb` with this project's `~/` root, package name, and local `/<pkg>/...` deps
+        applyToDb = fun self: ptr $R2 Self, cdb: ptr $Rdb (db/CompilerDb $Rd) -> ()
+            with [
+                /mem/Read R2
+                /mem/Read R
+                /mem/ReadWrite Rdb
+                /mem/ReadWrite Rd
+                /mem/Alloc Rd
+                /ctrl/Err
+            ].
+                cdb.setPackageRoot (self.src_dir.slice ())
+                cdb.setPackageName (self.name.slice ())
+                ds = self.deps.slice ()
+                i = local USize 0
+                while i < ds.len.
+                    cdb.registerDepPackage (ds[i].name.slice ()) (ds[i].root_dir.slice ()) (ds[i].src_dir.slice ()) (ds[i].package_name.slice ())
+                    i <- i + 1
+
+;;; Walks upward from `start_dir` until `package.tess` is found via `SourceLoader`, or returns `null`.
+public discover = fun
+    R: Region
+    start_dir: ptr $Rs slice U8
+-> opt (/mem/ArrayList R U8) with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    db/SourceLoader R
+    /ctrl/Err
+].
+    norm = local normalizePath R start_dir
+    defer norm.deinit ()
+    cur = local trimTrailingSep (norm.slice ())
+
+    loop do
+        cand = local resolveJoin R cur manifest_filename
+        if (db/SourceLoader R).fileExists (cand.slice ()).
+            return cand
+        else
+            cand.deinit ()
+
+        parent = dirName cur orelse return null
+        when /str/eql parent cur. return null
+        cur <- parent
+
+    null
+
+private relativeModulePath = fun
+    R: Region
+    canon_file: ptr $Rf slice U8
+    canon_root: ptr $Rr slice U8
+    prefix: ptr $Rp slice U8
+-> opt (/mem/ArrayList R U8) with [
+    /mem/Read Rf
+    /mem/Read Rr
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless /str/endsWith canon_file ".tess". return null
+    root = trimTrailingSep canon_root
+    when root.len == 0. return null
+    unless /str/startsWith canon_file root. return null
+    when canon_file.len <= root.len. return null
+    sep = canon_file[root.len]
+    when sep != '/' and sep != '\\'. return null
+    rel_ext = canon_file[(root.len + 1) ..< canon_file.len]
+    when rel_ext.len <= 5. return null
+    rel = rel_ext[0 ..< (rel_ext.len - 5)]
+
+    out = local (/mem/ArrayList R U8).empty
+    out.appendSlice prefix
+    i = local USize 0
+    while i < rel.len.
+        b = rel[i]
+        out.append (if b == '\\'. '/' else b)
+        i <- i + 1
+    out
+
+;;; Derives the canonical module path (`~/foo/bar` or `/foo/bar`) for `file_path`
+;;; relative to `stdlib_root_dir` / `package_root_dir` so `../` imports resolve cleanly.
+public deriveModulePath = fun
+    R: Region
+    file_path: ptr $Rf slice U8
+    package_root_dir: opt ptr $Rp slice U8
+    stdlib_root_dir: opt ptr $Rs slice U8
+-> opt (/mem/ArrayList R U8) with [
+    /mem/Read Rf
+    /mem/Read Rp
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when file_path.len == 0 or /str/eql file_path "-". return null
+    cf = local normalizePath R file_path
+    defer cf.deinit ()
+
+    when stdlib_root_dir is val sroot.
+        when sroot.len > 0.
+            cs = local normalizePath R sroot
+            defer cs.deinit ()
+            when relativeModulePath R (cf.slice ()) (cs.slice ()) "/" is val mp.
+                return mp
+
+    when package_root_dir is val proot.
+        when proot.len > 0.
+            cp = local normalizePath R proot
+            defer cp.deinit ()
+            when relativeModulePath R (cf.slice ()) (cp.slice ()) "~/" is val mp.
+                return mp
+
+    null
+
+private failManifest = fun
+    R: Region
+    msg: ptr $Rm slice U8
+-> Never with [/mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, dg/DiagSink R, /ctrl/Err].
+    buf = local (/mem/ArrayList R U8).empty
+    defer buf.deinit ()
+    buf.appendSlice msg
+    dg/emitErrorBuf R sp/SourceSpan{} (buf.slice ())
+    /ctrl/fail 'ManifestError "manifest load failed"
+
+private failManifestField = fun
+    R: Region
+    manifest_path: ptr $Rp slice U8
+    field: ptr $Rf slice U8
+    detail: ptr 'Constant slice U8
+-> Never with [
+    /mem/Read Rp
+    /mem/Read Rf
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    buf = local (/mem/ArrayList R U8).empty
+    defer buf.deinit ()
+    buf.appendSlice "manifest '"
+    buf.appendSlice manifest_path
+    buf.appendSlice "': field '."
+    buf.appendSlice field
+    buf.appendSlice "' "
+    buf.appendSlice detail
+    dg/emitErrorBuf R sp/SourceSpan{} (buf.slice ())
+    /ctrl/fail 'ManifestSchemaError "manifest schema error"
+
+private extractStringField = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb R)
+    v: ids/TermId
+    manifest_path: ptr $Rp slice U8
+    field: ptr $Rf slice U8
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rp
+    /mem/Read Rf
+    /mem/Read Rdb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    s_id = cdb.pool.asString v orelse failManifestField R manifest_path field "must be a string"
+    out = local (/mem/ArrayList R U8).empty
+    out.appendSlice (cdb.nameSlice s_id)
+    out
+
+private extractU32Field = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb R)
+    v: ids/TermId
+    manifest_path: ptr $Rp slice U8
+    field: ptr $Rf slice U8
+-> U32 with [
+    /mem/Read Rp
+    /mem/Read Rf
+    /mem/Read Rdb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    iv = cdb.pool.asInt v orelse failManifestField R manifest_path field "must be a non-negative integer"
+    when iv < I256 0 or iv > I256 0xFFFFFFFF.
+        failManifestField R manifest_path field "is out of U32 range"
+    /instr/castWrap U32 iv
+
+private extractBoolField = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb R)
+    v: ids/TermId
+    manifest_path: ptr $Rp slice U8
+    field: ptr $Rf slice U8
+-> Bool with [
+    /mem/Read Rp
+    /mem/Read Rf
+    /mem/Read Rdb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    cdb.pool.asBool v orelse failManifestField R manifest_path field "must be a boolean"
+
+private extractStringArrayField = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb R)
+    v: ids/TermId
+    manifest_path: ptr $Rp slice U8
+    field: ptr $Rf slice U8
+    resolve_against: opt ptr $Rroot slice U8
+    out: ptr $Rout (/mem/ArrayList R (/mem/ArrayList R U8))
+-> () with [
+    /mem/Read Rp
+    /mem/Read Rf
+    /mem/Read Rroot
+    /mem/Read Rdb
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    ;; unwrap `construct(arr_ty, .array elems)` produced by `[...]` array literals
+    inner = local v
+    when cdb.pool.asOpApp v is val oa.
+        when oa.op == .construct and oa.args.len == 2.
+            inner <- oa.args[1]
+    ;; empty `[]` in infer mode elaborates to empty `.row`
+    when inner == cdb.pool.term_empty_row.
+        return
+    elems = match cdb.pool.getNode inner.
+        .array rng => cdb.pool.getArgs rng
+        _ => failManifestField R manifest_path field "must be an array of strings `[...]`"
+    i = local USize 0
+    while i < elems.len.
+        s_id = cdb.pool.asString elems[i] orelse failManifestField R manifest_path field "elements must be strings"
+        raw = cdb.nameSlice s_id
+        if resolve_against is val base_dir.
+            resolved = resolveJoin R base_dir raw
+            out.append resolved
+        else
+            item = local (/mem/ArrayList R U8).empty
+            item.appendSlice raw
+            out.append item
+        i <- i + 1
+
+private parseNamedTarget = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb R)
+    v: ids/TermId
+    manifest_path: ptr $Rp slice U8
+    tname: ptr $Rn slice U8
+    root_dir: ptr $Rroot slice U8
+-> NamedTarget R with [
+    /mem/Read Rp
+    /mem/Read Rn
+    /mem/Read Rroot
+    /mem/Read Rdb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    tt = match cdb.pool.getNode v.
+        .table x => x
+        _ => failManifestField R manifest_path tname "target entry must be a table `{ ... }`"
+    when tt.splice_count != 0.
+        failManifestField R manifest_path tname "target table must be closed"
+
+    out = local (NamedTarget R){}
+    ok = local false
+    defer when not ok. out.deinit ()
+    out.name.appendSlice tname
+
+    tks = cdb.pool.getArgs tt.keys
+    tvs = cdb.pool.getArgs tt.vals
+    ti = local USize 0
+    while ti < tks.len.
+        kn_id = cdb.pool.asIdent tks[ti] orelse failManifest R "target keys must be identifiers"
+        key = cdb.nameSlice kn_id
+        tv = tvs[ti]
+        if /str/eql key "entry".
+            s = local extractStringField R cdb tv manifest_path "entry"
+            defer s.deinit ()
+            ep = resolveJoin R root_dir (s.slice ())
+            out.entry_path.deinit ()
+            out.entry_path <- ep
+            out.has_entry <- true
+        else if /str/eql key "target".
+            s = extractStringField R cdb tv manifest_path "target"
+            out.target.deinit ()
+            out.target <- s
+            out.has_target <- true
+        else if /str/eql key "backend".
+            s = local extractStringField R cdb tv manifest_path "backend"
+            sl = s.slice ()
+            unless /str/eql sl "c" or /str/eql sl "qbe".
+                s.deinit ()
+                failManifestField R manifest_path "backend" "must be \"c\" or \"qbe\""
+            out.backend.deinit ()
+            out.backend <- s
+            out.has_backend <- true
+        else if /str/eql key "kind".
+            s = local extractStringField R cdb tv manifest_path "kind"
+            sl = s.slice ()
+            unless /str/eql sl "exe" or /str/eql sl "staticlib" or /str/eql sl "sharedlib".
+                s.deinit ()
+                failManifestField R manifest_path "kind" "must be \"exe\", \"staticlib\", or \"sharedlib\""
+            out.kind.deinit ()
+            out.kind <- s
+            out.has_kind <- true
+        else if /str/eql key "mode".
+            s = local extractStringField R cdb tv manifest_path "mode"
+            sl = s.slice ()
+            unless /str/eql sl "debug" or /str/eql sl "release-safe" or /str/eql sl "release-fast".
+                s.deinit ()
+                failManifestField R manifest_path "mode" "must be \"debug\", \"release-safe\", or \"release-fast\""
+            out.mode.deinit ()
+            out.mode <- s
+            out.has_mode <- true
+        else if /str/eql key "stack_size".
+            out.stack_size <- extractU32Field R cdb tv manifest_path "stack_size"
+        else if /str/eql key "extra_heap_pages".
+            out.extra_heap_pages <- extractU32Field R cdb tv manifest_path "extra_heap_pages"
+        else if /str/eql key "c_headers".
+            no_base : opt ptr Rroot slice U8 = null
+            extractStringArrayField R cdb tv manifest_path "c_headers" no_base @out.c_headers
+        else if /str/eql key "include_dirs".
+            extractStringArrayField R cdb tv manifest_path "include_dirs" root_dir @out.include_dirs
+        else if /str/eql key "lib_dirs".
+            extractStringArrayField R cdb tv manifest_path "lib_dirs" root_dir @out.lib_dirs
+        else if /str/eql key "libs".
+            no_base : opt ptr Rroot slice U8 = null
+            extractStringArrayField R cdb tv manifest_path "libs" no_base @out.libs
+        else if /str/eql key "link_cpp".
+            out.link_cpp <- extractBoolField R cdb tv manifest_path "link_cpp"
+        else
+            failManifestField R manifest_path key "is an unknown target field"
+        ti <- ti + 1
+    ok <- true
+    out
+
+private loadInternal = fun
+    R: Region
+    manifest_path: ptr $Rp slice U8
+    visiting: ptr $Rv (/mem/HashMap R /mem/InternId Bool)
+    dep_list: ptr $Rd (/mem/ArrayList R (DepPackage R))
+    seen_deps: ptr $Rs (/mem/HashMap R /mem/InternId Bool)
+    interner: ptr $Ri (/mem/StringInterner R)
+    depth: U32
+-> Manifest R with [
+    /mem/Read Rp
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Rd
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Ri
+    /mem/ReadWrite R
+    /mem/Alloc R
+    db/SourceLoader R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    canon_manifest = local normalizePath R manifest_path
+    canon_ok = local false
+    defer when not canon_ok. canon_manifest.deinit ()
+
+    visit_key = interner.intern (canon_manifest.slice ())
+    when visiting.get visit_key orelse false.
+        buf = local (/mem/ArrayList R U8).empty
+        defer buf.deinit ()
+        buf.appendSlice "cyclic package dependency detected involving '"
+        buf.appendSlice manifest_path
+        buf.append '\''
+        dg/emitErrorBuf R sp/SourceSpan{} (buf.slice ())
+        /ctrl/fail 'CyclicDependency "cyclic package dependency"
+
+    visiting.put visit_key true
+    defer visiting.put visit_key false catch ()
+
+    root_dir = local (/mem/ArrayList R U8).empty
+    match dirName (canon_manifest.slice ()).
+        val d => root_dir.appendSlice d
+        null => root_dir.append '.'
+    root_ok = local false
+    defer when not root_ok. root_dir.deinit ()
+
+    ;; evaluate `package.tess` in an isolated temporary CompilerDb via Tier-1 NbE
+    m_db = local (db/CompilerDb R).init (tgt/hostNative ())
+    defer m_db.deinit ()
+    m_db.setPackageRoot (root_dir.slice ())
+
+    sid = match m_db.loadSourceResult (canon_manifest.slice ()).
+        .ok s => s
+        .err le => do
+            buf = local (/mem/ArrayList R U8).empty
+            defer buf.deinit ()
+            dg/formatSourceLoadError "manifest" (canon_manifest.slice ()) le true @buf
+            dg/emitErrorBuf R sp/SourceSpan{} (buf.slice ())
+            /ctrl/fail 'ManifestIoError "failed to load manifest"
+
+    norm = elab/evaluateComptimeExpr R @m_db sid
+
+    td = match m_db.pool.getNode norm.
+        .table x => x
+        _ => failManifest R "manifest must evaluate to a table '{ ... }'"
+    when td.splice_count != 0.
+        failManifest R "manifest table must be closed (no unresolved splices)"
+
+    ks = m_db.pool.getArgs td.keys
+    vs = m_db.pool.getArgs td.vals
+
+    name_buf = local (/mem/ArrayList R U8).empty
+    has_name = local false
+    ver_buf = local (/mem/ArrayList R U8).empty
+    has_ver = local false
+    src_rel_buf = local (/mem/ArrayList R U8).empty
+    has_src_rel = local false
+    entry_rel_buf = local (/mem/ArrayList R U8).empty
+    has_entry_rel = local false
+    build_rel_buf = local (/mem/ArrayList R U8).empty
+    has_build_rel = local false
+    out_rel_buf = local (/mem/ArrayList R U8).empty
+    has_out_rel = local false
+    target_buf = local (/mem/ArrayList R U8).empty
+    has_target = local false
+    backend_buf = local (/mem/ArrayList R U8).empty
+    has_backend = local false
+    kind_buf = local (/mem/ArrayList R U8).empty
+    has_kind = local false
+    mode_buf = local (/mem/ArrayList R U8).empty
+    has_mode = local false
+    stack_size_init : opt U32 = null
+    stack_size = local stack_size_init
+    extra_heap_init : opt U32 = null
+    extra_heap = local extra_heap_init
+    build_sandbox = local false
+    link_cpp = local false
+    c_headers_buf = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    include_dirs_buf = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    lib_dirs_buf = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    libs_buf = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    targets_buf = local (/mem/ArrayList R (NamedTarget R)).empty
+    deps_tbl_init : opt ids/TermId = null
+    deps_tbl = local deps_tbl_init
+
+    done_ok = local false
+    defer when not done_ok.
+        name_buf.deinit ()
+        ver_buf.deinit ()
+        src_rel_buf.deinit ()
+        entry_rel_buf.deinit ()
+        build_rel_buf.deinit ()
+        out_rel_buf.deinit ()
+        target_buf.deinit ()
+        backend_buf.deinit ()
+        kind_buf.deinit ()
+        mode_buf.deinit ()
+        deinitStrList @c_headers_buf
+        deinitStrList @include_dirs_buf
+        deinitStrList @lib_dirs_buf
+        deinitStrList @libs_buf
+        ts_cl = targets_buf.slice ()
+        ti_cl = local USize 0
+        while ti_cl < ts_cl.len.
+            ts_cl[ti_cl].deinit ()
+            ti_cl <- ti_cl + 1
+        targets_buf.deinit ()
+
+    i = local USize 0
+    while i < ks.len.
+        kn_id = m_db.pool.asIdent ks[i] orelse failManifest R "manifest keys must be identifiers (e.g. '.name = \"app\"')"
+        key = m_db.nameSlice kn_id
+        v = vs[i]
+
+        if /str/eql key "name".
+            s = local extractStringField R @m_db v manifest_path "name"
+            name_buf.deinit ()
+            name_buf <- s
+            has_name <- true
+        else if /str/eql key "version".
+            s = local extractStringField R @m_db v manifest_path "version"
+            ver_buf.deinit ()
+            ver_buf <- s
+            has_ver <- true
+        else if /str/eql key "src".
+            s = local extractStringField R @m_db v manifest_path "src"
+            src_rel_buf.deinit ()
+            src_rel_buf <- s
+            has_src_rel <- true
+        else if /str/eql key "entry".
+            s = local extractStringField R @m_db v manifest_path "entry"
+            entry_rel_buf.deinit ()
+            entry_rel_buf <- s
+            has_entry_rel <- true
+        else if /str/eql key "build".
+            s = local extractStringField R @m_db v manifest_path "build"
+            build_rel_buf.deinit ()
+            build_rel_buf <- s
+            has_build_rel <- true
+        else if /str/eql key "out_dir".
+            s = local extractStringField R @m_db v manifest_path "out_dir"
+            out_rel_buf.deinit ()
+            out_rel_buf <- s
+            has_out_rel <- true
+        else if /str/eql key "target".
+            s = local extractStringField R @m_db v manifest_path "target"
+            target_buf.deinit ()
+            target_buf <- s
+            has_target <- true
+        else if /str/eql key "backend".
+            s = local extractStringField R @m_db v manifest_path "backend"
+            sl = s.slice ()
+            unless /str/eql sl "c" or /str/eql sl "qbe".
+                s.deinit ()
+                failManifestField R manifest_path "backend" "must be \"c\" or \"qbe\""
+            backend_buf.deinit ()
+            backend_buf <- s
+            has_backend <- true
+        else if /str/eql key "kind".
+            s = local extractStringField R @m_db v manifest_path "kind"
+            sl = s.slice ()
+            unless /str/eql sl "exe" or /str/eql sl "staticlib" or /str/eql sl "sharedlib".
+                s.deinit ()
+                failManifestField R manifest_path "kind" "must be \"exe\", \"staticlib\", or \"sharedlib\""
+            kind_buf.deinit ()
+            kind_buf <- s
+            has_kind <- true
+        else if /str/eql key "mode".
+            s = local extractStringField R @m_db v manifest_path "mode"
+            sl = s.slice ()
+            unless /str/eql sl "debug" or /str/eql sl "release-safe" or /str/eql sl "release-fast".
+                s.deinit ()
+                failManifestField R manifest_path "mode" "must be \"debug\", \"release-safe\", or \"release-fast\""
+            mode_buf.deinit ()
+            mode_buf <- s
+            has_mode <- true
+        else if /str/eql key "stack_size".
+            stack_size <- extractU32Field R @m_db v manifest_path "stack_size"
+        else if /str/eql key "extra_heap_pages".
+            extra_heap <- extractU32Field R @m_db v manifest_path "extra_heap_pages"
+        else if /str/eql key "build_sandbox".
+            build_sandbox <- extractBoolField R @m_db v manifest_path "build_sandbox"
+        else if /str/eql key "link_cpp".
+            link_cpp <- extractBoolField R @m_db v manifest_path "link_cpp"
+        else if /str/eql key "c_headers".
+            no_base : opt ptr R slice U8 = null
+            extractStringArrayField R @m_db v manifest_path "c_headers" no_base @c_headers_buf
+        else if /str/eql key "include_dirs".
+            extractStringArrayField R @m_db v manifest_path "include_dirs" (root_dir.slice ()) @include_dirs_buf
+        else if /str/eql key "lib_dirs".
+            extractStringArrayField R @m_db v manifest_path "lib_dirs" (root_dir.slice ()) @lib_dirs_buf
+        else if /str/eql key "libs".
+            no_base : opt ptr R slice U8 = null
+            extractStringArrayField R @m_db v manifest_path "libs" no_base @libs_buf
+        else if /str/eql key "targets".
+            tt_outer = match m_db.pool.getNode v.
+                .table x => x
+                _ => failManifestField R manifest_path "targets" "must be a table '{ .name = { ... } }'"
+            when tt_outer.splice_count != 0.
+                failManifestField R manifest_path "targets" "table must be closed"
+            tks_o = m_db.pool.getArgs tt_outer.keys
+            tvs_o = m_db.pool.getArgs tt_outer.vals
+            toi = local USize 0
+            while toi < tks_o.len.
+                tk_id = m_db.pool.asIdent tks_o[toi] orelse failManifest R "manifest '.targets' keys must be target identifiers"
+                tname = m_db.nameSlice tk_id
+                nt = parseNamedTarget R @m_db tvs_o[toi] manifest_path tname (root_dir.slice ())
+                targets_buf.append nt
+                toi <- toi + 1
+        else if /str/eql key "deps".
+            dt = match m_db.pool.getNode v.
+                .table x => x
+                _ => failManifestField R manifest_path "deps" "must be a table '{ .pkg = \"path\" }'"
+            when dt.splice_count != 0.
+                failManifestField R manifest_path "deps" "table must be closed"
+            deps_tbl <- v
+        else
+            failManifestField R manifest_path key "is an unknown manifest field"
+        i <- i + 1
+
+    unless has_name.
+        bn = baseName (root_dir.slice ())
+        if bn.len > 0 and not /str/eql bn ".".
+            name_buf.appendSlice bn
+        else
+            name_buf.appendSlice "app"
+    unless has_ver.
+        ver_buf.appendSlice "0.1.0"
+    unless has_src_rel.
+        src_rel_buf.appendSlice "src"
+
+    src_dir = local resolveJoin R (root_dir.slice ()) (src_rel_buf.slice ())
+    src_dir_ok = local false
+    defer when not src_dir_ok. src_dir.deinit ()
+
+    entry_path = local (if has_entry_rel.
+        resolveJoin R (root_dir.slice ()) (entry_rel_buf.slice ())
+    else
+        resolveJoin R (src_dir.slice ()) "main.tess")
+    entry_rel_buf.deinit ()
+    entry_ok = local false
+    defer when not entry_ok. entry_path.deinit ()
+
+    build_script = local (if has_build_rel.
+        resolveJoin R (root_dir.slice ()) (build_rel_buf.slice ())
+    else
+        (/mem/ArrayList R U8).empty)
+    build_rel_buf.deinit ()
+    build_ok = local false
+    defer when not build_ok. build_script.deinit ()
+
+    out_dir = local (if has_out_rel.
+        resolveJoin R (root_dir.slice ()) (out_rel_buf.slice ())
+    else
+        resolveJoin R (root_dir.slice ()) "tess-out")
+    out_rel_buf.deinit ()
+    out_ok = local false
+    defer when not out_ok. out_dir.deinit ()
+
+    ;; resolve local path dependencies recursively
+    when deps_tbl is val dtv.
+        dt = match m_db.pool.getNode dtv.
+            .table x => x
+            _ => unreachable
+        dks = m_db.pool.getArgs dt.keys
+        dvs = m_db.pool.getArgs dt.vals
+        di = local USize 0
+        while di < dks.len.
+            dk_id = m_db.pool.asIdent dks[di] orelse failManifest R "manifest '.deps' keys must be package identifiers"
+            dep_name = m_db.nameSlice dk_id
+            when isBuiltinNamespace dep_name.
+                buf = local (/mem/ArrayList R U8).empty
+                defer buf.deinit ()
+                buf.appendSlice "manifest '"
+                buf.appendSlice manifest_path
+                buf.appendSlice "': dependency '."
+                buf.appendSlice dep_name
+                buf.appendSlice "' shadows built-in compiler namespace '/"
+                buf.appendSlice dep_name
+                buf.append '\''
+                dg/emitErrorBuf R sp/SourceSpan{} (buf.slice ())
+                /ctrl/fail 'ShadowedBuiltinNamespace "dependency shadows built-in namespace"
+
+            dep_rel = local extractStringField R @m_db dvs[di] manifest_path dep_name
+            defer dep_rel.deinit ()
+
+            dep_dir = local resolveJoin R (root_dir.slice ()) (dep_rel.slice ())
+            dep_manifest = local resolveJoin R (dep_dir.slice ()) manifest_filename
+            defer dep_manifest.deinit ()
+
+            dep_key = interner.intern dep_name
+            if (db/SourceLoader R).fileExists (dep_manifest.slice ()).
+                sub = local loadInternal R (dep_manifest.slice ()) visiting dep_list seen_deps interner (depth + 1)
+                defer sub.deinit ()
+                if not (seen_deps.get dep_key orelse false).
+                    dp = local (DepPackage R){}
+                    dp.name.appendSlice dep_name
+                    dp.root_dir <- dep_dir
+                    dp.src_dir.appendSlice (sub.src_dir.slice ())
+                    dp.package_name.appendSlice (sub.name.slice ())
+                    dep_list.append dp
+                    seen_deps.put dep_key true
+                else
+                    dep_dir.deinit ()
+            else
+                if not (seen_deps.get dep_key orelse false).
+                    dp = local (DepPackage R){}
+                    dp.name.appendSlice dep_name
+                    dp.src_dir.appendSlice (dep_dir.slice ())
+                    dp.root_dir <- dep_dir
+                    dp.package_name.appendSlice dep_name
+                    dep_list.append dp
+                    seen_deps.put dep_key true
+                else
+                    dep_dir.deinit ()
+            di <- di + 1
+
+    final_deps = local (/mem/ArrayList R (DepPackage R)).empty
+    when depth == 0.
+        final_deps <- dep_list.*
+        dep_list.* <- (/mem/ArrayList R (DepPackage R)).empty
+
+    canon_ok <- true
+    root_ok <- true
+    src_dir_ok <- true
+    entry_ok <- true
+    build_ok <- true
+    out_ok <- true
+    done_ok <- true
+
+    (Manifest R){
+        .manifest_path = canon_manifest
+        .root_dir = root_dir
+        .name = name_buf
+        .version = ver_buf
+        .src_rel = src_rel_buf
+        .src_dir = src_dir
+        .entry_path = entry_path
+        .build_script = build_script
+        .has_build_script = has_build_rel
+        .build_sandbox = build_sandbox
+        .out_dir = out_dir
+        .target = target_buf
+        .has_target = has_target
+        .backend = backend_buf
+        .has_backend = has_backend
+        .kind = kind_buf
+        .has_kind = has_kind
+        .mode = mode_buf
+        .has_mode = has_mode
+        .stack_size = stack_size
+        .extra_heap_pages = extra_heap
+        .c_headers = c_headers_buf
+        .include_dirs = include_dirs_buf
+        .lib_dirs = lib_dirs_buf
+        .libs = libs_buf
+        .link_cpp = link_cpp
+        .targets = targets_buf
+        .deps = final_deps
+    }
+
+;;; Loads and validates a `package.tess` manifest (and recursively resolves local `.deps`)
+;;; purely via Tier-1 NbE evaluation.
+public load = fun
+    R: Region
+    manifest_path: ptr $Rp slice U8
+-> Manifest R with [
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    db/SourceLoader R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    visiting = local (/mem/HashMap R /mem/InternId Bool).empty
+    defer visiting.deinit ()
+    dep_list = local (/mem/ArrayList R (DepPackage R)).empty
+    defer do
+        ds = dep_list.slice ()
+        i = local USize 0
+        while i < ds.len.
+            ds[i].deinit ()
+            i <- i + 1
+        dep_list.deinit ()
+    seen_deps = local (/mem/HashMap R /mem/InternId Bool).empty
+    defer seen_deps.deinit ()
+    interner = local (/mem/StringInterner R).empty
+    defer interner.deinit ()
+
+    loadInternal R manifest_path @visiting @dep_list @seen_deps @interner 0

@@ -1,0 +1,1791 @@
+;;; Native QBE/C11 test discovery, combined compilation, caching, isolated parallel execution, and reporting
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+proj = ~/core/project
+tm = ~/ir/term
+irmod = ~/ir/module
+elab = ~/sema/elab/elab
+mmod = ~/mir/module
+mver = ~/mir/verify
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+mopt = ~/mir/opt/pipeline
+qem = ~/qbe/emitter
+cem = ~/c/emitter
+qty = ~/qbe/types
+cli = ~/driver/cli
+nat = ~/driver/native
+srb = ~/driver/soft_rt_build
+cache = ~/driver/cache
+sha = ~/driver/sha256
+
+private OwnedStr = fun R: Region -> Type.
+    /mem/ArrayList R U8
+
+private TestCase = fun R: Region -> Type.
+    newtype struct {
+        .export_name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .display_name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.export_name.deinit ()
+            self.display_name.deinit ()
+
+private CachedTestSuite = fun R: Region -> Type.
+    newtype struct {
+        .exe_path: OwnedStr R = (OwnedStr R).empty
+        .cases: /mem/ArrayList R (TestCase R) = (/mem/ArrayList R (TestCase R)).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.exe_path.deinit ()
+            cs = self.cases.slice ()
+            i = local USize 0
+            while i < cs.len.
+                cs[i].deinit ()
+                i <- i + 1
+            self.cases.deinit ()
+
+private TestRunResult = fun R: Region -> Type.
+    newtype struct {
+        .done: Bool = false
+        .spawn_failed: Bool = false
+        .exit_code: I32 = 0
+        .dur_ns: U64 = 0
+        .stdout: OwnedStr R = (OwnedStr R).empty
+        .stderr: OwnedStr R = (OwnedStr R).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.stdout.deinit ()
+            self.stderr.deinit ()
+
+private WorkerSlot = fun R: Region -> Type.
+    newtype struct {
+        .active: Bool = false
+        .was_killed: Bool = false
+        .pid: I64 = 0
+        .case_idx: USize = 0
+        .start_ns: I64 = 0
+        .out_path: OwnedStr R = (OwnedStr R).empty
+        .err_path: OwnedStr R = (OwnedStr R).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.out_path.deinit ()
+            self.err_path.deinit ()
+
+private strLess = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        n = if a.len < b.len. a.len else b.len
+        i = local USize 0
+        while i < n.
+            when a[i] != b[i]. return a[i] < b[i]
+            i <- i + 1
+        a.len < b.len
+
+private containsSubstr = fun hay: ptr $Ra slice U8, needle: ptr $Rb slice U8 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when needle.len == 0. return true
+        when needle.len > hay.len. return false
+        i = local USize 0
+        while i + needle.len <= hay.len.
+            ok = local true
+            j = local USize 0
+            while j < needle.len.
+                when hay[i + j] != needle[j].
+                    ok <- false
+                    break
+                j <- j + 1
+            when ok. return true
+            i <- i + 1
+        false
+
+private matchesFilters = fun
+    name: ptr $Rs slice U8
+    filters: ptr $Rf slice (ptr 'Constant slice U8)
+-> Bool with [/mem/Read Rs, /mem/Read Rf].
+    when filters.len == 0. return true
+    i = local USize 0
+    while i < filters.len.
+        when containsSubstr name filters[i]. return true
+        i <- i + 1
+    false
+
+private collectTessFiles = fun
+    path: ptr $Rp slice U8
+    out: ptr $Ro (/mem/ArrayList $R (OwnedStr R))
+-> () with [
+    /mem/Read Rp
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    st_opt : opt /fs/FileStat = (/fs/stat R path) catch null
+    st = st_opt orelse return
+    if st.kind == .file.
+        when /str/endsWith path ".tess".
+            s = local (/mem/ArrayList R U8).empty
+            unwind defer s.deinit ()
+            s.appendSlice path
+            out.append s
+    else when st.kind == .directory.
+        packed_opt : opt ptr R slice U8 = (/fs/readDirPacked R path) catch null
+        when packed_opt is val packed.
+            defer when packed.len > 0. /mem/free packed
+            it = local /fs/dirIter packed
+            loop do
+                ent = it.next () orelse break
+                child = local proj/resolveJoin R path ent
+                defer child.deinit ()
+                collectTessFiles (child.slice ()) out
+
+private fileHasMatchingTestAst = fun
+    cdb: ptr $Rdb (db/CompilerDb $R)
+    sid: ids/SourceId
+    file_path: ptr $Rf slice U8
+    manifest_root: opt ptr $Rm slice U8
+    filters: ptr $Rflt slice (ptr 'Constant slice U8)
+-> Bool with [
+    /mem/ReadWrite Rdb
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/Read Rflt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    ast_ptr = cdb.getOrParseAst sid
+    sf = cdb.sourcePtr sid
+    roots = ast_ptr.roots.slice ()
+    i = local USize 0
+    while i < roots.len.
+        n = ast_ptr.nodes[roots[i].toUSize ()]
+        when n.kind is .test_vis inner.
+            when filters.len == 0. return true
+            inner_n = ast_ptr.nodes[inner.toUSize ()]
+            lhs_opt : opt ids/AstId = match inner_n.kind.
+                .def pp => pp.lhs
+                .decl pp => pp.lhs
+                _ => null
+            match lhs_opt.
+                null => return true
+                val lhs_id => do
+                    lhs_n = ast_ptr.nodes[lhs_id.toUSize ()]
+                    name_id = match lhs_n.kind.
+                        .decl pp => pp.lhs
+                        _ => lhs_id
+                    name_n = ast_ptr.nodes[name_id.toUSize ()]
+                    match name_n.kind.
+                        .name => do
+                            short_nm = sp/sliceSpan (sf.contentSlice ()) name_n.span
+                            disp = local deriveDisplayNameFromShort R file_path manifest_root short_nm
+                            defer disp.deinit ()
+                            when matchesFilters (disp.slice ()) filters. return true
+                        _ => return true
+        i <- i + 1
+    false
+
+private deriveDisplayNameFromShort = fun
+    R: Region
+    file_path: ptr $Rf slice U8
+    manifest_root: opt ptr $Rr slice U8
+    short_name: ptr $Rs slice U8
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rf
+    /mem/Read Rr
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    rel = local file_path
+    when manifest_root is val mr.
+        mtrim = proj/trimTrailingSep mr
+        when /str/startsWith file_path mtrim and file_path.len > mtrim.len.
+            sep = file_path[mtrim.len]
+            when sep == U8 '/' or sep == U8 '\\'.
+                rel <- file_path[(mtrim.len + 1) ..< file_path.len]
+
+    mod_label = if /str/endsWith rel ".tess" and rel.len > 5.
+        rel[0 ..< (rel.len - 5)]
+    else rel
+
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.appendSlice mod_label
+    out.appendSlice "::"
+    out.appendSlice short_name
+    out
+
+private buildUniqueExportName = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb R)
+    display_name: ptr $Rd slice U8
+    used: ptr $Ru (/mem/HashMap R /mem/InternId Bool)
+-> /mem/ArrayList R U8 with [
+    /mem/ReadWrite Rdb
+    /mem/Read Rd
+    /mem/ReadWrite Ru
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    base = local (/mem/ArrayList R U8).empty
+    unwind defer base.deinit ()
+    base.appendSlice "__tess_test_"
+    qty/writeSanitizedIdent display_name @base
+
+    base_id = cdb.intern (base.slice ())
+    unless used.contains base_id.
+        used.put base_id true
+        return base
+
+    suffix = local U64 2
+    loop do
+        cand = local (/mem/ArrayList R U8).empty
+        unwind defer cand.deinit ()
+        cand.appendSlice (base.slice ())
+        cand.append (U8 '_')
+        qty/writeU64 @cand suffix
+        cid = cdb.intern (cand.slice ())
+        unless used.contains cid.
+            used.put cid true
+            base.deinit ()
+            return cand
+        cand.deinit ()
+        suffix <- suffix + 1
+
+private writeMs2 = fun ns_delta: U64 -> () with [/host/Interop].
+    ;; Formats nanoseconds as `<ms>.<hundredths>ms`
+    hundredths = ns_delta / U64 10_000
+    whole = hundredths / U64 100
+    frac = hundredths % U64 100
+    buf = local (array 32 U8) undefined
+    n = local USize 0
+    if whole == 0.
+        buf[0] <- U8 '0'
+        n <- 1
+    else
+        tmp = local (array 24 U8) undefined
+        k = local USize 0
+        v = local whole
+        while v > 0.
+            tmp[k] <- U8 '0' + (/instr/castWrap U8 (v % 10))
+            v <- v / 10
+            k <- k + 1
+        j = local USize 0
+        while j < k.
+            buf[j] <- tmp[k - 1 - j]
+            j <- j + 1
+        n <- k
+    buf[n] <- U8 '.'
+    n <- n + 1
+    buf[n] <- U8 '0' + (/instr/castWrap U8 (frac / 10))
+    n <- n + 1
+    buf[n] <- U8 '0' + (/instr/castWrap U8 (frac % 10))
+    n <- n + 1
+    buf[n] <- U8 'm'
+    n <- n + 1
+    buf[n] <- U8 's'
+    n <- n + 1
+    /io/stdout.writeAll buf[0 ..< n]
+
+private writeSec2 = fun ns_delta: U64 -> () with [/host/Interop].
+    hundredths = ns_delta / U64 10_000_000
+    whole = hundredths / U64 100
+    frac = hundredths % U64 100
+    buf = local (array 32 U8) undefined
+    n = local USize 0
+    if whole == 0.
+        buf[0] <- U8 '0'
+        n <- 1
+    else
+        tmp = local (array 24 U8) undefined
+        k = local USize 0
+        v = local whole
+        while v > 0.
+            tmp[k] <- U8 '0' + (/instr/castWrap U8 (v % 10))
+            v <- v / 10
+            k <- k + 1
+        j = local USize 0
+        while j < k.
+            buf[j] <- tmp[k - 1 - j]
+            j <- j + 1
+        n <- k
+    buf[n] <- U8 '.'
+    n <- n + 1
+    buf[n] <- U8 '0' + (/instr/castWrap U8 (frac / 10))
+    n <- n + 1
+    buf[n] <- U8 '0' + (/instr/castWrap U8 (frac % 10))
+    n <- n + 1
+    buf[n] <- U8 's'
+    n <- n + 1
+    /io/stdout.writeAll buf[0 ..< n]
+
+private writeUSizeStdout = fun v_in: USize -> () with [/host/Interop].
+    buf = local (array 24 U8) undefined
+    n = local USize 0
+    if v_in == 0.
+        buf[0] <- U8 '0'
+        n <- 1
+    else
+        tmp = local (array 24 U8) undefined
+        k = local USize 0
+        v = local v_in
+        while v > 0.
+            tmp[k] <- U8 '0' + (/instr/castWrap U8 (v % 10))
+            v <- v / 10
+            k <- k + 1
+        j = local USize 0
+        while j < k.
+            buf[j] <- tmp[k - 1 - j]
+            j <- j + 1
+        n <- k
+    /io/stdout.writeAll buf[0 ..< n]
+
+private ansi_reset : ptr 'Constant slice U8 = "\x1b[0m"
+private ansi_green_bold : ptr 'Constant slice U8 = "\x1b[1;32m"
+private ansi_red_bold : ptr 'Constant slice U8 = "\x1b[1;31m"
+private ansi_dim : ptr 'Constant slice U8 = "\x1b[2m"
+
+private appendFixed2 = fun hundredths: U64, out: ptr $Ro (/mem/ArrayList $R U8) -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        whole = hundredths / U64 100
+        frac = hundredths % U64 100
+        w = /io/arrayListWriter out
+        w.writeUInt whole
+        out.append (U8 '.')
+        out.append (U8 '0' + (/instr/castWrap U8 (frac / 10)))
+        out.append (U8 '0' + (/instr/castWrap U8 (frac % 10)))
+
+private renderDiags = fun
+    cdb: ptr $Rc (db/CompilerDb $R)
+    dlist: ptr $Rd (dg/DiagList R)
+    stage: ptr 'Constant slice U8
+    render_opts: dg/RenderOptions
+-> () with [/mem/Read Rc, /mem/Read Rd, /mem/Read R, /host/Interop].
+    ds = dlist.items ()
+    errs = local USize 0
+    warns = local USize 0
+    suppressed = local USize 0
+    i = local USize 0
+    while i < ds.len.
+        dp = dlist.items_buf.getPtr i catch unreachable
+        sev : dg/Severity = if
+            render_opts.warnings_as_errors
+            dp.severity == .warn
+        .
+            .fail else dp.severity
+        unless render_opts.quiet and sev == .warn.
+            if sev == .fail.
+                if errs >= render_opts.max_errors.
+                    suppressed <- suppressed + 1
+                else
+                    errs <- errs + 1
+                    maybe_sf : opt ptr R (sp/SourceFile R) = if dp.loc.source.isValid ().
+                        cdb.sourcePtr dp.loc.source
+                    else null
+                    dg/renderDiagnosticWithOpts R dp stage maybe_sf render_opts
+            else
+                when sev == .warn. warns <- warns + 1
+                maybe_sf : opt ptr R (sp/SourceFile R) = if dp.loc.source.isValid ().
+                    cdb.sourcePtr dp.loc.source
+                else null
+                dg/renderDiagnosticWithOpts R dp stage maybe_sf render_opts
+        i <- i + 1
+    when suppressed > 0 and render_opts.format == .human.
+        /io/stderr.writeAll "note: "
+        /io/stderr.writeUInt (U64 suppressed)
+        /io/stderr.writeAll " additional error(s) suppressed (`--max-errors="
+        /io/stderr.writeUInt (U64 render_opts.max_errors)
+        /io/stderr.writeAll "`)\n"
+
+private hasEffectiveErrors = fun dlist: ptr $Rd (dg/DiagList $R), render_opts: dg/RenderOptions -> Bool
+    with [/mem/Read Rd].
+        dlist.hasErrors () or (render_opts.warnings_as_errors and dlist.warn_count > 0)
+
+private resolveAbs = fun R: Region, path: ptr $Rp slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        rp_opt : opt ptr R slice U8 = (/fs/realpath R path) catch null
+        when rp_opt is val rp.
+            defer /mem/free rp
+            return proj/normalizePath R rp
+        cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+        when cwd_opt is val cwd_p.
+            defer /mem/free cwd_p
+            return proj/resolveJoin R cwd_p path
+        proj/normalizePath R path
+
+private modeKeyStr = fun m: tgt/BuildMode -> ptr 'Constant slice U8.
+    match m.
+        .debug => "debug"
+        .release_safe => "release_safe"
+        .release_fast => "release_fast"
+
+private safetyKeyStr = fun s: tgt/SafetyMode -> ptr 'Constant slice U8.
+    match s.
+        .safe => "safe"
+        .unchecked => "unchecked"
+
+private mirOptKeyStr = fun l: tgt/OptLevel -> ptr 'Constant slice U8.
+    match l.
+        .none => "none"
+        .basic => "basic"
+        .full => "full"
+
+private buildTestCachePath = fun
+    R: Region
+    tcache_dir: ptr $Rcd slice U8
+    hex: ptr $Rh sha/HexDigest
+    ext: ptr 'Constant slice U8
+-> OwnedStr R with [/mem/Read Rcd, /mem/Read Rh, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    fname = local (OwnedStr R).empty
+    defer fname.deinit ()
+    fname.appendSlice "v1-"
+    fname.appendSlice hex[0 ..< 64]
+    fname.appendSlice ext
+    proj/resolveJoin R tcache_dir (fname.slice ())
+
+private hashSliceList = fun
+    h: ptr $Rh sha/Hasher
+    items: ptr $Rl slice (ptr $Rs slice U8)
+-> () with [/mem/ReadWrite Rh, /mem/Read Rl, /mem/Read Rs].
+    h.updateU32Le (/instr/castWrap U32 items.len)
+    i = local USize 0
+    while i < items.len.
+        h.updateField items[i]
+        i <- i + 1
+
+private computeNativeTestEntryHex = fun
+    R: Region
+    compiler_fp: ptr $Rfp slice U8
+    target: tgt/Target
+    backend: cli/BackendKind
+    use_embedded_qbe: Bool
+    mode: tgt/BuildMode
+    safety: tgt/SafetyMode
+    mir_opt: tgt/OptLevel
+    no_verify: Bool
+    stdlib_root: opt ptr R slice U8
+    pkg_root: opt ptr R slice U8
+    pkg_name: opt ptr R slice U8
+    manifest_path: opt ptr R slice U8
+    manifest_bytes: opt ptr R slice U8
+    inc_slices: ptr $Rinc slice (ptr R slice U8)
+    ld_slices: ptr $Rld slice (ptr R slice U8)
+    lib_slices: ptr $Rlib slice (ptr R slice U8)
+    hdr_slices: ptr $Rhdr slice (ptr R slice U8)
+    link_cpp: Bool
+    key_filters: ptr $Rflt slice (ptr 'Constant slice U8)
+    files: ptr $Rf slice (OwnedStr R)
+    order: ptr $Ro slice USize
+-> opt sha/HexDigest with [
+    /mem/Read Rfp, /mem/Read Rinc, /mem/Read Rld, /mem/Read Rlib, /mem/Read Rhdr
+    /mem/Read Rflt, /mem/Read Rf, /mem/Read Ro
+    /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err
+].
+    h = local sha/Hasher.init ()
+    h.update "tess-native-test-v1"
+    h.updateByte 0
+    h.updateField compiler_fp
+    h.updateField (tgt/archName (tgt/resolvedArch target))
+    h.updateField (tgt/osName target.os)
+    h.updateField (if backend == .c. "c" else "qbe")
+    h.updateField (modeKeyStr mode)
+    h.updateField (safetyKeyStr safety)
+    h.updateField (mirOptKeyStr mir_opt)
+    h.updateByte (if no_verify. U8 1 else U8 0)
+
+    when backend == .qbe.
+        qbin = local nat/resolveQbeBinaryWith R use_embedded_qbe
+        defer qbin.deinit ()
+        qs = qbin.slice ()
+        h.updateField qs
+        qst_opt : opt /fs/FileStat = (/fs/stat R qs) catch null
+        when qst_opt is val qst.
+            h.updateU32Le (/instr/castWrap U32 (qst.size band 0xFFFFFFFF))
+            h.updateU32Le (/instr/castWrap U32 ((qst.size bshr 32) band 0xFFFFFFFF))
+            mt = /instr/castWrap U64 qst.mtime_ns
+            h.updateU32Le (/instr/castWrap U32 (mt band 0xFFFFFFFF))
+            h.updateU32Le (/instr/castWrap U32 ((mt bshr 32) band 0xFFFFFFFF))
+
+    cc_env = (/host/envGet "CC") catch "cc"
+    h.updateField (if cc_env.len > 0. cc_env else "cc")
+
+    h.updateOptField stdlib_root
+    h.updateOptField pkg_root
+    h.updateOptField pkg_name
+    h.updateOptField manifest_path
+    h.updateOptField manifest_bytes
+
+    hashSliceList @h inc_slices
+    hashSliceList @h ld_slices
+    hashSliceList @h lib_slices
+    hashSliceList @h hdr_slices
+    h.updateByte (if link_cpp. U8 1 else U8 0)
+
+    ;; Hash sorted filters so filter ordering does not miss the cache
+    sorted_flt = local (/mem/ArrayList R (ptr 'Constant slice U8)).empty
+    defer sorted_flt.deinit ()
+    sorted_flt.appendSlice key_filters
+    when sorted_flt.len () > 1.
+        /mem/sort (sorted_flt.slice ()). fun a: ptr 'Constant slice U8, b: ptr 'Constant slice U8 -> Bool.
+            strLess a b
+    sf_sl = sorted_flt.slice ()
+    h.updateU32Le (/instr/castWrap U32 sf_sl.len)
+    fi_f = local USize 0
+    while fi_f < sf_sl.len.
+        h.updateField sf_sl[fi_f]
+        fi_f <- fi_f + 1
+
+    ;; Hash sorted discovered `.tess` file paths and contents
+    h.updateU32Le (/instr/castWrap U32 order.len)
+    i = local USize 0
+    while i < order.len.
+        fp = files[order[i]].slice ()
+        h.updateField fp
+        fbytes_opt : opt ptr R slice U8 = (/fs/readFile R fp) catch null
+        fbytes = fbytes_opt orelse return null
+        defer when fbytes.len > 0. /mem/free fbytes
+        when fbytes.len > 16777216. return null
+        h.updateField fbytes
+        i <- i + 1
+
+    h.finalHex ()
+
+private parseDepsLines = fun
+    R: Region
+    deps_content: ptr $Rc slice U8
+-> /mem/ArrayList R (ptr Rc slice U8)
+    with [/mem/Read Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (/mem/ArrayList R (ptr Rc slice U8)).empty
+        unwind defer out.deinit ()
+        start = local USize 0
+        i = local USize 0
+        while i < deps_content.len.
+            when deps_content[i] == U8 '\n'.
+                when i > start.
+                    out.append deps_content[start ..< i]
+                start <- i + 1
+            i <- i + 1
+        when deps_content.len > start.
+            out.append deps_content[start ..< deps_content.len]
+        out
+
+private lookupCachedTestSuite = fun
+    R: Region
+    tcache_dir: ptr $Rcd slice U8
+    entry_hex: ptr $Rh sha/HexDigest
+    runtime_filters: ptr $Rrf slice (ptr 'Constant slice U8)
+-> opt (CachedTestSuite R) with [
+    /mem/Read Rcd
+    /mem/Read Rh
+    /mem/Read Rrf
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /host/Interop
+    /ctrl/Err
+].
+    deps_path = local buildTestCachePath R tcache_dir entry_hex ".deps"
+    defer deps_path.deinit ()
+
+    deps_opt : opt ptr R slice U8 = (/fs/readFile R (deps_path.slice ())) catch null
+    deps_content = deps_opt orelse return null
+    defer when deps_content.len > 0. /mem/free deps_content
+    when deps_content.len > 1048576. return null
+
+    dep_paths = local parseDepsLines R deps_content
+    defer dep_paths.deinit ()
+
+    full_hex_val = cache/computeFullHash R entry_hex (dep_paths.slice ()) orelse return null
+    full_hex = local full_hex_val
+
+    bin_ext : ptr 'Constant slice U8 = if tgt/isWindowsResolved (tgt/hostNative ()). ".exe" else ".bin"
+    bin_path = local buildTestCachePath R tcache_dir @full_hex bin_ext
+    tests_path = local buildTestCachePath R tcache_dir @full_hex ".tests"
+    defer tests_path.deinit ()
+
+    unless /fs/exists R (bin_path.slice ()).
+        bin_path.deinit ()
+        return null
+
+    tests_opt : opt ptr R slice U8 = (/fs/readFile R (tests_path.slice ())) catch null
+    tests_content = tests_opt orelse do
+        bin_path.deinit ()
+        return null
+    defer when tests_content.len > 0. /mem/free tests_content
+    when tests_content.len > 4194304.
+        bin_path.deinit ()
+        return null
+
+    suite = local (CachedTestSuite R){ .exe_path = bin_path }
+    unwind defer suite.deinit ()
+
+    pos = local USize 0
+    while pos < tests_content.len.
+        line_start : USize = pos
+        while pos < tests_content.len and tests_content[pos] != U8 '\n'.
+            pos <- pos + 1
+        line = tests_content[line_start ..< pos]
+        when pos < tests_content.len and tests_content[pos] == U8 '\n'.
+            pos <- pos + 1
+        when line.len > 0.
+            tab_pos = /str/indexOfByte line '\t' orelse do
+                suite.deinit ()
+                return null
+            exp_s = line[0 ..< tab_pos]
+            disp_s = line[(tab_pos + 1) ..< line.len]
+            when exp_s.len == 0 or disp_s.len == 0.
+                suite.deinit ()
+                return null
+            when matchesFilters disp_s runtime_filters.
+                eb = local (OwnedStr R).empty
+                eb.appendSlice exp_s
+                dbuf = local (OwnedStr R).empty
+                dbuf.appendSlice disp_s
+                suite.cases.append (TestCase R){
+                    .export_name = eb
+                    .display_name = dbuf
+                }
+
+    suite
+
+private writeAtomicBytes = fun
+    dst_path: ptr $Rp slice U8
+    data: ptr $Rd slice U8
+-> () with [
+    /mem/Read Rp
+    /mem/Read Rd
+    /mem/ReadWrite $R
+    /mem/Alloc R
+    /fs/FsWrite R
+    /host/Interop
+    /ctrl/Err
+].
+    tmp = local (OwnedStr R).empty
+    defer tmp.deinit ()
+    tmp.appendSlice dst_path
+    tmp.append (U8 '.')
+    qty/writeU64 @tmp (/instr/castWrap U64 (/host/clockNow ()))
+    tmp.appendSlice ".tmp"
+    /fs/writeBytes R (tmp.slice ()) data
+    (/fs/rename R (tmp.slice ()) dst_path) catch do
+        (/fs/remove R (tmp.slice ())) catch ()
+
+private storeCachedTestSuite = fun
+    R: Region
+    tcache_dir: ptr $Rcd slice U8
+    entry_hex: ptr $Rh sha/HexDigest
+    cdb: ptr $Rdb (db/CompilerDb R)
+    tmp_exe: ptr $Rtmp slice U8
+    cases: ptr $Rc slice (TestCase R)
+-> opt (OwnedStr R) with [
+    /mem/Read Rcd, /mem/Read Rh, /mem/Read Rdb, /mem/Read Rtmp, /mem/Read Rc
+    /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /fs/FsWrite R, /host/Interop, /ctrl/Err
+].
+    (/fs/mkdir R tcache_dir) catch return null
+
+    loaded_deps = local cache/collectLoadedFilePaths R cdb
+    defer do
+        ds = loaded_deps.slice ()
+        di = local USize 0
+        while di < ds.len.
+            ds[di].deinit ()
+            di <- di + 1
+        loaded_deps.deinit ()
+
+    dep_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+    defer dep_slices.deinit ()
+    li = local USize 0
+    while li < loaded_deps.len ().
+        dep_slices.append (loaded_deps[li].slice ())
+        li <- li + 1
+    when dep_slices.len () > 1.
+        /mem/sort (dep_slices.slice ()). fun a: ptr R slice U8, b: ptr R slice U8 -> Bool with [/mem/Read R].
+            /str/cmp a b < 0
+
+    full_hex_val = cache/computeFullHash R entry_hex (dep_slices.slice ()) orelse return null
+    full_hex = local full_hex_val
+
+    bin_ext : ptr 'Constant slice U8 = if tgt/isWindowsResolved (tgt/hostNative ()). ".exe" else ".bin"
+    bin_path = local buildTestCachePath R tcache_dir @full_hex bin_ext
+    unwind defer bin_path.deinit ()
+    tests_path = local buildTestCachePath R tcache_dir @full_hex ".tests"
+    defer tests_path.deinit ()
+    deps_path = local buildTestCachePath R tcache_dir entry_hex ".deps"
+    defer deps_path.deinit ()
+
+    ;; Copy compiled executable into cache dir and atomically rename into place
+    bin_tmp = local (OwnedStr R).empty
+    defer bin_tmp.deinit ()
+    bp_sl = bin_path.slice ()
+    if /str/endsWith bp_sl ".exe".
+        bin_tmp.appendSlice bp_sl[0 ..< bp_sl.len - 4]
+        bin_tmp.append (U8 '.')
+        qty/writeU64 @bin_tmp (/instr/castWrap U64 (/host/clockNow ()))
+        bin_tmp.appendSlice ".tmp.exe"
+    else
+        bin_tmp.appendSlice bp_sl
+        bin_tmp.append (U8 '.')
+        qty/writeU64 @bin_tmp (/instr/castWrap U64 (/host/clockNow ()))
+        bin_tmp.appendSlice ".tmp"
+
+    copy_ok = local true
+    (/fs/copyFile R tmp_exe (bin_tmp.slice ())) catch do copy_ok <- false
+    unless copy_ok.
+        (/fs/remove R (bin_tmp.slice ())) catch ()
+        bin_path.deinit ()
+        return null
+    (/fs/setExecutable (bin_tmp.slice ())) catch ()
+    ren_ok = local true
+    (/fs/rename R (bin_tmp.slice ()) (bin_path.slice ())) catch do ren_ok <- false
+    unless ren_ok.
+        (/fs/remove R (bin_tmp.slice ())) catch ()
+        unless /fs/exists R (bin_path.slice ()).
+            bin_path.deinit ()
+            return null
+
+    ;; Write `.tests` manifest (`export_name\tdisplay_name\n`)
+    tests_buf = local (OwnedStr R).empty
+    defer tests_buf.deinit ()
+    ci = local USize 0
+    while ci < cases.len.
+        tests_buf.appendSlice (cases[ci].export_name.slice ())
+        tests_buf.append (U8 '\t')
+        tests_buf.appendSlice (cases[ci].display_name.slice ())
+        tests_buf.append (U8 '\n')
+        ci <- ci + 1
+    writeAtomicBytes (tests_path.slice ()) (tests_buf.slice ()) catch ()
+
+    ;; Write `.deps` index
+    deps_buf = local (OwnedStr R).empty
+    defer deps_buf.deinit ()
+    dsl = dep_slices.slice ()
+    di2 = local USize 0
+    while di2 < dsl.len.
+        deps_buf.appendSlice dsl[di2]
+        deps_buf.append (U8 '\n')
+        di2 <- di2 + 1
+    writeAtomicBytes (deps_path.slice ()) (deps_buf.slice ()) catch ()
+
+    bin_path
+
+private printTestCaseLine = fun
+    R: Region
+    display_name: ptr $Rd slice U8
+    ok: Bool
+    spawn_failed: Bool
+    dur_ns: U64
+    out_sl: ptr $Ro slice U8
+    err_sl: ptr $Re slice U8
+    quiet: Bool
+    render_opts: dg/RenderOptions
+-> () with [
+    /mem/Read Rd
+    /mem/Read Ro
+    /mem/Read Re
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /host/Interop
+    /ctrl/Err
+].
+    when render_opts.format == .json.
+        line = local (/mem/ArrayList R U8).empty
+        defer line.deinit ()
+        w = /io/arrayListWriter @line
+        w.writeAll "{\"kind\":\"test\",\"name\":"
+        /json/writeStringBuf @line display_name
+        w.writeAll ",\"ok\":"
+        /json/writeBoolBuf @line ok
+        w.writeAll ",\"duration_ms\":"
+        appendFixed2 (dur_ns / U64 10_000) @line
+        unless ok.
+            when out_sl.len > 0.
+                w.writeAll ",\"stdout\":"
+                /json/writeStringBuf @line out_sl
+            if spawn_failed.
+                w.writeAll ",\"stderr\":\"spawn failed\""
+            else when err_sl.len > 0.
+                w.writeAll ",\"stderr\":"
+                /json/writeStringBuf @line err_sl
+        w.writeAll "}\n"
+        /io/stderr.writeAll (line.slice ())
+        return
+
+    when ok and quiet. return
+    when render_opts.use_color.
+        /io/stdout.writeAll (if ok. ansi_green_bold else ansi_red_bold)
+    /io/stdout.writeAll (if ok. "PASS" else "FAIL")
+    when render_opts.use_color. /io/stdout.writeAll ansi_reset
+    /io/stdout.writeAll " "
+    /io/stdout.writeAll display_name
+    /io/stdout.writeAll " "
+    when render_opts.use_color. /io/stdout.writeAll ansi_dim
+    if spawn_failed.
+        /io/stdout.writeAll "(spawn failed)"
+    else
+        /io/stdout.writeAll "("
+        writeMs2 dur_ns
+        /io/stdout.writeAll ")"
+    when render_opts.use_color. /io/stdout.writeAll ansi_reset
+    /io/stdout.writeAll "\n"
+    unless ok.
+        when out_sl.len > 0.
+            /io/stdout.writeAll "  --- stdout ---\n"
+            /io/stdout.writeAll out_sl
+            when out_sl[out_sl.len - 1] != U8 10.
+                /io/stdout.writeAll "\n"
+        when err_sl.len > 0.
+            /io/stdout.writeAll "  --- stderr ---\n"
+            /io/stdout.writeAll err_sl
+            when err_sl[err_sl.len - 1] != U8 10.
+                /io/stdout.writeAll "\n"
+
+private printTestResult = fun
+    display_name: ptr $Rd slice U8
+    res: ptr $Rr (TestRunResult $R)
+    quiet: Bool
+    render_opts: dg/RenderOptions
+-> Bool with [/mem/Read Rd, /mem/Read Rr, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+    ok = not res.spawn_failed and res.exit_code == 0
+    printTestCaseLine R display_name ok res.spawn_failed res.dur_ns (res.stdout.slice ()) (res.stderr.slice ()) quiet render_opts
+    ok
+
+private readFileIntoOwned = fun
+    path: ptr $Rp slice U8
+    out: ptr $Ro (OwnedStr $R)
+-> () with [
+    /mem/Read Rp
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    bytes_opt : opt ptr R slice U8 = (/fs/readFile R path) catch null
+    when bytes_opt is val bs.
+        defer when bs.len > 0. /mem/free bs
+        n = if bs.len > 1048576. USize 1048576 else bs.len
+        when n > 0. out.appendSlice bs[0 ..< n]
+
+private runCasesParallel = fun
+    target: tgt/Target
+    exe_path: ptr $Re slice U8
+    csl: ptr $Rc slice (TestCase $R)
+    jobs: USize
+    opts: ptr $Ro (cli/CliOpts R)
+    render_opts: dg/RenderOptions
+    passed_out: ptr $Rp USize
+    failed_out: ptr $Rf USize
+-> () with [
+    /mem/Read Re
+    /mem/Read Rc
+    /mem/Read Ro
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rf
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /host/Interop
+    /ctrl/Err
+].
+    quiet = opts.quiet
+    fail_fast = opts.test_fail_fast
+    n_cases = csl.len
+    n_slots = if jobs < n_cases. jobs else n_cases
+
+    results = local (/mem/ArrayList R (TestRunResult R)).empty
+    defer do
+        rs = results.slice ()
+        ri = local USize 0
+        while ri < rs.len.
+            rs[ri].deinit ()
+            ri <- ri + 1
+        results.deinit ()
+    ri0 = local USize 0
+    while ri0 < n_cases.
+        results.append (TestRunResult R){}
+        ri0 <- ri0 + 1
+
+    slots = local (/mem/ArrayList R (WorkerSlot R)).empty
+    defer do
+        ss = slots.slice ()
+        si = local USize 0
+        while si < ss.len.
+            when ss[si].active.
+                /process/Child{ .pid = ss[si].pid }.kill ()
+                _ = (/process/Child{ .pid = ss[si].pid }.wait ()) catch I32 0
+                ss[si].active <- false
+            (/fs/remove R (ss[si].out_path.slice ())) catch ()
+            (/fs/remove R (ss[si].err_path.slice ())) catch ()
+            ss[si].deinit ()
+            si <- si + 1
+        slots.deinit ()
+
+    si0 = local USize 0
+    while si0 < n_slots.
+        op = nat/makeTempPath R "tessc_tout_" si0
+        ep = nat/makeTempPath R "tessc_terr_" si0
+        slots.append (WorkerSlot R){
+            .out_path = op
+            .err_path = ep
+        }
+        si0 <- si0 + 1
+
+    next_spawn = local USize 0
+    next_print = local USize 0
+    in_flight = local USize 0
+    stop_early = local false
+
+    loop do
+        ;; Fill any idle worker slots
+        si = local USize 0
+        while si < n_slots and next_spawn < n_cases and not stop_early.
+            sp_ptr = slots.getPtr si catch unreachable
+            unless sp_ptr.active.
+                cidx : USize = next_spawn
+                next_spawn <- next_spawn + 1
+                cmd = local nat/initNativeExecCommand R target exe_path
+                defer cmd.deinit ()
+                cli/applySandboxEnv R @cmd opts
+                cmd.arg (csl[cidx].export_name.slice ())
+                child_opt : opt /process/Child = (cmd.spawnToFiles (sp_ptr.out_path.slice ()) (sp_ptr.err_path.slice ())) catch null
+                match child_opt.
+                    val ch => do
+                        sp_ptr.active <- true
+                        sp_ptr.was_killed <- false
+                        sp_ptr.pid <- ch.pid
+                        sp_ptr.case_idx <- cidx
+                        sp_ptr.start_ns <- /host/clockNow ()
+                        in_flight <- in_flight + 1
+                    null => do
+                        rptr = results.getPtr cidx catch unreachable
+                        rptr.done <- true
+                        rptr.spawn_failed <- true
+                        when fail_fast. stop_early <- true
+            si <- si + 1
+
+        ;; Flush completed results in deterministic sorted order
+        while next_print < n_cases.
+            rp = results.getPtr next_print catch unreachable
+            unless rp.done. break
+            ok = printTestResult (csl[next_print].display_name.slice ()) rp quiet render_opts
+            if ok. passed_out.* <- passed_out.* + 1
+            else failed_out.* <- failed_out.* + 1
+            rp.deinit ()
+            next_print <- next_print + 1
+
+        when in_flight == 0.
+            when next_spawn >= n_cases or stop_early. break
+            continue
+
+        ;; Reap whichever child finishes next (zero head-of-line blocking)
+        wr_opt = /process/waitAny ()
+        wr = wr_opt orelse break
+        now_ns = /host/clockNow ()
+
+        found_si = local n_slots
+        fi_s = local USize 0
+        while fi_s < n_slots.
+            sp_ptr = slots.getPtr fi_s catch unreachable
+            when sp_ptr.active and sp_ptr.pid == wr.pid.
+                found_si <- fi_s
+                break
+            fi_s <- fi_s + 1
+
+        when found_si < n_slots.
+            sp_ptr = slots.getPtr found_si catch unreachable
+            cidx : USize = sp_ptr.case_idx
+            was_k : Bool = sp_ptr.was_killed
+            unless was_k.
+                dur = if now_ns > sp_ptr.start_ns. /instr/castWrap U64 (now_ns - sp_ptr.start_ns) else U64 0
+                rptr = results.getPtr cidx catch unreachable
+                rptr.exit_code <- wr.exit_code
+                rptr.dur_ns <- dur
+                when wr.exit_code != 0.
+                    readFileIntoOwned (sp_ptr.out_path.slice ()) @rptr.stdout
+                    readFileIntoOwned (sp_ptr.err_path.slice ()) @rptr.stderr
+                rptr.done <- true
+            (/fs/remove R (sp_ptr.out_path.slice ())) catch ()
+            (/fs/remove R (sp_ptr.err_path.slice ())) catch ()
+            sp_ptr.active <- false
+            sp_ptr.was_killed <- false
+            in_flight <- in_flight - 1
+
+            when not was_k and wr.exit_code != 0 and fail_fast and not stop_early.
+                stop_early <- true
+                ;; Terminate any other in-flight children promptly
+                ki = local USize 0
+                while ki < n_slots.
+                    kp = slots.getPtr ki catch unreachable
+                    when kp.active.
+                        kp.was_killed <- true
+                        /process/Child{ .pid = kp.pid }.kill ()
+                    ki <- ki + 1
+
+    ;; Final flush of any remaining completed results (including past killed gaps under `--fail-fast`)
+    while next_print < n_cases.
+        rp = results.getPtr next_print catch unreachable
+        when rp.done.
+            ok = printTestResult (csl[next_print].display_name.slice ()) rp quiet render_opts
+            if ok. passed_out.* <- passed_out.* + 1
+            else failed_out.* <- failed_out.* + 1
+            rp.deinit ()
+        next_print <- next_print + 1
+
+public runTests = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+    stdlib_root: opt ptr R slice U8
+    compiler_version: ptr 'Constant slice U8
+    use_embedded_qbe: Bool
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+].
+    t_suite_start = /host/clockNow ()
+
+    rc = (db/runDiskLoader R. fun ().
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+
+        dg/collectDiags R (@dlist). fun ().
+            ;; Discover / load manifest
+            manifest_path = local (/mem/ArrayList R U8).empty
+            defer manifest_path.deinit ()
+            has_manifest = local false
+            unless opts.no_manifest.
+                if opts.manifest_flag is val mf.
+                    am = resolveAbs R mf
+                    manifest_path <- am
+                    has_manifest <- true
+                else
+                    start_dir = local (/mem/ArrayList R U8).empty
+                    defer start_dir.deinit ()
+                    tpaths = opts.test_paths.slice ()
+                    if tpaths.len > 0.
+                        ap0 = local resolveAbs R tpaths[0]
+                        defer ap0.deinit ()
+                        st0 : opt /fs/FileStat = (/fs/stat R (ap0.slice ())) catch null
+                        if st0 is val s0, s0.kind == .directory.
+                            start_dir.appendSlice (ap0.slice ())
+                        else
+                            match proj/dirName (ap0.slice ()).
+                                val d => start_dir.appendSlice d
+                                null => start_dir.append (U8 '.')
+                    else
+                        cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+                        match cwd_opt.
+                            val cp => do
+                                defer /mem/free cp
+                                start_dir.appendSlice cp
+                            null => start_dir.append (U8 '.')
+                    when proj/discover R (start_dir.slice ()) is val found.
+                        manifest_path <- found
+                        has_manifest <- true
+
+            has_loaded_man = local false
+            man = local (proj/Manifest R){}
+            defer when has_loaded_man. man.deinit ()
+            when has_manifest.
+                m_opt : opt (proj/Manifest R) = (proj/load R (manifest_path.slice ())) catch null
+                match m_opt.
+                    val m => do
+                        man <- m
+                        has_loaded_man <- true
+                    null => do
+                        dg/renderPlainErrorWithOpts "manifest" "failed to load package.tess" render_opts
+                        return I32 1
+
+            ;; Resolve effective target, mode, safety, mir_opt
+            target = local opts.explicit_target orelse tgt/hostNative ()
+            when opts.explicit_target == null and has_loaded_man and man.has_target.
+                when tgt/parseTarget (man.target.slice ()) is val mt.
+                    when tgt/isNative mt. target <- mt
+            target <- tgt/resolveHostTarget target
+
+            unless tgt/isNative target.
+                dg/renderPlainErrorWithOpts "cli" "tess `test` requires `--target=native` (or build full `tess` via `tess build` for Wasm32 tests)" render_opts
+                return I32 2
+
+            backend = local opts.explicit_backend orelse .qbe
+            when opts.explicit_backend == null and has_loaded_man and man.has_backend.
+                when /str/eql (man.backend.slice ()) "c".
+                    backend <- .c
+
+            mode = local opts.explicit_mode orelse .debug
+            when opts.explicit_mode == null and has_loaded_man and man.has_mode.
+                when tgt/parseBuildMode (man.mode.slice ()) is val mm.
+                    mode <- mm
+            safety = opts.explicit_safety orelse tgt/modeDefaultSafety mode
+            mir_opt = opts.explicit_mir_opt orelse tgt/modeDefaultMirOpt mode
+
+            ;; Discover `.tess` files
+            files = local (/mem/ArrayList R (OwnedStr R)).empty
+            defer do
+                fs = files.slice ()
+                fi = local USize 0
+                while fi < fs.len.
+                    fs[fi].deinit ()
+                    fi <- fi + 1
+                files.deinit ()
+
+            tpaths = opts.test_paths.slice ()
+            if tpaths.len > 0.
+                pi = local USize 0
+                while pi < tpaths.len.
+                    ap = local resolveAbs R tpaths[pi]
+                    defer ap.deinit ()
+                    collectTessFiles (ap.slice ()) @files
+                    pi <- pi + 1
+            else if has_loaded_man.
+                collectTessFiles (man.src_dir.slice ()) @files
+                test_dir = local proj/resolveJoin R (man.root_dir.slice ()) "test"
+                defer test_dir.deinit ()
+                when /fs/exists R (test_dir.slice ()).
+                    collectTessFiles (test_dir.slice ()) @files
+            else
+                dg/renderPlainErrorWithOpts "cli" "no test paths provided and no `package.tess` found" render_opts
+                return I32 2
+
+            when files.len () == 0.
+                /io/stdout.writeAll "No `.tess` test files found.\n"
+                return I32 0
+
+            ;; Sort file paths lexicographically via index sort
+            n_files = files.len ()
+            order = local (/mem/ArrayList R USize).empty
+            defer order.deinit ()
+            oi0 = local USize 0
+            while oi0 < n_files.
+                order.append oi0
+                oi0 <- oi0 + 1
+            /mem/sort (order.slice ()). fun a: USize, b: USize -> Bool.
+                strLess (files[a].slice ()) (files[b].slice ())
+
+            filters = opts.test_filters.slice ()
+            man_root_opt : opt ptr R slice U8 = if has_loaded_man. man.root_dir.slice () else null
+
+            ;; Merge manifest C link flags + CLI flags (manifest first, CLI appended)
+            merged_inc = local (/mem/ArrayList R (OwnedStr R)).empty
+            defer do
+                sl = merged_inc.slice ()
+                mi = local USize 0
+                while mi < sl.len.
+                    sl[mi].deinit ()
+                    mi <- mi + 1
+                merged_inc.deinit ()
+            merged_ld = local (/mem/ArrayList R (OwnedStr R)).empty
+            defer do
+                sl = merged_ld.slice ()
+                mi = local USize 0
+                while mi < sl.len.
+                    sl[mi].deinit ()
+                    mi <- mi + 1
+                merged_ld.deinit ()
+            merged_libs = local (/mem/ArrayList R (OwnedStr R)).empty
+            defer do
+                sl = merged_libs.slice ()
+                mi = local USize 0
+                while mi < sl.len.
+                    sl[mi].deinit ()
+                    mi <- mi + 1
+                merged_libs.deinit ()
+            merged_hdrs = local (/mem/ArrayList R (OwnedStr R)).empty
+            defer do
+                sl = merged_hdrs.slice ()
+                mi = local USize 0
+                while mi < sl.len.
+                    sl[mi].deinit ()
+                    mi <- mi + 1
+                merged_hdrs.deinit ()
+
+            when has_loaded_man.
+                mi = local USize 0
+                while mi < man.include_dirs.len ().
+                    b = local (/mem/ArrayList R U8).empty
+                    b.appendSlice (man.include_dirs[mi].slice ())
+                    merged_inc.append b
+                    mi <- mi + 1
+                mi <- 0
+                while mi < man.lib_dirs.len ().
+                    b = local (/mem/ArrayList R U8).empty
+                    b.appendSlice (man.lib_dirs[mi].slice ())
+                    merged_ld.append b
+                    mi <- mi + 1
+                mi <- 0
+                while mi < man.libs.len ().
+                    b = local (/mem/ArrayList R U8).empty
+                    b.appendSlice (man.libs[mi].slice ())
+                    merged_libs.append b
+                    mi <- mi + 1
+                mi <- 0
+                while mi < man.c_headers.len ().
+                    b = local (/mem/ArrayList R U8).empty
+                    b.appendSlice (man.c_headers[mi].slice ())
+                    merged_hdrs.append b
+                    mi <- mi + 1
+
+            ci_inc = local USize 0
+            while ci_inc < opts.include_dirs.len ().
+                b = local (/mem/ArrayList R U8).empty
+                b.appendSlice opts.include_dirs[ci_inc]
+                merged_inc.append b
+                ci_inc <- ci_inc + 1
+            ci_ld = local USize 0
+            while ci_ld < opts.lib_dirs.len ().
+                b = local (/mem/ArrayList R U8).empty
+                b.appendSlice opts.lib_dirs[ci_ld]
+                merged_ld.append b
+                ci_ld <- ci_ld + 1
+            ci_lb = local USize 0
+            while ci_lb < opts.libs.len ().
+                b = local (/mem/ArrayList R U8).empty
+                b.appendSlice opts.libs[ci_lb]
+                merged_libs.append b
+                ci_lb <- ci_lb + 1
+            ci_hd = local USize 0
+            while ci_hd < opts.c_headers.len ().
+                b = local (/mem/ArrayList R U8).empty
+                b.appendSlice opts.c_headers[ci_hd]
+                merged_hdrs.append b
+                ci_hd <- ci_hd + 1
+
+            inc_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer inc_slices.deinit ()
+            ld_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer ld_slices.deinit ()
+            lib_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer lib_slices.deinit ()
+            hdr_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer hdr_slices.deinit ()
+            si_m = local USize 0
+            while si_m < merged_inc.len ().
+                inc_slices.append (merged_inc[si_m].slice ())
+                si_m <- si_m + 1
+            si_m <- 0
+            while si_m < merged_ld.len ().
+                ld_slices.append (merged_ld[si_m].slice ())
+                si_m <- si_m + 1
+            si_m <- 0
+            while si_m < merged_libs.len ().
+                lib_slices.append (merged_libs[si_m].slice ())
+                si_m <- si_m + 1
+            si_m <- 0
+            while si_m < merged_hdrs.len ().
+                hdr_slices.append (merged_hdrs[si_m].slice ())
+                si_m <- si_m + 1
+            eff_link_cpp = has_loaded_man and man.link_cpp
+
+            ;; Resolve effective package root / name and cache metadata
+            eff_pkg_root_buf = local (OwnedStr R).empty
+            defer eff_pkg_root_buf.deinit ()
+            has_eff_pkg_root = local false
+            if opts.package_root_flag is val prf.
+                apr = resolveAbs R prf
+                eff_pkg_root_buf <- apr
+                has_eff_pkg_root <- true
+            else when has_loaded_man and man.src_dir.len () > 0.
+                eff_pkg_root_buf.appendSlice (man.src_dir.slice ())
+                has_eff_pkg_root <- true
+            eff_pkg_root_opt : opt ptr R slice U8 = if has_eff_pkg_root. eff_pkg_root_buf.slice () else null
+
+            eff_pkg_name_buf = local (OwnedStr R).empty
+            defer eff_pkg_name_buf.deinit ()
+            if opts.package_name_flag is val pnf.
+                eff_pkg_name_buf.appendSlice pnf
+            else when has_loaded_man and man.name.len () > 0.
+                eff_pkg_name_buf.appendSlice (man.name.slice ())
+            eff_pkg_name_opt : opt ptr R slice U8 = if eff_pkg_name_buf.len () > 0. eff_pkg_name_buf.slice () else null
+
+            tcache_dir = local (OwnedStr R).empty
+            defer tcache_dir.deinit ()
+            has_tcache = local false
+            unless opts.no_cache.
+                cd_opt = if has_loaded_man. cache/resolveCacheDir R @man
+                    else do
+                        no_m : opt ptr R (proj/Manifest R) = null
+                        cache/resolveCacheDir R no_m
+                when cd_opt is val cd0.
+                    cd = local cd0
+                    defer cd.deinit ()
+                    tcache_dir <- proj/resolveJoin R (cd.slice ()) "tests"
+                    has_tcache <- true
+
+            man_bytes_buf = local (OwnedStr R).empty
+            defer man_bytes_buf.deinit ()
+            has_man_bytes = local false
+            when has_tcache and has_loaded_man.
+                mb_opt : opt ptr R slice U8 = (/fs/readFile R (man.manifest_path.slice ())) catch null
+                when mb_opt is val mb.
+                    man_bytes_buf.appendSlice mb
+                    when mb.len > 0. /mem/free mb
+                    has_man_bytes <- true
+            man_path_opt : opt ptr R slice U8 = if has_loaded_man. man.manifest_path.slice () else null
+            man_bytes_opt : opt ptr R slice U8 = if has_man_bytes. man_bytes_buf.slice () else null
+
+            compiler_fp = local cache/compilerFingerprint R compiler_version
+            defer compiler_fp.deinit ()
+
+            ;; Probe two-level `.tess-cache/tests/` (if `--filter` is set, check the
+            ;;    unfiltered full-suite cache first so filtered re-runs hit with 0ms compile)
+            exe_path = local (OwnedStr R).empty
+            delete_exe_after = local false
+            defer do
+                when delete_exe_after and exe_path.len () > 0.
+                    (/fs/remove R (exe_path.slice ())) catch ()
+                exe_path.deinit ()
+
+            cases = local (/mem/ArrayList R (TestCase R)).empty
+            defer do
+                cs = cases.slice ()
+                k = local USize 0
+                while k < cs.len.
+                    cs[k].deinit ()
+                    k <- k + 1
+                cases.deinit ()
+
+            cache_hit = local false
+            store_entry_hex = local sha/HexDigest ([U8 0] ** 64)
+            has_store_entry_hex = local false
+
+            when has_tcache.
+                empty_flt = /mem/emptySlice 'Constant (ptr 'Constant slice U8)
+                when filters.len > 0.
+                    unflt_hex_opt = computeNativeTestEntryHex R
+                        (compiler_fp.slice ())
+                        target
+                        backend
+                        use_embedded_qbe
+                        mode
+                        safety
+                        mir_opt
+                        opts.no_verify
+                        stdlib_root
+                        eff_pkg_root_opt
+                        eff_pkg_name_opt
+                        man_path_opt
+                        man_bytes_opt
+                        (inc_slices.slice ())
+                        (ld_slices.slice ())
+                        (lib_slices.slice ())
+                        (hdr_slices.slice ())
+                        eff_link_cpp
+                        empty_flt
+                        (files.slice ())
+                        (order.slice ())
+                    when unflt_hex_opt is val uh0.
+                        uh = local uh0
+                        when lookupCachedTestSuite R (tcache_dir.slice ()) @uh filters is val hit0.
+                            hit = local hit0
+                            exe_path <- hit.exe_path
+                            cases <- hit.cases
+                            cache_hit <- true
+
+                unless cache_hit.
+                    eh_opt = computeNativeTestEntryHex R
+                        (compiler_fp.slice ())
+                        target
+                        backend
+                        use_embedded_qbe
+                        mode
+                        safety
+                        mir_opt
+                        opts.no_verify
+                        stdlib_root
+                        eff_pkg_root_opt
+                        eff_pkg_name_opt
+                        man_path_opt
+                        man_bytes_opt
+                        (inc_slices.slice ())
+                        (ld_slices.slice ())
+                        (lib_slices.slice ())
+                        (hdr_slices.slice ())
+                        eff_link_cpp
+                        filters
+                        (files.slice ())
+                        (order.slice ())
+                    when eh_opt is val eh0.
+                        store_entry_hex <- eh0
+                        has_store_entry_hex <- true
+                        when lookupCachedTestSuite R (tcache_dir.slice ()) @store_entry_hex filters is val hit1.
+                            hit = local hit1
+                            exe_path <- hit.exe_path
+                            cases <- hit.cases
+                            cache_hit <- true
+
+            when cache_hit and opts.test_list.
+                csl0 = cases.slice ()
+                li0 = local USize 0
+                while li0 < csl0.len.
+                    /io/stdout.writeAll (csl0[li0].display_name.slice ())
+                    /io/stdout.writeAll "\n"
+                    li0 <- li0 + 1
+                return I32 0
+
+            compile_failed = local false
+
+            ;; On cache miss: elaborate all test files into one shared CompilerDb, then
+            ;;    lower, verify, optimize, emit, and link ONE combined native test binary.
+            unless cache_hit.
+                cdb_opt : opt (db/CompilerDb R) = (db/CompilerDb R).init target catch null
+                cdb = local cdb_opt orelse return I32 1
+                defer cdb.deinit ()
+                when stdlib_root is val sr. cdb.setStdlibRoot sr
+                when has_loaded_man. man.applyToDb @cdb
+                when opts.package_root_flag is val prf.
+                    apr = local resolveAbs R prf
+                    defer apr.deinit ()
+                    cdb.setPackageRoot (apr.slice ())
+                when opts.package_name_flag is val pnf.
+                    cdb.setPackageName pnf
+
+                elab_mods = local (/mem/ArrayList R (irmod/IrModule R)).empty
+                defer do
+                    ms = elab_mods.slice ()
+                    mi = local USize 0
+                    while mi < ms.len.
+                        ms[mi].deinit ()
+                        mi <- mi + 1
+                    elab_mods.deinit ()
+
+                test_roots = local (/mem/ArrayList R mlow/TestRootItem).empty
+                defer test_roots.deinit ()
+
+                used_exports = local (/mem/HashMap R /mem/InternId Bool).empty
+                defer used_exports.deinit ()
+
+                ord_sl = order.slice ()
+                fi = local USize 0
+                while fi < ord_sl.len.
+                    fpath = files[ord_sl[fi]].slice ()
+
+                    dlist.deinit ()
+                    dlist <- (dg/DiagList R).empty
+                    sid = match cdb.loadSourceResult fpath.
+                        .ok s => s
+                        .err le => do
+                            dg/renderSourceLoadErrorWithOpts R "io" "test file" fpath le dg/RenderOptions{} false
+                            compile_failed <- true
+                            fi <- fi + 1
+                            continue
+
+                    ;; Fast-skip files with no matching top-level `test` items (cached in `cdb.asts`)
+                    has_t = (fileHasMatchingTestAst @cdb sid fpath man_root_opt filters) catch true
+                    unless has_t.
+                        fi <- fi + 1
+                        continue
+
+                    pkg_root_opt : opt ptr R slice U8 = if cdb.has_package_root. cdb.packageRootSlice () else null
+                    std_root_opt : opt ptr R slice U8 = if cdb.has_stdlib_root. cdb.stdlibRootSlice () else null
+                    mod_name = local tm/invalid_name
+                    if proj/deriveModulePath R fpath pkg_root_opt std_root_opt is val mp_buf.
+                        mp = local mp_buf
+                        defer mp.deinit ()
+                        mod_name <- cdb.intern (mp.slice ())
+                    else
+                        bn = proj/baseName fpath
+                        stem = if
+                            /str/endsWith bn ".tess"
+                            bn.len > 5
+                        .
+                            bn[0 ..< (bn.len - 5)] else bn
+                        mod_name <- cdb.intern stem
+                    pkg_name = if cdb.package_name != tm/invalid_name. cdb.package_name else cdb.intern "main"
+
+                    mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid mod_name pkg_name true) catch null
+                    ir_m = local (mod_opt orelse do
+                        renderDiags @cdb @dlist "elaboration" render_opts
+                        compile_failed <- true
+                        fi <- fi + 1
+                        continue)
+
+                    when hasEffectiveErrors @dlist render_opts.
+                        renderDiags @cdb @dlist "elaboration" render_opts
+                        ir_m.deinit ()
+                        compile_failed <- true
+                        fi <- fi + 1
+                        continue
+
+                    ;; Collect matching `test` items in this module
+                    mod_idx = elab_mods.len ()
+                    added_in_mod = local USize 0
+                    citems = ir_m.itemsSlice ()
+                    ci = local USize 0
+                    while ci < citems.len.
+                        when citems[ci].visibility == .test_vis.
+                            short_nm = cdb.nameSlice citems[ci].name
+                            disp = local deriveDisplayNameFromShort R fpath man_root_opt short_nm
+                            if matchesFilters (disp.slice ()) filters.
+                                if opts.test_list.
+                                    /io/stdout.writeAll (disp.slice ())
+                                    /io/stdout.writeAll "\n"
+                                    disp.deinit ()
+                                else
+                                    exp_buf = local buildUniqueExportName R @cdb (disp.slice ()) @used_exports
+                                    exp_id = cdb.intern (exp_buf.slice ())
+                                    test_roots.append mlow/TestRootItem{
+                                        .mod_index = mod_idx
+                                        .item_index = ci
+                                        .export_name = exp_id
+                                    }
+                                    cases.append (TestCase R){
+                                        .export_name = exp_buf
+                                        .display_name = disp
+                                    }
+                                added_in_mod <- added_in_mod + 1
+                            else
+                                disp.deinit ()
+                        ci <- ci + 1
+
+                    if added_in_mod > 0 and not opts.test_list.
+                        elab_mods.append ir_m
+                    else
+                        ir_m.deinit ()
+
+                    fi <- fi + 1
+
+                when opts.test_list.
+                    return if compile_failed. I32 1 else I32 0
+
+                when test_roots.len () > 0.
+                    dlist.deinit ()
+                    dlist <- (dg/DiagList R).empty
+
+                    lopts = lctx/LowerOptions{
+                        .target = cdb.target
+                        .safety = safety
+                        .include_tests = true
+                        .source_id = elab_mods[0].source_id
+                    }
+                    mir_opt_res : opt (mmod/MirModule R) = (mlow/lowerTestModules R R @cdb (elab_mods.slice ()) (test_roots.slice ()) lopts) catch null
+                    mm_ok = local false
+                    when mir_opt_res is val mm0.
+                        mm = local mm0
+                        defer mm.deinit ()
+
+                        if hasEffectiveErrors @dlist render_opts.
+                            renderDiags @cdb @dlist "lowering" render_opts
+                            compile_failed <- true
+                        else
+                            ver_ok = local true
+                            unless opts.no_verify.
+                                rep = mver/verifyModule R @mm
+                                unless mver/isOk rep.
+                                    dg/renderPlainErrorWithOpts "mir-verify" (if rep.detail.len > 0. rep.detail else "MIR verification failed") render_opts
+                                    compile_failed <- true
+                                    ver_ok <- false
+
+                            when ver_ok and mir_opt != .none.
+                                opt_ok = local true
+                                (mopt/optimizeModule R @mm mopt/OptOptions{
+                                    .level = mir_opt
+                                    .verify_each_pass = opts.verify_each_pass
+                                }) catch do
+                                    opt_ok <- false
+                                unless opt_ok.
+                                    dg/renderPlainErrorWithOpts "mir-opt" "MIR optimization failed for test suite" render_opts
+                                    compile_failed <- true
+                                    ver_ok <- false
+                                when ver_ok and not opts.no_verify and not opts.verify_each_pass.
+                                    rep2 = mver/verifyModule R @mm
+                                    unless mver/isOk rep2.
+                                        dg/renderPlainErrorWithOpts "mir-verify" (if rep2.detail.len > 0. rep2.detail else "post-opt MIR verification failed") render_opts
+                                        compile_failed <- true
+                                        ver_ok <- false
+
+                            when ver_ok.
+                                tmp_exe = local nat/makeTempPath R "tessc_test_suite_" 0
+                                when tgt/isWindowsResolved target. tmp_exe.appendSlice ".exe"
+                                copts = (nat/CompileOptions R){
+                                    .target = target
+                                    .mode = mode
+                                    .kind = .exe
+                                    .include_dirs = inc_slices.slice ()
+                                    .lib_dirs = ld_slices.slice ()
+                                    .libs = lib_slices.slice ()
+                                    .link_cpp = eff_link_cpp
+                                    .use_embedded_qbe = use_embedded_qbe
+                                    .no_cache = opts.no_cache
+                                }
+
+                                bin_ok = local false
+                                if backend == .c.
+                                    soft_c = local (srb/ensureSoftRtCFragment R cdb.target opts.no_cache) catch (/mem/ArrayList R U8).empty
+                                    defer soft_c.deinit ()
+                                    cout_opt : opt (/mem/ArrayList R U8) = (cem/emitModule R @mm @cdb.interner (cem/CEmitOptions R){
+                                        .emit_main_wrapper = false
+                                        .emit_test_runner_main = true
+                                        .emit_tess_rt = true
+                                        .emit_static_asserts = tgt/modeEmitStaticAsserts mode
+                                        .soft_rt_c = soft_c.slice ()
+                                        .c_headers = hdr_slices.slice ()
+                                    }) catch null
+                                    match cout_opt.
+                                        val cout0 => do
+                                            cout = local cout0
+                                            defer cout.deinit ()
+                                            cres = local nat/compileCBuffer R (cout.slice ()) (tmp_exe.slice ()) copts
+                                            defer cres.deinit ()
+                                            if cres.ok.
+                                                bin_ok <- true
+                                            else
+                                                dg/renderPlainErrorWithOpts "native" "failed to compile native C11 test binary" render_opts
+                                                when cres.stderr.len () > 0.
+                                                    /io/stderr.writeAll (cres.stderr.slice ())
+                                                    /io/stderr.writeAll "\n"
+                                        null => do
+                                            dg/renderPlainErrorWithOpts "c" "C11 codegen failed for test suite" render_opts
+                                else
+                                    qout_opt : opt (qem/EmitOutput R) = (qem/emitModule R @mm @cdb.interner qem/EmitOptions{
+                                        .emit_main_wrapper = false
+                                        .emit_test_runner_main = true
+                                        .emit_tess_rt = true
+                                        .emit_static_asserts = tgt/modeEmitStaticAsserts mode
+                                        .max_shards = 8
+                                    }) catch null
+                                    match qout_opt.
+                                        val qout0 => do
+                                            qout = local qout0
+                                            defer qout.deinit ()
+                                            cres = local if qout.qbe_shards.len () > 0.
+                                                srb/compileQbeShardsWithSoftRt R (qout.qbe_shards.slice ()) (qout.runtime_c.slice ()) (tmp_exe.slice ()) copts
+                                            else
+                                                srb/compileQbeBuffersWithSoftRt R (qout.qbe_il.slice ()) (qout.runtime_c.slice ()) (tmp_exe.slice ()) copts
+                                            defer cres.deinit ()
+                                            if cres.ok.
+                                                bin_ok <- true
+                                            else
+                                                dg/renderPlainErrorWithOpts "native" "failed to compile native test binary" render_opts
+                                                when cres.stderr.len () > 0.
+                                                    /io/stderr.writeAll (cres.stderr.slice ())
+                                                    /io/stderr.writeAll "\n"
+                                        null => do
+                                            dg/renderPlainErrorWithOpts "qbe" "QBE codegen failed for test suite" render_opts
+
+                                if bin_ok.
+                                    stored_opt : opt (OwnedStr R) = if
+                                        has_tcache
+                                        has_store_entry_hex
+                                        not compile_failed
+                                    .
+                                        storeCachedTestSuite R (tcache_dir.slice ()) @store_entry_hex @cdb (tmp_exe.slice ()) (cases.slice ())
+                                    else null
+                                    match stored_opt.
+                                        val cached_bin => do
+                                            (/fs/remove R (tmp_exe.slice ())) catch ()
+                                            tmp_exe.deinit ()
+                                            exe_path <- cached_bin
+                                            delete_exe_after <- false
+                                        null => do
+                                            exe_path <- tmp_exe
+                                            delete_exe_after <- true
+                                    mm_ok <- true
+                                else
+                                    (/fs/remove R (tmp_exe.slice ())) catch ()
+                                    tmp_exe.deinit ()
+                                    compile_failed <- true
+                    unless mm_ok.
+                        when hasEffectiveErrors @dlist render_opts. renderDiags @cdb @dlist "lowering" render_opts
+                        unless compile_failed.
+                            dg/renderPlainErrorWithOpts "mir" "MIR lowering failed for test suite" render_opts
+                            compile_failed <- true
+
+            ;; Execute all collected test cases in isolated child processes (parallel when jobs > 1)
+            passed = local USize 0
+            failed = local USize 0
+            csl = cases.slice ()
+            when exe_path.len () > 0 and csl.len > 0.
+                raw_jobs : USize = if opts.test_no_capture. USize 1
+                    else if opts.test_jobs > 0. USize opts.test_jobs
+                    else /host/cpuCount ()
+                eff_jobs : USize = if raw_jobs < 1. USize 1
+                    else if raw_jobs > 64. USize 64
+                    else raw_jobs
+
+                if eff_jobs > 1 and csl.len > 1.
+                    runCasesParallel target (exe_path.slice ()) csl eff_jobs opts render_opts @passed @failed
+                else
+                    stop_early = local false
+                    use_ext_env = tgt/needsWine target or cli/hasSandboxFlags opts
+                    ci3 = local USize 0
+                    while ci3 < csl.len and not stop_early.
+                        tc_start = /host/clockNow ()
+                        cmd = local nat/initNativeExecCommand R target (exe_path.slice ())
+                        defer cmd.deinit ()
+                        cli/applySandboxEnv R @cmd opts
+                        cmd.arg (csl[ci3].export_name.slice ())
+                        empty_s = /mem/emptySlice R U8
+
+                        if opts.test_no_capture.
+                            ec = (if use_ext_env. cmd.runExt () else cmd.run ()) catch I32 1
+                            tc_end = /host/clockNow ()
+                            dur = if tc_end > tc_start. /instr/castWrap U64 (tc_end - tc_start) else U64 0
+                            ok = ec == 0
+                            if ok. passed <- passed + 1 else failed <- failed + 1
+                            printTestCaseLine R (csl[ci3].display_name.slice ()) ok false dur empty_s empty_s opts.quiet render_opts
+                            when not ok and opts.test_fail_fast. stop_early <- true
+                        else
+                            cap_opt : opt (/process/CapturedOutput R) = (if use_ext_env. cmd.runCaptureExtSized 1048576 else cmd.runCaptureSized 1048576) catch null
+                            tc_end = /host/clockNow ()
+                            dur = if tc_end > tc_start. /instr/castWrap U64 (tc_end - tc_start) else U64 0
+                            match cap_opt.
+                                val cap0 => do
+                                    cap = local cap0
+                                    defer cap.deinit ()
+                                    ok = cap.exit_code == 0
+                                    if ok. passed <- passed + 1 else failed <- failed + 1
+                                    printTestCaseLine R (csl[ci3].display_name.slice ()) ok false dur cap.stdout cap.stderr opts.quiet render_opts
+                                    when not ok and opts.test_fail_fast. stop_early <- true
+                                null => do
+                                    failed <- failed + 1
+                                    printTestCaseLine R (csl[ci3].display_name.slice ()) false true dur empty_s empty_s opts.quiet render_opts
+                                    when opts.test_fail_fast. stop_early <- true
+                        ci3 <- ci3 + 1
+
+            t_suite_end = /host/clockNow ()
+            suite_dur = if t_suite_end > t_suite_start. /instr/castWrap U64 (t_suite_end - t_suite_start) else U64 0
+            all_ok = not compile_failed and failed == 0
+            if render_opts.format == .json.
+                sline = local (/mem/ArrayList R U8).empty
+                defer sline.deinit ()
+                w = /io/arrayListWriter @sline
+                w.writeAll "{\"kind\":\"test_summary\",\"ok\":"
+                /json/writeBoolBuf @sline all_ok
+                w.writeAll ",\"passed\":"
+                w.writeUInt (U64 passed)
+                w.writeAll ",\"failed\":"
+                w.writeUInt (U64 failed)
+                w.writeAll ",\"duration_ms\":"
+                appendFixed2 (suite_dur / U64 10_000) @sline
+                w.writeAll "}\n"
+                /io/stderr.writeAll (sline.slice ())
+            else when not opts.quiet or not all_ok.
+                /io/stdout.writeAll "\n"
+                writeUSizeStdout passed
+                /io/stdout.writeAll " passed, "
+                writeUSizeStdout failed
+                /io/stdout.writeAll " failed in "
+                writeSec2 suite_dur
+                /io/stdout.writeAll "\n"
+
+            if all_ok. I32 0 else I32 1) catch do
+                dg/renderPlainErrorWithOpts "tessc" "out of memory" render_opts
+                return 1
+    rc

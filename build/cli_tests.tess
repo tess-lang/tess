@@ -1,0 +1,1954 @@
+;;; Self-hosted end-to-end CLI & cross-backend integration test suite
+;;; Stages: all | check | run | fmt | spv | wasm | bindgen | lsp | watch | full
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private deinitStrs = fun list: ptr $Rl (/mem/ArrayList $R (OwnedStr R)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        sl = list.slice ()
+        i = local USize 0
+        while i < sl.len.
+            sl[i].deinit ()
+            i <- i + 1
+        list.deinit ()
+
+private BatchJob = fun R: Region -> Type.
+    newtype struct {
+        .cmd: /process/Command R
+        .exit_code: I32 = -1
+        .spawn_ok: Bool = false
+        .stdout: OwnedStr R = (OwnedStr R).empty
+        .stderr: OwnedStr R = (OwnedStr R).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.cmd.deinit ()
+            self.stdout.deinit ()
+            self.stderr.deinit ()
+
+private deinitJobs = fun list: ptr $Rl (/mem/ArrayList $R (BatchJob R)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        sl = list.slice ()
+        i = local USize 0
+        while i < sl.len.
+            sl[i].deinit ()
+            i <- i + 1
+        list.deinit ()
+
+private BatchSlot = fun R: Region -> Type.
+    newtype struct {
+        .active: Bool = false
+        .pid: I64 = 0
+        .job_idx: USize = 0
+        .out_path: OwnedStr R = (OwnedStr R).empty
+        .err_path: OwnedStr R = (OwnedStr R).empty
+        .slot_tmp: OwnedStr R = (OwnedStr R).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.out_path.deinit ()
+            self.err_path.deinit ()
+            self.slot_tmp.deinit ()
+
+private parseUSize = fun s: ptr $R slice U8 -> opt USize with [/mem/Read R].
+    when s.len == 0. return null
+    acc = local USize 0
+    i = local USize 0
+    while i < s.len.
+        ch = s[i]
+        when ch < '0' or ch > '9'. return null
+        acc <- acc * 10 + USize (ch - '0')
+        i <- i + 1
+    acc
+
+private resolveJobs = fun ctx: ptr $R (/build/BuildCtx R) -> USize
+    with [/mem/Read R, /host/Interop].
+        raw : USize = match ctx.option "jobs".
+            val jv => parseUSize jv orelse /host/cpuCount ()
+            null => /host/cpuCount ()
+        if raw < 1. USize 1
+        else if raw > 64. USize 64
+        else raw
+
+private appendUInt = fun out: ptr $Ro (OwnedStr $R), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        ntmp = local [U8 0] ** 32
+        nsl = (/str/formatUInt ntmp[0 ..< 32] v) catch unreachable
+        out.appendSlice nsl
+
+private readFileInto = fun path: ptr $Rp slice U8, out: ptr $Ro (OwnedStr $R) -> ()
+    with [/mem/Read Rp, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        bs_opt : opt ptr R slice U8 = (/fs/readFile R path) catch null
+        when bs_opt is val bs.
+            defer when bs.len > 0. /mem/free bs
+            when bs.len > 0. out.appendSlice bs
+
+private runBatchParallel = fun
+    jobs_list: ptr $Rj (/mem/ArrayList $R (BatchJob R))
+    tmp_dir: ptr $Rt slice U8
+    tag: ptr 'Constant slice U8
+    max_jobs: USize
+-> () with [
+    /mem/ReadWrite Rj
+    /mem/Read Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /host/Interop
+    /ctrl/Err
+].
+    n_jobs = jobs_list.len ()
+    when n_jobs == 0. return
+
+    when max_jobs <= 1 or n_jobs <= 1.
+        i = local USize 0
+        while i < n_jobs.
+            jp = jobs_list.getPtr i catch unreachable
+            cap_opt : opt (/process/CapturedOutput R) = (jp.cmd.runCaptureExt ()) catch null
+            match cap_opt.
+                val cap0 => do
+                    cap = local cap0
+                    defer cap.deinit ()
+                    jp.spawn_ok <- true
+                    jp.exit_code <- cap.exit_code
+                    when cap.stdout.len > 0. jp.stdout.appendSlice cap.stdout
+                    when cap.stderr.len > 0. jp.stderr.appendSlice cap.stderr
+                null => do
+                    jp.spawn_ok <- false
+                    jp.exit_code <- -1
+            i <- i + 1
+        return
+
+    n_slots = if max_jobs < n_jobs. max_jobs else n_jobs
+    slots = local (/mem/ArrayList R (BatchSlot R)).empty
+    defer do
+        ss = slots.slice ()
+        si = local USize 0
+        while si < ss.len.
+            when ss[si].active.
+                /process/Child{ .pid = ss[si].pid }.kill ()
+                _ = (/process/Child{ .pid = ss[si].pid }.wait ()) catch I32 0
+                ss[si].active <- false
+            (/fs/remove R (ss[si].out_path.slice ())) catch ()
+            (/fs/remove R (ss[si].err_path.slice ())) catch ()
+            ss[si].deinit ()
+            si <- si + 1
+        slots.deinit ()
+
+    si0 = local USize 0
+    while si0 < n_slots.
+        op = local (OwnedStr R).empty
+        op.appendSlice tmp_dir
+        op.append (U8 '/')
+        op.appendSlice tag
+        op.appendSlice "_out_"
+        appendUInt @op (U64 si0)
+
+        ep = local (OwnedStr R).empty
+        ep.appendSlice tmp_dir
+        ep.append (U8 '/')
+        ep.appendSlice tag
+        ep.appendSlice "_err_"
+        appendUInt @ep (U64 si0)
+
+        stmp = local (OwnedStr R).empty
+        stmp.appendSlice tmp_dir
+        stmp.append (U8 '/')
+        stmp.appendSlice tag
+        stmp.appendSlice "_tmp_"
+        appendUInt @stmp (U64 si0)
+        /fs/mkdir R (stmp.slice ())
+
+        slots.append (BatchSlot R){
+            .out_path = op
+            .err_path = ep
+            .slot_tmp = stmp
+        }
+        si0 <- si0 + 1
+
+    next_spawn = local USize 0
+    in_flight = local USize 0
+
+    loop do
+        si = local USize 0
+        while si < n_slots and next_spawn < n_jobs.
+            sp_ptr = slots.getPtr si catch unreachable
+            unless sp_ptr.active.
+                jidx : USize = next_spawn
+                next_spawn <- next_spawn + 1
+                jp = jobs_list.getPtr jidx catch unreachable
+                jp.cmd.setEnv "TMPDIR" (sp_ptr.slot_tmp.slice ())
+                ch_opt : opt /process/Child = (jp.cmd.spawnToFiles (sp_ptr.out_path.slice ()) (sp_ptr.err_path.slice ())) catch null
+                match ch_opt.
+                    val ch => do
+                        sp_ptr.active <- true
+                        sp_ptr.pid <- ch.pid
+                        sp_ptr.job_idx <- jidx
+                        in_flight <- in_flight + 1
+                    null => do
+                        jp.spawn_ok <- false
+                        jp.exit_code <- -1
+            si <- si + 1
+
+        when in_flight == 0.
+            when next_spawn >= n_jobs. break
+            continue
+
+        wr = /process/waitAny () orelse break
+        found_si = local n_slots
+        fi = local USize 0
+        while fi < n_slots.
+            sp_ptr = slots.getPtr fi catch unreachable
+            when sp_ptr.active and sp_ptr.pid == wr.pid.
+                found_si <- fi
+                break
+            fi <- fi + 1
+
+        when found_si < n_slots.
+            sp_ptr = slots.getPtr found_si catch unreachable
+            jp = jobs_list.getPtr sp_ptr.job_idx catch unreachable
+            jp.spawn_ok <- true
+            jp.exit_code <- wr.exit_code
+            readFileInto (sp_ptr.out_path.slice ()) @jp.stdout
+            readFileInto (sp_ptr.err_path.slice ()) @jp.stderr
+            (/fs/remove R (sp_ptr.out_path.slice ())) catch ()
+            (/fs/remove R (sp_ptr.err_path.slice ())) catch ()
+            sp_ptr.active <- false
+            in_flight <- in_flight - 1
+
+private makeTmpDir = fun R: Region, prefix: ptr 'Constant slice U8 -> OwnedStr R
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsWrite R, /host/Interop, /ctrl/Err].
+        base = (/host/envGet "TMPDIR") catch "/tmp"
+        out = local (OwnedStr R).empty
+        out.appendSlice (if base.len > 0. base else "/tmp")
+        out.append (U8 '/')
+        out.appendSlice prefix
+        appendUInt @out (/instr/castWrap U64 (/host/clockNow ()))
+        /fs/mkdir R (out.slice ())
+        out
+
+private checkMagic4 = fun R: Region, path: ptr $Rp slice U8, b0: U8, b1: U8, b2: U8, b3: U8 -> Bool
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        bytes = /fs/readFile R path
+        defer when bytes.len > 0. /mem/free bytes
+        bytes.len >= 4 and bytes[0] == b0 and bytes[1] == b1 and bytes[2] == b2 and bytes[3] == b3
+
+private hasErrorPrefix = fun s: ptr $Rs slice U8 -> Bool with [/mem/Read Rs].
+    when /str/startsWith s "error[". return true
+    /str/contains s "\nerror["
+
+private appendLspFrame = fun out: ptr $Ro (OwnedStr $R), body: ptr $Rm slice U8 -> ()
+    with [/mem/ReadWrite Ro, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.appendSlice "Content-Length: "
+        appendUInt out (U64 body.len)
+        out.appendSlice "\r\n\r\n"
+        out.appendSlice body
+
+private runCheckStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, std_dir: ptr R slice U8, tmp_dir: ptr R slice U8, jobs: USize -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:check] Positive & negative typecheck fixtures"
+        pass = local USize 0
+        fail = local USize 0
+
+        pos_files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @pos_files
+
+        ;; std/*.tess (all standard library modules)
+        std_all = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @std_all
+        ctx.collectFilesWithExt std_dir ".tess" @std_all
+        i = local USize 0
+        while i < std_all.len ().
+            p = std_all[i].slice ()
+            o = local (OwnedStr R).empty
+            o.appendSlice p
+            pos_files.append o
+            i <- i + 1
+
+        ;; src/main.tess
+        main_src = local ctx.path "src/main.tess"
+        defer main_src.deinit ()
+        pos_files.append (do
+            o = local (OwnedStr R).empty
+            o.appendSlice (main_src.slice ())
+            o)
+
+        ;; examples/basics/*.tess and examples/effects/*.tess
+        ex_basics = local ctx.path "examples/basics"
+        defer ex_basics.deinit ()
+        ctx.collectFilesWithExt (ex_basics.slice ()) ".tess" @pos_files
+        ex_effects = local ctx.path "examples/effects"
+        defer ex_effects.deinit ()
+        ctx.collectFilesWithExt (ex_effects.slice ()) ".tess" @pos_files
+
+        ;; Negative fixtures
+        neg_dir = local ctx.path "test/fixtures/neg"
+        defer neg_dir.deinit ()
+        neg_files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @neg_files
+        ctx.collectFilesWithExt (neg_dir.slice ()) ".tess" @neg_files
+
+        n_pos = pos_files.len ()
+        n_neg = neg_files.len ()
+        batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @batch
+
+        pi = local USize 0
+        while pi < n_pos.
+            cmd = local (/process/Command R).init tess_bin
+            cmd.arg "check"
+            cmd.arg "--stdlib-root"
+            cmd.arg std_dir
+            cmd.arg (pos_files[pi].slice ())
+            batch.append (BatchJob R){ .cmd = cmd }
+            pi <- pi + 1
+
+        ni = local USize 0
+        while ni < n_neg.
+            cmd = local (/process/Command R).init tess_bin
+            cmd.arg "check"
+            cmd.arg "--stdlib-root"
+            cmd.arg std_dir
+            cmd.arg (neg_files[ni].slice ())
+            batch.append (BatchJob R){ .cmd = cmd }
+            ni <- ni + 1
+
+        runBatchParallel @batch tmp_dir "check" jobs
+
+        pi2 = local USize 0
+        while pi2 < n_pos.
+            jp = batch.getPtr pi2 catch unreachable
+            if jp.spawn_ok and jp.exit_code == 0.
+                pass <- pass + 1
+            else
+                /io/stderr.writeAll "FAIL [pos]: "
+                /io/stderr.writeAll (pos_files[pi2].slice ())
+                /io/stderr.writeAll "\n"
+                when jp.stderr.len () > 0. /io/stderr.writeAll (jp.stderr.slice ())
+                fail <- fail + 1
+            pi2 <- pi2 + 1
+
+        ni2 = local USize 0
+        while ni2 < n_neg.
+            fp = neg_files[ni2].slice ()
+            jp = batch.getPtr (n_pos + ni2) catch unreachable
+            if not jp.spawn_ok or jp.exit_code == 0.
+                /io/stderr.writeAll "FAIL [neg] (expected failure): "
+                /io/stderr.writeAll fp
+                /io/stderr.writeAll "\n"
+                fail <- fail + 1
+            else if not /str/contains (jp.stderr.slice ()) "error".
+                /io/stderr.writeAll "FAIL [neg] (missing diagnostic text): "
+                /io/stderr.writeAll fp
+                /io/stderr.writeAll "\n"
+                fail <- fail + 1
+            else
+                ;; Optional `;; expect-error: <substr>` header check on line 1
+                exp_ok = local true
+                src_opt : opt ptr R slice U8 = (/fs/readFile R fp) catch null
+                when src_opt is val src_b.
+                    defer when src_b.len > 0. /mem/free src_b
+                    nl = /str/indexOfByte src_b (U8 '\n') orelse src_b.len
+                    line1 = /str/trim src_b[0 ..< nl]
+                    pfx = ";; expect-error:"
+                    when /str/startsWith line1 pfx.
+                        want = /str/trim line1[pfx.len ..< line1.len]
+                        when want.len > 0 and not /str/contains (jp.stderr.slice ()) want.
+                            /io/stderr.writeAll "FAIL [neg] (expected stderr substring '"
+                            /io/stderr.writeAll want
+                            /io/stderr.writeAll "'): "
+                            /io/stderr.writeAll fp
+                            /io/stderr.writeAll "\n"
+                            when jp.stderr.len () > 0. /io/stderr.writeAll (jp.stderr.slice ())
+                            exp_ok <- false
+                if exp_ok. pass <- pass + 1
+                else fail <- fail + 1
+            ni2 <- ni2 + 1
+
+        /io/stdout.writeAll "    check: "
+        /io/stdout.writeUInt (U64 pass)
+        /io/stdout.writeAll " passed, "
+        /io/stdout.writeUInt (U64 fail)
+        /io/stdout.writeAll " failed\n"
+        when fail > 0. /ctrl/fail 'CliTestFailed "cli:check stage failed"
+
+private run_examples : array 14 (ptr 'Constant slice U8) = [
+    "examples/basics/hello.tess"
+    "examples/basics/fibonacci.tess"
+    "examples/basics/streams.tess"
+    "examples/basics/strings.tess"
+    "examples/basics/containers.tess"
+    "examples/basics/math.tess"
+    "examples/basics/results.tess"
+    "examples/basics/patterns.tess"
+    "examples/basics/interface.tess"
+    "examples/effects/error_handling.tess"
+    "examples/effects/user_effects.tess"
+    "examples/effects/generators.tess"
+    "examples/basics/variadics.tess"
+    "examples/basics/varray.tess"
+]
+
+private runNativeParityStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, std_dir: ptr R slice U8, tmp_dir: ptr R slice U8, jobs: USize -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:run] Native QBE vs C11 execution parity"
+        pass = local USize 0
+        fail = local USize 0
+
+        run_files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @run_files
+
+        fix_dir = local ctx.path "test/fixtures/run"
+        defer fix_dir.deinit ()
+        ctx.collectFilesWithExt (fix_dir.slice ()) ".tess" @run_files
+
+        si = local USize 0
+        while si < 14.
+            p = local ctx.path run_examples[si]
+            if /fs/exists R (p.slice ()).
+                run_files.append p
+            else
+                p.deinit ()
+            si <- si + 1
+
+        n_run = run_files.len ()
+        qbe_batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @qbe_batch
+        c_batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @c_batch
+
+        ri = local USize 0
+        while ri < n_run.
+            fp = run_files[ri].slice ()
+            cq = local (/process/Command R).init tess_bin
+            cq.arg "run"
+            cq.arg "--target=native"
+            cq.arg "--backend=qbe"
+            cq.arg "--stdlib-root"
+            cq.arg std_dir
+            cq.arg fp
+            qbe_batch.append (BatchJob R){ .cmd = cq }
+
+            cc = local (/process/Command R).init tess_bin
+            cc.arg "run"
+            cc.arg "--target=native"
+            cc.arg "--backend=c"
+            cc.arg "--stdlib-root"
+            cc.arg std_dir
+            cc.arg fp
+            c_batch.append (BatchJob R){ .cmd = cc }
+            ri <- ri + 1
+
+        ;; Run QBE batch then C11 batch so fixtures like `qbe_parity.tess` never race with themselves
+        runBatchParallel @qbe_batch tmp_dir "run_qbe" jobs
+        runBatchParallel @c_batch tmp_dir "run_c" jobs
+
+        ri2 = local USize 0
+        while ri2 < n_run.
+            fp = run_files[ri2].slice ()
+            qcap = qbe_batch.getPtr ri2 catch unreachable
+            ccap = c_batch.getPtr ri2 catch unreachable
+
+            if not qcap.spawn_ok or hasErrorPrefix (qcap.stderr.slice ()).
+                /io/stderr.writeAll "FAIL [qbe compile]: "
+                /io/stderr.writeAll fp
+                /io/stderr.writeAll "\n"
+                /io/stderr.writeAll (qcap.stderr.slice ())
+                fail <- fail + 1
+            else if not ccap.spawn_ok or hasErrorPrefix (ccap.stderr.slice ()).
+                /io/stderr.writeAll "FAIL [c compile]: "
+                /io/stderr.writeAll fp
+                /io/stderr.writeAll "\n"
+                /io/stderr.writeAll (ccap.stderr.slice ())
+                fail <- fail + 1
+            else if /str/contains fp "/test/fixtures/run/" and (qcap.exit_code != 0 or ccap.exit_code != 0).
+                /io/stderr.writeAll "FAIL [fixture expected rc=0]: "
+                /io/stderr.writeAll fp
+                /io/stderr.writeAll "\n"
+                fail <- fail + 1
+            else if qcap.exit_code != ccap.exit_code or not /str/eql (qcap.stdout.slice ()) (ccap.stdout.slice ()).
+                /io/stderr.writeAll "FAIL [qbe vs c mismatch]: "
+                /io/stderr.writeAll fp
+                /io/stderr.writeAll "\n"
+                fail <- fail + 1
+            else
+                pass <- pass + 1
+            ri2 <- ri2 + 1
+
+        /io/stdout.writeAll "    run (QBE == C11 debug): "
+        /io/stdout.writeUInt (U64 pass)
+        /io/stdout.writeAll " passed, "
+        /io/stdout.writeUInt (U64 fail)
+        /io/stdout.writeAll " failed\n"
+        when fail > 0. /ctrl/fail 'CliTestFailed "cli:run debug stage failed"
+
+        ;; Release & release-fast QBE vs C11 parity over all run fixtures
+        rel_files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @rel_files
+        ctx.collectFilesWithExt (fix_dir.slice ()) ".tess" @rel_files
+        n_rel = rel_files.len ()
+        modes = local ["--release", "--release-fast"]
+        mi = local USize 0
+        while mi < 2.
+            mflag = modes[mi]
+            rq_batch = local (/mem/ArrayList R (BatchJob R)).empty
+            defer deinitJobs @rq_batch
+            rc_batch = local (/mem/ArrayList R (BatchJob R)).empty
+            defer deinitJobs @rc_batch
+            rpass = local USize 0
+            rfail = local USize 0
+
+            fi = local USize 0
+            while fi < n_rel.
+                fp = rel_files[fi].slice ()
+                cq = local (/process/Command R).init tess_bin
+                cq.arg "run"
+                cq.arg "--target=native"
+                cq.arg "--backend=qbe"
+                cq.arg mflag
+                cq.arg "--stdlib-root"
+                cq.arg std_dir
+                cq.arg fp
+                rq_batch.append (BatchJob R){ .cmd = cq }
+
+                cc = local (/process/Command R).init tess_bin
+                cc.arg "run"
+                cc.arg "--target=native"
+                cc.arg "--backend=c"
+                cc.arg mflag
+                cc.arg "--stdlib-root"
+                cc.arg std_dir
+                cc.arg fp
+                rc_batch.append (BatchJob R){ .cmd = cc }
+                fi <- fi + 1
+
+            runBatchParallel @rq_batch tmp_dir (if mi == 0. "run_rel_qbe" else "run_fast_qbe") jobs
+            runBatchParallel @rc_batch tmp_dir (if mi == 0. "run_rel_c" else "run_fast_c") jobs
+
+            fi2 = local USize 0
+            while fi2 < n_rel.
+                fp = rel_files[fi2].slice ()
+                qcap = rq_batch.getPtr fi2 catch unreachable
+                ccap = rc_batch.getPtr fi2 catch unreachable
+                if not qcap.spawn_ok or not ccap.spawn_ok or hasErrorPrefix (qcap.stderr.slice ()) or hasErrorPrefix (ccap.stderr.slice ()) or qcap.exit_code != 0 or ccap.exit_code != 0 or not /str/eql (qcap.stdout.slice ()) (ccap.stdout.slice ()).
+                    /io/stderr.writeAll "FAIL ["
+                    /io/stderr.writeAll mflag
+                    /io/stderr.writeAll " qbe vs c]: "
+                    /io/stderr.writeAll fp
+                    /io/stderr.writeAll "\n"
+                    when qcap.stderr.len () > 0. /io/stderr.writeAll (qcap.stderr.slice ())
+                    when ccap.stderr.len () > 0. /io/stderr.writeAll (ccap.stderr.slice ())
+                    rfail <- rfail + 1
+                else
+                    rpass <- rpass + 1
+                fi2 <- fi2 + 1
+
+            /io/stdout.writeAll "    run (QBE == C11 "
+            /io/stdout.writeAll mflag
+            /io/stdout.writeAll "): "
+            /io/stdout.writeUInt (U64 rpass)
+            /io/stdout.writeAll " passed, "
+            /io/stdout.writeUInt (U64 rfail)
+            /io/stdout.writeAll " failed\n"
+            when rfail > 0. /ctrl/fail 'CliTestFailed "cli:run release parity stage failed"
+            mi <- mi + 1
+
+private runFmtStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, tmp_dir: ptr R slice U8, jobs: USize -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:fmt] CST formatter idempotency check"
+        pass = local USize 0
+        fail = local USize 0
+
+        raw_files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @raw_files
+        d1 = local ctx.path "std"
+        defer d1.deinit ()
+        d2a = local ctx.path "examples/basics"
+        defer d2a.deinit ()
+        d2b = local ctx.path "examples/effects"
+        defer d2b.deinit ()
+        d2c = local ctx.path "examples/shaders"
+        defer d2c.deinit ()
+        d3 = local ctx.path "test/fixtures/core"
+        defer d3.deinit ()
+        ctx.collectFilesWithExt (d1.slice ()) ".tess" @raw_files
+        ctx.collectFilesWithExt (d2a.slice ()) ".tess" @raw_files
+        ctx.collectFilesWithExt (d2b.slice ()) ".tess" @raw_files
+        ctx.collectFilesWithExt (d2c.slice ()) ".tess" @raw_files
+        ctx.collectFilesWithExt (d3.slice ()) ".tess" @raw_files
+
+        files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @files
+        ri = local USize 0
+        while ri < raw_files.len ().
+            fp = raw_files[ri].slice ()
+            unless /str/endsWith fp "/lex.tess".
+                o = local (OwnedStr R).empty
+                o.appendSlice fp
+                files.append o
+            ri <- ri + 1
+
+        n_fmt = files.len ()
+        p1_batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @p1_batch
+        i = local USize 0
+        while i < n_fmt.
+            c1 = local (/process/Command R).init tess_bin
+            c1.arg "fmt"
+            c1.arg "--stdout"
+            c1.arg (files[i].slice ())
+            p1_batch.append (BatchJob R){ .cmd = c1 }
+            i <- i + 1
+
+        runBatchParallel @p1_batch tmp_dir "fmt1" jobs
+
+        p2_batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @p2_batch
+        p2_orig_idx = local (/mem/ArrayList R USize).empty
+        defer p2_orig_idx.deinit ()
+        f1_paths = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @f1_paths
+
+        i2 = local USize 0
+        while i2 < n_fmt.
+            cap1 = p1_batch.getPtr i2 catch unreachable
+            if not cap1.spawn_ok or cap1.exit_code != 0.
+                /io/stderr.writeAll "FAIL [fmt pass 1]: "
+                /io/stderr.writeAll (files[i2].slice ())
+                /io/stderr.writeAll "\n"
+                fail <- fail + 1
+            else
+                f1p = local (OwnedStr R).empty
+                f1p.appendSlice tmp_dir
+                f1p.appendSlice "/fmt1_"
+                appendUInt @f1p (U64 i2)
+                f1p.appendSlice ".tess"
+                /fs/writeBytes R (f1p.slice ()) (cap1.stdout.slice ())
+                c2 = local (/process/Command R).init tess_bin
+                c2.arg "fmt"
+                c2.arg "--stdout"
+                c2.arg (f1p.slice ())
+                p2_batch.append (BatchJob R){ .cmd = c2 }
+                p2_orig_idx.append i2
+                f1_paths.append f1p
+            i2 <- i2 + 1
+
+        runBatchParallel @p2_batch tmp_dir "fmt2" jobs
+
+        k = local USize 0
+        while k < p2_batch.len ().
+            orig_i = p2_orig_idx[k]
+            cap1 = p1_batch.getPtr orig_i catch unreachable
+            cap2 = p2_batch.getPtr k catch unreachable
+            if not cap2.spawn_ok or cap2.exit_code != 0 or not /str/eql (cap1.stdout.slice ()) (cap2.stdout.slice ()).
+                /io/stderr.writeAll "FAIL [fmt non-idempotent]: "
+                /io/stderr.writeAll (files[orig_i].slice ())
+                /io/stderr.writeAll "\n"
+                fail <- fail + 1
+            else
+                pass <- pass + 1
+            k <- k + 1
+
+        /io/stdout.writeAll "    fmt idempotency: "
+        /io/stdout.writeUInt (U64 pass)
+        /io/stdout.writeAll " passed, "
+        /io/stdout.writeUInt (U64 fail)
+        /io/stdout.writeAll " failed\n"
+        when fail > 0. /ctrl/fail 'CliTestFailed "cli:fmt stage failed"
+
+private runSpvStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, std_dir: ptr R slice U8, tmp_dir: ptr R slice U8, jobs: USize -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:spv] SPIR-V 1.6 shader compilation, manifest, disassembly & validation"
+        has_val = ctx.hasTool "spirv-val"
+        pass = local USize 0
+        fail = local USize 0
+
+        sh_dir = local ctx.path "examples/shaders"
+        defer sh_dir.deinit ()
+        shaders = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @shaders
+        ctx.collectFilesWithExt (sh_dir.slice ()) ".tess" @shaders
+
+        n_sh = shaders.len ()
+        spv_paths = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @spv_paths
+        mf_paths = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @mf_paths
+        b_batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @b_batch
+
+        i = local USize 0
+        while i < n_sh.
+            fp = shaders[i].slice ()
+            bn = /fs/pathBasename fp
+            stem = if /str/endsWith bn ".tess". bn[0 ..< (bn.len - 5)] else bn
+            out_spv = local (OwnedStr R).empty
+            out_spv.appendSlice tmp_dir
+            out_spv.append (U8 '/')
+            out_spv.appendSlice stem
+            out_spv.appendSlice ".spv"
+
+            out_mf = local (OwnedStr R).empty
+            out_mf.appendSlice tmp_dir
+            out_mf.append (U8 '/')
+            out_mf.appendSlice stem
+            out_mf.appendSlice ".tess-spv.json"
+
+            cb = local (/process/Command R).init tess_bin
+            cb.arg "build"
+            cb.arg "--target=spirv32"
+            cb.arg "--no-spirv-opt"
+            when has_val. cb.arg "--validate"
+            cb.arg "--stdlib-root"
+            cb.arg std_dir
+            cb.arg "-o"
+            cb.arg (out_spv.slice ())
+            cb.arg fp
+
+            b_batch.append (BatchJob R){ .cmd = cb }
+            spv_paths.append out_spv
+            mf_paths.append out_mf
+            i <- i + 1
+
+        runBatchParallel @b_batch tmp_dir "spv_build" jobs
+
+        d_batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @d_batch
+        d_orig = local (/mem/ArrayList R USize).empty
+        defer d_orig.deinit ()
+
+        i2 = local USize 0
+        while i2 < n_sh.
+            fp = shaders[i2].slice ()
+            cap = b_batch.getPtr i2 catch unreachable
+            if not cap.spawn_ok or cap.exit_code != 0.
+                /io/stderr.writeAll "FAIL [spv build]: "
+                /io/stderr.writeAll fp
+                /io/stderr.writeAll "\n"
+                /io/stderr.writeAll (cap.stderr.slice ())
+                fail <- fail + 1
+            else
+                mf_st = (/fs/stat R (mf_paths[i2].slice ())) catch null
+                mf_ok = match mf_st.
+                    val s => s.size > 0
+                    null => false
+                if not (checkMagic4 R (spv_paths[i2].slice ()) 0x03 0x02 0x23 0x07 and mf_ok).
+                    /io/stderr.writeAll "FAIL [spv magic/manifest]: "
+                    /io/stderr.writeAll fp
+                    /io/stderr.writeAll "\n"
+                    fail <- fail + 1
+                else
+                    cd = local (/process/Command R).init tess_bin
+                    cd.arg "dump"
+                    cd.arg "spv"
+                    cd.arg "--target=spirv32"
+                    cd.arg "--no-spirv-opt"
+                    cd.arg "--stdlib-root"
+                    cd.arg std_dir
+                    cd.arg fp
+                    d_batch.append (BatchJob R){ .cmd = cd }
+                    d_orig.append i2
+            i2 <- i2 + 1
+
+        runBatchParallel @d_batch tmp_dir "spv_dump" jobs
+
+        k = local USize 0
+        while k < d_batch.len ().
+            orig_i = d_orig[k]
+            dcap = d_batch.getPtr k catch unreachable
+            if not dcap.spawn_ok or dcap.exit_code != 0 or not /str/contains (dcap.stdout.slice ()) "OpEntryPoint".
+                /io/stderr.writeAll "FAIL [dump spv]: "
+                /io/stderr.writeAll (shaders[orig_i].slice ())
+                /io/stderr.writeAll "\n"
+                fail <- fail + 1
+            else
+                pass <- pass + 1
+            k <- k + 1
+
+        /io/stdout.writeAll "    spv: "
+        /io/stdout.writeUInt (U64 pass)
+        /io/stdout.writeAll " passed, "
+        /io/stdout.writeUInt (U64 fail)
+        /io/stdout.writeAll " failed\n"
+        when fail > 0. /ctrl/fail 'CliTestFailed "cli:spv stage failed"
+
+private wasm_examples : array 8 (ptr 'Constant slice U8) = [
+    "examples/basics/hello.tess"
+    "examples/basics/fibonacci.tess"
+    "examples/basics/interface.tess"
+    "examples/effects/error_handling.tess"
+    "examples/effects/generators.tess"
+    "examples/basics/patterns.tess"
+    "examples/basics/variadics.tess"
+    "examples/basics/varray.tess"
+]
+
+private runWasmStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, std_dir: ptr R slice U8, tmp_dir: ptr R slice U8, jobs: USize -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:wasm] Wasm32 compilation & .tess-abi.json emission"
+        pass = local USize 0
+        fail = local USize 0
+
+        w_files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @w_files
+        w_outs = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @w_outs
+        a_outs = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @a_outs
+        batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @batch
+
+        i = local USize 0
+        while i < 8.
+            rel = wasm_examples[i]
+            bn = /fs/pathBasename rel
+            s = if /str/endsWith bn ".tess". bn[0 ..< (bn.len - 5)] else bn
+            fp = local ctx.path rel
+            unless /fs/exists R (fp.slice ()).
+                fp.deinit ()
+                i <- i + 1
+                continue
+
+            out_w = local (OwnedStr R).empty
+            out_w.appendSlice tmp_dir
+            out_w.append (U8 '/')
+            out_w.appendSlice s
+            out_w.appendSlice ".wasm"
+
+            out_a = local (OwnedStr R).empty
+            out_a.appendSlice tmp_dir
+            out_a.append (U8 '/')
+            out_a.appendSlice s
+            out_a.appendSlice ".tess-abi.json"
+
+            emit_flag = local (OwnedStr R).empty
+            defer emit_flag.deinit ()
+            emit_flag.appendSlice "--emit-abi="
+            emit_flag.appendSlice (out_a.slice ())
+
+            cmd = local (/process/Command R).init tess_bin
+            cmd.arg "build"
+            cmd.arg "--target=wasm32"
+            cmd.arg "--no-wasm-opt"
+            cmd.arg (emit_flag.slice ())
+            cmd.arg "--stdlib-root"
+            cmd.arg std_dir
+            cmd.arg "-o"
+            cmd.arg (out_w.slice ())
+            cmd.arg (fp.slice ())
+
+            batch.append (BatchJob R){ .cmd = cmd }
+            w_files.append fp
+            w_outs.append out_w
+            a_outs.append out_a
+            i <- i + 1
+
+        runBatchParallel @batch tmp_dir "wasm" jobs
+
+        k = local USize 0
+        while k < batch.len ().
+            cap = batch.getPtr k catch unreachable
+            if not cap.spawn_ok or cap.exit_code != 0.
+                /io/stderr.writeAll "FAIL [wasm build]: "
+                /io/stderr.writeAll (w_files[k].slice ())
+                /io/stderr.writeAll "\n"
+                /io/stderr.writeAll (cap.stderr.slice ())
+                fail <- fail + 1
+            else
+                ast = (/fs/stat R (a_outs[k].slice ())) catch null
+                aok = match ast.
+                    val st => st.size > 0
+                    null => false
+                if checkMagic4 R (w_outs[k].slice ()) 0x00 0x61 0x73 0x6d and aok.
+                    pass <- pass + 1
+                else
+                    /io/stderr.writeAll "FAIL [wasm magic/abi]: "
+                    /io/stderr.writeAll (w_files[k].slice ())
+                    /io/stderr.writeAll "\n"
+                    fail <- fail + 1
+            k <- k + 1
+
+        /io/stdout.writeAll "    wasm + abi: "
+        /io/stdout.writeUInt (U64 pass)
+        /io/stdout.writeAll " passed, "
+        /io/stdout.writeUInt (U64 fail)
+        /io/stdout.writeAll " failed\n"
+        when fail > 0. /ctrl/fail 'CliTestFailed "cli:wasm stage failed"
+
+private runBindgenStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, std_dir: ptr R slice U8, tmp_dir: ptr R slice U8, jobs: USize -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:bindgen] ABI bindgen across all target languages (zig, ts, c, rust, tess)"
+        abi_json = /fs/pathJoin R tmp_dir "bindgen_in.tess-abi.json"
+        defer when abi_json.len > 0. /mem/free abi_json
+        wasm_out = /fs/pathJoin R tmp_dir "bindgen_in.wasm"
+        defer when wasm_out.len > 0. /mem/free wasm_out
+        fib_p = local ctx.path "examples/basics/fibonacci.tess"
+        defer fib_p.deinit ()
+
+        ef = local (OwnedStr R).empty
+        defer ef.deinit ()
+        ef.appendSlice "--emit-abi="
+        ef.appendSlice abi_json
+
+        cb = local (/process/Command R).init tess_bin
+        defer cb.deinit ()
+        cb.arg "build"
+        cb.arg "--target=wasm32"
+        cb.arg "--no-wasm-opt"
+        cb.arg (ef.slice ())
+        cb.arg "--stdlib-root"
+        cb.arg std_dir
+        cb.arg "-o"
+        cb.arg wasm_out
+        cb.arg (fib_p.slice ())
+        ctx.runChecked @cb "bindgen input wasm build failed"
+
+        langs = local ["zig", "ts", "c", "rust", "tess"]
+        out_files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @out_files
+        batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @batch
+
+        li = local USize 0
+        while li < 5.
+            lg = langs[li]
+            lf = local (OwnedStr R).empty
+            defer lf.deinit ()
+            lf.appendSlice "--lang="
+            lf.appendSlice lg
+
+            of = local (OwnedStr R).empty
+            of.appendSlice tmp_dir
+            of.appendSlice "/bindings."
+            of.appendSlice lg
+
+            cg = local (/process/Command R).init tess_bin
+            cg.arg "bindgen"
+            cg.arg (lf.slice ())
+            cg.arg abi_json
+            cg.arg "-o"
+            cg.arg (of.slice ())
+            batch.append (BatchJob R){ .cmd = cg }
+            out_files.append of
+            li <- li + 1
+
+        runBatchParallel @batch tmp_dir "bindgen" jobs
+
+        pass = local USize 0
+        fail = local USize 0
+        li2 = local USize 0
+        while li2 < 5.
+            cap = batch.getPtr li2 catch unreachable
+            ost = (/fs/stat R (out_files[li2].slice ())) catch null
+            ok = cap.spawn_ok and cap.exit_code == 0 and match ost.
+                val s => s.size > 0
+                null => false
+            if ok. pass <- pass + 1
+            else
+                /io/stderr.writeAll "FAIL [bindgen --lang="
+                /io/stderr.writeAll langs[li2]
+                /io/stderr.writeAll "]\n"
+                fail <- fail + 1
+            li2 <- li2 + 1
+
+        /io/stdout.writeAll "    bindgen: "
+        /io/stdout.writeUInt (U64 pass)
+        /io/stdout.writeAll " passed, "
+        /io/stdout.writeUInt (U64 fail)
+        /io/stdout.writeAll " failed\n"
+        when fail > 0. /ctrl/fail 'CliTestFailed "cli:bindgen stage failed"
+
+private runLspStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, std_dir: ptr R slice U8 -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:lsp] LSP JSON-RPC initialize / hover / formatting / shutdown handshake"
+        inp = local (OwnedStr R).empty
+        defer inp.deinit ()
+        appendLspFrame @inp "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}"
+        appendLspFrame @inp "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/t.tess\",\"languageId\":\"tess\",\"version\":1,\"text\":\"add = fun a: I32, b: I32 -> I32. a + b\\npublic main = fun () -> I32. add 1 2\\n\"}}}"
+        appendLspFrame @inp "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/t.tess\"},\"position\":{\"line\":1,\"character\":29}}}"
+        appendLspFrame @inp "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/t.tess\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}"
+        appendLspFrame @inp "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}"
+        appendLspFrame @inp "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"
+
+        cmd = local (/process/Command R).init tess_bin
+        defer cmd.deinit ()
+        cmd.arg "lsp"
+        cmd.arg "--stdlib-root"
+        cmd.arg std_dir
+        cmd.setStdin (inp.slice ())
+        cap = local cmd.runCaptureExt ()
+        defer cap.deinit ()
+        when cap.exit_code != 0 or not /str/contains cap.stdout "\"hoverProvider\":true" or not /str/contains cap.stdout "\"documentFormattingProvider\":true" or not /str/contains cap.stdout "\"id\":2" or not /str/contains cap.stdout "\"id\":3".
+            /ctrl/fail 'CliTestFailed "cli:lsp handshake failed"
+        /io/stdout.println "    lsp: PASS"
+
+private runWatchStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, std_dir: ptr R slice U8, tmp_dir: ptr R slice U8 -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:watch] File watcher rebuild trigger"
+        wdir = /fs/pathJoin R tmp_dir "watch_proj"
+        defer when wdir.len > 0. /mem/free wdir
+        /fs/mkdir R wdir
+
+        wfile = /fs/pathJoin R wdir "w.tess"
+        defer when wfile.len > 0. /mem/free wfile
+        wlog = /fs/pathJoin R tmp_dir "watch.log"
+        defer when wlog.len > 0. /mem/free wlog
+
+        /fs/writeBytes R wfile "public main = fun () -> () with [/host/Interop].\n    /io/stdout.writeAll \"watch-v1\\n\"\n"
+
+        cmd = local (/process/Command R).init tess_bin
+        defer cmd.deinit ()
+        cmd.arg "watch"
+        cmd.arg "run"
+        cmd.arg "--target=native"
+        cmd.arg "--no-clear"
+        cmd.arg "--stdlib-root"
+        cmd.arg std_dir
+        cmd.arg wfile
+        child = cmd.spawnToFile wlog
+
+        ;; Wait for watch-v1
+        t = local USize 0
+        while t < 40.
+            lopt : opt ptr R slice U8 = (/fs/readFile R wlog) catch null
+            when lopt is val lb.
+                found_v1 = /str/contains lb "watch-v1"
+                when lb.len > 0. /mem/free lb
+                when found_v1. break
+            /host/sleepMs 100
+            t <- t + 1
+
+        /host/sleepMs 300
+        /fs/writeBytes R wfile "public main = fun () -> () with [/host/Interop].\n    /io/stdout.writeAll \"watch-v2\\n\"\n"
+
+        ok = local false
+        t2 = local USize 0
+        while t2 < 50.
+            lopt : opt ptr R slice U8 = (/fs/readFile R wlog) catch null
+            when lopt is val lb.
+                found_v2 = /str/contains lb "watch-v2"
+                when lb.len > 0. /mem/free lb
+                when found_v2.
+                    ok <- true
+                    break
+            /host/sleepMs 100
+            t2 <- t2 + 1
+
+        child.kill ()
+        (child.wait ()) catch I32 0
+        unless ok.
+            /ctrl/fail 'CliTestFailed "cli:watch did not observe watch-v2 rebuild"
+        /io/stdout.println "    watch: PASS"
+
+private full_wasm_examples : array 8 (ptr 'Constant slice U8) = [
+    "examples/basics/hello.tess"
+    "examples/basics/fibonacci.tess"
+    "examples/basics/interface.tess"
+    "examples/effects/error_handling.tess"
+    "examples/effects/user_effects.tess"
+    "examples/effects/generators.tess"
+    "examples/basics/patterns.tess"
+    "examples/basics/variadics.tess"
+]
+
+private runFullStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, full_bin: ptr $Rf slice U8, std_dir: ptr R slice U8, tmp_dir: ptr R slice U8, jobs: USize -> ()
+    with [/mem/Read Rt, /mem/Read Rf, ...(/build/NativeBuildEffects R)].
+        when full_bin.len == 0 or not /fs/exists R full_bin.
+            /io/stdout.println "==> [cli:full] SKIPPED (no production tess binary found)"
+            return
+
+        ctx.log "[cli:full] Wasmtime runtime (dump wat, run --target=wasm32, sandboxed build.tess, repl)"
+        ;; dump wat
+        fib_p = local ctx.path "examples/basics/fibonacci.tess"
+        defer fib_p.deinit ()
+        cwat = local (/process/Command R).init full_bin
+        defer cwat.deinit ()
+        cwat.arg "dump"
+        cwat.arg "wat"
+        cwat.arg "--target=wasm32"
+        cwat.arg "--stdlib-root"
+        cwat.arg std_dir
+        cwat.arg (fib_p.slice ())
+        wcap = local cwat.runCaptureExt ()
+        defer wcap.deinit ()
+        when wcap.exit_code != 0 or not /str/contains wcap.stdout "(module".
+            /ctrl/fail 'CliTestFailed "cli:full dump wat failed"
+
+        ;; run --target=wasm32 matches native stdout exactly (`-q` suppresses extra wasm32 return-value echo)
+        ex_files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @ex_files
+        w_batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @w_batch
+        n_batch = local (/mem/ArrayList R (BatchJob R)).empty
+        defer deinitJobs @n_batch
+
+        ;; Wasmtime 51 supports WasmFX stack-switching only on x86_64 Linux/macOS.
+        has_wasm_fx = ctx.hostOs () != .windows and ctx.hostArch () == .x86_64
+
+        si = local USize 0
+        while si < 8.
+            rel_ex = full_wasm_examples[si]
+            unless not has_wasm_fx and /str/eql rel_ex "examples/effects/generators.tess".
+                fp = local ctx.path rel_ex
+                if /fs/exists R (fp.slice ()).
+                    ex_files.append fp
+                else
+                    fp.deinit ()
+            si <- si + 1
+
+        ;; Also verify pure Wasm32-compatible `test/fixtures/run/*` (skipping native C-FFI/subprocess fixtures)
+        run_fix_dir = local ctx.path "test/fixtures/run"
+        defer run_fix_dir.deinit ()
+        run_fix_all = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitStrs @run_fix_all
+        ctx.collectFilesWithExt (run_fix_dir.slice ()) ".tess" @run_fix_all
+        rfi = local USize 0
+        while rfi < run_fix_all.len ().
+            rfp = run_fix_all[rfi].slice ()
+            skip_fx = not has_wasm_fx and /str/endsWith rfp "/language_regressions.tess"
+            unless skip_fx or /str/endsWith rfp "/proc_subprocess.tess" or /str/endsWith rfp "/deriving_and_reflection.tess" or /str/endsWith rfp "/qbe_parity.tess".
+                o = local (OwnedStr R).empty
+                o.appendSlice rfp
+                ex_files.append o
+            rfi <- rfi + 1
+
+        ei = local USize 0
+        while ei < ex_files.len ().
+            fp = ex_files[ei].slice ()
+            cw = local (/process/Command R).init full_bin
+            cw.arg "run"
+            cw.arg "-q"
+            cw.arg "--target=wasm32"
+            cw.arg "--stdlib-root"
+            cw.arg std_dir
+            cw.arg fp
+            w_batch.append (BatchJob R){ .cmd = cw }
+
+            cn = local (/process/Command R).init tess_bin
+            cn.arg "run"
+            cn.arg "-q"
+            cn.arg "--target=native"
+            cn.arg "--stdlib-root"
+            cn.arg std_dir
+            cn.arg fp
+            n_batch.append (BatchJob R){ .cmd = cn }
+            ei <- ei + 1
+
+        runBatchParallel @w_batch tmp_dir "full_wasm" jobs
+        runBatchParallel @n_batch tmp_dir "full_nat" jobs
+
+        si2 = local USize 0
+        while si2 < ex_files.len ().
+            wout = w_batch.getPtr si2 catch unreachable
+            nout = n_batch.getPtr si2 catch unreachable
+            when not wout.spawn_ok or wout.exit_code != 0.
+                /io/stderr.writeAll "FAIL [wasm32 run]: "
+                /io/stderr.writeAll (ex_files[si2].slice ())
+                /io/stderr.writeAll "\n"
+                when wout.stderr.len () > 0. /io/stderr.writeAll (wout.stderr.slice ())
+                /ctrl/fail 'CliTestFailed "cli:full wasm32 run failed"
+            when not /str/eql (wout.stdout.slice ()) (nout.stdout.slice ()).
+                /io/stderr.writeAll "FAIL [wasm32 vs native exact stdout mismatch]: "
+                /io/stderr.writeAll (ex_files[si2].slice ())
+                /io/stderr.writeAll "\n"
+                /ctrl/fail 'CliTestFailed "cli:full wasm32 vs native mismatch"
+            si2 <- si2 + 1
+
+        ;; Sandboxed legacy build.tess script execution
+        bdir = /fs/pathJoin R tmp_dir "bs_proj"
+        defer when bdir.len > 0. /mem/free bdir
+        bsrc = /fs/pathJoin R bdir "src"
+        defer when bsrc.len > 0. /mem/free bsrc
+        /fs/mkdir R bsrc
+
+        pman = /fs/pathJoin R bdir "package.tess"
+        defer when pman.len > 0. /mem/free pman
+        pmain = /fs/pathJoin R bsrc "main.tess"
+        defer when pmain.len > 0. /mem/free pmain
+        pbld = /fs/pathJoin R bdir "build.tess"
+        defer when pbld.len > 0. /mem/free pbld
+
+        /fs/writeBytes R pman "{\n    .name = \"bs_smoke\",\n    .version = \"0.1.0\",\n    .src = \"src\",\n    .entry = \"src/main.tess\",\n    .build = \"build.tess\",\n}\n"
+        /fs/writeBytes R pmain "public main = fun () -> I32. I32 0\n"
+        /fs/writeBytes R pbld "public build = fun () -> () with [/build/Build].\n    /build/log \"build-script-ok\"\n"
+
+        cbs = local (/process/Command R).init full_bin
+        defer cbs.deinit ()
+        cbs.arg "build"
+        cbs.arg "--sandbox"
+        cbs.arg "--manifest"
+        cbs.arg pman
+        cbs.arg "--stdlib-root"
+        cbs.arg std_dir
+        bscap = local cbs.runCaptureExt ()
+        defer bscap.deinit ()
+        when bscap.exit_code != 0 or (not /str/contains bscap.stdout "build-script-ok" and not /str/contains bscap.stderr "build-script-ok").
+            /ctrl/fail 'CliTestFailed "cli:full sandboxed build.tess failed"
+
+        ;; REPL scripted session (eval + :type + :env + multiline definition)
+        crepl = local (/process/Command R).init full_bin
+        defer crepl.deinit ()
+        crepl.arg "repl"
+        crepl.arg "--no-history"
+        crepl.arg "--stdlib-root"
+        crepl.arg std_dir
+        crepl.setStdin "1 + 2\n:type 42\nadd = fun a: I32, b: I32 -> I32.\n    a + b\n\n:env\nadd 10 32\n:quit\n"
+        rcap = local crepl.runCaptureExt ()
+        defer rcap.deinit ()
+        when rcap.exit_code != 0 or not /str/contains rcap.stdout "3" or not /str/contains rcap.stdout "add" or not /str/contains rcap.stdout "42".
+            /ctrl/fail 'CliTestFailed "cli:full repl scripted session failed"
+
+        /io/stdout.println "    full (wat + wasm32-run + build.tess + repl): PASS"
+
+private runCliSubcommandsStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, std_dir: ptr R slice U8, tmp_dir: ptr R slice U8 -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:cli] Subcommands: init, clean, fmt --check, dump stages, --error-format=json"
+
+        ;; tess init + tess check + tess clean
+        init_dir = /fs/pathJoin R tmp_dir "init_proj"
+        defer when init_dir.len > 0. /mem/free init_dir
+        /fs/mkdir R init_dir
+        ci = local (/process/Command R).init tess_bin
+        defer ci.deinit ()
+        ci.arg "init"
+        ci.arg "--name"
+        ci.arg "sample_app"
+        ci.arg init_dir
+        icap = local ci.runCaptureExt ()
+        defer icap.deinit ()
+        when icap.exit_code != 0.
+            /ctrl/fail 'CliTestFailed "cli:cli tess init failed"
+
+        init_man = /fs/pathJoin R init_dir "package.tess"
+        defer when init_man.len > 0. /mem/free init_man
+        cck = local (/process/Command R).init tess_bin
+        defer cck.deinit ()
+        cck.arg "check"
+        cck.arg "--manifest"
+        cck.arg init_man
+        cck.arg "--stdlib-root"
+        cck.arg std_dir
+        ckcap = local cck.runCaptureExt ()
+        defer ckcap.deinit ()
+        when ckcap.exit_code != 0.
+            /ctrl/fail 'CliTestFailed "cli:cli tess check on initialized project failed"
+
+        ccl = local (/process/Command R).init tess_bin
+        defer ccl.deinit ()
+        ccl.arg "clean"
+        ccl.arg "--manifest"
+        ccl.arg init_man
+        clcap = local ccl.runCaptureExt ()
+        defer clcap.deinit ()
+        when clcap.exit_code != 0.
+            /ctrl/fail 'CliTestFailed "cli:cli tess clean failed"
+
+        ;; tess fmt --check exits 1 on unformatted input and preserves tuple param `fun ((I32, I32)) -> I32`
+        bad_fmt = /fs/pathJoin R tmp_dir "unformatted.tess"
+        defer when bad_fmt.len > 0. /mem/free bad_fmt
+        /fs/writeBytes R bad_fmt "F = fun ((I32,I32)) -> I32\n"
+        cf1 = local (/process/Command R).init tess_bin
+        defer cf1.deinit ()
+        cf1.arg "fmt"
+        cf1.arg "--check"
+        cf1.arg bad_fmt
+        f1cap = local cf1.runCaptureExt ()
+        defer f1cap.deinit ()
+        when f1cap.exit_code != 1.
+            /ctrl/fail 'CliTestFailed "cli:cli tess fmt --check did not exit 1 on unformatted file"
+
+        cf2 = local (/process/Command R).init tess_bin
+        defer cf2.deinit ()
+        cf2.arg "fmt"
+        cf2.arg "--stdout"
+        cf2.arg bad_fmt
+        f2cap = local cf2.runCaptureExt ()
+        defer f2cap.deinit ()
+        when f2cap.exit_code != 0 or not /str/contains f2cap.stdout "fun (I32, I32) -> I32".
+            /ctrl/fail 'CliTestFailed "cli:cli tess fmt failed to preserve tuple parameter type"
+
+        ;; tess dump across core stages
+        hello_p = local ctx.path "examples/basics/hello.tess"
+        defer hello_p.deinit ()
+        stages = local ["tokens", "cst", "ast", "core", "mir", "qbe", "c"]
+        si = local USize 0
+        while si < 7.
+            cd = local (/process/Command R).init tess_bin
+            defer cd.deinit ()
+            cd.arg "dump"
+            cd.arg stages[si]
+            cd.arg "--stdlib-root"
+            cd.arg std_dir
+            cd.arg (hello_p.slice ())
+            dcap = local cd.runCaptureExt ()
+            defer dcap.deinit ()
+            when dcap.exit_code != 0 or dcap.stdout.len == 0.
+                /ctrl/fail 'CliTestFailed "cli:cli tess dump stage failed"
+            si <- si + 1
+
+        ;; --error-format=json emits structured diagnostic + summary records
+        bad_src = local ctx.path "test/fixtures/neg/type_mismatch.tess"
+        defer bad_src.deinit ()
+        cj = local (/process/Command R).init tess_bin
+        defer cj.deinit ()
+        cj.arg "check"
+        cj.arg "--error-format=json"
+        cj.arg "--stdlib-root"
+        cj.arg std_dir
+        cj.arg (bad_src.slice ())
+        jcap = local cj.runCaptureExt ()
+        defer jcap.deinit ()
+        when jcap.exit_code == 0 or not /str/contains jcap.stderr "\"kind\":\"diagnostic\"" or not /str/contains jcap.stderr "\"kind\":\"summary\"".
+            /ctrl/fail 'CliTestFailed "cli:cli --error-format=json check failed"
+
+        ;; tess doc (single file to stdout + --stdlib directory generation)
+        doc_fixture = /fs/pathJoin R tmp_dir "doc_sample.tess"
+        defer when doc_fixture.len > 0. /mem/free doc_fixture
+        /fs/writeBytes R doc_fixture ";;; Sample module doc.\n\n;;; Public adder.\npublic addOne = fun x: I32 -> I32. x + 1\n\n;;; Hidden helper.\nprivate secret = fun () -> I32. 42\n"
+
+        cdoc1 = local (/process/Command R).init tess_bin
+        defer cdoc1.deinit ()
+        cdoc1.arg "doc"
+        cdoc1.arg "--stdlib-root"
+        cdoc1.arg std_dir
+        cdoc1.arg doc_fixture
+        doc1cap = local cdoc1.runCaptureExt ()
+        defer doc1cap.deinit ()
+        when doc1cap.exit_code != 0 or not /str/contains doc1cap.stdout "addOne" or not /str/contains doc1cap.stdout "Public adder." or /str/contains doc1cap.stdout "secret".
+            /ctrl/fail 'CliTestFailed "cli:cli tess doc single-file stdout failed"
+
+        doc_std_out = /fs/pathJoin R tmp_dir "std_docs"
+        defer when doc_std_out.len > 0. /mem/free doc_std_out
+        cdoc2 = local (/process/Command R).init tess_bin
+        defer cdoc2.deinit ()
+        cdoc2.arg "doc"
+        cdoc2.arg "--stdlib"
+        cdoc2.arg "--stdlib-root"
+        cdoc2.arg std_dir
+        cdoc2.arg "-o"
+        cdoc2.arg doc_std_out
+        doc2cap = local cdoc2.runCaptureExt ()
+        defer doc2cap.deinit ()
+        when doc2cap.exit_code != 0.
+            /ctrl/fail 'CliTestFailed "cli:cli tess doc --stdlib failed"
+        doc_idx = /fs/pathJoin R doc_std_out "index.md"
+        defer when doc_idx.len > 0. /mem/free doc_idx
+        doc_pre = /fs/pathJoin R doc_std_out "prelude.md"
+        defer when doc_pre.len > 0. /mem/free doc_pre
+        doc_mem = /fs/pathJoin R doc_std_out "mem.md"
+        defer when doc_mem.len > 0. /mem/free doc_mem
+        unless /fs/exists R doc_idx and /fs/exists R doc_pre and /fs/exists R doc_mem.
+            /ctrl/fail 'CliTestFailed "cli:cli tess doc --stdlib missing expected markdown pages"
+
+        /io/stdout.println "    cli (init + clean + fmt --check + dump + doc + json diagnostics): PASS"
+
+private runLibStage = fun ctx: ptr $R (/build/BuildCtx R), tess_bin: ptr $Rt slice U8, std_dir: ptr R slice U8, tmp_dir: ptr R slice U8 -> ()
+    with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+        ctx.log "[cli:lib] Native staticlib/sharedlib, --emit-header, Tess-to-Tess static link, and libtess"
+        is_win = ctx.hostOs () == .windows
+        is_mac = ctx.hostOs () == .macos
+        cc_bin = ctx.resolveCc ()
+
+        ldir = /fs/pathJoin R tmp_dir "lib_e2e"
+        defer when ldir.len > 0. /mem/free ldir
+        /fs/mkdir R ldir
+
+        lib_src = /fs/pathJoin R ldir "mymath.tess"
+        defer when lib_src.len > 0. /mem/free lib_src
+        /fs/writeBytes R lib_src "public my_offset = external \"c\"/\"mymath_offset\" shared I32 10\n\npublic my_add = external \"c\"/\"mymath_add\" fun a: I32, b: I32 -> I32 with [/mem/Read 'Shared].\n    a + b + my_offset\n"
+
+        lib_a = /fs/pathJoin R ldir (if is_win. "mymath.lib" else "libmymath.a")
+        defer when lib_a.len > 0. /mem/free lib_a
+        lib_h = /fs/pathJoin R ldir (if is_win. "mymath.h" else "libmymath.h")
+        defer when lib_h.len > 0. /mem/free lib_h
+
+        ;; Static library + generated C header via QBE
+        cb = local (/process/Command R).init tess_bin
+        defer cb.deinit ()
+        cb.arg "build"
+        cb.arg "--target=native"
+        cb.arg "--emit=staticlib"
+        cb.arg "--emit-header"
+        cb.arg "--stdlib-root"
+        cb.arg std_dir
+        cb.arg "-o"
+        cb.arg lib_a
+        cb.arg lib_src
+        cb_cap = local cb.runCaptureExt ()
+        defer cb_cap.deinit ()
+        when cb_cap.exit_code != 0 or not /fs/exists R lib_a or not /fs/exists R lib_h.
+            when cb_cap.stderr.len > 0. /io/stderr.writeAll cb_cap.stderr
+            /ctrl/fail 'CliTestFailed "cli:lib --emit=staticlib --emit-header failed"
+
+        ;; Link staticlib + generated header into a C host
+        c_drv = /fs/pathJoin R ldir "c_driver.c"
+        defer when c_drv.len > 0. /mem/free c_drv
+        /fs/writeBytes R c_drv (if is_win. "#include <stdio.h>\n#include \"mymath.h\"\nint main(void) {\n    if (mymath_offset != 10) return 1;\n    if (mymath_add(12, 20) != 42) return 2;\n    mymath_offset = 100;\n    if (mymath_add(1, 2) != 103) return 3;\n    puts(\"LIB_C_OK\");\n    return 0;\n}\n" else "#include <stdio.h>\n#include \"libmymath.h\"\nint main(void) {\n    if (mymath_offset != 10) return 1;\n    if (mymath_add(12, 20) != 42) return 2;\n    mymath_offset = 100;\n    if (mymath_add(1, 2) != 103) return 3;\n    puts(\"LIB_C_OK\");\n    return 0;\n}\n")
+
+        c_exe = /fs/pathJoin R ldir (if is_win. "c_driver.exe" else "c_driver")
+        defer when c_exe.len > 0. /mem/free c_exe
+        ccc = local (/process/Command R).init cc_bin
+        defer ccc.deinit ()
+        ccc.arg "-std=c11"
+        when not is_win and not is_mac. ccc.arg "-no-pie"
+        ccc.arg "-I"
+        ccc.arg ldir
+        ccc.arg c_drv
+        ccc.arg lib_a
+        unless is_win.
+            ccc.arg "-lm"
+            ccc.arg "-lpthread"
+        ccc.arg "-o"
+        ccc.arg c_exe
+        ccc_cap = local ccc.runCaptureExt ()
+        defer ccc_cap.deinit ()
+        when ccc_cap.exit_code != 0.
+            when ccc_cap.stderr.len > 0. /io/stderr.writeAll ccc_cap.stderr
+            /ctrl/fail 'CliTestFailed "cli:lib C host failed to link staticlib + generated header"
+
+        cr1 = local (/process/Command R).init c_exe
+        defer cr1.deinit ()
+        cr1_cap = local cr1.runCaptureExt ()
+        defer cr1_cap.deinit ()
+        when cr1_cap.exit_code != 0 or not /str/contains cr1_cap.stdout "LIB_C_OK".
+            /ctrl/fail 'CliTestFailed "cli:lib C host execution failed"
+
+        ;; Link Tess staticlib into a Tess native host (verifies zero symbol collisions)
+        tess_host_src = /fs/pathJoin R ldir "tess_host.tess"
+        defer when tess_host_src.len > 0. /mem/free tess_host_src
+        /fs/writeBytes R tess_host_src "mymath_add = external \"c\"/\"mymath_add\" fun a: I32, b: I32 -> I32 with [/host/Interop]\n\npublic main = fun () -> () with [/host/Interop].\n    v = mymath_add 12 20\n    when v == 42.\n        /io/stdout.println \"LIB_TESS_OK\"\n"
+
+        tess_host_exe = /fs/pathJoin R ldir (if is_win. "tess_host.exe" else "tess_host")
+        defer when tess_host_exe.len > 0. /mem/free tess_host_exe
+        cth = local (/process/Command R).init tess_bin
+        defer cth.deinit ()
+        cth.arg "build"
+        cth.arg "--target=native"
+        cth.arg "--stdlib-root"
+        cth.arg std_dir
+        cth.arg "-L"
+        cth.arg ldir
+        cth.arg "-l"
+        cth.arg "mymath"
+        cth.arg "-o"
+        cth.arg tess_host_exe
+        cth.arg tess_host_src
+        cth_cap = local cth.runCaptureExt ()
+        defer cth_cap.deinit ()
+        when cth_cap.exit_code != 0.
+            when cth_cap.stderr.len > 0. /io/stderr.writeAll cth_cap.stderr
+            /ctrl/fail 'CliTestFailed "cli:lib Tess host failed to link Tess staticlib"
+
+        tr1 = local (/process/Command R).init tess_host_exe
+        defer tr1.deinit ()
+        tr1_cap = local tr1.runCaptureExt ()
+        defer tr1_cap.deinit ()
+        when tr1_cap.exit_code != 0 or not /str/contains tr1_cap.stdout "LIB_TESS_OK".
+            /ctrl/fail 'CliTestFailed "cli:lib Tess host execution failed"
+
+        ;; Shared library + generated header (Linux/macOS)
+        unless is_win.
+            so_name : ptr 'Constant slice U8 = if is_mac. "libmymath.dylib" else "libmymath.so"
+            lib_so = /fs/pathJoin R ldir so_name
+            defer when lib_so.len > 0. /mem/free lib_so
+            lib_so_h = /fs/pathJoin R ldir "mymath_so.h"
+            defer when lib_so_h.len > 0. /mem/free lib_so_h
+            hdr_flag = local (/mem/ArrayList R U8).empty
+            defer hdr_flag.deinit ()
+            hdr_flag.appendSlice "--emit-header="
+            hdr_flag.appendSlice lib_so_h
+
+            cbs = local (/process/Command R).init tess_bin
+            defer cbs.deinit ()
+            cbs.arg "build"
+            cbs.arg "--target=native"
+            cbs.arg "--emit=sharedlib"
+            cbs.arg (hdr_flag.slice ())
+            cbs.arg "--stdlib-root"
+            cbs.arg std_dir
+            cbs.arg "-o"
+            cbs.arg lib_so
+            cbs.arg lib_src
+            cbs_cap = local cbs.runCaptureExt ()
+            defer cbs_cap.deinit ()
+            when cbs_cap.exit_code != 0 or not /fs/exists R lib_so or not /fs/exists R lib_so_h.
+                when cbs_cap.stderr.len > 0. /io/stderr.writeAll cbs_cap.stderr
+                /ctrl/fail 'CliTestFailed "cli:lib --emit=sharedlib --emit-header failed"
+
+            so_exe = /fs/pathJoin R ldir "c_so_driver"
+            defer when so_exe.len > 0. /mem/free so_exe
+            rpath_arg = local (/mem/ArrayList R U8).empty
+            defer rpath_arg.deinit ()
+            rpath_arg.appendSlice "-Wl,-rpath,"
+            rpath_arg.appendSlice ldir
+
+            ccso = local (/process/Command R).init cc_bin
+            defer ccso.deinit ()
+            ccso.arg "-std=c11"
+            ccso.arg "-I"
+            ccso.arg ldir
+            ccso.arg c_drv
+            ccso.arg lib_so
+            ccso.arg (rpath_arg.slice ())
+            ccso.arg "-lm"
+            ccso.arg "-lpthread"
+            ccso.arg "-o"
+            ccso.arg so_exe
+            ccso_cap = local ccso.runCaptureExt ()
+            defer ccso_cap.deinit ()
+            when ccso_cap.exit_code != 0.
+                when ccso_cap.stderr.len > 0. /io/stderr.writeAll ccso_cap.stderr
+                /ctrl/fail 'CliTestFailed "cli:lib C host failed to link sharedlib"
+
+            sr1 = local (/process/Command R).init so_exe
+            defer sr1.deinit ()
+            sr1_cap = local sr1.runCaptureExt ()
+            defer sr1_cap.deinit ()
+            when sr1_cap.exit_code != 0 or not /str/contains sr1_cap.stdout "LIB_C_OK".
+                /ctrl/fail 'CliTestFailed "cli:lib sharedlib execution failed"
+
+        ;; Embeddable libtess.a + tess.h (+ optional libtess_wasmtime.a) E2E smoke test
+        libtess_a = local ctx.outPath (if is_win. "lib/tess.lib" else "lib/libtess.a")
+        defer libtess_a.deinit ()
+        libtess_inc = local ctx.outPath "include"
+        defer libtess_inc.deinit ()
+        libtess_h = local ctx.outPath "include/tess.h"
+        defer libtess_h.deinit ()
+        when /fs/exists R (libtess_a.slice ()) and /fs/exists R (libtess_h.slice ()).
+            wt_a = local ctx.outPath "lib/libtess_wasmtime.a"
+            defer wt_a.deinit ()
+            wt_h = local ctx.outPath "include/tess_wasmtime.h"
+            defer wt_h.deinit ()
+            has_wt = /fs/exists R (wt_a.slice ()) and /fs/exists R (wt_h.slice ())
+
+            emb_c = /fs/pathJoin R ldir "embed_host.c"
+            defer when emb_c.len > 0. /mem/free emb_c
+            if has_wt.
+                /fs/writeBytes R emb_c "#include <stdio.h>\n#include <string.h>\n#include \"tess.h\"\n#include \"tess_wasmtime.h\"\nint main(int argc, char** argv) {\n    if (argc < 2) return 10;\n    void* comp = tess_compiler_new();\n    if (!comp) return 11;\n    tess_compiler_set_stdlib_root(comp, (uint8_t*)argv[1], strlen(argv[1]));\n    const char* src = \"public mul = fun a: I32, b: I32 -> I32. a * b\\n\";\n    void* res = tess_compile_wasm_source(comp, (uint8_t*)\"mod.tess\", 8, (uint8_t*)src, strlen(src));\n    if (!res || !tess_result_ok(res)) return 12;\n    uint8_t* wptr = tess_result_binary_ptr(res);\n    size_t wlen = tess_result_binary_len(res);\n    if (!wptr || wlen < 8 || wptr[0] != 0 || wptr[1] != 'a' || wptr[2] != 's' || wptr[3] != 'm') return 13;\n    TessBytes err = {0, 0};\n    TessRuntime* rt = tess_wt_runtime_new(&err);\n    if (!rt) return 14;\n    uint32_t mod_id = 0, inst_id = 0;\n    bool is_trap = false;\n    if (!tess_wt_compile(rt, wptr, wlen, &mod_id, &err)) return 15;\n    if (!tess_wt_instantiate(rt, mod_id, &inst_id, &is_trap, &err)) return 16;\n    TessVal args[2] = { { TESS_VAL_I32, { .i32 = 6 } }, { TESS_VAL_I32, { .i32 = 7 } } };\n    TessVal outv[1] = { { TESS_VAL_I32, { .i32 = 0 } } };\n    TessBytes msg = {0, 0};\n    uint32_t exn_tag = 0;\n    TessVal* exn_f = NULL;\n    size_t exn_nf = 0;\n    uint8_t st = tess_wt_instance_call(rt, inst_id, (const uint8_t*)\"mul\", 3, args, 2, outv, 1, &msg, &exn_tag, &exn_f, &exn_nf);\n    if (st != TESS_CALL_OK || outv[0].of.i32 != 42) return 17;\n    tess_wt_runtime_free(rt);\n    tess_result_free(res);\n    tess_compiler_free(comp);\n    puts(\"LIBTESS_EMBED_OK\");\n    return 0;\n}\n"
+            else
+                /fs/writeBytes R emb_c "#include <stdio.h>\n#include <string.h>\n#include \"tess.h\"\nint main(int argc, char** argv) {\n    if (argc < 2) return 10;\n    void* comp = tess_compiler_new();\n    if (!comp) return 11;\n    tess_compiler_set_stdlib_root(comp, (uint8_t*)argv[1], strlen(argv[1]));\n    const char* src = \"public mul = fun a: I32, b: I32 -> I32. a * b\\n\";\n    void* res = tess_compile_wasm_source(comp, (uint8_t*)\"mod.tess\", 8, (uint8_t*)src, strlen(src));\n    if (!res || !tess_result_ok(res)) return 12;\n    uint8_t* wptr = tess_result_binary_ptr(res);\n    size_t wlen = tess_result_binary_len(res);\n    if (!wptr || wlen < 8 || wptr[0] != 0 || wptr[1] != 'a' || wptr[2] != 's' || wptr[3] != 'm') return 13;\n    tess_result_free(res);\n    tess_compiler_free(comp);\n    puts(\"LIBTESS_EMBED_OK\");\n    return 0;\n}\n"
+
+            emb_exe = /fs/pathJoin R ldir (if is_win. "embed_host.exe" else "embed_host")
+            defer when emb_exe.len > 0. /mem/free emb_exe
+            cemb = local (/process/Command R).init cc_bin
+            defer cemb.deinit ()
+            cemb.arg "-std=c11"
+            when not is_win and not is_mac. cemb.arg "-no-pie"
+            cemb.arg "-I"
+            cemb.arg (libtess_inc.slice ())
+            cemb.arg emb_c
+            cemb.arg (libtess_a.slice ())
+            when has_wt.
+                cemb.arg (wt_a.slice ())
+                unless is_win.
+                    cemb.arg "-ldl"
+                    cemb.arg (if is_mac. "-lc++" else "-lstdc++")
+            unless is_win.
+                cemb.arg "-lm"
+                cemb.arg "-lpthread"
+            cemb.arg "-o"
+            cemb.arg emb_exe
+            cemb_cap = local cemb.runCaptureExt ()
+            defer cemb_cap.deinit ()
+            when cemb_cap.exit_code != 0.
+                when cemb_cap.stderr.len > 0. /io/stderr.writeAll cemb_cap.stderr
+                /ctrl/fail 'CliTestFailed "cli:lib C host failed to link libtess.a"
+
+            er1 = local (/process/Command R).init emb_exe
+            defer er1.deinit ()
+            er1.arg std_dir
+            er1_cap = local er1.runCaptureExt ()
+            defer er1_cap.deinit ()
+            when er1_cap.exit_code != 0 or not /str/contains er1_cap.stdout "LIBTESS_EMBED_OK".
+                when er1_cap.stderr.len > 0. /io/stderr.writeAll er1_cap.stderr
+                /ctrl/fail 'CliTestFailed "cli:lib libtess.a in-process compile+run failed"
+
+        /io/stdout.println "    lib (staticlib + sharedlib + --emit-header + Tess-to-Tess link + libtess): PASS"
+
+private hasWindowsCrossToolchain = fun ctx: ptr $R (/build/BuildCtx R) -> Bool with (/build/NativeBuildEffects R).
+    win_cc = (/host/envGet "TESS_WIN_CC") catch ""
+    when win_cc.len > 0. return true
+    when ctx.hasTool "zig". return true
+    ctx.hasTool "x86_64-w64-mingw32-gcc"
+
+private hasWineTool = fun ctx: ptr $R (/build/BuildCtx R) -> Bool with (/build/NativeBuildEffects R).
+    wine_env = (/host/envGet "TESS_WINE") catch ""
+    if wine_env.len > 0.
+        if /str/contains wine_env "/". /fs/exists R wine_env else ctx.hasTool wine_env
+    else
+        ctx.hasTool "wine"
+
+private resolveWineBin = fun () -> ptr 'Constant slice U8 with [/host/Interop].
+    wine_env = (/host/envGet "TESS_WINE") catch ""
+    if wine_env.len > 0. wine_env else "wine"
+
+private runWindowsWineStage = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    tess_bin: ptr $Rt slice U8
+    std_dir: ptr R slice U8
+    tmp_dir: ptr R slice U8
+    jobs: USize
+    require_tools: Bool
+-> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+    ctx.log "[cli:windows] Windows x86_64 cross-compilation (QBE amd64_win + C11) & Wine parity"
+    has_wine = hasWineTool ctx
+    has_cc = hasWindowsCrossToolchain ctx
+    when not has_wine or not has_cc.
+        if require_tools.
+            /ctrl/fail 'MissingWindowsTools "Windows/Wine testing requires `wine` and a Windows cross-CC (`$TESS_WIN_CC`, `zig`, or `x86_64-w64-mingw32-gcc`)"
+        else
+            /io/stdout.println "    windows (Wine): SKIPPED (wine or Windows cross-CC not found)"
+            return
+
+    qbe_bin = local ctx.outPath "bin/tess-qbe"
+    defer qbe_bin.deinit ()
+
+    ;; A. Cross-OS & cross-backend execution parity across all run fixtures + examples
+    pass = local USize 0
+    fail = local USize 0
+
+    run_files = local (/mem/ArrayList R (OwnedStr R)).empty
+    defer deinitStrs @run_files
+
+    fix_dir = local ctx.path "test/fixtures/run"
+    defer fix_dir.deinit ()
+    ctx.collectFilesWithExt (fix_dir.slice ()) ".tess" @run_files
+
+    si = local USize 0
+    while si < 14.
+        p = local ctx.path run_examples[si]
+        if /fs/exists R (p.slice ()).
+            run_files.append p
+        else
+            p.deinit ()
+        si <- si + 1
+
+    n_run = run_files.len ()
+    win_jobs : USize = if jobs > 4. USize 4 else if jobs < 1. USize 1 else jobs
+
+    wq_batch = local (/mem/ArrayList R (BatchJob R)).empty
+    defer deinitJobs @wq_batch
+    wc_batch = local (/mem/ArrayList R (BatchJob R)).empty
+    defer deinitJobs @wc_batch
+    nq_batch = local (/mem/ArrayList R (BatchJob R)).empty
+    defer deinitJobs @nq_batch
+
+    ri = local USize 0
+    while ri < n_run.
+        fp = run_files[ri].slice ()
+        cwq = local (/process/Command R).init tess_bin
+        when /fs/exists R (qbe_bin.slice ()). cwq.setEnv "TESS_QBE_BIN" (qbe_bin.slice ())
+        cwq.arg "run"
+        cwq.arg "--target=x86_64-windows"
+        cwq.arg "--backend=qbe"
+        cwq.arg "--stdlib-root"
+        cwq.arg std_dir
+        cwq.arg fp
+        wq_batch.append (BatchJob R){ .cmd = cwq }
+
+        cwc = local (/process/Command R).init tess_bin
+        cwc.arg "run"
+        cwc.arg "--target=x86_64-windows"
+        cwc.arg "--backend=c"
+        cwc.arg "--stdlib-root"
+        cwc.arg std_dir
+        cwc.arg fp
+        wc_batch.append (BatchJob R){ .cmd = cwc }
+
+        cnq = local (/process/Command R).init tess_bin
+        when /fs/exists R (qbe_bin.slice ()). cnq.setEnv "TESS_QBE_BIN" (qbe_bin.slice ())
+        cnq.arg "run"
+        cnq.arg "--target=native"
+        cnq.arg "--backend=qbe"
+        cnq.arg "--stdlib-root"
+        cnq.arg std_dir
+        cnq.arg fp
+        nq_batch.append (BatchJob R){ .cmd = cnq }
+        ri <- ri + 1
+
+    runBatchParallel @wq_batch tmp_dir "win_qbe" win_jobs
+    runBatchParallel @wc_batch tmp_dir "win_c" win_jobs
+    runBatchParallel @nq_batch tmp_dir "win_nat" jobs
+
+    ri2 = local USize 0
+    while ri2 < n_run.
+        fp = run_files[ri2].slice ()
+        wq = wq_batch.getPtr ri2 catch unreachable
+        wc = wc_batch.getPtr ri2 catch unreachable
+        nq = nq_batch.getPtr ri2 catch unreachable
+
+        if not wq.spawn_ok or hasErrorPrefix (wq.stderr.slice ()).
+            /io/stderr.writeAll "FAIL [win-qbe compile]: "
+            /io/stderr.writeAll fp
+            /io/stderr.writeAll "\n"
+            /io/stderr.writeAll (wq.stderr.slice ())
+            fail <- fail + 1
+        else if not wc.spawn_ok or hasErrorPrefix (wc.stderr.slice ()).
+            /io/stderr.writeAll "FAIL [win-c compile]: "
+            /io/stderr.writeAll fp
+            /io/stderr.writeAll "\n"
+            /io/stderr.writeAll (wc.stderr.slice ())
+            fail <- fail + 1
+        else if not nq.spawn_ok or hasErrorPrefix (nq.stderr.slice ()).
+            /io/stderr.writeAll "FAIL [native-qbe baseline]: "
+            /io/stderr.writeAll fp
+            /io/stderr.writeAll "\n"
+            /io/stderr.writeAll (nq.stderr.slice ())
+            fail <- fail + 1
+        else if /str/contains fp "/test/fixtures/run/" and (wq.exit_code != 0 or wc.exit_code != 0).
+            /io/stderr.writeAll "FAIL [win fixture expected rc=0]: "
+            /io/stderr.writeAll fp
+            /io/stderr.writeAll "\n"
+            fail <- fail + 1
+        else if wq.exit_code != wc.exit_code or not /str/eql (wq.stdout.slice ()) (wc.stdout.slice ()).
+            /io/stderr.writeAll "FAIL [win-qbe vs win-c mismatch]: "
+            /io/stderr.writeAll fp
+            /io/stderr.writeAll "\n"
+            fail <- fail + 1
+        else if wq.exit_code != nq.exit_code or not /str/eql (wq.stdout.slice ()) (nq.stdout.slice ()).
+            /io/stderr.writeAll "FAIL [win-qbe vs linux-native mismatch]: "
+            /io/stderr.writeAll fp
+            /io/stderr.writeAll "\n"
+            fail <- fail + 1
+        else
+            pass <- pass + 1
+        ri2 <- ri2 + 1
+
+    /io/stdout.writeAll "    windows run parity (QBE-Win == C11-Win == Linux): "
+    /io/stdout.writeUInt (U64 pass)
+    /io/stdout.writeAll " passed, "
+    /io/stdout.writeUInt (U64 fail)
+    /io/stdout.writeAll " failed\n"
+    when fail > 0. /ctrl/fail 'CliTestFailed "cli:windows run parity failed"
+
+    ;; B. Windows native unit tests (`test/qbe_test.tess`: TLS evidence, fibers, all 4 unwind strata, internal ABI)
+    man_path = local ctx.path "package.tess"
+    defer man_path.deinit ()
+    qbe_test_path = local ctx.path "test/qbe_test.tess"
+    defer qbe_test_path.deinit ()
+
+    ct = local (/process/Command R).init tess_bin
+    defer ct.deinit ()
+    when /fs/exists R (qbe_bin.slice ()). ct.setEnv "TESS_QBE_BIN" (qbe_bin.slice ())
+    ct.arg "test"
+    ct.arg "--target=x86_64-windows"
+    ct.arg "--backend=qbe"
+    ct.arg "--jobs"
+    ct.arg "4"
+    ct.arg "--manifest"
+    ct.arg (man_path.slice ())
+    ct.arg "--stdlib-root"
+    ct.arg std_dir
+    ct.arg (qbe_test_path.slice ())
+    tcap = local ct.runCaptureExt ()
+    defer tcap.deinit ()
+    when tcap.exit_code != 0.
+        /io/stderr.writeAll "FAIL [win-qbe unit tests: test/qbe_test.tess]\n"
+        when tcap.stdout.len > 0. /io/stderr.writeAll tcap.stdout
+        when tcap.stderr.len > 0. /io/stderr.writeAll tcap.stderr
+        /ctrl/fail 'CliTestFailed "cli:windows unit tests failed"
+    /io/stdout.println "    windows unit tests (test/qbe_test.tess under Wine): PASS"
+
+    ;; C. Self-hosted `tess.exe` cross-compile & Wine smoke test
+    unless ctx.optionBool "win-compiler-smoke" true.
+        /io/stdout.println "    windows tess.exe smoke: SKIPPED (-Dwin-compiler-smoke=false)"
+        return
+
+    win_exe = /fs/pathJoin R tmp_dir "tess-win-smoke.exe"
+    defer when win_exe.len > 0. /mem/free win_exe
+    cb = local (/process/Command R).init tess_bin
+    defer cb.deinit ()
+    when /fs/exists R (qbe_bin.slice ()). cb.setEnv "TESS_QBE_BIN" (qbe_bin.slice ())
+    cb.arg "build"
+    cb.arg "--no-build-script"
+    cb.arg "--target-name=stage0"
+    cb.arg "--target=x86_64-windows"
+    cb.arg "--backend=qbe"
+    cb.arg "--mode=debug"
+    cb.arg "--manifest"
+    cb.arg (man_path.slice ())
+    cb.arg "--stdlib-root"
+    cb.arg std_dir
+    cb.arg "-o"
+    cb.arg win_exe
+    bcap = local cb.runCaptureExt ()
+    defer bcap.deinit ()
+    when bcap.exit_code != 0.
+        /io/stderr.writeAll "FAIL [cross-compile tess.exe]\n"
+        when bcap.stderr.len > 0. /io/stderr.writeAll bcap.stderr
+        /ctrl/fail 'CliTestFailed "cli:windows tess.exe cross-compile failed"
+
+    wine_prog = resolveWineBin ()
+    cv = local (/process/Command R).init wine_prog
+    defer cv.deinit ()
+    cv.setEnv "WINEDEBUG" "-all"
+    cv.setEnv "WINEDLLOVERRIDES" "mscoree,mshtml="
+    cv.arg win_exe
+    cv.arg "version"
+    vcap = local cv.runCaptureExt ()
+    defer vcap.deinit ()
+    when vcap.exit_code != 0 or not /str/contains vcap.stdout "tess".
+        /io/stderr.writeAll "FAIL [wine tess.exe version]\n"
+        when vcap.stdout.len > 0. /io/stderr.writeAll vcap.stdout
+        when vcap.stderr.len > 0. /io/stderr.writeAll vcap.stderr
+        /ctrl/fail 'CliTestFailed "cli:windows tess.exe version failed"
+
+    hello_path = local ctx.path "examples/basics/hello.tess"
+    defer hello_path.deinit ()
+    cck = local (/process/Command R).init wine_prog
+    defer cck.deinit ()
+    cck.setEnv "WINEDEBUG" "-all"
+    cck.setEnv "WINEDLLOVERRIDES" "mscoree,mshtml="
+    cck.arg win_exe
+    cck.arg "check"
+    cck.arg "--stdlib-root"
+    cck.arg std_dir
+    cck.arg (hello_path.slice ())
+    ckcap = local cck.runCaptureExt ()
+    defer ckcap.deinit ()
+    when ckcap.exit_code != 0.
+        /io/stderr.writeAll "FAIL [wine tess.exe check hello.tess]\n"
+        when ckcap.stdout.len > 0. /io/stderr.writeAll ckcap.stdout
+        when ckcap.stderr.len > 0. /io/stderr.writeAll ckcap.stderr
+        /ctrl/fail 'CliTestFailed "cli:windows tess.exe check failed"
+
+    ;; Verify Windows-hosted `tess.exe run` end-to-end spawning child Win32 `.exe` tools:
+    ;; Pre-compile `hello.tess` -> `hello_win.exe`
+    hello_win = /fs/pathJoin R tmp_dir "hello_win.exe"
+    defer when hello_win.len > 0. /mem/free hello_win
+    chb = local (/process/Command R).init tess_bin
+    defer chb.deinit ()
+    when /fs/exists R (qbe_bin.slice ()). chb.setEnv "TESS_QBE_BIN" (qbe_bin.slice ())
+    chb.arg "build"
+    chb.arg "--no-build-script"
+    chb.arg "--target=x86_64-windows"
+    chb.arg "--backend=qbe"
+    chb.arg "--stdlib-root"
+    chb.arg std_dir
+    chb.arg "-o"
+    chb.arg hello_win
+    chb.arg (hello_path.slice ())
+    chbcap = local chb.runCaptureExt ()
+    defer chbcap.deinit ()
+    when chbcap.exit_code != 0.
+        /io/stderr.writeAll "FAIL [cross-compile hello_win.exe for tess.exe run smoke]\n"
+        when chbcap.stderr.len > 0. /io/stderr.writeAll chbcap.stderr
+        /ctrl/fail 'CliTestFailed "cli:windows hello_win.exe build failed"
+
+    ;; Build a tiny Windows CC shim `.exe` that verifies `-std=c11` + `-o <out>` and copies `$TESS_MOCK_EXE` -> `<out>`
+    shim_src_p = /fs/pathJoin R tmp_dir "win_cc_shim.tess"
+    defer when shim_src_p.len > 0. /mem/free shim_src_p
+    shim_exe_p = /fs/pathJoin R tmp_dir "win_cc_shim.exe"
+    defer when shim_exe_p.len > 0. /mem/free shim_exe_p
+    shim_src = "public main = fun () -> I32 with [/mem/ReadWrite 'C, /host/Interop].\n    argc = /host/argsCount ()\n    saw_c11 = local false\n    out_p = local (/mem/emptySlice 'Constant U8)\n    i = local USize 0\n    while i < argc.\n        a = /host/arg i\n        when /str/eql a \"-std=c11\". saw_c11 <- true\n        when /str/eql a \"-o\" and i + 1 < argc.\n            out_p <- /host/arg (i + 1)\n        i <- i + 1\n    when not saw_c11 or out_p.len == 0. return 2\n    src_exe = (/host/envGet \"TESS_MOCK_EXE\") catch \"\"\n    when src_exe.len == 0. return 3\n    ok = local false\n    /c/c_allocator.run. fun ().\n        (/fs/hostFsRead 'C).run. fun ().\n            (/fs/hostFsWrite 'C).run. fun ().\n                (do\n                    /fs/copyFile 'C src_exe out_p\n                    ok <- true) catch ()\n    if ok. 0 else 4\n"
+    /fs/writeBytes R shim_src_p shim_src
+
+    csb = local (/process/Command R).init tess_bin
+    defer csb.deinit ()
+    when /fs/exists R (qbe_bin.slice ()). csb.setEnv "TESS_QBE_BIN" (qbe_bin.slice ())
+    csb.arg "build"
+    csb.arg "--no-build-script"
+    csb.arg "--target=x86_64-windows"
+    csb.arg "--backend=qbe"
+    csb.arg "--stdlib-root"
+    csb.arg std_dir
+    csb.arg "-o"
+    csb.arg shim_exe_p
+    csb.arg shim_src_p
+    csbcap = local csb.runCaptureExt ()
+    defer csbcap.deinit ()
+    when csbcap.exit_code != 0.
+        /io/stderr.writeAll "FAIL [cross-compile win_cc_shim.exe]\n"
+        when csbcap.stderr.len > 0. /io/stderr.writeAll csbcap.stderr
+        /ctrl/fail 'CliTestFailed "cli:windows win_cc_shim.exe build failed"
+
+    ;; Run `wine tess.exe run --backend=c` spawning `win_cc_shim.exe` (`proc_run_capture`) then executing `hello_win.exe` (`proc_run`)
+    crun = local (/process/Command R).init wine_prog
+    defer crun.deinit ()
+    crun.setEnv "WINEDEBUG" "-all"
+    crun.setEnv "WINEDLLOVERRIDES" "mscoree,mshtml="
+    crun.setEnv "CC" shim_exe_p
+    crun.setEnv "TESS_MOCK_EXE" hello_win
+    crun.arg win_exe
+    crun.arg "run"
+    crun.arg "--backend=c"
+    crun.arg "--stdlib-root"
+    crun.arg std_dir
+    crun.arg (hello_path.slice ())
+    rcap = local crun.runCaptureExt ()
+    defer rcap.deinit ()
+    when rcap.exit_code != 0 or not /str/contains rcap.stdout "hello world 1337".
+        /io/stderr.writeAll "FAIL [wine tess.exe run --backend=c hello.tess]\n"
+        when rcap.stdout.len > 0. /io/stderr.writeAll rcap.stdout
+        when rcap.stderr.len > 0. /io/stderr.writeAll rcap.stderr
+        /ctrl/fail 'CliTestFailed "cli:windows tess.exe run failed"
+
+    /io/stdout.println "    windows tess.exe smoke (version + check + run under Wine): PASS"
+
+public runCliTestsWithBins = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    tess_bin: ptr $Rt slice U8
+    full_bin: ptr $Rf slice U8
+    stage: ptr $Rs slice U8
+-> () with [/mem/Read Rt, /mem/Read Rf, /mem/Read Rs, ...(/build/NativeBuildEffects R)].
+    std_dir = local ctx.path "std"
+    defer std_dir.deinit ()
+    tmp_dir = local makeTmpDir R "tess-cli-test-"
+    defer do
+        /fs/removeTree R (tmp_dir.slice ()) catch false
+        tmp_dir.deinit ()
+    jobs = resolveJobs ctx
+
+    if /str/eql stage "all".
+        runCheckStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+        runNativeParityStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+        runFmtStage ctx tess_bin (tmp_dir.slice ()) jobs
+        runSpvStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+        runWasmStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+        runBindgenStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+        runLspStage ctx tess_bin (std_dir.slice ())
+        runCliSubcommandsStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ())
+        runLibStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ())
+        runWatchStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ())
+        runWindowsWineStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs false
+        runFullStage ctx tess_bin full_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+    else if /str/eql stage "check". runCheckStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+    else if /str/eql stage "run". runNativeParityStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+    else if /str/eql stage "fmt". runFmtStage ctx tess_bin (tmp_dir.slice ()) jobs
+    else if /str/eql stage "spv". runSpvStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+    else if /str/eql stage "wasm". runWasmStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+    else if /str/eql stage "bindgen". runBindgenStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+    else if /str/eql stage "lsp". runLspStage ctx tess_bin (std_dir.slice ())
+    else if /str/eql stage "cli". runCliSubcommandsStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ())
+    else if /str/eql stage "lib". runLibStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ())
+    else if /str/eql stage "watch". runWatchStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ())
+    else if /str/eql stage "windows". runWindowsWineStage ctx tess_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs true
+    else if /str/eql stage "full". runFullStage ctx tess_bin full_bin (std_dir.slice ()) (tmp_dir.slice ()) jobs
+    else /ctrl/fail 'UnknownStage "unknown CLI test stage (expected all|check|run|fmt|spv|wasm|bindgen|lsp|cli|lib|watch|windows|full)"
+
+public runWindowsTests = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    def_tess = local ctx.outPath "bin/tess"
+    defer def_tess.deinit ()
+    def_min = local ctx.outPath "bin/tess-min"
+    defer def_min.deinit ()
+    def_comp = if /fs/exists R (def_tess.slice ()). def_tess.slice () else def_min.slice ()
+    tess_bin = local ctx.optionOr "compiler" def_comp
+    defer tess_bin.deinit ()
+    full_bin = local ctx.optionOr "full-compiler" (def_tess.slice ())
+    defer full_bin.deinit ()
+    runCliTestsWithBins ctx (tess_bin.slice ()) (full_bin.slice ()) "windows"
+
+public runCliTests = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    def_tess = local ctx.outPath "bin/tess"
+    defer def_tess.deinit ()
+    def_min = local ctx.outPath "bin/tess-min"
+    defer def_min.deinit ()
+    def_comp = if /fs/exists R (def_tess.slice ()). def_tess.slice () else def_min.slice ()
+
+    tess_bin = local ctx.optionOr "compiler" def_comp
+    defer tess_bin.deinit ()
+    full_bin = local ctx.optionOr "full-compiler" (def_tess.slice ())
+    defer full_bin.deinit ()
+    stage = local ctx.optionOr "stage" "all"
+    defer stage.deinit ()
+
+    runCliTestsWithBins ctx (tess_bin.slice ()) (full_bin.slice ()) (stage.slice ())

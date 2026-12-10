@@ -1,0 +1,1658 @@
+;;; Tarjan SCC dependency ordering and mutually recursive definition groups
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+ast = ~/text/ast
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+tc = ~/sema/tc/tc
+sidx = ../semantic_index
+ctx = ~/sema/elab/ctx
+nom = ~/sema/elab/nominal
+mem_e = ~/sema/elab/mem
+
+private sliceContainsUsize = fun xs: ptr $Rs slice USize, needle: USize -> Bool with [/mem/Read Rs].
+    i = local USize 0
+    while i < xs.len.
+        when xs[i] == needle. return true
+        i <- i + 1
+    false
+
+private appendUniqueUsize = fun xs: ptr $Rp (/mem/ArrayList $Re USize), v: USize -> ()
+    with [/mem/ReadWrite Rp, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+        unless sliceContainsUsize (xs.slice ()) v.
+            xs.append v
+
+private isBoundName = fun bound: ptr $Rs slice ids/NameId, target: ids/NameId -> Bool with [/mem/Read Rs].
+    i = local bound.len
+    while i > 0.
+        i <- i - 1
+        when bound[i] == target. return true
+    false
+
+private unwrapInferEraseSplat = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid_in: ids/AstId
+-> ids/AstId with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
+    cur = local aid_in
+    loop do
+        nd = ctx/nodeAt c cur
+        match nd.kind.
+            .infer x | .erase x | .splat_prefix x => cur <- x
+            _ => break
+    cur
+
+private isParamAppHead = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+-> Bool with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
+    nd = ctx/nodeAt c aid
+    match nd.kind.
+        .decl _ | .splat_prefix _ | .erase _ | .infer _ => true
+        _ => false
+
+private collectInlineBindersAndRefs = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    name_to_idx: ptr $Rm (/mem/HashMap Re ids/NameId USize)
+    bound: ptr $Rb (/mem/ArrayList Re ids/NameId)
+    edges: ptr $Ro (/mem/ArrayList Re USize)
+    dedup: Bool
+    allow_ufcs: Bool
+    excluded_fields: opt ids/TermId
+-> () with [/mem/Read Rm, /mem/ReadWrite Rb, /mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    nd = ctx/nodeAt c aid
+    t = ctx/astTree c
+    when nd.kind is .infer inner.
+        when (ctx/nodeAt c inner).kind is .name.
+            bound.append (ctx/nameFromAst c inner)
+            return
+
+    unwrapped = match nd.kind.
+        .infer inner => inner
+        _ => aid
+    und = ctx/nodeAt c unwrapped
+    when und.kind is .decl dp.
+        lhs = unwrapInferEraseSplat c dp.lhs
+        when (ctx/nodeAt c lhs).kind is .name.
+            collectFreeRefs c dp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+            bound.append (ctx/nameFromAst c lhs)
+            return
+
+    when nd.kind is .splat_prefix sp_in.
+        when (ctx/nodeAt c sp_in).kind is .infer inf_in.
+            when (ctx/nodeAt c inf_in).kind is .name.
+                bound.append (ctx/nameFromAst c inf_in)
+                return
+
+    match nd.kind.
+        .ptr_ty x | .array_ty x | .vec_ty x | .slice_ty x | .buffer_ty x | .opt_ty x =>
+            collectInlineBindersAndRefs c x name_to_idx bound edges dedup allow_ufcs excluded_fields
+        .het_list r | .hom_list r | .app r => do
+            cs = t.childSlice r
+            i = local USize 0
+            while i < cs.len.
+                collectInlineBindersAndRefs c cs[i] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                i <- i + 1
+        .callable cp => do
+            if cp.kind == .fun_type or cp.kind == .patt_type.
+                saved_in = bound.len ()
+                collectParamNamesAndRefs c cp.params name_to_idx bound edges dedup allow_ufcs excluded_fields
+                bound.truncate saved_in
+                when cp.ret_ty is val rt. collectInlineBindersAndRefs c rt name_to_idx bound edges dedup allow_ufcs excluded_fields
+                when cp.eff_row is val er. collectInlineBindersAndRefs c er name_to_idx bound edges dedup allow_ufcs excluded_fields
+            else
+                collectFreeRefs c aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+        _ => collectFreeRefs c aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+private collectPatternBoundNames = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    name_to_idx: ptr $Rm (/mem/HashMap Re ids/NameId USize)
+    bound: ptr $Rb (/mem/ArrayList Re ids/NameId)
+    edges: ptr $Ro (/mem/ArrayList Re USize)
+    dedup: Bool
+    allow_ufcs: Bool
+    excluded_fields: opt ids/TermId
+-> () with [/mem/Read Rm, /mem/ReadWrite Rb, /mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    nd = ctx/nodeAt c aid
+    t = ctx/astTree c
+    match nd.kind.
+        .name => do
+            sl = ctx/cleanIdentSlice c aid
+            unless /str/eql sl "_".
+                nm = c.db.intern sl
+                ;; Record SCC edge when pattern identifier matches a sibling declaration (e.g. zero-binder `patt`)
+                when name_to_idx.get nm is val sidx.
+                    if dedup. appendUniqueUsize edges sidx else edges.append sidx
+                bound.append nm
+        .het_list r => do
+            cs = t.childSlice r
+            i = local USize 0
+            while i < cs.len.
+                collectPatternBoundNames c cs[i] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                i <- i + 1
+        .val_expr x => collectPatternBoundNames c x name_to_idx bound edges dedup allow_ufcs excluded_fields
+        .table r => do
+            cs = t.childSlice r
+            i = local USize 0
+            while i < cs.len.
+                when (ctx/nodeAt c cs[i]).kind is .def dp.
+                    collectPatternBoundNames c dp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                i <- i + 1
+        .app r => do
+            cs = t.childSlice r
+            if cs.len == 2 and (ctx/nodeAt c cs[0]).kind is .enumerant _.
+                collectPatternBoundNames c cs[1] name_to_idx bound edges dedup allow_ufcs excluded_fields
+            else if cs.len >= 2.
+                i = local USize 0
+                while i + 1 < cs.len.
+                    collectFreeRefs c cs[i] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    i <- i + 1
+                collectPatternBoundNames c cs[cs.len - 1] name_to_idx bound edges dedup allow_ufcs excluded_fields
+            else
+                ()
+        .pat_or pp => do
+            collectPatternBoundNames c pp.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+            collectPatternBoundNames c pp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+        _ => ()
+
+private collectCondChainRefsAndBinders = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    name_to_idx: ptr $Rm (/mem/HashMap Re ids/NameId USize)
+    bound: ptr $Rb (/mem/ArrayList Re ids/NameId)
+    edges: ptr $Ro (/mem/ArrayList Re USize)
+    dedup: Bool
+    allow_ufcs: Bool
+    excluded_fields: opt ids/TermId
+-> () with [/mem/Read Rm, /mem/ReadWrite Rb, /mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    nd = ctx/nodeAt c aid
+    match nd.kind.
+        .binary_op bp => if bp.op == .and_op. do
+            collectCondChainRefsAndBinders c bp.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+            collectCondChainRefsAndBinders c bp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+        else
+            collectFreeRefs c aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+        .is_expr ip => do
+            collectFreeRefs c ip.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+            collectPatternBoundNames c ip.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+        _ => collectFreeRefs c aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+private collectWhereArmRefsAndBinders = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    name_to_idx: ptr $Rm (/mem/HashMap Re ids/NameId USize)
+    bound: ptr $Rb (/mem/ArrayList Re ids/NameId)
+    edges: ptr $Ro (/mem/ArrayList Re USize)
+    dedup: Bool
+    allow_ufcs: Bool
+    excluded_fields: opt ids/TermId
+-> () with [/mem/Read Rm, /mem/ReadWrite Rb, /mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    nd = ctx/nodeAt c aid
+    t = ctx/astTree c
+    when nd.kind is .app r.
+        cs = t.childSlice r
+        when cs.len >= 2.
+            when (ctx/nodeAt c cs[0]).kind is .member_select ms.
+                collectFreeRefs c ms.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                i = local USize 1
+                while i < cs.len.
+                    collectPatternBoundNames c cs[i] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    i <- i + 1
+                return
+        when cs.len == 2.
+            collectFreeRefs c cs[0] name_to_idx bound edges dedup allow_ufcs excluded_fields
+            when (ctx/nodeAt c cs[1]).kind is .name.
+                sl = ctx/cleanIdentSlice c cs[1]
+                unless /str/eql sl "_".
+                    bound.append (c.db.intern sl)
+                    return
+            collectFreeRefs c cs[1] name_to_idx bound edges dedup allow_ufcs excluded_fields
+            return
+    collectFreeRefs c aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+private collectParamNamesAndRefs = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    param_aid: ids/AstId
+    name_to_idx: ptr $Rm (/mem/HashMap Re ids/NameId USize)
+    bound: ptr $Rb (/mem/ArrayList Re ids/NameId)
+    edges: ptr $Ro (/mem/ArrayList Re USize)
+    dedup: Bool
+    allow_ufcs: Bool
+    excluded_fields: opt ids/TermId
+-> () with [/mem/Read Rm, /mem/ReadWrite Rb, /mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    pnd = ctx/nodeAt c param_aid
+    when pnd.kind is .unit. return
+    t = ctx/astTree c
+
+    items = local (/mem/ArrayList Re ids/AstId).empty
+    defer items.deinit ()
+    match pnd.kind.
+        .block r | .het_list r => do
+            cs = t.childSlice r
+            i = local USize 0
+            while i < cs.len.
+                items.append cs[i]
+                i <- i + 1
+        .app r => do
+            cs = t.childSlice r
+            if cs.len >= 2 and isParamAppHead c cs[0].
+                i = local USize 0
+                while i < cs.len.
+                    items.append cs[i]
+                    i <- i + 1
+            else
+                items.append param_aid
+        _ => items.append param_aid
+
+    raw_sl = items.slice ()
+    ri = local USize 0
+    while ri < raw_sl.len.
+        raw_aid = raw_sl[ri]
+        rnd = ctx/nodeAt c raw_aid
+        handled_wrap = local false
+        match rnd.kind.
+            .infer inner | .erase inner => do
+                ind = ctx/nodeAt c inner
+                is_list = match ind.kind.
+                    .het_list _ | .block _ => true
+                    .app r => do
+                        cs = t.childSlice r
+                        cs.len >= 2 and isParamAppHead c cs[0]
+                    _ => false
+                when is_list.
+                    collectParamNamesAndRefs c inner name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    handled_wrap <- true
+            _ => ()
+        when handled_wrap.
+            ri <- ri + 1
+            continue
+
+        item_aid = unwrapInferEraseSplat c raw_aid
+        ind = ctx/nodeAt c item_aid
+        match ind.kind.
+            .decl dp => do
+                tt_nd = ctx/nodeAt c dp.rhs
+                handled_ft = local false
+                when tt_nd.kind is .app r.
+                    cs = t.childSlice r
+                    when cs.len >= 2.
+                        when (ctx/nodeAt c cs[0]).kind is .callable cp.
+                            when cp.kind == .fun_type.
+                                collectInlineBindersAndRefs c cs[0] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                                lhs = unwrapInferEraseSplat c dp.lhs
+                                when (ctx/nodeAt c lhs).kind is .name.
+                                    bound.append (ctx/nameFromAst c lhs)
+                                ei = local USize 1
+                                while ei < cs.len.
+                                    collectParamNamesAndRefs c cs[ei] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                                    ei <- ei + 1
+                                handled_ft <- true
+                unless handled_ft.
+                    collectInlineBindersAndRefs c dp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    lhs = unwrapInferEraseSplat c dp.lhs
+                    when (ctx/nodeAt c lhs).kind is .name.
+                        bound.append (ctx/nameFromAst c lhs)
+            .name => bound.append (ctx/nameFromAst c item_aid)
+            _ => collectInlineBindersAndRefs c item_aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+        ri <- ri + 1
+
+private isRecCapableRhs = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+-> Bool with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
+    match (ctx/nodeAt c aid).kind.
+        .callable cp => cp.kind == .function or cp.kind == .pattern
+        .newtype_expr _ => true
+        _ => false
+
+private isSccRecCapableRhs = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+-> Bool with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
+    match (ctx/nodeAt c aid).kind.
+        .callable cp => cp.kind == .function or cp.kind == .pattern
+        .newtype_expr _ => true
+        .iface_like il => il.kind == .interface_def or il.kind == .effect_def
+        _ => false
+
+private collectFreeRefs = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    name_to_idx: ptr $Rm (/mem/HashMap Re ids/NameId USize)
+    bound: ptr $Rb (/mem/ArrayList Re ids/NameId)
+    edges: ptr $Ro (/mem/ArrayList Re USize)
+    dedup: Bool
+    allow_ufcs: Bool
+    excluded_fields: opt ids/TermId
+-> () with [/mem/Read Rm, /mem/ReadWrite Rb, /mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c aid
+    t = ctx/astTree c
+
+    match nd.kind.
+        .name => do
+            nm = ctx/nameFromAst c aid
+            unless isBoundName (bound.slice ()) nm.
+                when name_to_idx.get nm is val idx.
+                    if dedup. appendUniqueUsize edges idx else edges.append idx
+
+        .symbol _ | .enumerant _ | .integer | .float_lit | .string_lit | .codepoint | .bool_true | .bool_false | .unit | .undef | .null_lit | .builtin_con | .root_scope | .package_scope | .parent_scope | .trap | .unreachable_expr => ()
+
+        .member_select ms => do
+            collectFreeRefs c ms.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+            when allow_ufcs and (ctx/nodeAt c ms.rhs).kind is .name.
+                mname = ctx/nameFromAst c ms.rhs
+                is_field = match excluded_fields.
+                    val ft => p.tableGet ft (p.makeIdent mname) != null
+                    null => false
+                unless is_field.
+                    when name_to_idx.get mname is val target_idx.
+                        if dedup. appendUniqueUsize edges target_idx else edges.append target_idx
+
+        .path_select pp => collectFreeRefs c pp.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .callable cp => do
+            saved = bound.len ()
+            defer bound.truncate saved
+            collectParamNamesAndRefs c cp.params name_to_idx bound edges dedup allow_ufcs excluded_fields
+            when cp.ret_ty is val rt. collectInlineBindersAndRefs c rt name_to_idx bound edges dedup allow_ufcs excluded_fields
+            when cp.eff_row is val er. collectInlineBindersAndRefs c er name_to_idx bound edges dedup allow_ufcs excluded_fields
+            when cp.body is val bd. collectFreeRefs c bd name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .while_expr wp => do
+            saved = bound.len ()
+            cnd = ctx/nodeAt c wp.cond
+            match cnd.kind.
+                .in_expr ip => do
+                    collectFreeRefs c ip.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    when (ctx/nodeAt c ip.lhs).kind is .name.
+                        bound.append (ctx/nameFromAst c ip.lhs)
+                    collectFreeRefs c wp.body name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    bound.truncate saved
+                _ => do
+                    collectCondChainRefsAndBinders c wp.cond name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    collectFreeRefs c wp.body name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    bound.truncate saved
+            when wp.else_body is val eb.
+                collectFreeRefs c eb name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .if_expr ip => do
+            saved = bound.len ()
+            collectCondChainRefsAndBinders c ip.cond name_to_idx bound edges dedup allow_ufcs excluded_fields
+            collectFreeRefs c ip.then_body name_to_idx bound edges dedup allow_ufcs excluded_fields
+            bound.truncate saved
+            collectFreeRefs c ip.else_body name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .guard_expr gp => do
+            saved = bound.len ()
+            defer bound.truncate saved
+            if not gp.is_unless.
+                collectCondChainRefsAndBinders c gp.cond name_to_idx bound edges dedup allow_ufcs excluded_fields
+            else
+                collectFreeRefs c gp.cond name_to_idx bound edges dedup allow_ufcs excluded_fields
+            collectFreeRefs c gp.body name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .binary_op bp => do
+            if bp.op == .and_op.
+                saved = bound.len ()
+                defer bound.truncate saved
+                collectCondChainRefsAndBinders c aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+            else
+                collectFreeRefs c bp.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                collectFreeRefs c bp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .match_expr mp => do
+            collectFreeRefs c mp.scrutinee name_to_idx bound edges dedup allow_ufcs excluded_fields
+            arms = local (/mem/ArrayList Re ids/AstId).empty
+            defer arms.deinit ()
+            match (ctx/nodeAt c mp.body).kind.
+                .block r => do
+                    cs = t.childSlice r
+                    i = local USize 0
+                    while i < cs.len.
+                        arms.append cs[i]
+                        i <- i + 1
+                _ => arms.append mp.body
+            asl = arms.slice ()
+            ai = local USize 0
+            while ai < asl.len.
+                and_nd = ctx/nodeAt c asl[ai]
+                match and_nd.kind.
+                    .arm ap => do
+                        saved = bound.len ()
+                        defer bound.truncate saved
+                        collectPatternBoundNames c ap.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                        collectFreeRefs c ap.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    _ => collectFreeRefs c asl[ai] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                ai <- ai + 1
+
+        .where_expr wp => do
+            collectFreeRefs c wp.body name_to_idx bound edges dedup allow_ufcs excluded_fields
+            cs = t.childSlice wp.arms
+            i = local USize 0
+            while i < cs.len.
+                and_nd = ctx/nodeAt c cs[i]
+                match and_nd.kind.
+                    .arm ap => do
+                        saved = bound.len ()
+                        defer bound.truncate saved
+                        collectWhereArmRefsAndBinders c ap.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                        collectFreeRefs c ap.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    _ => collectFreeRefs c cs[i] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                i <- i + 1
+
+        .iface_like il => do
+            if il.kind == .instance_def.
+                saved = bound.len ()
+                defer bound.truncate saved
+                collectInlineBindersAndRefs c il.header_args name_to_idx bound edges dedup allow_ufcs excluded_fields
+                collectFreeRefs c il.header_with name_to_idx bound edges dedup allow_ufcs excluded_fields
+                mems = local (/mem/ArrayList Re ids/AstId).empty
+                defer mems.deinit ()
+                match (ctx/nodeAt c il.body).kind.
+                    .block r => do
+                        cs = t.childSlice r
+                        i = local USize 0
+                        while i < cs.len.
+                            mems.append cs[i]
+                            i <- i + 1
+                    _ => mems.append il.body
+                msl = mems.slice ()
+                mi = local USize 0
+                while mi < msl.len.
+                    match (ctx/nodeAt c msl[mi]).kind.
+                        .def dp => collectFreeRefs c dp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                        _ => collectFreeRefs c msl[mi] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    mi <- mi + 1
+            else
+                ;; interface / effect
+                saved = bound.len ()
+                hnd = ctx/nodeAt c il.header_args
+                match hnd.kind.
+                    .unit => do
+                        when il.kind == .interface_def.
+                            self_nm = c.db.intern "Self"
+                            when name_to_idx.get self_nm == null.
+                                bound.append self_nm
+                    .app r => do
+                        cs = t.childSlice r
+                        i = local USize 0
+                        while i < cs.len.
+                            collectParamNamesAndRefs c cs[i] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                            i <- i + 1
+                    _ => collectParamNamesAndRefs c il.header_args name_to_idx bound edges dedup allow_ufcs excluded_fields
+                collectFreeRefs c il.header_with name_to_idx bound edges dedup allow_ufcs excluded_fields
+                decls = local (/mem/ArrayList Re ids/AstId).empty
+                defer decls.deinit ()
+                match (ctx/nodeAt c il.body).kind.
+                    .block r => do
+                        cs = t.childSlice r
+                        i = local USize 0
+                        while i < cs.len.
+                            decls.append cs[i]
+                            i <- i + 1
+                    _ => decls.append il.body
+                dsl = decls.slice ()
+                di = local USize 0
+                while di < dsl.len.
+                    d_aid = dsl[di]
+                    match (ctx/nodeAt c d_aid).kind.
+                        .decl dp => do
+                            if (ctx/nodeAt c dp.lhs).kind is .name.
+                                collectFreeRefs c dp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                                bound.append (ctx/nameFromAst c dp.lhs)
+                            else
+                                collectFreeRefs c d_aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+                        .def dp => do
+                            mname_init : opt ids/NameId = null
+                            mname = local mname_init
+                            match (ctx/nodeAt c dp.lhs).kind.
+                                .name => mname <- ctx/nameFromAst c dp.lhs
+                                .decl d2 => when (ctx/nodeAt c d2.lhs).kind is .name.
+                                    mname <- ctx/nameFromAst c d2.lhs
+                                    collectFreeRefs c d2.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                                _ => ()
+                            collectFreeRefs c dp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                            when mname is val mn. bound.append mn
+                        _ => collectFreeRefs c d_aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    di <- di + 1
+                bound.truncate saved
+                when il.trailing_with is val tw.
+                    collectFreeRefs c tw name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .block r => do
+            saved = bound.len ()
+            defer bound.truncate saved
+            cs = t.childSlice r
+            idx = local USize 0
+            while idx < cs.len.
+                raw_s = cs[idx]
+                stmt = match (ctx/nodeAt c raw_s).kind.
+                    .erase inner => inner
+                    _ => raw_s
+                match (ctx/nodeAt c stmt).kind.
+                    .def dp => do
+                        if isRecCapableRhs c dp.rhs.
+                            run_end = local idx
+                            while run_end < cs.len.
+                                rs = cs[run_end]
+                                s = match (ctx/nodeAt c rs).kind.
+                                    .erase inner => inner
+                                    _ => rs
+                                match (ctx/nodeAt c s).kind.
+                                    .def sdp => do
+                                        unless isRecCapableRhs c sdp.rhs. break
+                                        match (ctx/nodeAt c sdp.lhs).kind.
+                                            .name => bound.append (ctx/nameFromAst c sdp.lhs)
+                                            .decl d2 => if (ctx/nodeAt c d2.lhs).kind is .name. bound.append (ctx/nameFromAst c d2.lhs) else break
+                                            _ => break
+                                    _ => break
+                                run_end <- run_end + 1
+                            while idx < run_end.
+                                rs = cs[idx]
+                                s = match (ctx/nodeAt c rs).kind.
+                                    .erase inner => inner
+                                    _ => rs
+                                when (ctx/nodeAt c s).kind is .def sdp.
+                                    when (ctx/nodeAt c sdp.lhs).kind is .decl d2.
+                                        collectFreeRefs c d2.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                                    collectFreeRefs c sdp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                                idx <- idx + 1
+                            continue
+                        else
+                            ln_init : opt ids/NameId = null
+                            local_nm = local ln_init
+                            match (ctx/nodeAt c dp.lhs).kind.
+                                .name => local_nm <- ctx/nameFromAst c dp.lhs
+                                .decl d2 => when (ctx/nodeAt c d2.lhs).kind is .name.
+                                    local_nm <- ctx/nameFromAst c d2.lhs
+                                    collectFreeRefs c d2.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                                _ => ()
+                            collectFreeRefs c dp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                            when local_nm is val ln. bound.append ln
+                    _ => collectFreeRefs c stmt name_to_idx bound edges dedup allow_ufcs excluded_fields
+                idx <- idx + 1
+
+        .table r => do
+            cs = t.childSlice r
+            i = local USize 0
+            while i < cs.len.
+                en_aid = cs[i]
+                en = ctx/nodeAt c en_aid
+                match en.kind.
+                    .splat_prefix sp_in => collectFreeRefs c sp_in name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    .decl dp => do
+                        unless (ctx/nodeAt c dp.lhs).kind is .name | .enumerant _.
+                            collectFreeRefs c dp.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                        collectFreeRefs c dp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    .def dp => do
+                        match (ctx/nodeAt c dp.lhs).kind.
+                            .decl d2 => do
+                                unless (ctx/nodeAt c d2.lhs).kind is .name | .enumerant _.
+                                    collectFreeRefs c d2.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                                collectFreeRefs c d2.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                            .name | .enumerant _ => ()
+                            _ => collectFreeRefs c dp.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                        collectFreeRefs c dp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+                    .enumerant _ => ()
+                    _ => collectFreeRefs c en_aid name_to_idx bound edges dedup allow_ufcs excluded_fields
+                i <- i + 1
+
+        .newtype_expr np => do
+            saved = bound.len ()
+            defer bound.truncate saved
+            self_nm = c.db.intern "Self"
+            when name_to_idx.get self_nm == null.
+                bound.append self_nm
+            collectFreeRefs c np.underlying name_to_idx bound edges dedup allow_ufcs excluded_fields
+            when np.with_decls is val wd.
+                collectFreeRefs c wd name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .infer x | .erase x | .use_expr x | .public_vis x | .private_vis x | .protected_vis x | .test_vis x | .local_expr x | .shared_expr x | .impl_expr x | .val_expr x | .unwrap_expr x | .deref_expr x | .addr_expr x | .select_expr x | .struct_ty x | .union_ty x | .enum_ty x | .opt_ty x | .ptr_ty x | .vec_ty x | .array_ty x | .slice_ty x | .buffer_ty x | .splat_prefix x | .splat_postfix x =>
+            collectFreeRefs c x name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .unary_op up => collectFreeRefs c up.operand name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .decl pp | .def pp | .assign pp | .arm pp | .pat_or pp | .type_inter pp | .is_expr pp | .in_expr pp | .catch_expr pp | .orelse_expr pp | .sub_select pp => do
+            collectFreeRefs c pp.lhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+            collectFreeRefs c pp.rhs name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .het_list r | .hom_list r | .app r | .external r | .return_expr r | .unwind_expr r => do
+            cs = t.childSlice r
+            i = local USize 0
+            while i < cs.len.
+                collectFreeRefs c cs[i] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                i <- i + 1
+
+        .label_expr lp => do
+            collectFreeRefs c lp.region_label name_to_idx bound edges dedup allow_ufcs excluded_fields
+            when lp.body is val b. collectFreeRefs c b name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .jump_expr jp => do
+            when jp.label is val l. collectFreeRefs c l name_to_idx bound edges dedup allow_ufcs excluded_fields
+            cs = t.childSlice jp.args
+            i = local USize 0
+            while i < cs.len.
+                collectFreeRefs c cs[i] name_to_idx bound edges dedup allow_ufcs excluded_fields
+                i <- i + 1
+
+        .defer_expr dp => do
+            when dp.filter is val f. collectFreeRefs c f name_to_idx bound edges dedup allow_ufcs excluded_fields
+            collectFreeRefs c dp.body name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+        .loop_expr lp => do
+            collectFreeRefs c lp.body name_to_idx bound edges dedup allow_ufcs excluded_fields
+            when lp.until_cond is val uc. collectFreeRefs c uc name_to_idx bound edges dedup allow_ufcs excluded_fields
+            when lp.else_body is val eb. collectFreeRefs c eb name_to_idx bound edges dedup allow_ufcs excluded_fields
+
+private AdjRanges = fun Re: Region -> Type.
+    struct {
+        .starts: /mem/ArrayList Re USize = (/mem/ArrayList Re USize).empty
+        .lens: /mem/ArrayList Re USize = (/mem/ArrayList Re USize).empty
+        .targets: /mem/ArrayList Re USize = (/mem/ArrayList Re USize).empty
+    }
+
+private TarjanState = fun Re: Region -> Type.
+    struct {
+        .index_counter: U32 = 0
+        .indices: /mem/ArrayList Re U32 = (/mem/ArrayList Re U32).empty
+        .lowlinks: /mem/ArrayList Re U32 = (/mem/ArrayList Re U32).empty
+        .on_stack: /mem/ArrayList Re Bool = (/mem/ArrayList Re Bool).empty
+        .stack: /mem/ArrayList Re USize = (/mem/ArrayList Re USize).empty
+        .scc_members: /mem/ArrayList Re USize = (/mem/ArrayList Re USize).empty
+        .scc_ranges: /mem/ArrayList Re ids/IdRange = (/mem/ArrayList Re ids/IdRange).empty
+    }
+
+private tarjan_unvisited : U32 = 0xFFFFFFFF
+
+private sortUsizeSlice = fun xs: ptr $Rs slice USize -> () with [/mem/ReadWrite Rs].
+    i = local USize 1
+    while i < xs.len.
+        key = xs[i]
+        j = local i
+        while j > 0 and xs[j - 1] > key.
+            xs[j] <- xs[j - 1]
+            j <- j - 1
+        xs[j] <- key
+        i <- i + 1
+
+private strongConnect = fun
+    st: ptr $Rt (TarjanState $Re)
+    adj: ptr $Ra (AdjRanges Re)
+    v: USize
+-> () with [/mem/ReadWrite Rt, /mem/Read Ra, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+    cur_idx = st.index_counter
+    st.indices[v] <- cur_idx
+    st.lowlinks[v] <- cur_idx
+    st.index_counter <- cur_idx + 1
+    st.stack.append v
+    st.on_stack[v] <- true
+
+    es = adj.starts[v]
+    el = adj.lens[v]
+    ei = local USize 0
+    while ei < el.
+        w = adj.targets[es + ei]
+        if st.indices[w] == tarjan_unvisited.
+            strongConnect st adj w
+            lw = st.lowlinks[w]
+            when lw < st.lowlinks[v]. st.lowlinks[v] <- lw
+        else if st.on_stack[w].
+            iw = st.indices[w]
+            when iw < st.lowlinks[v]. st.lowlinks[v] <- iw
+        else
+            ()
+        ei <- ei + 1
+
+    when st.lowlinks[v] == st.indices[v].
+        start = st.scc_members.len ()
+        loop do
+            w = st.stack.pop () orelse unreachable
+            st.on_stack[w] <- false
+            st.scc_members.append w
+            when w == v. break
+        end = st.scc_members.len ()
+        all_m = st.scc_members.slice ()
+        sortUsizeSlice all_m[start ..< end]
+        st.scc_ranges.append (ids/makeRange start (end - start))
+
+private closeAtDepth = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    term: ids/TermId
+    bind_lvl: U32
+    init_depth: U32
+-> ids/TermId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    when (p.getFlags term).level == 0. return term
+    p.mapTerm term (fun fl, _. fl.level != 0) (fun pool, d, tid. do
+        when pool.asVar tid is val vd.
+            when vd.scope == .level and vd.level == bind_lvl.
+                rel_idx = init_depth + d
+                if vd.has_config.
+                    return pool.makeIndexVar iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity } rel_idx vd.slot
+                else
+                    return pool.makeLocalIndex rel_idx vd.slot
+        null
+    )
+
+private closeSccMemberBody = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    body_in: ids/TermId
+    scc_lvl: U32
+-> ids/TermId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    match p.getNode body_in.
+        .iface iidx => do
+            id = p.getIface iidx
+            ptys = p.getArgs id.param_types
+            new_ptys = local (/mem/ArrayList Re ids/TermId).empty
+            defer new_ptys.deinit ()
+            i = local USize 0
+            while i < ptys.len.
+                new_ptys.append (closeAtDepth c ptys[i] scc_lvl 1)
+                i <- i + 1
+            new_ctx = closeAtDepth c id.context scc_lvl 1
+            new_decls = closeAtDepth c id.decls scc_lvl 1
+            new_defs = closeAtDepth c id.defaults scc_lvl 1
+            new_scope = closeAtDepth c id.scope scc_lvl 0
+            p.makeIface id.id id.name id.kind id.structural (p.getArgs id.params) (new_ptys.slice ()) new_ctx new_decls new_defs new_scope id.resumptive id.structural_body
+        _ => tc/closeBinder c.tc body_in scc_lvl
+
+private elaborateSingleton = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    def: ctx/DefSpec
+-> ctx/DefResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    gen_lvl = c.depth + 1
+    c.depth <- gen_lvl
+    defer (c.depth <- c.depth - 1)
+
+    require_ct = def.is_erased or (def.is_top_level and not def.is_shared)
+    prev_ct = c.in_comptime
+    when require_ct. c.in_comptime <- true
+    defer (c.in_comptime <- prev_ct)
+
+    rhs_nd = ctx/nodeAt c def.rhs_ast
+    is_fn_like = match rhs_nd.kind.
+        .callable cp => cp.kind == .function or cp.kind == .pattern
+        .external _ => true
+        _ => false
+    is_fn = match rhs_nd.kind.
+        .callable cp => cp.kind == .function
+        _ => false
+
+    when def.ty_ast is val tt.
+        ty_res = ctx/checkExpr c tt (p.builtinTerm .ty)
+        val_res = match rhs_nd.kind.
+            .newtype_expr _ => do
+                nt_res = nom/elabNewtypeWithBody c def.rhs_ast def.name null null
+                st = tc/constrain c.tc c.sem_env c.depth nt_res.ty ty_res.term
+                when st != .ok.
+                    ctx/failUnify c rhs_nd.span st ty_res.term nt_res.ty
+                ctx/ElabResult{ .term = nt_res.term, .ty = ty_res.term, .effects = nt_res.effects }
+            .shared_expr _ => mem_e/elabSharedNamed c def.rhs_ast def.name ty_res.term
+            _ => do
+                prev_fn_name = c.pending_fn_name
+                when is_fn. c.pending_fn_name <- def.name
+                defer (c.pending_fn_name <- prev_fn_name)
+                ctx/checkExpr c def.rhs_ast ty_res.term
+
+        effects = p.rowUnion ty_res.effects val_res.effects
+        final_ty = tc/finalizeMetas c.tc val_res.ty gen_lvl
+        final_term = local c.tc.deepZonk (tc/finalizeMetas c.tc val_res.term gen_lvl)
+
+        when require_ct.
+            ctx/checkComptimeEffects c def.span effects
+            when ctx/termContainsRuntimeVar c final_term.
+                ctx/fail c def.span "cannot capture runtime variable in compile-time definition"
+            unless is_fn_like.
+                ev = tc/whnf c.tc c.sem_env c.depth final_term
+                when ev == p.term_err.
+                    ctx/fail c def.span "compile-time evaluation failed for definition"
+                when ctx/termContainsRuntimeVar c ev.
+                    ctx/fail c def.span "cannot reference runtime storage in compile-time definition"
+                when def.is_erased or ctx/asPlaceType c final_ty != null.
+                    final_term <- ev
+
+        poly_lvl : opt U32 = if tc/hasUnsolvedMeta c.tc final_ty. gen_lvl else null
+        return ctx/DefResult{
+            .term = final_term
+            .ty = final_ty
+            .effects = effects
+            .poly_lvl = poly_lvl
+        }
+
+    res = match rhs_nd.kind.
+        .newtype_expr _ => nom/elabNewtypeWithBody c def.rhs_ast def.name null null
+        .iface_like il => if il.kind == .interface_def. do
+            base_i = c.hooks.elab_iface_header c def.rhs_ast def.name
+            full_i = c.hooks.elab_iface_scope c def.rhs_ast base_i
+            ctx/ElabResult{ .term = full_i, .ty = p.builtinTerm .ty, .effects = p.term_empty_row }
+        else if il.kind == .effect_def. do
+            base_e = c.hooks.elab_eff_header c def.rhs_ast def.name
+            full_e = c.hooks.elab_eff_scope c def.rhs_ast base_e
+            eff_ty = match p.getNode full_e.
+                .iface iidx => if (p.getArgs (p.getIface iidx).params).len == 0. p.builtinTerm .effect_kind else p.builtinTerm .ty
+                _ => p.builtinTerm .ty
+            ctx/ElabResult{ .term = full_e, .ty = eff_ty, .effects = p.term_empty_row }
+        else
+            ctx/inferExpr c def.rhs_ast
+        .shared_expr _ => mem_e/elabSharedNamed c def.rhs_ast def.name null
+        _ => do
+            prev_fn_name = c.pending_fn_name
+            when is_fn. c.pending_fn_name <- def.name
+            defer (c.pending_fn_name <- prev_fn_name)
+            ctx/inferExpr c def.rhs_ast
+
+    final_ty = tc/finalizeMetas c.tc res.ty gen_lvl
+    final_term = local c.tc.deepZonk (tc/finalizeMetas c.tc res.term gen_lvl)
+
+    when require_ct.
+        ctx/checkComptimeEffects c def.span res.effects
+        when ctx/termContainsRuntimeVar c final_term.
+            ctx/fail c def.span "cannot capture runtime variable in compile-time definition"
+        unless is_fn_like.
+            ev = tc/whnf c.tc c.sem_env c.depth final_term
+            when ev == p.term_err.
+                ctx/fail c def.span "compile-time evaluation failed for definition"
+            when ctx/termContainsRuntimeVar c ev.
+                ctx/fail c def.span "cannot reference runtime storage in compile-time definition"
+            when def.is_erased or ctx/asPlaceType c final_ty != null.
+                final_term <- ev
+
+    poly_lvl : opt U32 = if tc/hasUnsolvedMeta c.tc final_ty. gen_lvl else null
+    ctx/DefResult{
+        .term = final_term
+        .ty = final_ty
+        .effects = res.effects
+        .poly_lvl = poly_lvl
+    }
+
+private elaborateRecursiveScc = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    defs: ptr $Rd2 slice ctx/DefSpec
+    scc: ptr $Rs slice USize
+    ty_adj: ptr $Rta (AdjRanges Re)
+    results: ptr Re slice ctx/DefResult
+-> () with [/mem/Read Rd2, /mem/Read Rs, /mem/Read Rta, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    k = scc.len
+
+    scc_name_map = local (/mem/HashMap Re ids/NameId USize).empty
+    defer scc_name_map.deinit ()
+    mi0 = local USize 0
+    while mi0 < k.
+        midx = scc[mi0]
+        scc_name_map.put defs[midx].name midx
+        mi0 <- mi0 + 1
+
+    ;; Reject cyclic type annotations within SCC
+    mi1 = local USize 0
+    while mi1 < k.
+        midx = scc[mi1]
+        mdef = defs[midx]
+        m_is_fn = match (ctx/nodeAt c mdef.rhs_ast).kind.
+            .callable cp => cp.kind == .function or cp.kind == .pattern
+            _ => false
+        ts = ty_adj.starts[midx]
+        tl = ty_adj.lens[midx]
+        ti = local USize 0
+        while ti < tl.
+            dep_idx = ty_adj.targets[ts + ti]
+            when sliceContainsUsize scc dep_idx.
+                dep_is_type = match (ctx/nodeAt c defs[dep_idx].rhs_ast).kind.
+                    .newtype_expr _ => true
+                    .iface_like il => il.kind == .interface_def or il.kind == .effect_def
+                    _ => false
+                unless m_is_fn and dep_is_type.
+                    ctx/fail c mdef.span "cyclic type annotation in recursive definition group"
+            ti <- ti + 1
+        mi1 <- mi1 + 1
+
+    ;; Reject unguarded non-function / non-newtype / non-pattern / non-interface / non-effect cycles
+    ;; and supertrait header cycles
+    mi2 = local USize 0
+    while mi2 < k.
+        midx = scc[mi2]
+        mdef = defs[midx]
+        mnd = ctx/nodeAt c mdef.rhs_ast
+        unless isSccRecCapableRhs c mdef.rhs_ast.
+            ctx/fail c mdef.span "cyclic definition involving non-recursive expression"
+        when mnd.kind is .iface_like il.
+            when il.kind == .interface_def or il.kind == .effect_def.
+                bnd = local (/mem/ArrayList Re ids/NameId).empty
+                defer bnd.deinit ()
+                hrefs = local (/mem/ArrayList Re USize).empty
+                defer hrefs.deinit ()
+                collectFreeRefs c il.header_args @scc_name_map @bnd @hrefs true false null
+                collectFreeRefs c il.header_with @scc_name_map @bnd @hrefs true false null
+                hsl = hrefs.slice ()
+                hi = local USize 0
+                while hi < hsl.len.
+                    when (ctx/nodeAt c defs[hsl[hi]].rhs_ast).kind is .iface_like dil.
+                        when dil.kind == .interface_def or dil.kind == .effect_def.
+                            ctx/fail c mdef.span "cyclic interface/effect header"
+                    hi <- hi + 1
+        mi2 <- mi2 + 1
+
+    scc_lvl = c.depth
+    sigs = local (/mem/ArrayList Re ids/TermId).empty
+    defer sigs.deinit ()
+    sig_effs = local (/mem/ArrayList Re ids/TermId).empty
+    defer sig_effs.deinit ()
+    raw_bodies = local (/mem/ArrayList Re ids/TermId).empty
+    defer raw_bodies.deinit ()
+    final_tys = local (/mem/ArrayList Re ids/TermId).empty
+    defer final_tys.deinit ()
+    member_effs = local (/mem/ArrayList Re ids/TermId).empty
+    defer member_effs.deinit ()
+    rec_rigids = local (/mem/ArrayList Re ids/TermId).empty
+    defer rec_rigids.deinit ()
+    precomp_nt = local (/mem/ArrayList Re (opt ctx/ElabResult)).empty
+    defer precomp_nt.deinit ()
+    precomp_iface = local (/mem/ArrayList Re (opt ids/TermId)).empty
+    defer precomp_iface.deinit ()
+
+    zi = local USize 0
+    while zi < k.
+        sigs.append ids/TermId.invalid
+        sig_effs.append p.term_empty_row
+        raw_bodies.append ids/TermId.invalid
+        final_tys.append ids/TermId.invalid
+        member_effs.append p.term_empty_row
+        rec_rigids.append ids/TermId.invalid
+        precomp_nt.append null
+        precomp_iface.append null
+        zi <- zi + 1
+
+    do
+        saved_bindings = c.bindings.len ()
+        defer c.bindings.truncate saved_bindings
+        saved_top_scc = c.in_top_level_scc
+        when scc_lvl == 0. c.in_top_level_scc <- true
+        defer (c.in_top_level_scc <- saved_top_scc)
+        c.depth <- c.depth + 1
+        defer (c.depth <- c.depth - 1)
+
+        reg_nt = local (/mem/ArrayList Re U32).empty
+        defer do
+            rs = reg_nt.slice ()
+            ri = local USize 0
+            while ri < rs.len.
+                c.pending_newtypes.remove rs[ri]
+                ri <- ri + 1
+            reg_nt.deinit ()
+
+        reg_lv = local (/mem/ArrayList Re U32).empty
+        defer do
+            rs = reg_lv.slice ()
+            ri = local USize 0
+            while ri < rs.len.
+                c.local_values.remove rs[ri]
+                ri <- ri + 1
+            reg_lv.deinit ()
+
+        ;; pre-bind `.newtype_expr` members
+        m = local USize 0
+        while m < k.
+            def = defs[scc[m]]
+            when (ctx/nodeAt c def.rhs_ast).kind is .newtype_expr _.
+                when def.ty_ast is val tt.
+                    ty_res = ctx/checkExpr c tt (p.builtinTerm .ty)
+                    sig_effs[m] <- ty_res.effects
+                    pr = tc/peerResolve c.tc c.sem_env c.depth (p.builtinTerm .ty) ty_res.term
+                    when pr.status != .ok.
+                        ctx/failUnify c (ctx/spanOf c tt) pr.status ty_res.term (p.builtinTerm .ty)
+                sigs[m] <- p.builtinTerm .ty
+                rv = c.tc.freshRigid scc_lvl (/instr/castWrap U32 m) (p.builtinTerm .ty)
+                rec_rigids[m] <- rv
+                ctx/bind c def.name rv (p.builtinTerm .ty)
+            m <- m + 1
+
+        ;; elaborate headers & declarations for `.interface_def` / `.effect_def` members
+        m <- 0
+        while m < k.
+            def = defs[scc[m]]
+            when (ctx/nodeAt c def.rhs_ast).kind is .iface_like il.
+                when il.kind == .interface_def or il.kind == .effect_def.
+                    base_i = if il.kind == .interface_def.
+                        c.hooks.elab_iface_header c def.rhs_ast def.name
+                    else
+                        c.hooks.elab_eff_header c def.rhs_ast def.name
+                    precomp_iface[m] <- base_i
+                    ik_ty = if il.kind == .effect_def.
+                        match p.getNode base_i.
+                            .iface iidx => if (p.getArgs (p.getIface iidx).params).len == 0. p.builtinTerm .effect_kind else p.builtinTerm .ty
+                            _ => p.builtinTerm .ty
+                    else
+                        p.builtinTerm .ty
+                    when def.ty_ast is val tt.
+                        ty_res = ctx/checkExpr c tt (p.builtinTerm .ty)
+                        sig_effs[m] <- ty_res.effects
+                        pr = tc/peerResolve c.tc c.sem_env c.depth ik_ty ty_res.term
+                        when pr.status != .ok.
+                            ctx/failUnify c (ctx/spanOf c tt) pr.status ty_res.term ik_ty
+                    sigs[m] <- ik_ty
+                    rv = c.tc.freshRigid scc_lvl (/instr/castWrap U32 m) ik_ty
+                    rec_rigids[m] <- rv
+                    c.local_values.put (rv.raw ()) base_i
+                    reg_lv.append (rv.raw ())
+                    ctx/bindStaged c def.name rv ik_ty .compilation
+            m <- m + 1
+
+        ;; seed signatures for `.function` and `.pattern` members
+        m <- 0
+        while m < k.
+            def = defs[scc[m]]
+            when (ctx/nodeAt c def.rhs_ast).kind is .callable cp.
+                when cp.kind == .function or cp.kind == .pattern.
+                    if def.ty_ast is val tt.
+                        ty_res = ctx/checkExpr c tt (p.builtinTerm .ty)
+                        sigs[m] <- ty_res.term
+                        sig_effs[m] <- ty_res.effects
+                    else if cp.kind == .pattern.
+                        sigs[m] <- c.hooks.seed_patt_sig c def.rhs_ast
+                    else
+                        sigs[m] <- c.hooks.seed_fn_sig c def.rhs_ast
+            m <- m + 1
+
+        ;; bind rigid placeholders for `.function` and `.pattern` members
+        m <- 0
+        while m < k.
+            def = defs[scc[m]]
+            when (ctx/nodeAt c def.rhs_ast).kind is .callable cp.
+                when cp.kind == .function or cp.kind == .pattern.
+                    rv = c.tc.freshRigid scc_lvl (/instr/castWrap U32 m) sigs[m]
+                    rec_rigids[m] <- rv
+                    ctx/bind c def.name rv sigs[m]
+            m <- m + 1
+
+        ;; pre-elaborate underlying bodies of `.newtype_expr` members
+        m <- 0
+        while m < k.
+            def = defs[scc[m]]
+            when (ctx/nodeAt c def.rhs_ast).kind is .newtype_expr np.
+                nt_saved = c.bindings.len ()
+                ctx/bind c (c.db.intern "Self") rec_rigids[m] (p.builtinTerm .ty)
+                body_res = ctx/checkExpr c np.underlying (p.builtinTerm .ty)
+                c.bindings.truncate nt_saved
+                precomp_nt[m] <- body_res
+                c.pending_newtypes.put (rec_rigids[m].raw ()) body_res.term
+                reg_nt.append (rec_rigids[m].raw ())
+            m <- m + 1
+
+        ;; elaborate all member bodies with all SCC placeholders in scope
+        m <- 0
+        while m < k.
+            def = defs[scc[m]]
+            require_ct = def.is_erased or (def.is_top_level and not def.is_shared)
+            prev_ct = c.in_comptime
+            when require_ct. c.in_comptime <- true
+            defer (c.in_comptime <- prev_ct)
+
+            rnd = ctx/nodeAt c def.rhs_ast
+            match rnd.kind.
+                .newtype_expr _ => do
+                    nt_res = nom/elabNewtypeWithBody c def.rhs_ast def.name rec_rigids[m] precomp_nt[m]
+                    raw_bodies[m] <- nt_res.term
+                    final_tys[m] <- p.builtinTerm .ty
+                    member_effs[m] <- p.rowUnion sig_effs[m] nt_res.effects
+                .iface_like il => if il.kind == .interface_def. do
+                    base_i = precomp_iface[m] orelse unreachable
+                    full_i = c.hooks.elab_iface_scope c def.rhs_ast base_i
+                    raw_bodies[m] <- full_i
+                    final_tys[m] <- sigs[m]
+                    member_effs[m] <- sig_effs[m]
+                    c.local_values.put (rec_rigids[m].raw ()) full_i
+                else do
+                    base_e = precomp_iface[m] orelse unreachable
+                    full_e = c.hooks.elab_eff_scope c def.rhs_ast base_e
+                    raw_bodies[m] <- full_e
+                    final_tys[m] <- sigs[m]
+                    member_effs[m] <- sig_effs[m]
+                    c.local_values.put (rec_rigids[m].raw ()) full_e
+                _ => do
+                    prev_fn_name = c.pending_fn_name
+                    when rnd.kind is .callable cp. when cp.kind == .function. c.pending_fn_name <- def.name
+                    defer (c.pending_fn_name <- prev_fn_name)
+                    fn_res = ctx/checkExpr c def.rhs_ast sigs[m]
+                    raw_bodies[m] <- fn_res.term
+                    final_tys[m] <- fn_res.ty
+                    member_effs[m] <- p.rowUnion sig_effs[m] fn_res.effects
+
+            when require_ct.
+                ctx/checkComptimeEffects c def.span member_effs[m]
+            m <- m + 1
+
+    ;; Finalize, close, and construct shared RecGroup
+    gen_lvl = scc_lvl + 1
+    fm = local USize 0
+    while fm < k.
+        final_tys[fm] <- tc/finalizeMetas c.tc final_tys[fm] gen_lvl
+        raw_bodies[fm] <- tc/finalizeMetas c.tc raw_bodies[fm] gen_lvl
+        fm <- fm + 1
+
+    types_arr = local (/mem/ArrayList Re ids/TermId).empty
+    defer types_arr.deinit ()
+    bodies_arr = local (/mem/ArrayList Re ids/TermId).empty
+    defer bodies_arr.deinit ()
+    dbg_map = local p.term_empty_map
+
+    cm = local USize 0
+    while cm < k.
+        def = defs[scc[cm]]
+        zty = c.tc.deepZonk final_tys[cm]
+        zbod = c.tc.deepZonk raw_bodies[cm]
+        types_arr.append (tc/closeBinder c.tc zty scc_lvl)
+        bodies_arr.append (closeSccMemberBody c zbod scc_lvl)
+        svar = p.makeLocalIndex 0 (/instr/castWrap U32 cm)
+        dbg_map <- p.mapPut dbg_map svar (p.makeIdent def.name)
+        cm <- cm + 1
+
+    group = p.makeRecGroup (types_arr.slice ()) (bodies_arr.slice ()) dbg_map
+
+    rm = local USize 0
+    while rm < k.
+        midx = scc[rm]
+        def = defs[midx]
+        fix = p.makeFix group (/instr/castWrap U32 rm)
+        when
+            def.is_erased or (def.is_top_level and not def.is_shared)
+            ctx/termContainsRuntimeVar c fix
+        .
+            ctx/fail c def.span "cannot capture runtime variable in compile-time definition"
+        rnd = ctx/nodeAt c def.rhs_ast
+        when rnd.kind is .newtype_expr _.
+            when
+                (p.getFlags fix).level == 0
+                not tc/hasUnsolvedMeta c.tc fix
+                not ctx/isUnsizedType c fix
+            .
+                when tc/computeTypeLayout c.tc c.sem_env c.depth fix == null.
+                    ctx/fail c def.span "infinite by-value recursive newtype (wrap recursive reference in 'ptr <region> ...')"
+        ;; Also detect parameterized & mutual infinite by-value recursive newtypes:
+        ;; e.g. `Inf = fun T: Type -> Type. newtype struct { .next: Inf T }` or mutual `A <-> B`
+        visited_scc = local (/mem/ArrayList Re U32).empty
+        defer visited_scc.deinit ()
+        when hasByValueCycleInScc p (bodies_arr.slice ()) (/instr/castWrap U32 rm) (/instr/castWrap U32 rm) @visited_scc.
+            ctx/fail c def.span "infinite by-value recursive newtype (wrap recursive reference in 'ptr <region> ...')"
+        is_iface_or_eff = match rnd.kind.
+            .iface_like il => il.kind == .interface_def or il.kind == .effect_def
+            _ => false
+        result_term = if is_iface_or_eff. tc/whnf c.tc c.sem_env c.depth fix else fix
+        ext_ty = if is_iface_or_eff. final_tys[rm] else tc/typeof c.tc c.sem_env c.depth fix
+        poly_lvl : opt U32 = if tc/hasUnsolvedMeta c.tc ext_ty. gen_lvl else null
+        results[midx] <- ctx/DefResult{
+            .term = result_term
+            .ty = ext_ty
+            .effects = member_effs[rm]
+            .poly_lvl = poly_lvl
+        }
+        has_rt_eff = ctx/hasRuntimeEffect c member_effs[rm]
+        stage : iop/Stage = if is_iface_or_eff or (not has_rt_eff and not ctx/termContainsRuntimeVar c result_term). .compilation else .runtime
+        ctx/bindPolyStaged c def.name result_term ext_ty poly_lvl stage
+        ctx/indexLastBinding c (sidx/classifyValueKind p ext_ty) def.span def.name_span member_effs[rm]
+        results[midx].def_id <- ctx/lastBindingDefId c
+        rm <- rm + 1
+
+private hasByValueCycleInScc = fun
+    p: ptr $Rdb (tir/TermPool $Rd)
+    bodies_arr: ptr $Rb slice ids/TermId
+    cur_slot: U32
+    target_slot: U32
+    visited: ptr $Rv (/mem/ArrayList $Re U32)
+-> Bool with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rb
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when USize cur_slot >= bodies_arr.len. return false
+    vs = visited.slice ()
+    vi = local USize 0
+    while vi < vs.len.
+        when vs[vi] == cur_slot. return false
+        vi <- vi + 1
+    visited.append cur_slot
+    cur_body = local bodies_arr[USize cur_slot]
+    scc_depth = local U32 0
+    ;; Peel outer `.func` / `.sequence` / `.newtype_val` to find the by-value representation body
+    guard = local USize 0
+    while guard < 8.
+        match p.getNode cur_body.
+            .func fd => do
+                cur_body <- fd.body
+                scc_depth <- scc_depth + 1
+                guard <- guard + 1
+            .sequence sd => do
+                cur_body <- sd.result
+                scc_depth <- scc_depth + 1
+                guard <- guard + 1
+            .newtype_val nidx => do
+                cur_body <- (p.getNewtype nidx).body
+                break
+            _ => return false
+    hasByValueRefInType p bodies_arr cur_body scc_depth target_slot visited
+
+private hasByValueRefInType = fun
+    p: ptr $Rdb (tir/TermPool $Rd)
+    bodies_arr: ptr $Rb slice ids/TermId
+    ty: ids/TermId
+    scc_depth: U32
+    target_slot: U32
+    visited: ptr $Rv (/mem/ArrayList $Re U32)
+-> Bool with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rb
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when p.asVar ty is val vd.
+        when vd.scope == .index and vd.level == scc_depth.
+            when vd.slot == target_slot. return true
+            return hasByValueCycleInScc p bodies_arr vd.slot target_slot visited
+        return false
+    when p.getNode ty is .newtype_val nidx.
+        return hasByValueRefInType p bodies_arr (p.getNewtype nidx).body scc_depth target_slot visited
+    when p.getNode ty is .app ap.
+        when p.asVar ap.callee is val cvd.
+            when cvd.scope == .index and cvd.level == scc_depth.
+                when cvd.slot == target_slot. return true
+                return hasByValueCycleInScc p bodies_arr cvd.slot target_slot visited
+        when p.asBuiltinApp ty is val ba.
+            match ba.builtin.
+                .ptr | .slice | .buffer => return false
+                .optional => when ba.args.len == 1.
+                    return hasByValueRefInType p bodies_arr ba.args[0] scc_depth target_slot visited
+                .array | .vec => when ba.args.len == 3.
+                    return hasByValueRefInType p bodies_arr ba.args[2] scc_depth target_slot visited
+                .struct_ty | .union_ty => when ba.args.len >= 2.
+                    when p.getNode ba.args[1] is .table td.
+                        vs = p.getArgs td.vals
+                        i = local USize 0
+                        while i < vs.len.
+                            when hasByValueRefInType p bodies_arr vs[i] scc_depth target_slot visited. return true
+                            i <- i + 1
+                _ => ()
+    false
+
+private activateTopUse = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    use_aid: ids/AstId
+-> () with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    prev_ct = c.in_comptime
+    c.in_comptime <- true
+    defer (c.in_comptime <- prev_ct)
+    if c.recover_errors.
+        saved_b = c.bindings.len ()
+        saved_depth = c.depth
+        saved_env = c.sem_env
+        do
+            u_res = ctx/elabUseExpr c use_aid
+            ctx/checkComptimeEffects c (ctx/spanOf c use_aid) u_res.effects
+        where
+            /ctrl/Unwind err => do
+                when /str/startsWith err.msg "allocat". unwind err
+                c.bindings.truncate saved_b
+                c.depth <- saved_depth
+                c.sem_env <- saved_env
+    else
+        u_res = ctx/elabUseExpr c use_aid
+        ctx/checkComptimeEffects c (ctx/spanOf c use_aid) u_res.effects
+
+public elaborateDefGroupInner = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    defs: ptr $Rd2 slice ctx/DefSpec
+    top_uses: ptr $Ru slice ids/AstId
+    allow_ufcs: Bool
+    excluded_fields: opt ids/TermId
+-> ids/IdRange with [/mem/Read Rd2, /mem/Read Ru, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    when defs.len == 0.
+        ui0 = local USize 0
+        while ui0 < top_uses.len.
+            activateTopUse c top_uses[ui0]
+            ui0 <- ui0 + 1
+        return ids/empty_range
+
+    results = local (/mem/ArrayList Re ctx/DefResult).empty
+    defer results.deinit ()
+    ri0 = local USize 0
+    while ri0 < defs.len.
+        results.append ctx/DefResult{}
+        ri0 <- ri0 + 1
+
+    name_to_idx = local (/mem/HashMap Re ids/NameId USize).empty
+    defer name_to_idx.deinit ()
+    ni = local USize 0
+    while ni < defs.len.
+        when name_to_idx.get defs[ni].name != null.
+            ctx/fail c defs[ni].span "duplicate definition"
+        name_to_idx.put defs[ni].name ni
+        ni <- ni + 1
+
+    ;; Collect per-def adjacency lists (using temporary per-node lists then flattening into AdjRanges)
+    all_edges_lists = local (/mem/ArrayList Re (/mem/ArrayList Re USize)).empty
+    defer do
+        sl = all_edges_lists.slice ()
+        i = local USize 0
+        while i < sl.len.
+            sl[i].deinit ()
+            i <- i + 1
+        all_edges_lists.deinit ()
+
+    ty_adj = local (AdjRanges Re){}
+    defer do
+        ty_adj.starts.deinit ()
+        ty_adj.lens.deinit ()
+        ty_adj.targets.deinit ()
+
+    bound = local (/mem/ArrayList Re ids/NameId).empty
+    defer bound.deinit ()
+    tmp_ty_edges = local (/mem/ArrayList Re USize).empty
+    defer tmp_ty_edges.deinit ()
+
+    di = local USize 0
+    while di < defs.len.
+        def = defs[di]
+        cur_edges = local (/mem/ArrayList Re USize).empty
+        tmp_ty_edges.clear ()
+
+        ty_start = ty_adj.targets.len ()
+        when def.ty_ast is val tt.
+            bound.clear ()
+            collectFreeRefs c tt @name_to_idx @bound @tmp_ty_edges true allow_ufcs excluded_fields
+            tes = tmp_ty_edges.slice ()
+            ti = local USize 0
+            while ti < tes.len.
+                ty_adj.targets.append tes[ti]
+                appendUniqueUsize @cur_edges tes[ti]
+                ti <- ti + 1
+        ty_adj.starts.append ty_start
+        ty_adj.lens.append (ty_adj.targets.len () - ty_start)
+
+        bound.clear ()
+        when (ctx/nodeAt c def.rhs_ast).kind is .iface_like il.
+            when il.kind == .interface_def or il.kind == .effect_def.
+                bound.append def.name
+        collectFreeRefs c def.rhs_ast @name_to_idx @bound @cur_edges true allow_ufcs excluded_fields
+
+        all_edges_lists.append cur_edges
+        di <- di + 1
+
+    ;; Top-level `use` dependency scheduling
+    use_adj = local (AdjRanges Re){}
+    defer do
+        use_adj.starts.deinit ()
+        use_adj.lens.deinit ()
+        use_adj.targets.deinit ()
+    use_activated = local (/mem/ArrayList Re Bool).empty
+    defer use_activated.deinit ()
+    tmp_ud = local (/mem/ArrayList Re USize).empty
+    defer tmp_ud.deinit ()
+
+    ui = local USize 0
+    while ui < top_uses.len.
+        use_activated.append false
+        tmp_ud.clear ()
+        bound.clear ()
+        collectFreeRefs c top_uses[ui] @name_to_idx @bound @tmp_ud true allow_ufcs excluded_fields
+        ust = use_adj.targets.len ()
+        uds = tmp_ud.slice ()
+        uj = local USize 0
+        while uj < uds.len.
+            use_adj.targets.append uds[uj]
+            uj <- uj + 1
+        use_adj.starts.append ust
+        use_adj.lens.append (use_adj.targets.len () - ust)
+        ui <- ui + 1
+
+    when top_uses.len > 0.
+        first_use = local (/mem/ArrayList Re (opt USize)).empty
+        defer first_use.deinit ()
+        fi0 = local USize 0
+        while fi0 < defs.len.
+            first_use.append null
+            fi0 <- fi0 + 1
+
+        ;; Flat bool matrix `[top_uses.len * defs.len]`
+        per_use_pre = local (/mem/ArrayList Re Bool).empty
+        defer per_use_pre.deinit ()
+        pi0 = local USize 0
+        while pi0 < top_uses.len * defs.len.
+            per_use_pre.append false
+            pi0 <- pi0 + 1
+
+        worklist = local (/mem/ArrayList Re USize).empty
+        defer worklist.deinit ()
+        ae_sl = all_edges_lists.slice ()
+
+        u1 = local USize 0
+        while u1 < top_uses.len.
+            worklist.clear ()
+            ust = use_adj.starts[u1]
+            uln = use_adj.lens[u1]
+            k0 = local USize 0
+            while k0 < uln.
+                dep = use_adj.targets[ust + k0]
+                m_idx = u1 * defs.len + dep
+                unless per_use_pre[m_idx].
+                    per_use_pre[m_idx] <- true
+                    worklist.append dep
+                k0 <- k0 + 1
+            while worklist.len () > 0.
+                cur = worklist.pop () orelse unreachable
+                when first_use[cur] == null. first_use[cur] <- u1
+                nxts = ae_sl[cur].slice ()
+                ni2 = local USize 0
+                while ni2 < nxts.len.
+                    nxt = nxts[ni2]
+                    m_idx2 = u1 * defs.len + nxt
+                    unless per_use_pre[m_idx2].
+                        per_use_pre[m_idx2] <- true
+                        worklist.append nxt
+                    ni2 <- ni2 + 1
+            u1 <- u1 + 1
+
+        ae_mut = all_edges_lists.slice ()
+        d2 = local USize 0
+        while d2 < defs.len.
+            u2 = local USize 0
+            while u2 < top_uses.len.
+                unless per_use_pre[u2 * defs.len + d2].
+                    skip_u = match first_use[d2].
+                        val fu => fu <= u2
+                        null => false
+                    unless skip_u.
+                        ust = use_adj.starts[u2]
+                        uln = use_adj.lens[u2]
+                        k1 = local USize 0
+                        while k1 < uln.
+                            appendUniqueUsize @ae_mut[d2] use_adj.targets[ust + k1]
+                            k1 <- k1 + 1
+                u2 <- u2 + 1
+            d2 <- d2 + 1
+
+    ;; Flatten all_edges_lists into `all_adj` for Tarjan
+    all_adj = local (AdjRanges Re){}
+    defer do
+        all_adj.starts.deinit ()
+        all_adj.lens.deinit ()
+        all_adj.targets.deinit ()
+    ae_fin = all_edges_lists.slice ()
+    ai0 = local USize 0
+    while ai0 < defs.len.
+        st = all_adj.targets.len ()
+        es = ae_fin[ai0].slice ()
+        ej = local USize 0
+        while ej < es.len.
+            all_adj.targets.append es[ej]
+            ej <- ej + 1
+        all_adj.starts.append st
+        all_adj.lens.append (all_adj.targets.len () - st)
+        ai0 <- ai0 + 1
+
+    ;; Run Tarjan's SCC algorithm
+    tj = local (TarjanState Re){}
+    defer do
+        tj.indices.deinit ()
+        tj.lowlinks.deinit ()
+        tj.on_stack.deinit ()
+        tj.stack.deinit ()
+        tj.scc_members.deinit ()
+        tj.scc_ranges.deinit ()
+    ti0 = local USize 0
+    while ti0 < defs.len.
+        tj.indices.append tarjan_unvisited
+        tj.lowlinks.append 0
+        tj.on_stack.append false
+        ti0 <- ti0 + 1
+    v0 = local USize 0
+    while v0 < defs.len.
+        when tj.indices[v0] == tarjan_unvisited.
+            strongConnect @tj @all_adj v0
+        v0 <- v0 + 1
+
+    done_defs = local (/mem/ArrayList Re Bool).empty
+    defer done_defs.deinit ()
+    dd0 = local USize 0
+    while dd0 < defs.len.
+        done_defs.append false
+        dd0 <- dd0 + 1
+
+    ;; Activate any top-level `use` with zero local def dependencies before the first SCC
+    u3 = local USize 0
+    while u3 < top_uses.len.
+        when use_adj.lens[u3] == 0.
+            activateTopUse c top_uses[u3]
+            use_activated[u3] <- true
+        u3 <- u3 + 1
+
+    scc_mems = tj.scc_members.slice ()
+    scc_rngs = tj.scc_ranges.slice ()
+    si = local USize 0
+    while si < scc_rngs.len.
+        sr = scc_rngs[si]
+        scc_sl = scc_mems[USize sr.start ..< (USize sr.start + USize sr.len)]
+        self_edge = sliceContainsUsize (all_adj.targets.slice ())[all_adj.starts[scc_sl[0]] ..< (all_adj.starts[scc_sl[0]] + all_adj.lens[scc_sl[0]])] scc_sl[0]
+        is_rec = scc_sl.len > 1 or self_edge
+
+        if not is_rec.
+            idx = scc_sl[0]
+            def = defs[idx]
+            res = if c.recover_errors. do
+                saved_b = c.bindings.len ()
+                saved_depth = c.depth
+                saved_env = c.sem_env
+                do
+                    elaborateSingleton c def
+                where
+                    /ctrl/Unwind err => do
+                        when /str/startsWith err.msg "allocat". unwind err
+                        c.bindings.truncate saved_b
+                        c.depth <- saved_depth
+                        c.sem_env <- saved_env
+                        ctx/DefResult{
+                            .term = p.term_err
+                            .ty = p.builtinTerm .any
+                            .effects = p.term_empty_row
+                        }
+            else
+                elaborateSingleton c def
+            results[idx] <- res
+            if def.is_shared.
+                prl = ctx/preludePtr c
+                ctx/bindMutable c def.name res.term res.ty .shared_mut prl.static_region
+                ctx/indexLastBinding c .variable def.span def.name_span res.effects
+            else if ctx/asPlaceType c res.ty is val pt.
+                ctx/bindMutable c def.name res.term res.ty .shared_mut pt.region
+                ctx/indexLastBinding c .variable def.span def.name_span res.effects
+            else
+                has_rt_eff = ctx/hasRuntimeEffect c res.effects
+                stage : iop/Stage = if
+                    not has_rt_eff
+                    not ctx/termContainsRuntimeVar c res.term
+                .
+                    .compilation else .runtime
+                ctx/bindPolyStaged c def.name res.term res.ty res.poly_lvl stage
+                ctx/indexLastBinding c (sidx/classifyValueKind p res.ty) def.span def.name_span res.effects
+            results[idx].def_id <- ctx/lastBindingDefId c
+        else
+            if c.recover_errors.
+                saved_b = c.bindings.len ()
+                saved_depth = c.depth
+                saved_env = c.sem_env
+                do
+                    elaborateRecursiveScc c defs scc_sl @ty_adj (results.slice ())
+                where
+                    /ctrl/Unwind err => do
+                        when /str/startsWith err.msg "allocat". unwind err
+                        c.bindings.truncate saved_b
+                        c.depth <- saved_depth
+                        c.sem_env <- saved_env
+                        ei_rec = local USize 0
+                        while ei_rec < scc_sl.len.
+                            midx = scc_sl[ei_rec]
+                            mdef = defs[midx]
+                            results[midx] <- ctx/DefResult{
+                                .term = p.term_err
+                                .ty = p.builtinTerm .any
+                                .effects = p.term_empty_row
+                            }
+                            ctx/bind c mdef.name p.term_err (p.builtinTerm .any)
+                            ctx/indexLastBinding c .variable mdef.span mdef.name_span p.term_empty_row
+                            results[midx].def_id <- ctx/lastBindingDefId c
+                            ei_rec <- ei_rec + 1
+            else
+                elaborateRecursiveScc c defs scc_sl @ty_adj (results.slice ())
+
+        mi3 = local USize 0
+        while mi3 < scc_sl.len.
+            done_defs[scc_sl[mi3]] <- true
+            mi3 <- mi3 + 1
+
+        ;; Activate pending top-level `use`s whose dependencies are all elaborated
+        u4 = local USize 0
+        while u4 < top_uses.len.
+            unless use_activated[u4].
+                ready = local true
+                ust = use_adj.starts[u4]
+                uln = use_adj.lens[u4]
+                k2 = local USize 0
+                while k2 < uln.
+                    unless done_defs[use_adj.targets[ust + k2]].
+                        ready <- false
+                        break
+                    k2 <- k2 + 1
+                when ready.
+                    activateTopUse c top_uses[u4]
+                    use_activated[u4] <- true
+            u4 <- u4 + 1
+
+        when c.depth == 0 and c.sem_env.frames.len == 0.
+            c.tc.resetEval ()
+        si <- si + 1
+
+    ctx/pushDefResults c (results.slice ())
+
+public elabDefGroupHook = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    defs: ptr Re slice ctx/DefSpec
+    uses: ptr Re slice ids/AstId
+    allow_ufcs: Bool
+    body_ty_opt: opt ids/TermId
+-> ids/IdRange with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    excl : opt ids/TermId = match body_ty_opt.
+        val bty => ctx/structFields c (ctx/unwrapStructType c bty)
+        null => null
+    elaborateDefGroupInner c defs uses allow_ufcs excl

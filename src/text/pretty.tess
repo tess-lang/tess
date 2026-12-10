@@ -1,0 +1,296 @@
+;;; Arena-backed Wadler/Leijen pretty-printer document algebra and linear-time layout renderer.
+
+public DocId = newtype U32 with
+    public toUSize = fun self: Self -> USize. USize (U32 self)
+
+public TextSpan = struct {
+    .start: U32 = 0
+    .len: U32 = 0
+}
+
+public DocPair = struct {
+    .a: DocId = DocId 0
+    .b: DocId = DocId 0
+}
+
+public DocNest = struct {
+    .indent: U32 = 0
+    .doc: DocId = DocId 0
+}
+
+public DocNode = union [/attr/tagged] {
+    .empty: ()
+    .text: TextSpan
+    .line: ()
+    .softline: ()
+    .hardline: ()
+    .concat: DocPair
+    .nest: DocNest
+    .group: DocId
+    .if_flat: DocPair
+    .align: DocId
+}
+
+private RenderMode = enum {
+    .flat
+    .break_mode
+}
+
+private RenderCmd = struct {
+    .indent: U32
+    .mode: RenderMode
+    .doc: DocId
+}
+
+;;; Pool owning pretty-printer document nodes and their UTF-8 text slices in region `R`.
+public DocPool = fun R: Region -> Type.
+    newtype struct {
+        .nodes: /mem/ArrayList R DocNode = (/mem/ArrayList R DocNode).empty
+        .text_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        public init = fun () -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            p = local Self{}
+            ;; Reserve slot 0 for `.empty` so `empty ()` is O(1) and zero-alloc.
+            p.nodes.append .empty
+            p
+
+        public deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.nodes.deinit ()
+            self.text_buf.deinit ()
+
+        public clear = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.nodes.clear ()
+            self.text_buf.clear ()
+            self.nodes.append .empty
+
+        public empty = fun self: ptr $R2 Self -> DocId with [/mem/Read R2].
+            DocId 0
+
+        public pushNode = fun self: ptr $R2 Self, node: DocNode -> DocId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                id = /instr/castWrap U32 (self.nodes.len ())
+                self.nodes.append node
+                DocId id
+
+        public text = fun self: ptr $R2 Self, s: ptr $Rs slice U8 -> DocId
+            with [/mem/ReadWrite R2, /mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when s.len == 0. return DocId 0
+                start = /instr/castWrap U32 (self.text_buf.len ())
+                self.text_buf.appendSlice s
+                self.pushNode (.text TextSpan{ .start = start, .len = /instr/castWrap U32 s.len })
+
+        public line = fun self: ptr $R2 Self -> DocId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.pushNode .line
+
+        public softline = fun self: ptr $R2 Self -> DocId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.pushNode .softline
+
+        public hardline = fun self: ptr $R2 Self -> DocId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.pushNode .hardline
+
+        public concat = fun self: ptr $R2 Self, a: DocId, b: DocId -> DocId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when U32 a == 0. return b
+                when U32 b == 0. return a
+                self.pushNode (.concat DocPair{ .a = a, .b = b })
+
+        public concatSlice = fun self: ptr $R2 Self, docs: ptr $Rd slice DocId -> DocId
+            with [/mem/ReadWrite R2, /mem/Read Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                acc = local DocId 0
+                i = local USize 0
+                while i < docs.len.
+                    acc <- self.concat acc docs[i]
+                    i <- i + 1
+                acc
+
+        public join = fun self: ptr $R2 Self, sep: DocId, docs: ptr $Rd slice DocId -> DocId
+            with [/mem/ReadWrite R2, /mem/Read Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                acc = local DocId 0
+                i = local USize 0
+                while i < docs.len.
+                    when i > 0. acc <- self.concat acc sep
+                    acc <- self.concat acc docs[i]
+                    i <- i + 1
+                acc
+
+        public nest = fun self: ptr $R2 Self, indent: U32, doc: DocId -> DocId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when U32 doc == 0. return doc
+                self.pushNode (.nest DocNest{ .indent = indent, .doc = doc })
+
+        public group = fun self: ptr $R2 Self, doc: DocId -> DocId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when U32 doc == 0. return doc
+                self.pushNode (.group doc)
+
+        public ifFlat = fun self: ptr $R2 Self, flat: DocId, broken: DocId -> DocId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.pushNode (.if_flat DocPair{ .a = flat, .b = broken })
+
+        public align = fun self: ptr $R2 Self, doc: DocId -> DocId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when U32 doc == 0. return doc
+                self.pushNode (.align doc)
+
+        ;;; Lookahead check: returns true if `doc` (plus remaining commands on the stack) fits on the current line within `rem` columns.
+        private fits = fun
+            self: ptr $R2 Self
+            rem_in: I64
+            first_indent: U32
+            first_doc: DocId
+            outer_stack: ptr $Rs (/mem/ArrayList R RenderCmd)
+        -> Bool with [/mem/Read R2, /mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            probe = local (/mem/ArrayList R RenderCmd).empty
+            defer probe.deinit ()
+            probe.append RenderCmd{ .indent = first_indent, .mode = .flat, .doc = first_doc }
+
+            rem = local rem_in
+            outer_idx = local outer_stack.len ()
+            while rem >= 0.
+                cmd = if probe.len () > 0.
+                    probe.pop () orelse break
+                else if outer_idx > 0.
+                    outer_idx <- outer_idx - 1
+                    outer_stack[outer_idx]
+                else
+                    return true
+
+                match self.nodes[cmd.doc.toUSize ()].
+                    .empty => ()
+                    .text ts => rem <- rem - I64 ts.len
+                    .line => match cmd.mode.
+                        .flat => rem <- rem - 1
+                        .break_mode => return true
+                    .softline => match cmd.mode.
+                        .flat => ()
+                        .break_mode => return true
+                    .hardline => return false
+                    .concat pr => do
+                        probe.append RenderCmd{ .indent = cmd.indent, .mode = cmd.mode, .doc = pr.b }
+                        probe.append RenderCmd{ .indent = cmd.indent, .mode = cmd.mode, .doc = pr.a }
+                    .nest ns => probe.append RenderCmd{ .indent = cmd.indent + ns.indent, .mode = cmd.mode, .doc = ns.doc }
+                    .group gd => probe.append RenderCmd{ .indent = cmd.indent, .mode = .flat, .doc = gd }
+                    .if_flat pr => match cmd.mode.
+                        .flat => probe.append RenderCmd{ .indent = cmd.indent, .mode = .flat, .doc = pr.a }
+                        .break_mode => probe.append RenderCmd{ .indent = cmd.indent, .mode = .break_mode, .doc = pr.b }
+                    .align ad => probe.append RenderCmd{ .indent = cmd.indent, .mode = cmd.mode, .doc = ad }
+            false
+
+        ;;; Render `root` into `out`. `max_width == 0` forces strictly single-line flat rendering.
+        public render = fun
+            self: ptr $R2 Self
+            root: DocId
+            max_width: U32
+            initial_col: U32
+            base_indent: U32
+            out: ptr $Ro (/mem/ArrayList $Ra U8)
+        -> () with [
+            /mem/Read R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite Ro
+            /mem/ReadWrite Ra
+            /mem/Alloc Ra
+            /ctrl/Err
+        ].
+            stack = local (/mem/ArrayList R RenderCmd).empty
+            defer stack.deinit ()
+            init_mode : RenderMode = if max_width == 0. .flat else .break_mode
+            stack.append RenderCmd{ .indent = base_indent, .mode = init_mode, .doc = root }
+
+            col = local initial_col
+            txt = self.text_buf.slice ()
+            while stack.len () > 0.
+                cmd = stack.pop () orelse break
+                match self.nodes[cmd.doc.toUSize ()].
+                    .empty => ()
+                    .text ts => do
+                        s = USize ts.start
+                        l = USize ts.len
+                        out.appendSlice txt[s ..< s + l]
+                        col <- col + ts.len
+                    .line => match cmd.mode.
+                        .flat => do
+                            out.append ' '
+                            col <- col + 1
+                        .break_mode => do
+                            out.append '\n'
+                            k = local U32 0
+                            while k < cmd.indent.
+                                out.append ' '
+                                k <- k + 1
+                            col <- cmd.indent
+                    .softline => match cmd.mode.
+                        .flat => ()
+                        .break_mode => do
+                            out.append '\n'
+                            k = local U32 0
+                            while k < cmd.indent.
+                                out.append ' '
+                                k <- k + 1
+                            col <- cmd.indent
+                    .hardline =>
+                        if max_width == 0.
+                            out.append ' '
+                            col <- col + 1
+                        else
+                            out.append '\n'
+                            k = local U32 0
+                            while k < cmd.indent.
+                                out.append ' '
+                                k <- k + 1
+                            col <- cmd.indent
+                    .concat pr => do
+                        stack.append RenderCmd{ .indent = cmd.indent, .mode = cmd.mode, .doc = pr.b }
+                        stack.append RenderCmd{ .indent = cmd.indent, .mode = cmd.mode, .doc = pr.a }
+                    .nest ns => stack.append RenderCmd{ .indent = cmd.indent + ns.indent, .mode = cmd.mode, .doc = ns.doc }
+                    .group gd => do
+                        if max_width == 0.
+                            stack.append RenderCmd{ .indent = cmd.indent, .mode = .flat, .doc = gd }
+                        else
+                            rem = I64 max_width - I64 col
+                            if self.fits rem cmd.indent gd @stack.
+                                stack.append RenderCmd{ .indent = cmd.indent, .mode = .flat, .doc = gd }
+                            else
+                                stack.append RenderCmd{ .indent = cmd.indent, .mode = .break_mode, .doc = gd }
+                    .if_flat pr => match cmd.mode.
+                        .flat => stack.append RenderCmd{ .indent = cmd.indent, .mode = .flat, .doc = pr.a }
+                        .break_mode => stack.append RenderCmd{ .indent = cmd.indent, .mode = .break_mode, .doc = pr.b }
+                    .align ad => stack.append RenderCmd{ .indent = col, .mode = cmd.mode, .doc = ad }
+
+test pretty_wadler_leijen_layout = fun () -> () with [/ctrl/Err, /host/Interop].
+    :'T do
+        (/c/cAllocator 'T).run. fun ().
+            p = local (DocPool 'T).init ()
+            defer p.deinit ()
+
+            items = local [p.text "/mem/Read R1", p.text "/mem/ReadWrite R2", p.text "/mem/Alloc R2"]
+            sep = p.concat (p.ifFlat (p.text ",") (p.empty ())) (p.line ())
+            body = p.nest 4 (p.concat (p.softline ()) (p.join sep items[0 ..< 3]))
+            doc = p.group (p.concat (p.text "with [") (p.concat body (p.concat (p.softline ()) (p.text "]"))))
+
+            ;; Wide width renders flat with commas
+            flat_out = local (/mem/ArrayList 'T U8).empty
+            defer flat_out.deinit ()
+            p.render doc 100 0 0 @flat_out
+            /testing/expectEqualStrings "with [/mem/Read R1, /mem/ReadWrite R2, /mem/Alloc R2]" (flat_out.slice ())
+
+            ;; Narrow width breaks onto indented lines and drops commas
+            broken_out = local (/mem/ArrayList 'T U8).empty
+            defer broken_out.deinit ()
+            p.render doc 30 0 0 @broken_out
+            /testing/expectEqualStrings "with [\n    /mem/Read R1\n    /mem/ReadWrite R2\n    /mem/Alloc R2\n]" (broken_out.slice ())
+
+            ;; max_width == 0 forces strict single-line flat output
+            single_out = local (/mem/ArrayList 'T U8).empty
+            defer single_out.deinit ()
+            p.render doc 0 0 0 @single_out
+            /testing/expectEqualStrings "with [/mem/Read R1, /mem/ReadWrite R2, /mem/Alloc R2]" (single_out.slice ())

@@ -1,0 +1,1599 @@
+;;; MIR Pass 8: Structural MirType Canonicalization & Bisimulation Identical Function Merging (ICF)
+;;;
+;;; - `canonicalizeTypes`: Co-inductive bisimulation over `MirTypeTable` merges structurally
+;;;    identical recursive placeholders (e.g. region-monomorphized `newtype`s like `Tc`, `ElabCtx`,
+;;;    `Lowerer`, `ArrayList`, `IdU32`) while keeping distinct named structs/enums/unions separate.
+;;; - `mergeFunctions`: Co-inductive bisimulation over defined private `MirFunction`s merges
+;;;    structurally identical functions—including mutually recursive SCC cycles—so `dce/runModule`
+;;;    can reclaim duplicate monomorphizations across all backends (Wasm, QBE, C11, SPIR-V).
+
+ids = ~/core/ids
+iop = ~/ir/op
+tm = ~/ir/term
+mids = ../ids
+mty = ../types
+minst = ../inst
+mmod = ../module
+optu = ~/mir/opt/util
+private mixU8 = fun h: U64, b: U8 -> U64.
+    /hash/fnvMixByte h b
+
+private mixBool = fun h: U64, b: Bool -> U64.
+    mixU8 h (if b. U8 1 else U8 0)
+
+private mixU16 = fun h: U64, v: U16 -> U64.
+    mixU8 (mixU8 h (/instr/castWrap U8 v)) (/instr/castWrap U8 (v bshr 8))
+
+private mixU32 = fun h: U64, v: U32 -> U64.
+    /hash/fnvMixU32 h v
+
+private mixU64 = fun h: U64, v: U64 -> U64.
+    /hash/fnvMixU64 h v
+
+private mixI256 = fun h: U64, v: I256 -> U64.
+    h1 = mixU64 h (/instr/castWrap U64 v)
+    h2 = mixU64 h1 (/instr/castWrap U64 (v bshr 64))
+    h3 = mixU64 h2 (/instr/castWrap U64 (v bshr 128))
+    mixU64 h3 (/instr/castWrap U64 (v bshr 192))
+
+private mixOptAlign = fun h: U64, v: opt iop/Alignment -> U64.
+    match v.
+        null => mixU8 h 0
+        val a => mixU64 (mixU8 h 1) (a.toByteUnits ())
+
+private mixOptU16 = fun h: U64, v: opt U16 -> U64.
+    match v.
+        null => mixU8 h 0
+        val x => mixU16 (mixU8 h 1) x
+
+private mixOptU64 = fun h: U64, v: opt U64 -> U64.
+    match v.
+        null => mixU8 h 0
+        val x => mixU64 (mixU8 h 1) x
+
+private mixOptConst = fun h: U64, v: opt mids/ConstId -> U64.
+    match v.
+        null => mixU8 h 0
+        val x => mixU32 (mixU8 h 1) (x.raw ())
+
+private mixOptLocal = fun h: U64, v: opt mids/LocalId -> U64.
+    match v.
+        null => mixU8 h 0
+        val x => mixU32 (mixU8 h 1) (x.raw ())
+
+private mixOptInst = fun h: U64, v: opt mids/InstId -> U64.
+    match v.
+        null => mixU8 h 0
+        val x => mixU32 (mixU8 h 1) (x.raw ())
+
+private mixOptRegion = fun h: U64, v: opt mids/RegionId -> U64.
+    match v.
+        null => mixU8 h 0
+        val x => mixU32 (mixU8 h 1) (x.raw ())
+
+private optHostEql = fun a: opt mty/HostBitLayout, b: opt mty/HostBitLayout -> Bool.
+    match a.
+        null => match b. null => true; val _ => false
+        val av => match b.
+            null => false
+            val bv => av.bit_offset == bv.bit_offset and av.host_size == bv.host_size
+
+private sliceEqlU64 = fun a: ptr $Ra slice U64, b: ptr $Rb slice U64 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i] != b[i]. return false
+            i <- i + 1
+        true
+
+private sliceEqlTypeIds = fun a: ptr $Ra slice mids/MirTypeId, b: ptr $Rb slice mids/MirTypeId -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i] != b[i]. return false
+            i <- i + 1
+        true
+
+private sliceEqlTagIds = fun a: ptr $Ra slice mids/TagId, b: ptr $Rb slice mids/TagId -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i] != b[i]. return false
+            i <- i + 1
+        true
+
+private sliceEqlInstIds = fun a: ptr $Ra slice mids/InstId, b: ptr $Rb slice mids/InstId -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i] != b[i]. return false
+            i <- i + 1
+        true
+
+private hashTypeModClass = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    ti: USize
+    cls: ptr $Rc slice U32
+-> U64 with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Rc].
+    e = m.types.entries[ti]
+    h0 = mixU64 (mixU64 (mixU32 /hash/fnv_offset cls[ti]) e.layout.size_bits) (e.layout.align.toByteUnits ())
+    match e.kind.
+        .unit => mixU8 h0 1
+        .never => mixU8 h0 2
+        .bool_ty => mixU8 h0 3
+        .exn_ref => mixU8 h0 4
+        .image2d => mixU8 h0 5
+        .sampler => mixU8 h0 6
+        .opaque_ty => mixU8 h0 7
+        .cont_ref c => do
+            ps = m.types.getTypeList c.params
+            h = local mixU32 (mixU8 h0 8) (/instr/castWrap U32 ps.len)
+            i = local USize 0
+            while i < ps.len.
+                h <- mixU32 h cls[ps[i].toUSize ()]
+                i <- i + 1
+            mixU32 h cls[c.result.toUSize ()]
+        .int_ty it => mixU16 (mixBool (mixU8 h0 9) it.signed) it.bits
+        .float_ty ft => mixU8 (mixU8 h0 10) (U8 ft)
+        .ptr_ty p => do
+            h1 = mixOptU16 (mixOptAlign (mixU32 (mixU32 (mixU8 h0 11) (p.memory.raw ())) cls[p.pointee.toUSize ()]) p.align_override) p.bit_size
+            match p.host.
+                null => mixU8 h1 0
+                val hl => mixU16 (mixU16 (mixU8 h1 1) hl.bit_offset) hl.host_size
+        .buffer_ty b =>
+            mixOptU16 (mixOptConst (mixOptAlign (mixU32 (mixU32 (mixU8 h0 12) (b.memory.raw ())) cls[b.elem.toUSize ()]) b.align_override) b.sentinel) b.bit_size
+        .slice_ty s =>
+            mixOptU16 (mixOptU16 (mixOptConst (mixOptAlign (mixU32 (mixU32 (mixU8 h0 13) (s.memory.raw ())) cls[s.elem.toUSize ()]) s.align_override) s.sentinel) s.ptr_bit_size) s.len_bit_size
+        .array_ty a =>
+            mixOptAlign (mixOptConst (mixU64 (mixU64 (mixU32 (mixU32 (mixU8 h0 14) (U32 e.debug_name)) cls[a.elem.toUSize ()]) a.len) a.stride_bytes) a.sentinel) a.align_override
+        .vec_ty v =>
+            mixOptAlign (mixU32 (mixU32 (mixU32 (mixU8 h0 15) (U32 e.debug_name)) cls[v.elem.toUSize ()]) v.len) v.align_override
+        .optional_ty o =>
+            mixOptU64 (mixU8 (mixU32 (mixU8 h0 16) cls[o.payload.toUSize ()]) (U8 o.repr)) o.tag_byte_offset
+        .enum_ty en => do
+            vs = m.types.getEnumVariants en.variants
+            h_bi = match en.backing_int.
+                null => mixU8 (mixU32 (mixU8 h0 17) (U32 e.debug_name)) 0
+                val bi => mixU32 (mixU8 (mixU32 (mixU8 h0 17) (U32 e.debug_name)) 1) cls[bi.toUSize ()]
+            h = local mixU32 (mixOptAlign h_bi en.align_override) (/instr/castWrap U32 vs.len)
+            i = local USize 0
+            while i < vs.len.
+                h <- mixI256 (mixU32 h (U32 vs[i].name)) vs[i].value
+                i <- i + 1
+            h
+        .struct_ty st => do
+            fs = m.types.getStructFields st.fields
+            h = local mixU32 (mixOptAlign (mixU8 (mixU8 (mixU32 (mixU8 h0 18) (U32 e.debug_name)) (U8 st.kind)) (U8 st.layout_rule)) st.align_override) (/instr/castWrap U32 fs.len)
+            i = local USize 0
+            while i < fs.len.
+                h <- mixU64 (mixU32 (mixU32 h (U32 fs[i].name)) cls[fs[i].ty.toUSize ()]) fs[i].bit_offset
+                i <- i + 1
+            h
+        .union_ty u => do
+            vs = m.types.getUnionVariants u.variants
+            h_tt = match u.tag_ty.
+                null => mixU8 (mixU32 (mixU8 h0 19) (U32 e.debug_name)) 0
+                val tt => mixU32 (mixU8 (mixU32 (mixU8 h0 19) (U32 e.debug_name)) 1) cls[tt.toUSize ()]
+            h = local mixU32 (mixOptAlign (mixOptU64 h_tt u.tag_byte_offset) u.align_override) (/instr/castWrap U32 vs.len)
+            i = local USize 0
+            while i < vs.len.
+                h1 = mixBool (mixU32 (mixU32 h (U32 vs[i].name)) cls[vs[i].ty.toUSize ()]) vs[i].has_tag_value
+                h <- if vs[i].has_tag_value. mixI256 h1 vs[i].tag_value else h1
+                i <- i + 1
+            h
+        .fn_ref sig => do
+            ps = m.types.getTypeList sig.params
+            h = local mixU32 (mixU32 (mixBool (mixU8 h0 20) sig.can_unwind) cls[sig.result.toUSize ()]) (/instr/castWrap U32 ps.len)
+            i = local USize 0
+            while i < ps.len.
+                h <- mixU32 h cls[ps[i].toUSize ()]
+                i <- i + 1
+            h
+        .closure cl => do
+            ps = m.types.getTypeList cl.sig.params
+            ks = m.types.getOpKeys cl.tail_op_keys
+            h = local mixU32 (mixU32 (mixU32 (mixU8 h0 21) (cl.env_memory.raw ())) cls[cl.sig.result.toUSize ()]) (/instr/castWrap U32 ps.len)
+            i = local USize 0
+            while i < ps.len.
+                h <- mixU32 h cls[ps[i].toUSize ()]
+                i <- i + 1
+            h <- mixU32 h (/instr/castWrap U32 ks.len)
+            j = local USize 0
+            while j < ks.len.
+                h <- mixU64 h ks[j]
+                j <- j + 1
+            h
+
+private optTypeModClassEql = fun a: opt mids/MirTypeId, b: opt mids/MirTypeId, cls: ptr $Rc slice U32 -> Bool
+    with [/mem/Read Rc].
+        match a.
+            null => match b. null => true; val _ => false
+            val av => match b. null => false; val bv => cls[av.toUSize ()] == cls[bv.toUSize ()]
+
+private sliceTypeModClassEql = fun
+    a: ptr $Ra slice mids/MirTypeId
+    b: ptr $Rb slice mids/MirTypeId
+    cls: ptr $Rc slice U32
+-> Bool with [/mem/Read Ra, /mem/Read Rb, /mem/Read Rc].
+    when a.len != b.len. return false
+    i = local USize 0
+    while i < a.len.
+        when cls[a[i].toUSize ()] != cls[b[i].toUSize ()]. return false
+        i <- i + 1
+    true
+
+private typeEqlModClass = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    ai: USize
+    bi: USize
+    cls: ptr $Rc slice U32
+-> Bool with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Rc].
+    when cls[ai] != cls[bi]. return false
+    ea = m.types.entries[ai]
+    eb = m.types.entries[bi]
+    when ea.layout.size_bits != eb.layout.size_bits or ea.layout.align != eb.layout.align. return false
+    match ea.kind.
+        .unit => match eb.kind. .unit => true; _ => false
+        .never => match eb.kind. .never => true; _ => false
+        .bool_ty => match eb.kind. .bool_ty => true; _ => false
+        .exn_ref => match eb.kind. .exn_ref => true; _ => false
+        .image2d => match eb.kind. .image2d => true; _ => false
+        .sampler => match eb.kind. .sampler => true; _ => false
+        .opaque_ty => match eb.kind. .opaque_ty => true; _ => false
+        .cont_ref ac => match eb.kind.
+            .cont_ref bc => cls[ac.result.toUSize ()] == cls[bc.result.toUSize ()] and sliceTypeModClassEql (m.types.getTypeList ac.params) (m.types.getTypeList bc.params) cls
+            _ => false
+        .int_ty a_it => match eb.kind.
+            .int_ty b_it => a_it.signed == b_it.signed and a_it.bits == b_it.bits
+            _ => false
+        .float_ty af => match eb.kind.
+            .float_ty bf => af == bf
+            _ => false
+        .ptr_ty ap => match eb.kind.
+            .ptr_ty bp => ap.memory == bp.memory and cls[ap.pointee.toUSize ()] == cls[bp.pointee.toUSize ()] and ap.align_override == bp.align_override and ap.bit_size == bp.bit_size and optHostEql ap.host bp.host
+            _ => false
+        .buffer_ty ab => match eb.kind.
+            .buffer_ty bb => ab.memory == bb.memory and cls[ab.elem.toUSize ()] == cls[bb.elem.toUSize ()] and ab.align_override == bb.align_override and ab.sentinel == bb.sentinel and ab.bit_size == bb.bit_size
+            _ => false
+        .slice_ty as => match eb.kind.
+            .slice_ty bs => as.memory == bs.memory and cls[as.elem.toUSize ()] == cls[bs.elem.toUSize ()] and as.align_override == bs.align_override and as.sentinel == bs.sentinel and as.ptr_bit_size == bs.ptr_bit_size and as.len_bit_size == bs.len_bit_size
+            _ => false
+        .array_ty aa => match eb.kind.
+            .array_ty ba => ea.debug_name == eb.debug_name and cls[aa.elem.toUSize ()] == cls[ba.elem.toUSize ()] and aa.len == ba.len and aa.stride_bytes == ba.stride_bytes and aa.sentinel == ba.sentinel and aa.align_override == ba.align_override
+            _ => false
+        .vec_ty av => match eb.kind.
+            .vec_ty bv => ea.debug_name == eb.debug_name and cls[av.elem.toUSize ()] == cls[bv.elem.toUSize ()] and av.len == bv.len and av.align_override == bv.align_override
+            _ => false
+        .optional_ty ao => match eb.kind.
+            .optional_ty bo => cls[ao.payload.toUSize ()] == cls[bo.payload.toUSize ()] and ao.repr == bo.repr and ao.tag_byte_offset == bo.tag_byte_offset
+            _ => false
+        .enum_ty ae => match eb.kind.
+            .enum_ty be => do
+                when ea.debug_name != eb.debug_name. return false
+                when not optTypeModClassEql ae.backing_int be.backing_int cls or ae.align_override != be.align_override. return false
+                va = m.types.getEnumVariants ae.variants
+                vb = m.types.getEnumVariants be.variants
+                when va.len != vb.len. return false
+                i = local USize 0
+                while i < va.len.
+                    when va[i].name != vb[i].name or va[i].value != vb[i].value. return false
+                    i <- i + 1
+                true
+            _ => false
+        .struct_ty as => match eb.kind.
+            .struct_ty bs => do
+                when ea.debug_name != eb.debug_name. return false
+                when as.kind != bs.kind or as.layout_rule != bs.layout_rule or as.align_override != bs.align_override. return false
+                fa = m.types.getStructFields as.fields
+                fb = m.types.getStructFields bs.fields
+                when fa.len != fb.len. return false
+                i = local USize 0
+                while i < fa.len.
+                    when fa[i].name != fb[i].name or cls[fa[i].ty.toUSize ()] != cls[fb[i].ty.toUSize ()] or fa[i].bit_offset != fb[i].bit_offset. return false
+                    i <- i + 1
+                true
+            _ => false
+        .union_ty au => match eb.kind.
+            .union_ty bu => do
+                when ea.debug_name != eb.debug_name. return false
+                when not optTypeModClassEql au.tag_ty bu.tag_ty cls or au.tag_byte_offset != bu.tag_byte_offset or au.align_override != bu.align_override. return false
+                va = m.types.getUnionVariants au.variants
+                vb = m.types.getUnionVariants bu.variants
+                when va.len != vb.len. return false
+                i = local USize 0
+                while i < va.len.
+                    when va[i].name != vb[i].name or cls[va[i].ty.toUSize ()] != cls[vb[i].ty.toUSize ()] or va[i].has_tag_value != vb[i].has_tag_value. return false
+                    when va[i].has_tag_value and va[i].tag_value != vb[i].tag_value. return false
+                    i <- i + 1
+                true
+            _ => false
+        .fn_ref asig => match eb.kind.
+            .fn_ref bsig => asig.can_unwind == bsig.can_unwind and cls[asig.result.toUSize ()] == cls[bsig.result.toUSize ()] and sliceTypeModClassEql (m.types.getTypeList asig.params) (m.types.getTypeList bsig.params) cls
+            _ => false
+        .closure acl => match eb.kind.
+            .closure bcl => acl.env_memory == bcl.env_memory and cls[acl.sig.result.toUSize ()] == cls[bcl.sig.result.toUSize ()] and sliceTypeModClassEql (m.types.getTypeList acl.sig.params) (m.types.getTypeList bcl.sig.params) cls and sliceEqlU64 (m.types.getOpKeys acl.tail_op_keys) (m.types.getOpKeys bcl.tail_op_keys)
+            _ => false
+
+private remapTypeListInPlace = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    rng: ids/IdRange
+    tmap: ptr $Rt slice mids/MirTypeId
+-> () with [/mem/Read Rmod, /mem/ReadWrite Rm, /mem/Read Rt].
+    ps = m.types.getTypeList rng
+    i = local USize 0
+    while i < ps.len.
+        ps[i] <- tmap[ps[i].toUSize ()]
+        i <- i + 1
+
+private canonicalizeTypes = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    nt = m.types.entries.len ()
+    when nt <= 1. return false
+
+    cls_buf = local (/mem/ArrayList Re U32).empty
+    defer cls_buf.deinit ()
+    next_cls_buf = local (/mem/ArrayList Re U32).empty
+    defer next_cls_buf.deinit ()
+    cls_cnt_buf = local (/mem/ArrayList Re U32).empty
+    defer cls_cnt_buf.deinit ()
+    rep_buf = local (/mem/ArrayList Re U32).empty
+    defer rep_buf.deinit ()
+    chain_next = local (/mem/ArrayList Re U32).empty
+    defer chain_next.deinit ()
+    buckets = local (/mem/HashMap Re U64 U32).empty
+    defer buckets.deinit ()
+
+    i0 = local USize 0
+    while i0 < nt.
+        cls_buf.append 0
+        next_cls_buf.append 0
+        i0 <- i0 + 1
+
+    num_classes = local U32 1
+    iter = local USize 0
+    while iter <= nt.
+        buckets.clear ()
+        rep_buf.clear ()
+        chain_next.clear ()
+        cls_cnt_buf.clear ()
+        c0 = local U32 0
+        while c0 < num_classes.
+            cls_cnt_buf.append 0
+            c0 <- c0 + 1
+        cls = cls_buf.slice ()
+        cnts = cls_cnt_buf.slice ()
+        ti0 = local USize 0
+        while ti0 < nt.
+            cnts[USize cls[ti0]] <- cnts[USize cls[ti0]] + 1
+            ti0 <- ti0 + 1
+
+        next_cls = next_cls_buf.slice ()
+        new_num = local U32 0
+
+        ti = local USize 0
+        while ti < nt.
+            old_c : U32 = cls[ti]
+            when iter > 0 and cnts[USize old_c] == 1.
+                ;; Singleton class cannot split further; assign directly
+                cid : U32 = new_num
+                new_num <- new_num + 1
+                rep_buf.append (/instr/castWrap U32 ti)
+                chain_next.append mty/invalid_bucket
+                next_cls[ti] <- cid
+                ti <- ti + 1
+                continue
+
+            h = hashTypeModClass m ti cls
+            found_init : opt U32 = null
+            found = local found_init
+            when buckets.get h is val head.
+                cur = local head
+                while cur != mty/invalid_bucket.
+                    rep_ti = USize rep_buf[USize cur]
+                    when typeEqlModClass m ti rep_ti cls.
+                        found <- cur
+                        break
+                    cur <- chain_next[USize cur]
+            match found.
+                val existing => next_cls[ti] <- existing
+                null => do
+                    cid : U32 = new_num
+                    new_num <- new_num + 1
+                    rep_buf.append (/instr/castWrap U32 ti)
+                    prev = buckets.get h orelse mty/invalid_bucket
+                    chain_next.append prev
+                    buckets.put h cid
+                    next_cls[ti] <- cid
+            ti <- ti + 1
+
+        ;; Copy next_cls -> cls
+        ti <- 0
+        while ti < nt.
+            cls[ti] <- next_cls[ti]
+            ti <- ti + 1
+
+        when new_num == num_classes. break
+        num_classes <- new_num
+        iter <- iter + 1
+
+    when USize num_classes == nt. return false
+
+    ;; Map each type to the smallest MirTypeId in its equivalence class
+    class_rep = local (/mem/ArrayList Re mids/MirTypeId).empty
+    defer class_rep.deinit ()
+    c1 = local U32 0
+    while c1 < num_classes.
+        class_rep.append mids/MirTypeId.invalid
+        c1 <- c1 + 1
+
+    cls_final = cls_buf.slice ()
+    creps = class_rep.slice ()
+    tmap_buf = local (/mem/ArrayList Re mids/MirTypeId).empty
+    defer tmap_buf.deinit ()
+    any_remapped = local false
+    ti1 = local USize 0
+    while ti1 < nt.
+        c = USize cls_final[ti1]
+        cur_tid = mids/MirTypeId.fromUSize ti1
+        if not creps[c].isValid ().
+            creps[c] <- cur_tid
+            tmap_buf.append cur_tid
+        else
+            tmap_buf.append creps[c]
+            any_remapped <- true
+        ti1 <- ti1 + 1
+
+    unless any_remapped. return false
+
+    tmap = tmap_buf.slice ()
+
+    ;; Canonical built-in IDs (Med #48: also remap `ev_ptr_ty`)
+    m.unit_ty <- tmap[m.unit_ty.toUSize ()]
+    m.never_ty <- tmap[m.never_ty.toUSize ()]
+    m.bool_ty <- tmap[m.bool_ty.toUSize ()]
+    m.usize_ty <- tmap[m.usize_ty.toUSize ()]
+    m.exn_ref_ty <- tmap[m.exn_ref_ty.toUSize ()]
+    when m.ev_ptr_ty.isValid ().
+        m.ev_ptr_ty <- tmap[m.ev_ptr_ty.toUSize ()]
+
+    ;; Remap MirTypeTable entries (clear non-canonical entries to `.unit` so backends skip dead typedefs)
+    entries = m.types.entries.slice ()
+    ti2 = local USize 0
+    while ti2 < nt.
+        if tmap[ti2].toUSize () != ti2.
+            entries[ti2] <- mty/MirTypeEntry{
+                .kind = .unit
+                .layout = iop/Layout{ .size_bits = 0, .align = iop/Alignment.one }
+                .debug_name = tm/invalid_name
+            }
+        else
+            match entries[ti2].kind.
+                .ptr_ty p => entries[ti2].kind <- .ptr_ty mty/PtrType{
+                    .memory = p.memory
+                    .pointee = tmap[p.pointee.toUSize ()]
+                    .align_override = p.align_override
+                    .bit_size = p.bit_size
+                    .host = p.host
+                }
+                .buffer_ty b => entries[ti2].kind <- .buffer_ty mty/BufferType{
+                    .memory = b.memory
+                    .elem = tmap[b.elem.toUSize ()]
+                    .align_override = b.align_override
+                    .sentinel = b.sentinel
+                    .bit_size = b.bit_size
+                }
+                .slice_ty s => entries[ti2].kind <- .slice_ty mty/SliceType{
+                    .memory = s.memory
+                    .elem = tmap[s.elem.toUSize ()]
+                    .align_override = s.align_override
+                    .sentinel = s.sentinel
+                    .ptr_bit_size = s.ptr_bit_size
+                    .len_bit_size = s.len_bit_size
+                }
+                .array_ty a => entries[ti2].kind <- .array_ty mty/ArrayType{
+                    .elem = tmap[a.elem.toUSize ()]
+                    .len = a.len
+                    .stride_bytes = a.stride_bytes
+                    .sentinel = a.sentinel
+                    .align_override = a.align_override
+                }
+                .vec_ty v => entries[ti2].kind <- .vec_ty mty/VecType{
+                    .elem = tmap[v.elem.toUSize ()]
+                    .len = v.len
+                    .align_override = v.align_override
+                }
+                .optional_ty o => entries[ti2].kind <- .optional_ty mty/OptionalType{
+                    .payload = tmap[o.payload.toUSize ()]
+                    .repr = o.repr
+                    .tag_byte_offset = o.tag_byte_offset
+                }
+                .enum_ty en => when en.backing_int is val bi.
+                    entries[ti2].kind <- .enum_ty mty/EnumType{
+                        .backing_int = tmap[bi.toUSize ()]
+                        .variants = en.variants
+                        .align_override = en.align_override
+                    }
+                .struct_ty st => do
+                    fs = m.types.getStructFields st.fields
+                    fi = local USize 0
+                    while fi < fs.len.
+                        fs[fi].ty <- tmap[fs[fi].ty.toUSize ()]
+                        fi <- fi + 1
+                .union_ty u => do
+                    new_tt : opt mids/MirTypeId = match u.tag_ty.
+                        null => null
+                        val tt => tmap[tt.toUSize ()]
+                    entries[ti2].kind <- .union_ty mty/UnionType{
+                        .tag_ty = new_tt
+                        .tag_byte_offset = u.tag_byte_offset
+                        .variants = u.variants
+                        .align_override = u.align_override
+                    }
+                    vs = m.types.getUnionVariants u.variants
+                    vi = local USize 0
+                    while vi < vs.len.
+                        vs[vi].ty <- tmap[vs[vi].ty.toUSize ()]
+                        vi <- vi + 1
+                .fn_ref sig => do
+                    remapTypeListInPlace m sig.params tmap
+                    entries[ti2].kind <- .fn_ref mty/FnSig{
+                        .params = sig.params
+                        .result = tmap[sig.result.toUSize ()]
+                        .can_unwind = sig.can_unwind
+                    }
+                .closure cl => do
+                    remapTypeListInPlace m cl.sig.params tmap
+                    entries[ti2].kind <- .closure mty/ClosureType{
+                        .sig = mty/FnSig{
+                            .params = cl.sig.params
+                            .result = tmap[cl.sig.result.toUSize ()]
+                            .can_unwind = cl.sig.can_unwind
+                        }
+                        .env_memory = cl.env_memory
+                        .tail_op_keys = cl.tail_op_keys
+                    }
+                .cont_ref cr => do
+                    remapTypeListInPlace m cr.params tmap
+                    entries[ti2].kind <- .cont_ref mty/ContType{
+                        .params = cr.params
+                        .result = tmap[cr.result.toUSize ()]
+                    }
+                _ => ()
+        ti2 <- ti2 + 1
+
+    ;; Rebuild MirTypeTable hash buckets for surviving canonical entries
+    m.types.buckets.clear ()
+    nlinks = m.types.next_link.slice ()
+    ti3 = local USize 0
+    while ti3 < nt.
+        nlinks[ti3] <- mty/invalid_bucket
+        ti3 <- ti3 + 1
+    ti3 <- 0
+    while ti3 < nt.
+        when tmap[ti3].toUSize () == ti3.
+            h = m.types.hashKind entries[ti3].kind
+            prev = m.types.buckets.get h orelse mty/invalid_bucket
+            nlinks[ti3] <- prev
+            m.types.buckets.put h (/instr/castWrap U32 ti3)
+        ti3 <- ti3 + 1
+
+    ;; Tags & Globals
+    tags = m.tags.slice ()
+    ei = local USize 0
+    while ei < tags.len.
+        tags[ei].payload_ty <- tmap[tags[ei].payload_ty.toUSize ()]
+        tags[ei].reply_ty <- tmap[tags[ei].reply_ty.toUSize ()]
+        ei <- ei + 1
+
+    globs = m.globals.slice ()
+    gi = local USize 0
+    while gi < globs.len.
+        globs[gi].ty <- tmap[globs[gi].ty.toUSize ()]
+        gi <- gi + 1
+
+    ;; Functions & Bodies
+    funcs = m.functions.slice ()
+    fi = local USize 0
+    while fi < funcs.len.
+        remapTypeListInPlace m funcs[fi].sig.params tmap
+        funcs[fi].sig.result <- tmap[funcs[fi].sig.result.toUSize ()]
+        when funcs[fi].defined_body is val bp.
+            slots = bp.stack_slots.slice ()
+            si = local USize 0
+            while si < slots.len.
+                slots[si].ty <- tmap[slots[si].ty.toUSize ()]
+                si <- si + 1
+            locs = bp.locals.slice ()
+            li = local USize 0
+            while li < locs.len.
+                locs[li].ty <- tmap[locs[li].ty.toUSize ()]
+                li <- li + 1
+            lbls = bp.labels.slice ()
+            lbi = local USize 0
+            while lbi < lbls.len.
+                lbls[lbi].payload_ty <- tmap[lbls[lbi].payload_ty.toUSize ()]
+                lbi <- lbi + 1
+            insts = bp.insts.slice ()
+            ii = local USize 0
+            while ii < insts.len.
+                insts[ii].ty <- tmap[insts[ii].ty.toUSize ()]
+                ii <- ii + 1
+        fi <- fi + 1
+
+    true
+
+private hashConstModClass = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    cid: mids/ConstId
+    cls: ptr $Rc slice U32
+-> U64 with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Rc].
+    c = m.getConst cid
+    match c.
+        .func_ref fid => mixU32 (mixU8 /hash/fnv_offset 7) cls[fid.toUSize ()]
+        .aggregate rng => do
+            cs = m.getConstAggregate rng
+            h = local mixU32 (mixU8 /hash/fnv_offset 10) (/instr/castWrap U32 cs.len)
+            i = local USize 0
+            while i < cs.len.
+                h <- mixU64 h (hashConstModClass m cs[i] cls)
+                i <- i + 1
+            h
+        _ => mixU32 (mixU8 /hash/fnv_offset 1) (cid.raw ())
+
+private constEqlModClass = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    ca: mids/ConstId
+    cb: mids/ConstId
+    cls: ptr $Rc slice U32
+-> Bool with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Rc].
+    when ca == cb. return true
+    va = m.getConst ca
+    vb = m.getConst cb
+    match va.
+        .func_ref fa => match vb.
+            .func_ref fb => cls[fa.toUSize ()] == cls[fb.toUSize ()]
+            _ => false
+        .aggregate ra => match vb.
+            .aggregate rb => do
+                sa = m.getConstAggregate ra
+                sb = m.getConstAggregate rb
+                when sa.len != sb.len. return false
+                i = local USize 0
+                while i < sa.len.
+                    unless constEqlModClass m sa[i] sb[i] cls. return false
+                    i <- i + 1
+                true
+            _ => false
+        _ => false
+
+private hashInstArgs = fun h0: U64, body: ptr $Rb (mmod/MirDefinedBody $Rm), rng: ids/IdRange -> U64
+    with [/mem/Read Rb, /mem/Read Rm].
+        xs = body.getInstArgs rng
+        h = local mixU32 h0 (/instr/castWrap U32 xs.len)
+        i = local USize 0
+        while i < xs.len.
+            h <- mixU32 h (xs[i].raw ())
+            i <- i + 1
+        h
+
+private hashCatchClause = fun h0: U64, cc: minst/CatchClause -> U64.
+    match cc.
+        .catch_tag d => mixU32 (mixU32 (mixU8 h0 1) (d.tag.raw ())) (d.target.raw ())
+        .catch_tag_ref d => mixU32 (mixU32 (mixU8 h0 2) (d.tag.raw ())) (d.target.raw ())
+        .catch_all l => mixU32 (mixU8 h0 3) (l.raw ())
+        .catch_all_ref l => mixU32 (mixU8 h0 4) (l.raw ())
+
+private catchClauseEql = fun a: minst/CatchClause, b: minst/CatchClause -> Bool.
+    match a.
+        .catch_tag da => match b. .catch_tag db => da.tag == db.tag and da.target == db.target; _ => false
+        .catch_tag_ref da => match b. .catch_tag_ref db => da.tag == db.tag and da.target == db.target; _ => false
+        .catch_all la => match b. .catch_all lb => la == lb; _ => false
+        .catch_all_ref la => match b. .catch_all_ref lb => la == lb; _ => false
+
+private hashInstModClass = fun
+    h_in: U64
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    inst: minst/MirInst
+    cls: ptr $Rc slice U32
+-> U64 with [/mem/Read Rmod, /mem/Read Rb, /mem/Read Rm, /mem/Read Rc].
+    h0 = mixU32 h_in (inst.ty.raw ())
+    match inst.op.
+        .const_unit => mixU8 h0 1
+        .const_undef => mixU8 h0 2
+        .const_bool b => mixBool (mixU8 h0 3) b
+        .const_i64 v => mixU64 (mixU8 h0 4) (/refl/bitCast U64 v)
+        .const_f64 v => mixU64 (mixU8 h0 5) (/refl/bitCast U64 v)
+        .const_ref c => mixU64 (mixU8 h0 6) (hashConstModClass m c cls)
+        .func_ref fid => mixU32 (mixU8 h0 7) cls[fid.toUSize ()]
+
+        .local_get l => mixU32 (mixU8 h0 8) (l.raw ())
+        .local_set d => mixU32 (mixU32 (mixU8 h0 9) (d.local_id.raw ())) (d.val.raw ())
+        .global_get g => mixU32 (mixU8 h0 10) (g.raw ())
+        .global_set d => mixU32 (mixU32 (mixU8 h0 11) (d.global.raw ())) (d.val.raw ())
+        .global_addr g => mixU32 (mixU8 h0 12) (g.raw ())
+
+        .slot_addr s => mixU32 (mixU8 h0 13) (s.raw ())
+        .ptr_offset d => mixU32 (mixU32 (mixU32 (mixU8 h0 14) (d.base.raw ())) (d.memory.raw ())) d.byte_offset
+        .ptr_index d => mixU32 (mixU32 (mixU32 (mixU32 (mixU8 h0 15) (d.base.raw ())) (d.index.raw ())) (d.memory.raw ())) d.elem_stride_bytes
+        .load d => mixU64 (mixU32 (mixU32 (mixU8 h0 16) (d.ptr_val.raw ())) (d.memory.raw ())) (d.alignment.toByteUnits ())
+        .store d => mixU64 (mixU32 (mixU32 (mixU32 (mixU8 h0 17) (d.ptr_val.raw ())) (d.val.raw ())) (d.memory.raw ())) (d.alignment.toByteUnits ())
+        .load_bits d => mixBool (mixU16 (mixU64 (mixU32 (mixU32 (mixU8 h0 18) (d.ptr_val.raw ())) (d.memory.raw ())) d.bit_offset) d.bit_size) d.signed
+        .store_bits d => mixU16 (mixU64 (mixU32 (mixU32 (mixU32 (mixU8 h0 19) (d.ptr_val.raw ())) (d.val.raw ())) (d.memory.raw ())) d.bit_offset) d.bit_size
+        .mem_copy d => mixU32 (mixU32 (mixU32 (mixU32 (mixU32 (mixU8 h0 20) (d.dst_memory.raw ())) (d.dst_ptr.raw ())) (d.src_memory.raw ())) (d.src_ptr.raw ())) (d.byte_len.raw ())
+        .mem_fill d => mixU32 (mixU32 (mixU32 (mixU32 (mixU8 h0 21) (d.memory.raw ())) (d.dst_ptr.raw ())) (d.byte_val.raw ())) (d.byte_len.raw ())
+
+        .unary d => mixU32 (mixU8 (mixU8 h0 22) (U8 d.kind)) (d.operand.raw ())
+        .binary d => mixU32 (mixU32 (mixU8 (mixU8 h0 23) (U8 d.kind)) (d.lhs.raw ())) (d.rhs.raw ())
+        .ternary d => mixU32 (mixU32 (mixU32 (mixU8 (mixU8 h0 24) (U8 d.kind)) (d.a.raw ())) (d.b.raw ())) (d.c.raw ())
+        .cast d => mixU32 (mixU8 (mixU8 h0 25) (U8 d.kind)) (d.val.raw ())
+
+        .make_struct rng => hashInstArgs (mixU8 h0 26) body rng
+        .make_array rng => hashInstArgs (mixU8 h0 27) body rng
+        .make_vec rng => hashInstArgs (mixU8 h0 28) body rng
+        .make_slice d => mixU32 (mixU32 (mixU8 h0 29) (d.ptr_val.raw ())) (d.len.raw ())
+        .extract_field d => mixU32 (mixU32 (mixU8 h0 30) (d.agg.raw ())) d.field_idx
+        .extract_elem d => mixU32 (mixU32 (mixU8 h0 31) (d.agg.raw ())) (d.index.raw ())
+        .slice_ptr p => mixU32 (mixU8 h0 32) (p.raw ())
+        .slice_len p => mixU32 (mixU8 h0 33) (p.raw ())
+
+        .opt_none => mixU8 h0 34
+        .opt_some v => mixU32 (mixU8 h0 35) (v.raw ())
+        .opt_is_some v => mixU32 (mixU8 h0 36) (v.raw ())
+        .opt_unwrap_unchecked v => mixU32 (mixU8 h0 37) (v.raw ())
+
+        .union_init d => mixU32 (mixU32 (mixU8 h0 38) d.variant_idx) (d.payload.raw ())
+        .union_tag v => mixU32 (mixU8 h0 39) (v.raw ())
+        .union_payload d => mixU32 (mixU32 (mixU8 h0 40) (d.agg.raw ())) d.variant_idx
+
+        .call_direct d => hashInstArgs (mixU32 (mixU8 h0 41) cls[d.func.toUSize ()]) body d.args
+        .make_closure d => mixU32 (mixU32 (mixU8 h0 42) cls[d.func.toUSize ()]) (d.env_ptr.raw ())
+        .call_closure d => hashInstArgs (mixU32 (mixU8 h0 43) (d.closure.raw ())) body d.args
+        .call_indirect d => hashInstArgs (mixU32 (mixU8 h0 44) (d.callee.raw ())) body d.args
+
+        .block d => mixU32 (mixU32 (mixU8 h0 45) (d.label.raw ())) (d.body.raw ())
+        .loop_expr d => mixU32 (mixU32 (mixU8 h0 46) (d.label.raw ())) (d.body.raw ())
+        .if_expr d => mixU8 (mixOptRegion (mixU32 (mixU32 (mixU8 h0 47) (d.cond.raw ())) (d.then_region.raw ())) d.else_region) (U8 d.hint)
+        .switch_int d => do
+            cs = body.getSwitchCases d.cases
+            h = local mixU32 (mixU32 (mixU32 (mixU8 h0 48) (d.scrutinee.raw ())) (d.default_region.raw ())) (/instr/castWrap U32 cs.len)
+            i = local USize 0
+            while i < cs.len.
+                h <- mixU32 (mixU64 h (/refl/bitCast U64 cs[i].value)) (cs[i].body.raw ())
+                i <- i + 1
+            h
+        .br d => mixOptInst (mixU32 (mixU8 h0 49) (d.target.raw ())) d.val
+        .br_if d => mixOptInst (mixU32 (mixU32 (mixU8 h0 50) (d.cond.raw ())) (d.target.raw ())) d.val
+        .ret v => mixOptInst (mixU8 h0 51) v
+        .trap => mixU8 h0 52
+        .unreachable_hint => mixU8 h0 53
+
+        .try_table d => do
+            cs = body.getCatchClauses d.catches
+            h = local mixU32 (mixU32 (mixU8 h0 54) (d.body.raw ())) (/instr/castWrap U32 cs.len)
+            i = local USize 0
+            while i < cs.len.
+                h <- hashCatchClause h cs[i]
+                i <- i + 1
+            h
+        .throw d => mixOptInst (mixU32 (mixU8 h0 55) (d.tag.raw ())) d.payload
+        .throw_ref v => mixU32 (mixU8 h0 56) (v.raw ())
+
+        .effect_suspend d => mixOptInst (mixU32 (mixU8 h0 57) (d.tag.raw ())) d.payload
+        .cont_new fid => mixU32 (mixU8 h0 58) cls[fid.toUSize ()]
+        .cont_bind d => mixOptInst (mixU32 (mixU8 h0 59) (d.cont.raw ())) d.val
+        .cont_resume d => do
+            hs = body.getResumeHandlers d.handlers
+            h = local mixU32 (mixOptInst (mixU32 (mixU8 h0 60) (d.cont.raw ())) d.sp_slot) (/instr/castWrap U32 hs.len)
+            i = local USize 0
+            while i < hs.len.
+                h <- mixU32 (mixU32 h (hs[i].tag.raw ())) (hs[i].target.raw ())
+                i <- i + 1
+            h
+        .cont_resume_throw d => mixOptInst (mixU32 (mixU32 (mixU8 h0 61) (d.cont.raw ())) (d.tag.raw ())) d.sp_slot
+        .cont_stack_alloc => mixU8 h0 62
+        .cont_stack_free v => mixU32 (mixU8 h0 63) (v.raw ())
+
+        .gpu_barrier k => mixU8 (mixU8 h0 64) (U8 k)
+        .gpu_sample d => mixU32 (mixU32 (mixU32 (mixU8 h0 65) (d.image.raw ())) (d.sampler.raw ())) (d.coord.raw ())
+
+        .wasm_heap_base => mixU8 h0 66
+        .wasm_memory_size => mixU8 h0 67
+        .wasm_memory_grow v => mixU32 (mixU8 h0 68) (v.raw ())
+
+private instEqlModClass = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    ba: ptr $Rba (mmod/MirDefinedBody Rm)
+    bb: ptr $Rbb (mmod/MirDefinedBody Rm)
+    ia: minst/MirInst
+    ib: minst/MirInst
+    cls: ptr $Rc slice U32
+-> Bool with [/mem/Read Rmod, /mem/Read Rba, /mem/Read Rbb, /mem/Read Rm, /mem/Read Rc].
+    when ia.ty != ib.ty. return false
+    match ia.op.
+        .const_unit => match ib.op. .const_unit => true; _ => false
+        .const_undef => match ib.op. .const_undef => true; _ => false
+        .const_bool a => match ib.op. .const_bool b => a == b; _ => false
+        .const_i64 a => match ib.op. .const_i64 b => a == b; _ => false
+        .const_f64 a => match ib.op. .const_f64 b => /refl/bitCast U64 a == /refl/bitCast U64 b; _ => false
+        .const_ref a => match ib.op. .const_ref b => constEqlModClass m a b cls; _ => false
+        .func_ref a => match ib.op. .func_ref b => cls[a.toUSize ()] == cls[b.toUSize ()]; _ => false
+
+        .local_get a => match ib.op. .local_get b => a == b; _ => false
+        .local_set a => match ib.op. .local_set b => a.local_id == b.local_id and a.val == b.val; _ => false
+        .global_get a => match ib.op. .global_get b => a == b; _ => false
+        .global_set a => match ib.op. .global_set b => a.global == b.global and a.val == b.val; _ => false
+        .global_addr a => match ib.op. .global_addr b => a == b; _ => false
+
+        .slot_addr a => match ib.op. .slot_addr b => a == b; _ => false
+        .ptr_offset a => match ib.op. .ptr_offset b => a.base == b.base and a.memory == b.memory and a.byte_offset == b.byte_offset; _ => false
+        .ptr_index a => match ib.op. .ptr_index b => a.base == b.base and a.index == b.index and a.memory == b.memory and a.elem_stride_bytes == b.elem_stride_bytes; _ => false
+        .load a => match ib.op. .load b => a.ptr_val == b.ptr_val and a.memory == b.memory and a.alignment == b.alignment; _ => false
+        .store a => match ib.op. .store b => a.ptr_val == b.ptr_val and a.val == b.val and a.memory == b.memory and a.alignment == b.alignment; _ => false
+        .load_bits a => match ib.op. .load_bits b => a.ptr_val == b.ptr_val and a.memory == b.memory and a.bit_offset == b.bit_offset and a.bit_size == b.bit_size and a.signed == b.signed; _ => false
+        .store_bits a => match ib.op. .store_bits b => a.ptr_val == b.ptr_val and a.val == b.val and a.memory == b.memory and a.bit_offset == b.bit_offset and a.bit_size == b.bit_size; _ => false
+        .mem_copy a => match ib.op. .mem_copy b => a.dst_memory == b.dst_memory and a.dst_ptr == b.dst_ptr and a.src_memory == b.src_memory and a.src_ptr == b.src_ptr and a.byte_len == b.byte_len; _ => false
+        .mem_fill a => match ib.op. .mem_fill b => a.memory == b.memory and a.dst_ptr == b.dst_ptr and a.byte_val == b.byte_val and a.byte_len == b.byte_len; _ => false
+
+        .unary a => match ib.op. .unary b => a.kind == b.kind and a.operand == b.operand; _ => false
+        .binary a => match ib.op. .binary b => a.kind == b.kind and a.lhs == b.lhs and a.rhs == b.rhs; _ => false
+        .ternary a => match ib.op. .ternary b => a.kind == b.kind and a.a == b.a and a.b == b.b and a.c == b.c; _ => false
+        .cast a => match ib.op. .cast b => a.kind == b.kind and a.val == b.val; _ => false
+
+        .make_struct a => match ib.op. .make_struct b => sliceEqlInstIds (ba.getInstArgs a) (bb.getInstArgs b); _ => false
+        .make_array a => match ib.op. .make_array b => sliceEqlInstIds (ba.getInstArgs a) (bb.getInstArgs b); _ => false
+        .make_vec a => match ib.op. .make_vec b => sliceEqlInstIds (ba.getInstArgs a) (bb.getInstArgs b); _ => false
+        .make_slice a => match ib.op. .make_slice b => a.ptr_val == b.ptr_val and a.len == b.len; _ => false
+        .extract_field a => match ib.op. .extract_field b => a.agg == b.agg and a.field_idx == b.field_idx; _ => false
+        .extract_elem a => match ib.op. .extract_elem b => a.agg == b.agg and a.index == b.index; _ => false
+        .slice_ptr a => match ib.op. .slice_ptr b => a == b; _ => false
+        .slice_len a => match ib.op. .slice_len b => a == b; _ => false
+
+        .opt_none => match ib.op. .opt_none => true; _ => false
+        .opt_some a => match ib.op. .opt_some b => a == b; _ => false
+        .opt_is_some a => match ib.op. .opt_is_some b => a == b; _ => false
+        .opt_unwrap_unchecked a => match ib.op. .opt_unwrap_unchecked b => a == b; _ => false
+
+        .union_init a => match ib.op. .union_init b => a.variant_idx == b.variant_idx and a.payload == b.payload; _ => false
+        .union_tag a => match ib.op. .union_tag b => a == b; _ => false
+        .union_payload a => match ib.op. .union_payload b => a.agg == b.agg and a.variant_idx == b.variant_idx; _ => false
+
+        .call_direct a => match ib.op. .call_direct b => cls[a.func.toUSize ()] == cls[b.func.toUSize ()] and sliceEqlInstIds (ba.getInstArgs a.args) (bb.getInstArgs b.args); _ => false
+        .make_closure a => match ib.op. .make_closure b => cls[a.func.toUSize ()] == cls[b.func.toUSize ()] and a.env_ptr == b.env_ptr; _ => false
+        .call_closure a => match ib.op. .call_closure b => a.closure == b.closure and sliceEqlInstIds (ba.getInstArgs a.args) (bb.getInstArgs b.args); _ => false
+        .call_indirect a => match ib.op. .call_indirect b => a.callee == b.callee and sliceEqlInstIds (ba.getInstArgs a.args) (bb.getInstArgs b.args); _ => false
+
+        .block a => match ib.op. .block b => a.label == b.label and a.body == b.body; _ => false
+        .loop_expr a => match ib.op. .loop_expr b => a.label == b.label and a.body == b.body; _ => false
+        .if_expr a => match ib.op. .if_expr b => a.cond == b.cond and a.then_region == b.then_region and a.else_region == b.else_region and a.hint == b.hint; _ => false
+        .switch_int a => match ib.op.
+            .switch_int b => do
+                when a.scrutinee != b.scrutinee or a.default_region != b.default_region. return false
+                ca = ba.getSwitchCases a.cases
+                cb = bb.getSwitchCases b.cases
+                when ca.len != cb.len. return false
+                i = local USize 0
+                while i < ca.len.
+                    when ca[i].value != cb[i].value or ca[i].body != cb[i].body. return false
+                    i <- i + 1
+                true
+            _ => false
+        .br a => match ib.op. .br b => a.target == b.target and a.val == b.val; _ => false
+        .br_if a => match ib.op. .br_if b => a.cond == b.cond and a.target == b.target and a.val == b.val; _ => false
+        .ret a => match ib.op. .ret b => a == b; _ => false
+        .trap => match ib.op. .trap => true; _ => false
+        .unreachable_hint => match ib.op. .unreachable_hint => true; _ => false
+
+        .try_table a => match ib.op.
+            .try_table b => do
+                when a.body != b.body. return false
+                ca = ba.getCatchClauses a.catches
+                cb = bb.getCatchClauses b.catches
+                when ca.len != cb.len. return false
+                i = local USize 0
+                while i < ca.len.
+                    unless catchClauseEql ca[i] cb[i]. return false
+                    i <- i + 1
+                true
+            _ => false
+        .throw a => match ib.op. .throw b => a.tag == b.tag and a.payload == b.payload; _ => false
+        .throw_ref a => match ib.op. .throw_ref b => a == b; _ => false
+
+        .effect_suspend a => match ib.op. .effect_suspend b => a.tag == b.tag and a.payload == b.payload; _ => false
+        .cont_new a => match ib.op. .cont_new b => cls[a.toUSize ()] == cls[b.toUSize ()]; _ => false
+        .cont_bind a => match ib.op. .cont_bind b => a.cont == b.cont and a.val == b.val; _ => false
+        .cont_resume a => match ib.op.
+            .cont_resume b => do
+                when a.cont != b.cont or a.sp_slot != b.sp_slot. return false
+                ha = ba.getResumeHandlers a.handlers
+                hb = bb.getResumeHandlers b.handlers
+                when ha.len != hb.len. return false
+                i = local USize 0
+                while i < ha.len.
+                    when ha[i].tag != hb[i].tag or ha[i].target != hb[i].target. return false
+                    i <- i + 1
+                true
+            _ => false
+        .cont_resume_throw a => match ib.op. .cont_resume_throw b => a.cont == b.cont and a.tag == b.tag and a.sp_slot == b.sp_slot; _ => false
+        .cont_stack_alloc => match ib.op. .cont_stack_alloc => true; _ => false
+        .cont_stack_free a => match ib.op. .cont_stack_free b => a == b; _ => false
+
+        .gpu_barrier a => match ib.op. .gpu_barrier b => a == b; _ => false
+        .gpu_sample a => match ib.op. .gpu_sample b => a.image == b.image and a.sampler == b.sampler and a.coord == b.coord; _ => false
+
+        .wasm_heap_base => match ib.op. .wasm_heap_base => true; _ => false
+        .wasm_memory_size => match ib.op. .wasm_memory_size => true; _ => false
+        .wasm_memory_grow a => match ib.op. .wasm_memory_grow b => a == b; _ => false
+
+private isMergeableDefined = fun f: ptr $Rf (mmod/MirFunction $Rm) -> Bool
+    with [/mem/Read Rf, /mem/Read Rm].
+        f.body_kind == .defined and f.defined_body != null and f.gpu == null
+
+private hashFuncModClass = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    fi: USize
+    cls: ptr $Rc slice U32
+-> U64 with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Rc].
+    f = m.getFuncPtr (mids/FuncId.fromUSize fi)
+    bp = f.defined_body orelse unreachable
+    h = local mixBool (mixU32 (mixU32 /hash/fnv_offset cls[fi]) (f.sig.result.raw ())) f.is_closure_body
+
+    ps = m.types.getTypeList f.sig.params
+    h <- mixU32 h (/instr/castWrap U32 ps.len)
+    pi = local USize 0
+    while pi < ps.len.
+        h <- mixU32 h (ps[pi].raw ())
+        pi <- pi + 1
+
+    h <- mixU32 (mixU64 (mixU32 h bp.frame_size_bytes) (bp.frame_align.toByteUnits ())) (bp.entry.raw ())
+
+    slots = bp.stack_slots.slice ()
+    h <- mixU32 h (/instr/castWrap U32 slots.len)
+    si = local USize 0
+    while si < slots.len.
+        s = slots[si]
+        h <- mixU32 (mixU64 (mixU64 (mixU32 h (s.ty.raw ())) s.layout.size_bits) (s.layout.align.toByteUnits ())) s.frame_offset
+        si <- si + 1
+
+    locs = bp.locals.slice ()
+    h <- mixU32 h (/instr/castWrap U32 locs.len)
+    li = local USize 0
+    while li < locs.len.
+        h <- mixBool (mixU32 h (locs[li].ty.raw ())) locs[li].mutable
+        li <- li + 1
+
+    lbls = bp.labels.slice ()
+    h <- mixU32 h (/instr/castWrap U32 lbls.len)
+    lbi = local USize 0
+    while lbi < lbls.len.
+        lb = lbls[lbi]
+        h <- mixOptLocal (mixOptLocal (mixOptLocal (mixU32 (mixU8 h (U8 lb.kind)) (lb.payload_ty.raw ())) lb.catch_payload_local) lb.catch_exn_local) lb.resume_cont_local
+        lbi <- lbi + 1
+
+    regs = bp.regions.slice ()
+    h <- mixU32 h (/instr/castWrap U32 regs.len)
+    ri = local USize 0
+    while ri < regs.len.
+        r = regs[ri]
+        h <- mixOptInst h r.result
+        rxs = bp.getRegionInsts r
+        h <- mixU32 h (/instr/castWrap U32 rxs.len)
+        rxi = local USize 0
+        while rxi < rxs.len.
+            h <- mixU32 h (rxs[rxi].raw ())
+            rxi <- rxi + 1
+        ri <- ri + 1
+
+    insts = bp.insts.slice ()
+    h <- mixU32 h (/instr/castWrap U32 insts.len)
+    ii = local USize 0
+    while ii < insts.len.
+        h <- hashInstModClass h m bp insts[ii] cls
+        ii <- ii + 1
+
+    h
+
+private funcEqlModClass = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    ai: USize
+    bi: USize
+    cls: ptr $Rc slice U32
+-> Bool with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Rc].
+    when cls[ai] != cls[bi]. return false
+    fa = m.getFuncPtr (mids/FuncId.fromUSize ai)
+    fb = m.getFuncPtr (mids/FuncId.fromUSize bi)
+    when fa.sig.result != fb.sig.result or fa.is_closure_body != fb.is_closure_body or fa.sig.can_unwind != fb.sig.can_unwind. return false
+    unless sliceEqlTypeIds (m.types.getTypeList fa.sig.params) (m.types.getTypeList fb.sig.params). return false
+
+    ba = fa.defined_body orelse return false
+    bb = fb.defined_body orelse return false
+    when ba.frame_size_bytes != bb.frame_size_bytes or ba.frame_align != bb.frame_align or ba.entry != bb.entry. return false
+
+    sa = ba.stack_slots.slice ()
+    sb = bb.stack_slots.slice ()
+    when sa.len != sb.len. return false
+    si = local USize 0
+    while si < sa.len.
+        when sa[si].ty != sb[si].ty or sa[si].layout.size_bits != sb[si].layout.size_bits or sa[si].layout.align != sb[si].layout.align or sa[si].frame_offset != sb[si].frame_offset. return false
+        si <- si + 1
+
+    la = ba.locals.slice ()
+    lb = bb.locals.slice ()
+    when la.len != lb.len. return false
+    li = local USize 0
+    while li < la.len.
+        when la[li].ty != lb[li].ty or la[li].mutable != lb[li].mutable. return false
+        li <- li + 1
+
+    lba = ba.labels.slice ()
+    lbb = bb.labels.slice ()
+    when lba.len != lbb.len. return false
+    lbi = local USize 0
+    while lbi < lba.len.
+        when lba[lbi].kind != lbb[lbi].kind or lba[lbi].payload_ty != lbb[lbi].payload_ty or lba[lbi].catch_payload_local != lbb[lbi].catch_payload_local or lba[lbi].catch_exn_local != lbb[lbi].catch_exn_local or lba[lbi].resume_cont_local != lbb[lbi].resume_cont_local. return false
+        lbi <- lbi + 1
+
+    ra = ba.regions.slice ()
+    rb = bb.regions.slice ()
+    when ra.len != rb.len. return false
+    ri = local USize 0
+    while ri < ra.len.
+        when ra[ri].result != rb[ri].result. return false
+        unless sliceEqlInstIds (ba.getRegionInsts ra[ri]) (bb.getRegionInsts rb[ri]). return false
+        ri <- ri + 1
+
+    ia = ba.insts.slice ()
+    ib = bb.insts.slice ()
+    when ia.len != ib.len. return false
+    ii = local USize 0
+    while ii < ia.len.
+        unless instEqlModClass m ba bb ia[ii] ib[ii] cls. return false
+        ii <- ii + 1
+
+    true
+
+private isPinnedRoot = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    fi: USize
+-> Bool with [/mem/Read Rmod, /mem/Read Rm].
+    f = m.getFuncPtr (mids/FuncId.fromUSize fi)
+    when f.visibility == .public or f.visibility == .test_vis or f.gpu != null or f.export_spec != null or f.body_kind != .defined.
+        return true
+    when m.entry_func is val ef.
+        when ef.toUSize () == fi. return true
+    false
+
+private mergeFunctions = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    nf = m.functions.len ()
+    when nf <= 1. return false
+
+    cls_buf = local (/mem/ArrayList Re U32).empty
+    defer cls_buf.deinit ()
+    next_cls_buf = local (/mem/ArrayList Re U32).empty
+    defer next_cls_buf.deinit ()
+    cls_cnt_buf = local (/mem/ArrayList Re U32).empty
+    defer cls_cnt_buf.deinit ()
+    rep_buf = local (/mem/ArrayList Re U32).empty
+    defer rep_buf.deinit ()
+    chain_next = local (/mem/ArrayList Re U32).empty
+    defer chain_next.deinit ()
+    buckets = local (/mem/HashMap Re U64 U32).empty
+    defer buckets.deinit ()
+
+    ;; identify functions whose address is taken via `.func_ref` (instructions or constants)
+    ;; BEFORE bisimulation and pre-partition them by `(can_unwind, core_origin)` (singleton when
+    ;; `core_origin == 0`) so distinct source functions preserve distinct addresses AND callers
+    ;; returning/referencing distinct function pointers cannot be merged together either, while
+    ;; identical monomorphizations of the same source function still merge cleanly.
+    fn_ref_pinned_buf = local (/mem/ArrayList Re Bool).empty
+    defer fn_ref_pinned_buf.deinit ()
+    pi0 = local USize 0
+    while pi0 < nf.
+        fn_ref_pinned_buf.append false
+        pi0 <- pi0 + 1
+    fn_ref_pinned = fn_ref_pinned_buf.slice ()
+    pfi = local USize 0
+    while pfi < nf.
+        when m.functions[pfi].defined_body is val bp.
+            pinsts = bp.insts.slice ()
+            pii = local USize 0
+            while pii < pinsts.len.
+                when pinsts[pii].op is .func_ref r.
+                    fn_ref_pinned[r.toUSize ()] <- true
+                pii <- pii + 1
+        pfi <- pfi + 1
+    pcs = m.consts.slice ()
+    pci = local USize 0
+    while pci < pcs.len.
+        when pcs[pci] is .func_ref r.
+            fn_ref_pinned[r.toUSize ()] <- true
+        pci <- pci + 1
+
+    pinned_origin_cls = local (/mem/HashMap Re U64 U32).empty
+    defer pinned_origin_cls.deinit ()
+
+    ;; Partition mergeable functions by `sig.can_unwind` (Crit #9) and `U-22` address-taken origin
+    ;; Class 0: non-unwinding unpinned defined, Class 1: unwinding unpinned defined,
+    ;; >=2: pinned-by-origin classes and singleton externals/GPU/origin-0 pinned functions
+    init_classes = local U32 2
+    fi0 = local USize 0
+    while fi0 < nf.
+        f = m.getFuncPtr (mids/FuncId.fromUSize fi0)
+        if not isMergeableDefined f.
+            cls_buf.append init_classes
+            init_classes <- init_classes + 1
+        else if fn_ref_pinned[fi0].
+            if f.core_origin != 0.
+                pkey = ((if f.sig.can_unwind. U64 1 else U64 0) bshl 32) bor U64 f.core_origin
+                if pinned_origin_cls.get pkey is val pcid.
+                    cls_buf.append pcid
+                else
+                    pcid : U32 = init_classes
+                    init_classes <- init_classes + 1
+                    pinned_origin_cls.put pkey pcid
+                    cls_buf.append pcid
+            else
+                cls_buf.append init_classes
+                init_classes <- init_classes + 1
+        else
+            cls_buf.append (if f.sig.can_unwind. U32 1 else U32 0)
+        next_cls_buf.append 0
+        fi0 <- fi0 + 1
+
+    num_classes = local init_classes
+    iter = local USize 0
+    while iter <= nf.
+        buckets.clear ()
+        rep_buf.clear ()
+        chain_next.clear ()
+        cls_cnt_buf.clear ()
+        c0 = local U32 0
+        while c0 < num_classes.
+            cls_cnt_buf.append 0
+            c0 <- c0 + 1
+        cls = cls_buf.slice ()
+        cnts = cls_cnt_buf.slice ()
+        fi1 = local USize 0
+        while fi1 < nf.
+            cnts[USize cls[fi1]] <- cnts[USize cls[fi1]] + 1
+            fi1 <- fi1 + 1
+
+        next_cls = next_cls_buf.slice ()
+        new_num = local U32 0
+
+        fi = local USize 0
+        while fi < nf.
+            old_c : U32 = cls[fi]
+            f = m.getFuncPtr (mids/FuncId.fromUSize fi)
+            when not isMergeableDefined f or (iter > 0 and cnts[USize old_c] == 1).
+                cid : U32 = new_num
+                new_num <- new_num + 1
+                rep_buf.append (/instr/castWrap U32 fi)
+                chain_next.append mty/invalid_bucket
+                next_cls[fi] <- cid
+                fi <- fi + 1
+                continue
+
+            h = hashFuncModClass m fi cls
+            found_init : opt U32 = null
+            found = local found_init
+            when buckets.get h is val head.
+                cur = local head
+                while cur != mty/invalid_bucket.
+                    rep_fi = USize rep_buf[USize cur]
+                    when funcEqlModClass m fi rep_fi cls.
+                        found <- cur
+                        break
+                    cur <- chain_next[USize cur]
+            match found.
+                val existing => next_cls[fi] <- existing
+                null => do
+                    cid : U32 = new_num
+                    new_num <- new_num + 1
+                    rep_buf.append (/instr/castWrap U32 fi)
+                    prev = buckets.get h orelse mty/invalid_bucket
+                    chain_next.append prev
+                    buckets.put h cid
+                    next_cls[fi] <- cid
+            fi <- fi + 1
+
+        fi <- 0
+        while fi < nf.
+            cls[fi] <- next_cls[fi]
+            fi <- fi + 1
+
+        when new_num == num_classes. break
+        num_classes <- new_num
+        iter <- iter + 1
+
+    when USize num_classes == nf. return false
+
+    ;; Choose canonical representative per class (prefer pinned public/test/entry root, else lowest FuncId).
+    ;; `.func_ref`-pinned functions with distinct `core_origin`s are already in distinct classes above.
+    class_rep = local (/mem/ArrayList Re mids/FuncId).empty
+    defer class_rep.deinit ()
+    c1 = local U32 0
+    while c1 < num_classes.
+        class_rep.append mids/FuncId.invalid
+        c1 <- c1 + 1
+
+    cls_final = cls_buf.slice ()
+    creps = class_rep.slice ()
+    fi2 = local USize 0
+    while fi2 < nf.
+        c = USize cls_final[fi2]
+        cur_fid = mids/FuncId.fromUSize fi2
+        if not creps[c].isValid ().
+            creps[c] <- cur_fid
+        else when isPinnedRoot m fi2 and not isPinnedRoot m (creps[c].toUSize ()).
+            creps[c] <- cur_fid
+        fi2 <- fi2 + 1
+
+    fmap_buf = local (/mem/ArrayList Re mids/FuncId).empty
+    defer fmap_buf.deinit ()
+    any_merged = local false
+    fi3 = local USize 0
+    while fi3 < nf.
+        cur_fid = mids/FuncId.fromUSize fi3
+        if isPinnedRoot m fi3.
+            fmap_buf.append cur_fid
+        else
+            rep = creps[USize cls_final[fi3]]
+            fmap_buf.append rep
+            when rep != cur_fid. any_merged <- true
+        fi3 <- fi3 + 1
+
+    unless any_merged. return false
+
+    fmap = fmap_buf.slice ()
+
+    ;; Conservatively propagate throws from merged duplicates onto their canonical representative
+    fs = m.functions.slice ()
+    fi_th = local USize 0
+    while fi_th < nf.
+        rep_id = fmap[fi_th]
+        when rep_id.toUSize () != fi_th and fs[fi_th].throws.len > 0.
+            ri = rep_id.toUSize ()
+            if fs[ri].throws.len == 0.
+                fs[ri].throws <- fs[fi_th].throws
+            else
+                merged_ths = local (/mem/ArrayList Re mids/TagId).empty
+                defer merged_ths.deinit ()
+                old_r = m.fn_throws.getSlice fs[ri].throws
+                merged_ths.appendSlice old_r
+                dup_t = m.fn_throws.getSlice fs[fi_th].throws
+                di = local USize 0
+                added = local false
+                while di < dup_t.len.
+                    seen = local false
+                    cur_m = merged_ths.slice ()
+                    mi = local USize 0
+                    while mi < cur_m.len.
+                        when cur_m[mi] == dup_t[di].
+                            seen <- true
+                            break
+                        mi <- mi + 1
+                    unless seen.
+                        merged_ths.append dup_t[di]
+                        added <- true
+                    di <- di + 1
+                when added.
+                    fs[ri].throws <- m.fn_throws.appendSlice (merged_ths.slice ())
+        fi_th <- fi_th + 1
+
+    ;; Rewrite all FuncId references in surviving defined bodies and constant pool
+    fi4 = local USize 0
+    while fi4 < nf.
+        when fs[fi4].defined_body is val bp.
+            binsts = bp.insts.slice ()
+            bi = local USize 0
+            while bi < binsts.len.
+                match binsts[bi].op.
+                    .call_direct c => do
+                        nfid = fmap[c.func.toUSize ()]
+                        when nfid != c.func.
+                            binsts[bi].op <- .call_direct minst/CallDirectData{ .func = nfid, .args = c.args }
+                    .func_ref r => do
+                        nfid = fmap[r.toUSize ()]
+                        when nfid != r. binsts[bi].op <- .func_ref nfid
+                    .make_closure mc => do
+                        nfid = fmap[mc.func.toUSize ()]
+                        when nfid != mc.func.
+                            binsts[bi].op <- .make_closure minst/MakeClosureData{ .func = nfid, .env_ptr = mc.env_ptr }
+                    .cont_new cn => do
+                        nfid = fmap[cn.toUSize ()]
+                        when nfid != cn. binsts[bi].op <- .cont_new nfid
+                    _ => ()
+                bi <- bi + 1
+        fi4 <- fi4 + 1
+
+    cs = m.consts.slice ()
+    ci = local USize 0
+    while ci < cs.len.
+        when cs[ci] is .func_ref rf.
+            nfid = fmap[rf.toUSize ()]
+            when nfid != rf. cs[ci] <- .func_ref nfid
+        ci <- ci + 1
+
+    true
+
+private setBit = fun words: ptr $Rw slice U64, base: USize, bit: USize -> ()
+    with [/mem/ReadWrite Rw].
+        wi = base + (bit / 64)
+        sh = /instr/castWrap U64 (bit % 64)
+        words[wi] <- words[wi] bor (/instr/shlWrap U64 1 sh)
+
+private hasBit = fun words: ptr $Rw slice U64, base: USize, bit: USize -> Bool
+    with [/mem/Read Rw].
+        wi = base + (bit / 64)
+        sh = /instr/castWrap U64 (bit % 64)
+        words[wi] band (/instr/shlWrap U64 1 sh) != 0
+
+private prunePhantomThrows = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    nf = m.functions.len ()
+    nt = m.tags.len ()
+    when nf == 0 or nt == 0. return false
+
+    wpf = (nt + 63) / 64
+    total_words = nf * wpf
+
+    decl_buf = local (/mem/ArrayList Re U64).empty
+    defer decl_buf.deinit ()
+    act_buf = local (/mem/ArrayList Re U64).empty
+    defer act_buf.deinit ()
+    wi0 = local USize 0
+    while wi0 < total_words.
+        decl_buf.append 0
+        act_buf.append 0
+        wi0 <- wi0 + 1
+
+    decl_bits = decl_buf.slice ()
+    act_bits = act_buf.slice ()
+
+    ;; Seed declared throws and direct local throw sources
+    fs = m.functions.slice ()
+    fi0 = local USize 0
+    while fi0 < nf.
+        base = fi0 * wpf
+        ths = m.fn_throws.getSlice fs[fi0].throws
+        ti = local USize 0
+        while ti < ths.len.
+            setBit decl_bits base (ths[ti].toUSize ())
+            ti <- ti + 1
+
+        if fs[fi0].body_kind != .defined or fs[fi0].defined_body == null.
+            w = local USize 0
+            while w < wpf.
+                act_bits[base + w] <- decl_bits[base + w]
+                w <- w + 1
+        else when fs[fi0].defined_body is val bp.
+            when ths.len > 0.
+                insts = bp.insts.slice ()
+                ii = local USize 0
+                opaque = local false
+                while ii < insts.len.
+                    match insts[ii].op.
+                        .throw td => setBit act_bits base (td.tag.toUSize ())
+                        .throw_ref _ | .effect_suspend _ | .cont_resume _ | .cont_resume_throw _ | .call_closure _ | .call_indirect _ => do
+                            opaque <- true
+                            break
+                        .unary u => when u.kind == .neg_checked.
+                            setBit act_bits base (m.reject_tag.toUSize ())
+                        .binary b => when minst/binaryIsChecked b.kind.
+                            setBit act_bits base (m.reject_tag.toUSize ())
+                        .cast c => when c.kind == .int_cast_checked or c.kind == .float_to_int_checked.
+                            setBit act_bits base (m.reject_tag.toUSize ())
+                        _ => ()
+                    ii <- ii + 1
+                w = local USize 0
+                while w < wpf.
+                    if opaque.
+                        act_bits[base + w] <- decl_bits[base + w]
+                    else
+                        act_bits[base + w] <- act_bits[base + w] band decl_bits[base + w]
+                    w <- w + 1
+        fi0 <- fi0 + 1
+
+    ;; Propagate actual throws across direct call edges to fixpoint
+    changed = local true
+    while changed.
+        changed <- false
+        fi1 = local USize 0
+        while fi1 < nf.
+            when fs[fi1].body_kind == .defined and fs[fi1].throws.len > 0.
+                when fs[fi1].defined_body is val bp.
+                    base = fi1 * wpf
+                    insts = bp.insts.slice ()
+                    ii = local USize 0
+                    while ii < insts.len.
+                        when insts[ii].op is .call_direct cd.
+                            cbase = cd.func.toUSize () * wpf
+                            w = local USize 0
+                            while w < wpf.
+                                add = act_bits[cbase + w] band decl_bits[base + w]
+                                old = act_bits[base + w]
+                                nv = old bor add
+                                when nv != old.
+                                    act_bits[base + w] <- nv
+                                    changed <- true
+                                w <- w + 1
+                        ii <- ii + 1
+            fi1 <- fi1 + 1
+
+    ;; Rewrite pruned & canonically sorted throws lists on defined functions
+    any_changed = local false
+    new_tags = local (/mem/ArrayList Re mids/TagId).empty
+    defer new_tags.deinit ()
+    fi2 = local USize 0
+    while fi2 < nf.
+        when fs[fi2].body_kind == .defined and fs[fi2].throws.len > 0.
+            base = fi2 * wpf
+            new_tags.clear ()
+            t = local USize 0
+            while t < nt.
+                when hasBit act_bits base t.
+                    new_tags.append (mids/TagId.fromUSize t)
+                t <- t + 1
+            old_ths = m.fn_throws.getSlice fs[fi2].throws
+            ns = new_tags.slice ()
+            unless sliceEqlTagIds old_ths ns.
+                if ns.len == 0.
+                    fs[fi2].throws <- ids/empty_range
+                    fs[fi2].sig.can_unwind <- false
+                else
+                    fs[fi2].throws <- m.fn_throws.appendSlice ns
+                    fs[fi2].sig.can_unwind <- true
+                any_changed <- true
+        fi2 <- fi2 + 1
+
+    any_changed
+
+public pruneThrowsModule = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    prunePhantomThrows Re m
+
+private isPureIdentityCast = fun k: minst/CastOp -> Bool.
+    match k.
+        .bitcast | .struct_repack | .int_extend | .int_trunc | .float_extend | .float_trunc => true
+        _ => false
+
+;;; Fold newly exposed identity `.cast` (e.g. `.bitcast`/`.struct_repack` whose src/dst
+;;; `MirTypeId`s merged during `canonicalizeTypes`) and zero-offset same-type `.ptr_offset`
+;;; before `mergeFunctions` so structurally identical monomorphizations do not diverge in
+;;; instruction count or numbering.
+private foldIdentityCastsAfterTypeCanon = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    any_changed = local false
+    nf = m.functions.len ()
+    fi = local USize 0
+    while fi < nf.
+        when m.functions[fi].defined_body is val bp.
+            insts = bp.insts.slice ()
+            has_id = local false
+            hi = local USize 0
+            while hi < insts.len.
+                inst = insts[hi]
+                match inst.op.
+                    .cast c => when
+                        isPureIdentityCast c.kind
+                        insts[c.val.toUSize ()].ty == inst.ty
+                    .
+                        has_id <- true
+                        break
+                    .ptr_offset po => when
+                        po.byte_offset == 0
+                        insts[po.base.toUSize ()].ty == inst.ty
+                    .
+                        has_id <- true
+                        break
+                    _ => ()
+                hi <- hi + 1
+
+            when has_id.
+                n = insts.len
+                keep_buf = local (/mem/ArrayList Re Bool).empty
+                defer keep_buf.deinit ()
+                subst_buf = local (/mem/ArrayList Re mids/InstId).empty
+                defer subst_buf.deinit ()
+                keep_buf.ensureCapacity n
+                subst_buf.ensureCapacity n
+                k0 = local USize 0
+                while k0 < n.
+                    keep_buf.append true
+                    subst_buf.append (mids/InstId.fromUSize k0)
+                    k0 <- k0 + 1
+                keep = keep_buf.slice ()
+                subst = subst_buf.slice ()
+                fn_changed = local false
+                i = local USize 0
+                while i < n.
+                    inst = insts[i]
+                    match inst.op.
+                        .cast c => when isPureIdentityCast c.kind.
+                            vid = optu/resolveSubst subst c.val
+                            when insts[vid.toUSize ()].ty == inst.ty.
+                                subst[i] <- vid
+                                keep[i] <- false
+                                fn_changed <- true
+                        .ptr_offset po => when po.byte_offset == 0.
+                            bid = optu/resolveSubst subst po.base
+                            when insts[bid.toUSize ()].ty == inst.ty.
+                                subst[i] <- bid
+                                keep[i] <- false
+                                fn_changed <- true
+                        _ => ()
+                    i <- i + 1
+                when fn_changed.
+                    new_body = optu/compactBody Re bp keep subst
+                    optu/replaceBody bp new_body
+                    any_changed <- true
+        fi <- fi + 1
+    any_changed
+
+public runModule = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    pt = prunePhantomThrows Re m
+    tc = canonicalizeTypes Re m
+    fc = if tc. foldIdentityCastsAfterTypeCanon Re m else false
+    fm = mergeFunctions Re m
+    pt or tc or fc or fm

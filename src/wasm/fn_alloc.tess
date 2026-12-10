@@ -1,0 +1,568 @@
+;;; Per-function Wasm32 address-expression folding, structured liveness, and linear-scan local allocation
+
+mids = ~/mir/ids
+mty = ~/mir/types
+minst = ~/mir/inst
+mmod = ~/mir/module
+enc = ~/wasm/enc
+abi = ~/wasm/abi
+wst = ~/wasm/state
+fc = ~/wasm/fn_ctx
+
+private max_folded_offset : U32 = 0x7FFF_FF00
+
+private addU32Checked = fun a: U32, b: U32 -> opt U32.
+    sum = U64 a + U64 b
+    if sum <= U64 max_folded_offset. /instr/castWrap U32 sum else null
+
+public analyzeAddrExprs = fun
+    R: Region
+    ctx: ptr $Rctx (fc/FnEmit R)
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rbody (mmod/MirDefinedBody Rm)
+    st: ptr $Rst (wst/EmitterState R)
+-> () with [
+    /mem/ReadWrite Rctx
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rbody
+    /mem/Read Rst
+    /ctrl/Err
+].
+    insts = body.insts.slice ()
+    n = insts.len
+    when n == 0. return
+
+    ;; Identify constant address expressions in definition order (MIR insts are topological)
+    i = local USize 0
+    while i < n.
+        match insts[i].op.
+            .slot_addr sid => do
+                slot = body.stack_slots[sid.toUSize ()]
+                ctx.addr_expr[i] <- .frame slot.frame_offset
+            .global_addr gid => match st.global_locs[gid.toUSize ()].
+                .static_mem sm => ctx.addr_expr[i] <- .static_const sm.addr
+                .void_loc => ctx.addr_expr[i] <- .static_const 16
+                .wasm_global _ => ()
+            .ptr_offset po => do
+                base_idx = po.base.toUSize ()
+                if base_idx < i.
+                    match ctx.addr_expr[base_idx].
+                        .frame off => when addU32Checked off po.byte_offset is val sum.
+                            ctx.addr_expr[i] <- .frame sum
+                        .static_const a => when addU32Checked a po.byte_offset is val sum.
+                            ctx.addr_expr[i] <- .static_const sum
+                        .base_off bo => when addU32Checked bo.offset po.byte_offset is val sum.
+                            ctx.addr_expr[i] <- .base_off fc/BaseOffExpr{ .base = bo.base, .offset = sum }
+                        .none => when po.byte_offset <= max_folded_offset.
+                            ctx.addr_expr[i] <- .base_off fc/BaseOffExpr{ .base = po.base, .offset = po.byte_offset }
+                else when po.byte_offset <= max_folded_offset.
+                    ctx.addr_expr[i] <- .base_off fc/BaseOffExpr{ .base = po.base, .offset = po.byte_offset }
+            _ => ()
+        i <- i + 1
+
+    ;; Mark which candidate address insts have ANY non-foldable use
+    has_unfolded_use = /mem/allocZeroed R Bool n
+    defer /mem/free has_unfolded_use
+
+    regs = body.regions.slice ()
+    ri = local USize 0
+    while ri < regs.len.
+        when regs[ri].result is val r.
+            has_unfolded_use[r.toUSize ()] <- true
+        ri <- ri + 1
+
+    i <- 0
+    while i < n.
+        match insts[i].op.
+            .ptr_offset po => do
+                ;; foldable only if this `ptr_offset` itself produced an `addr_expr`
+                when ctx.addr_expr[i] is .none.
+                    has_unfolded_use[po.base.toUSize ()] <- true
+            .load ld => do
+                unless fc/canFoldAddrIntoMemOp ctx mod ld.ptr_val ld.alignment.
+                    has_unfolded_use[ld.ptr_val.toUSize ()] <- true
+            .store sd => do
+                has_unfolded_use[sd.val.toUSize ()] <- true
+                unless fc/canFoldAddrIntoMemOp ctx mod sd.ptr_val sd.alignment.
+                    has_unfolded_use[sd.ptr_val.toUSize ()] <- true
+            .local_set ls => has_unfolded_use[ls.val.toUSize ()] <- true
+            .global_set gs => has_unfolded_use[gs.val.toUSize ()] <- true
+            .ptr_index pi => do
+                has_unfolded_use[pi.base.toUSize ()] <- true
+                has_unfolded_use[pi.index.toUSize ()] <- true
+            .load_bits lb => has_unfolded_use[lb.ptr_val.toUSize ()] <- true
+            .store_bits sb => do
+                has_unfolded_use[sb.ptr_val.toUSize ()] <- true
+                has_unfolded_use[sb.val.toUSize ()] <- true
+            .mem_copy mc => do
+                has_unfolded_use[mc.dst_ptr.toUSize ()] <- true
+                has_unfolded_use[mc.src_ptr.toUSize ()] <- true
+                has_unfolded_use[mc.byte_len.toUSize ()] <- true
+            .mem_fill mf => do
+                has_unfolded_use[mf.dst_ptr.toUSize ()] <- true
+                has_unfolded_use[mf.byte_val.toUSize ()] <- true
+                has_unfolded_use[mf.byte_len.toUSize ()] <- true
+            .unary u => has_unfolded_use[u.operand.toUSize ()] <- true
+            .binary b => do
+                has_unfolded_use[b.lhs.toUSize ()] <- true
+                has_unfolded_use[b.rhs.toUSize ()] <- true
+            .ternary t => do
+                has_unfolded_use[t.a.toUSize ()] <- true
+                has_unfolded_use[t.b.toUSize ()] <- true
+                has_unfolded_use[t.c.toUSize ()] <- true
+            .cast c => has_unfolded_use[c.val.toUSize ()] <- true
+            .make_struct rng | .make_array rng | .make_vec rng => do
+                xs = body.getInstArgs rng
+                j = local USize 0
+                while j < xs.len.
+                    has_unfolded_use[xs[j].toUSize ()] <- true
+                    j <- j + 1
+            .make_slice ms => do
+                has_unfolded_use[ms.ptr_val.toUSize ()] <- true
+                has_unfolded_use[ms.len.toUSize ()] <- true
+            .extract_field ef => has_unfolded_use[ef.agg.toUSize ()] <- true
+            .extract_elem ee => do
+                has_unfolded_use[ee.agg.toUSize ()] <- true
+                has_unfolded_use[ee.index.toUSize ()] <- true
+            .slice_ptr s | .slice_len s => has_unfolded_use[s.toUSize ()] <- true
+            .opt_some x | .opt_is_some x | .opt_unwrap_unchecked x => has_unfolded_use[x.toUSize ()] <- true
+            .union_init ui => has_unfolded_use[ui.payload.toUSize ()] <- true
+            .union_tag x => has_unfolded_use[x.toUSize ()] <- true
+            .union_payload up => has_unfolded_use[up.agg.toUSize ()] <- true
+            .call_direct c => do
+                args = body.getInstArgs c.args
+                j = local USize 0
+                while j < args.len.
+                    has_unfolded_use[args[j].toUSize ()] <- true
+                    j <- j + 1
+            .make_closure mc => has_unfolded_use[mc.env_ptr.toUSize ()] <- true
+            .call_closure c => do
+                has_unfolded_use[c.closure.toUSize ()] <- true
+                args = body.getInstArgs c.args
+                j = local USize 0
+                while j < args.len.
+                    has_unfolded_use[args[j].toUSize ()] <- true
+                    j <- j + 1
+            .call_indirect c => do
+                has_unfolded_use[c.callee.toUSize ()] <- true
+                args = body.getInstArgs c.args
+                j = local USize 0
+                while j < args.len.
+                    has_unfolded_use[args[j].toUSize ()] <- true
+                    j <- j + 1
+            .if_expr ie => has_unfolded_use[ie.cond.toUSize ()] <- true
+            .switch_int sw => has_unfolded_use[sw.scrutinee.toUSize ()] <- true
+            .br b => when b.val is val v. has_unfolded_use[v.toUSize ()] <- true
+            .br_if b => do
+                has_unfolded_use[b.cond.toUSize ()] <- true
+                when b.val is val v. has_unfolded_use[v.toUSize ()] <- true
+            .ret rv => when rv is val v. has_unfolded_use[v.toUSize ()] <- true
+            .throw th => when th.payload is val p. has_unfolded_use[p.toUSize ()] <- true
+            .throw_ref ex => has_unfolded_use[ex.toUSize ()] <- true
+            .effect_suspend es => when es.payload is val p. has_unfolded_use[p.toUSize ()] <- true
+            .cont_bind cb => do
+                has_unfolded_use[cb.cont.toUSize ()] <- true
+                when cb.val is val v. has_unfolded_use[v.toUSize ()] <- true
+            .cont_resume cr => do
+                has_unfolded_use[cr.cont.toUSize ()] <- true
+                when cr.sp_slot is val s. has_unfolded_use[s.toUSize ()] <- true
+            .cont_resume_throw crt => do
+                has_unfolded_use[crt.cont.toUSize ()] <- true
+                when crt.sp_slot is val s. has_unfolded_use[s.toUSize ()] <- true
+            .cont_stack_free s => has_unfolded_use[s.toUSize ()] <- true
+            _ => ()
+        i <- i + 1
+
+    ;; propagate unfolded uses backwards through `base_off` chains so any base inst
+    ;; actually referenced by a folded `base_off` load/store stays materialized
+    i <- 0
+    while i < n.
+        match insts[i].op.
+            .load ld => when fc/canFoldAddrIntoMemOp ctx mod ld.ptr_val ld.alignment.
+                when ctx.addr_expr[ld.ptr_val.toUSize ()] is .base_off bo.
+                    has_unfolded_use[bo.base.toUSize ()] <- true
+            .store sd => when fc/canFoldAddrIntoMemOp ctx mod sd.ptr_val sd.alignment.
+                when ctx.addr_expr[sd.ptr_val.toUSize ()] is .base_off bo.
+                    has_unfolded_use[bo.base.toUSize ()] <- true
+            .ptr_offset po => when has_unfolded_use[i].
+                has_unfolded_use[po.base.toUSize ()] <- true
+            _ => ()
+        i <- i + 1
+
+    ;; backward pass to catch chains of unfolded `ptr_offset`s
+    bi = local n
+    while bi > 0.
+        bi <- bi - 1
+        when has_unfolded_use[bi].
+            when insts[bi].op is .ptr_offset po.
+                has_unfolded_use[po.base.toUSize ()] <- true
+
+    i <- 0
+    while i < n.
+        when not ctx.addr_expr[i] is .none and not has_unfolded_use[i].
+            ctx.addr_folded[i] <- true
+        i <- i + 1
+
+private LivenessWalk = fun Rm: Region, Rbody: Region, Rw: Region -> Type.
+    struct {
+        .body: ptr Rbody (mmod/MirDefinedBody Rm)
+        .def_pos: ptr Rw slice U32
+        .last_use_pos: ptr Rw slice U32
+        .addr_expr: ptr Rw slice fc/AddrExpr
+        .cursor: U32 = 1
+    }
+
+private livenessRecordUse = fun
+    w: ptr $Rself (LivenessWalk $Rm $Rbody $Rw)
+    id: mids/InstId
+    pos: U32
+-> () with [/mem/Read Rself, /mem/ReadWrite Rw].
+    idx = id.toUSize ()
+    when pos > w.last_use_pos[idx].
+        w.last_use_pos[idx] <- pos
+
+private livenessVisitRegion = fun
+    w: ptr $Rself (LivenessWalk $Rm $Rbody $Rw)
+    reg_id: mids/RegionId
+-> () with [/mem/ReadWrite Rself, /mem/Read Rm, /mem/Read Rbody, /mem/ReadWrite Rw].
+    body = w.body
+    reg = body.regions[reg_id.toUSize ()]
+    rinsts = body.getRegionInsts reg
+    ri = local USize 0
+    while ri < rinsts.len.
+        iid = rinsts[ri]
+        pos = w.cursor
+        w.cursor <- pos + 1
+        idx = iid.toUSize ()
+        when w.def_pos[idx] == 0. w.def_pos[idx] <- pos
+        inst = body.insts[idx]
+
+        match inst.op.
+            .local_set ls => livenessRecordUse w ls.val pos
+            .global_set gs => livenessRecordUse w gs.val pos
+            .ptr_offset po => livenessRecordUse w po.base pos
+            .ptr_index pi => do
+                livenessRecordUse w pi.base pos
+                livenessRecordUse w pi.index pos
+            .load ld => do
+                livenessRecordUse w ld.ptr_val pos
+                when w.addr_expr[ld.ptr_val.toUSize ()] is .base_off bo.
+                    livenessRecordUse w bo.base pos
+            .store sd => do
+                livenessRecordUse w sd.ptr_val pos
+                when w.addr_expr[sd.ptr_val.toUSize ()] is .base_off bo.
+                    livenessRecordUse w bo.base pos
+                livenessRecordUse w sd.val pos
+            .load_bits lb => livenessRecordUse w lb.ptr_val pos
+            .store_bits sb => do
+                livenessRecordUse w sb.ptr_val pos
+                livenessRecordUse w sb.val pos
+            .mem_copy mc => do
+                livenessRecordUse w mc.dst_ptr pos
+                livenessRecordUse w mc.src_ptr pos
+                livenessRecordUse w mc.byte_len pos
+            .mem_fill mf => do
+                livenessRecordUse w mf.dst_ptr pos
+                livenessRecordUse w mf.byte_val pos
+                livenessRecordUse w mf.byte_len pos
+            .unary u => livenessRecordUse w u.operand pos
+            .binary b => do
+                livenessRecordUse w b.lhs pos
+                livenessRecordUse w b.rhs pos
+            .ternary t => do
+                livenessRecordUse w t.a pos
+                livenessRecordUse w t.b pos
+                livenessRecordUse w t.c pos
+            .cast c => livenessRecordUse w c.val pos
+            .make_struct rng | .make_array rng | .make_vec rng => do
+                xs = body.getInstArgs rng
+                j = local USize 0
+                while j < xs.len.
+                    livenessRecordUse w xs[j] pos
+                    j <- j + 1
+            .make_slice ms => do
+                livenessRecordUse w ms.ptr_val pos
+                livenessRecordUse w ms.len pos
+            .extract_field ef => livenessRecordUse w ef.agg pos
+            .extract_elem ee => do
+                livenessRecordUse w ee.agg pos
+                livenessRecordUse w ee.index pos
+            .slice_ptr s | .slice_len s => livenessRecordUse w s pos
+            .opt_some x | .opt_is_some x | .opt_unwrap_unchecked x => livenessRecordUse w x pos
+            .union_init ui => livenessRecordUse w ui.payload pos
+            .union_tag x => livenessRecordUse w x pos
+            .union_payload up => livenessRecordUse w up.agg pos
+            .call_direct c => do
+                args = body.getInstArgs c.args
+                j = local USize 0
+                while j < args.len.
+                    livenessRecordUse w args[j] pos
+                    j <- j + 1
+            .make_closure mc => livenessRecordUse w mc.env_ptr pos
+            .call_closure c => do
+                livenessRecordUse w c.closure pos
+                args = body.getInstArgs c.args
+                j = local USize 0
+                while j < args.len.
+                    livenessRecordUse w args[j] pos
+                    j <- j + 1
+            .call_indirect c => do
+                livenessRecordUse w c.callee pos
+                args = body.getInstArgs c.args
+                j = local USize 0
+                while j < args.len.
+                    livenessRecordUse w args[j] pos
+                    j <- j + 1
+            .block blk => livenessVisitRegion w blk.body
+            .loop_expr lp => do
+                loop_start = pos
+                livenessVisitRegion w lp.body
+                loop_end = w.cursor
+                ;; any value defined before the loop and used inside it must stay live through the entire loop
+                j = local USize 0
+                while j < w.def_pos.len.
+                    when
+                        w.def_pos[j] > 0
+                        w.def_pos[j] < loop_start
+                        w.last_use_pos[j] >= loop_start
+                    .
+                        when loop_end > w.last_use_pos[j].
+                            w.last_use_pos[j] <- loop_end
+                    j <- j + 1
+            .if_expr ie => do
+                livenessRecordUse w ie.cond pos
+                livenessVisitRegion w ie.then_region
+                when ie.else_region is val er. livenessVisitRegion w er
+            .switch_int sw => do
+                livenessRecordUse w sw.scrutinee pos
+                cases = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cases.len.
+                    livenessVisitRegion w cases[ci].body
+                    ci <- ci + 1
+                livenessVisitRegion w sw.default_region
+            .br b => when b.val is val v. livenessRecordUse w v pos
+            .br_if b => do
+                livenessRecordUse w b.cond pos
+                when b.val is val v. livenessRecordUse w v pos
+            .ret rv => when rv is val v. livenessRecordUse w v pos
+            .try_table tt => livenessVisitRegion w tt.body
+            .throw th => when th.payload is val p. livenessRecordUse w p pos
+            .throw_ref ex => livenessRecordUse w ex pos
+            .effect_suspend es => when es.payload is val p. livenessRecordUse w p pos
+            .cont_bind cb => do
+                livenessRecordUse w cb.cont pos
+                when cb.val is val v. livenessRecordUse w v pos
+            .cont_resume cr => do
+                livenessRecordUse w cr.cont pos
+                when cr.sp_slot is val s. livenessRecordUse w s pos
+            .cont_resume_throw crt => do
+                livenessRecordUse w crt.cont pos
+                when crt.sp_slot is val s. livenessRecordUse w s pos
+            .cont_stack_free s => livenessRecordUse w s pos
+            _ => ()
+
+        ri <- ri + 1
+
+    when reg.result is val r.
+        livenessRecordUse w r w.cursor
+        w.cursor <- w.cursor + 1
+
+private valTypePoolIdx = fun vt: enc/ValType -> opt USize.
+    match vt.
+        .i32 => USize 0
+        .i64 => USize 1
+        .f32 => USize 2
+        .f64 => USize 3
+        .exnref => USize 4
+        _ => null
+
+private ActiveLocal = struct {
+    .wasm_local: U32 = 0
+    .pool_idx: USize = 0
+    .end_pos: U32 = 0
+}
+
+private acquirePooledLocal = fun
+    R: Region
+    ctx: ptr $Rctx (fc/FnEmit R)
+    pools: ptr $Rp (array 5 (/mem/ArrayList R U32))
+    active: ptr $Ra (/mem/ArrayList R ActiveLocal)
+    vt: enc/ValType
+    end_p: U32
+-> U32 with [
+    /mem/ReadWrite Rctx
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when valTypePoolIdx vt is val pidx.
+        l = match pools[pidx].pop ().
+            val reused => reused
+            null => ctx.allocWasmLocal vt
+        active.append ActiveLocal{ .wasm_local = l, .pool_idx = pidx, .end_pos = end_p }
+        return l
+    ctx.allocWasmLocal vt
+
+public allocateInstStorageOptimized = fun
+    R: Region
+    ctx: ptr $Rctx (fc/FnEmit R)
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rbody (mmod/MirDefinedBody Rm)
+    st: ptr $Rst (wst/EmitterState R)
+-> () with [
+    /mem/ReadWrite Rctx
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rbody
+    /mem/Read Rst
+    /ctrl/Err
+].
+    insts = body.insts.slice ()
+    n = insts.len
+    when n == 0. return
+
+    ;; Track which MIR locals are ever written (so immutable `local_get` can alias `local_storage` directly)
+    has_local_write = /mem/allocZeroed R Bool (body.locals.len ())
+    defer /mem/free has_local_write
+
+    i = local USize 0
+    while i < n.
+        when insts[i].op is .local_set ls.
+            has_local_write[ls.local_id.toUSize ()] <- true
+        i <- i + 1
+
+    lbls = body.labels.slice ()
+    li = local USize 0
+    while li < lbls.len.
+        lbl = lbls[li]
+        when lbl.catch_payload_local is val l. has_local_write[l.toUSize ()] <- true
+        when lbl.catch_exn_local is val l. has_local_write[l.toUSize ()] <- true
+        when lbl.resume_cont_local is val l. has_local_write[l.toUSize ()] <- true
+        li <- li + 1
+
+    ;; Compute live intervals over the structured region tree
+    def_pos = /mem/allocZeroed R U32 n
+    defer /mem/free def_pos
+    last_use_pos = /mem/allocZeroed R U32 n
+    defer /mem/free last_use_pos
+
+    walker = local (LivenessWalk Rm Rbody R){
+        .body = body
+        .def_pos = def_pos
+        .last_use_pos = last_use_pos
+        .addr_expr = ctx.addr_expr.slice ()
+    }
+    livenessVisitRegion @walker body.entry
+
+    ;; also ensure folded `base_off` bases stay live through their load/store consumers
+    i <- 0
+    while i < n.
+        p_opt : opt mids/InstId = match insts[i].op.
+            .load ld => if fc/canFoldAddrIntoMemOp ctx mod ld.ptr_val ld.alignment. ld.ptr_val else null
+            .store sd => if fc/canFoldAddrIntoMemOp ctx mod sd.ptr_val sd.alignment. sd.ptr_val else null
+            _ => null
+        when p_opt is val p_id.
+            when ctx.addr_expr[p_id.toUSize ()] is .base_off bo.
+                base_idx = bo.base.toUSize ()
+                when def_pos[i] > last_use_pos[base_idx].
+                    last_use_pos[base_idx] <- def_pos[i]
+        i <- i + 1
+
+    ;; Sort reachable instructions by `def_pos` for linear-scan local pooling
+    order = /mem/alloc R U32 n
+    defer /mem/free order
+    i <- 0
+    while i < n.
+        order[i] <- /instr/castWrap U32 i
+        i <- i + 1
+    /mem/sort order (fun a: U32, b: U32 -> Bool with [/mem/Read R].
+        da = def_pos[USize a]
+        db = def_pos[USize b]
+        if da != db. da < db else a < b
+    )
+
+    active = local (/mem/ArrayList R ActiveLocal).empty
+    defer active.deinit ()
+
+    free_pools = local ((array 5 (/mem/ArrayList R U32)) [
+        (/mem/ArrayList R U32).empty
+        (/mem/ArrayList R U32).empty
+        (/mem/ArrayList R U32).empty
+        (/mem/ArrayList R U32).empty
+        (/mem/ArrayList R U32).empty
+    ])
+    defer do
+        pi = local USize 0
+        while pi < 5.
+            free_pools[pi].deinit ()
+            pi <- pi + 1
+
+    cont_type_idxs = st.cont_type_idxs.slice ()
+
+    k = local USize 0
+    while k < n.
+        idx = USize order[k]
+        k <- k + 1
+
+        inst = insts[idx]
+        when ctx.addr_folded[idx].
+            ctx.inst_storage[idx] <- .void_s
+            continue
+
+        cur_def = def_pos[idx]
+        ;; expire active intervals whose last use is strictly before `cur_def`
+        when cur_def > 0.
+            ai = local USize 0
+            while ai < active.len ().
+                if active[ai].end_pos < cur_def.
+                    expired = active.swapRemove ai catch unreachable
+                    free_pools[expired.pool_idx].append expired.wasm_local
+                else
+                    ai <- ai + 1
+
+        irepr = abi/internalReprEx mod inst.ty cont_type_idxs
+
+        ;; rematerialize scalar constants directly on the Wasm operand stack (zero locals)
+        when irepr is .scalar _.
+            is_inline_const = match inst.op.
+                .const_bool _ | .const_i64 _ | .const_f64 _ | .func_ref _ => true
+                _ => false
+            when is_inline_const.
+                ctx.inst_storage[idx] <- .inline_const
+                ctx.inst_elided[idx] <- true
+                continue
+
+        ;; alias immutable `local_get` directly to `local_storage` (zero locals, zero copies)
+        when inst.op is .local_get lid_val.
+            lid = lid_val.toUSize ()
+            unless has_local_write[lid].
+                ctx.inst_storage[idx] <- match ctx.local_storage[lid].
+                    .void_s => .void_s
+                    .scalar l => .scalar l
+                    .pair p => .pair fc/PairLocals{ .lo = p.lo, .hi = p.hi }
+                    .mem off => .mem off
+                ctx.inst_elided[idx] <- true
+                continue
+
+        end_p = /math/max cur_def last_use_pos[idx]
+        match irepr.
+            .void_rep => ctx.inst_storage[idx] <- .void_s
+            .scalar vt => do
+                l = acquirePooledLocal R ctx @free_pools @active vt end_p
+                ctx.inst_storage[idx] <- .scalar l
+            .pair => do
+                lo = acquirePooledLocal R ctx @free_pools @active .i32 end_p
+                hi = acquirePooledLocal R ctx @free_pools @active .i32 end_p
+                ctx.inst_storage[idx] <- .pair fc/PairLocals{ .lo = lo, .hi = hi }
+            .mem => do
+                entry = mod.getType inst.ty
+                slot_off = ctx.allocFrameSlot (/instr/castWrap U32 (mty/entryByteSize entry)) entry.layout.align
+                ctx.inst_storage[idx] <- .mem slot_off

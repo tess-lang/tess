@@ -1,0 +1,746 @@
+;;; Module-wide 4-stratum unwind reachability & ABI analysis
+;;;
+;;; Computes for every `MirFunction` in a `MirModule` whether it must use the
+;;; unwinding calling convention (`can_unwind`) and the precise set of exception
+;;; tags that may escape it. Sound across all 4 Tess effect strata:
+;;;   - Phantom capability effects (erased, never unwind)
+;;;   - Abort / `/ctrl/Unwind` / checked ops / non-local exit tags
+;;;   - Tail-resumptive effects (`call_closure`, always unwinding ABI)
+;;;   - One-shot resumptive continuations (`effect_suspend` abort_cont_tag,
+;;;      `cont_resume`, `cont_resume_throw`)
+
+mids = ../ids
+mty = ../types
+minst = ../inst
+mmod = ../module
+
+public UnwindInfo = fun R: Region -> Type.
+    newtype struct {
+        .can_unwind: /mem/ArrayList R Bool = (/mem/ArrayList R Bool).empty
+        .tag_words_per_fn: USize = 0
+        .fn_tag_bits: /mem/ArrayList R U64 = (/mem/ArrayList R U64).empty
+        .fn_opaque: /mem/ArrayList R Bool = (/mem/ArrayList R Bool).empty
+        .module_uses_eh: Bool = false
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.can_unwind.deinit ()
+            self.fn_tag_bits.deinit ()
+            self.fn_opaque.deinit ()
+
+private setBit = fun bits: ptr $Rs slice U64, base: USize, idx: USize -> () with [/mem/ReadWrite Rs].
+    w = idx / 64
+    b = idx % 64
+    bits[base + w] <- bits[base + w] bor ((U64 1) bshl (/instr/castWrap U64 b))
+
+private hasBit = fun bits: ptr $Rs slice U64, base: USize, idx: USize -> Bool with [/mem/Read Rs].
+    w = idx / 64
+    b = idx % 64
+    bits[base + w] band ((U64 1) bshl (/instr/castWrap U64 b)) != 0
+
+private clearBit = fun bits: ptr $Rs slice U64, base: USize, idx: USize -> () with [/mem/ReadWrite Rs].
+    w = idx / 64
+    b = idx % 64
+    bits[base + w] <- bits[base + w] band bnot (U64 1) bshl (/instr/castWrap U64 b)
+
+private anyBitSet = fun bits: ptr $Rs slice U64, base: USize, wpf: USize -> Bool with [/mem/Read Rs].
+    i = local USize 0
+    while i < wpf.
+        when bits[base + i] != 0. return true
+        i <- i + 1
+    false
+
+private orBits = fun dst: ptr $Rd slice U64, dbase: USize, src: ptr $Rs slice U64, sbase: USize, wpf: USize -> ()
+    with [/mem/ReadWrite Rd, /mem/Read Rs].
+        i = local USize 0
+        while i < wpf.
+            dst[dbase + i] <- dst[dbase + i] bor src[sbase + i]
+            i <- i + 1
+
+private zeroBits = fun dst: ptr $Rd slice U64, dbase: USize, wpf: USize -> () with [/mem/ReadWrite Rd].
+    i = local USize 0
+    while i < wpf.
+        dst[dbase + i] <- 0
+        i <- i + 1
+
+private FnWalkCtx = fun Rm: Region, Rmod: Region, Rfn: Region, R: Region, Rel: Region -> Type.
+    struct {
+        .mod: ptr Rmod (mmod/MirModule Rm)
+        .body: ptr Rm (mmod/MirDefinedBody Rm)
+        .wpf: USize
+        .fn_tag_bits: ptr Rfn slice U64
+        .fn_opaque: ptr Rfn slice Bool
+        .label_reachable: ptr R slice Bool
+        .local_exn_bits: ptr R slice U64
+        .local_exn_opaque: ptr R slice Bool
+        .record_caller: U32
+        .seen_callee_stamp: ptr R slice U32
+        .caller_cnt: ptr R slice U32
+        .edge_callees: ptr Rel (/mem/ArrayList R U32)
+        .edge_callers: ptr Rel (/mem/ArrayList R U32)
+    }
+
+private RegionOutcome = struct {
+    .terminated: Bool = false
+    .opaque: Bool = false
+}
+
+;;; Walks `rid`, accumulating uncaught exception tags into `out_bits[out_base .. out_base + wpf]`
+;;; and returning whether the region terminates unconditionally + whether an opaque throw escapes.
+private walkRegion = fun
+    R: Region
+    ctx: ptr $Rc (FnWalkCtx $Rm $Rmod $Rfn R $Rel)
+    rid: mids/RegionId
+    out_bits: ptr $Ro slice U64
+    out_base: USize
+-> RegionOutcome with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rfn
+    /mem/ReadWrite Rel
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    mod = ctx.mod
+    body = ctx.body
+    wpf = ctx.wpf
+    reg = body.regions[rid.toUSize ()]
+    rxs = body.getRegionInsts reg
+    insts = body.insts.slice ()
+
+    terminated = local false
+    out_opaque = local false
+
+    i = local USize 0
+    while i < rxs.len.
+        when terminated. break
+        inst = insts[rxs[i].toUSize ()]
+        match inst.op.
+            .local_set ls => do
+                ;; Conservatively mark any `exn_ref` local written via `local_set` as opaque (Crit #7)
+                when
+                    ctx.local_exn_opaque.len > 0
+                    body.locals[ls.local_id.toUSize ()].ty == mod.exn_ref_ty
+                .
+                    ctx.local_exn_opaque[ls.local_id.toUSize ()] <- true
+            .throw th => do
+                when wpf > 0. setBit out_bits out_base (th.tag.toUSize ())
+                terminated <- true
+            .throw_ref exn_id => do
+                ;; Trace `local_get` of a `catch_all_ref`/`catch_tag_ref` local for exact tag precision
+                einst = insts[exn_id.toUSize ()]
+                match einst.op.
+                    .local_get lid => do
+                        li = lid.toUSize ()
+                        if li < ctx.local_exn_opaque.len.
+                            when wpf > 0. orBits out_bits out_base ctx.local_exn_bits (li * wpf) wpf
+                            when ctx.local_exn_opaque[li]. out_opaque <- true
+                        else
+                            out_opaque <- true
+                    _ => out_opaque <- true
+                terminated <- true
+            .unary u => when u.kind == .neg_checked.
+                when wpf > 0. setBit out_bits out_base (mod.reject_tag.toUSize ())
+            .binary b => when minst/binaryIsChecked b.kind.
+                when wpf > 0. setBit out_bits out_base (mod.reject_tag.toUSize ())
+            .cast c => when c.kind == .int_cast_checked or c.kind == .float_to_int_checked.
+                when wpf > 0. setBit out_bits out_base (mod.reject_tag.toUSize ())
+            .call_direct cd => do
+                ci = cd.func.toUSize ()
+                when
+                    ctx.record_caller != 0
+                    ci < ctx.seen_callee_stamp.len
+                    ctx.seen_callee_stamp[ci] != ctx.record_caller
+                .
+                    ctx.seen_callee_stamp[ci] <- ctx.record_caller
+                    ctx.caller_cnt[ci] <- ctx.caller_cnt[ci] + 1
+                    ctx.edge_callees.append (/instr/castWrap U32 ci)
+                    ctx.edge_callers.append (ctx.record_caller - 1)
+                when wpf > 0. orBits out_bits out_base ctx.fn_tag_bits (ci * wpf) wpf
+                when ctx.fn_opaque[ci]. out_opaque <- true
+            .call_closure _ => do
+                out_opaque <- true
+            .call_indirect ci => do
+                fn_ty = insts[ci.callee.toUSize ()].ty
+                when (mod.getType fn_ty).kind is .fn_ref sig.
+                    when sig.can_unwind. out_opaque <- true
+            .effect_suspend _ => do
+                ;; Abandoned continuations inject `abort_cont_tag` at `effect_suspend`
+                match mod.abort_cont_tag.
+                    val at => when wpf > 0. setBit out_bits out_base (at.toUSize ())
+                    null => out_opaque <- true
+            .cont_resume _ | .cont_resume_throw _ => do
+                out_opaque <- true
+            .ret _ | .trap | .unreachable_hint => do
+                terminated <- true
+            .br b => do
+                ctx.label_reachable[b.target.toUSize ()] <- true
+                terminated <- true
+            .br_if bi => do
+                ctx.label_reachable[bi.target.toUSize ()] <- true
+            .block blk => do
+                lid = blk.label.toUSize ()
+                ctx.label_reachable[lid] <- false
+                bo = walkRegion R ctx blk.body out_bits out_base
+                when bo.opaque. out_opaque <- true
+                terminated <- bo.terminated and not ctx.label_reachable[lid]
+            .loop_expr lp => do
+                lid = lp.label.toUSize ()
+                ctx.label_reachable[lid] <- false
+                lo = walkRegion R ctx lp.body out_bits out_base
+                when lo.opaque. out_opaque <- true
+                terminated <- lo.terminated
+            .if_expr ie => do
+                to = walkRegion R ctx ie.then_region out_bits out_base
+                when to.opaque. out_opaque <- true
+                if ie.else_region is val er.
+                    eo = walkRegion R ctx er out_bits out_base
+                    when eo.opaque. out_opaque <- true
+                    terminated <- to.terminated and eo.terminated
+                else
+                    terminated <- false
+            .switch_int sw => do
+                cs = body.getSwitchCases sw.cases
+                all_term = local true
+                ci = local USize 0
+                while ci < cs.len.
+                    co = walkRegion R ctx cs[ci].body out_bits out_base
+                    when co.opaque. out_opaque <- true
+                    unless co.terminated. all_term <- false
+                    ci <- ci + 1
+                do_o = walkRegion R ctx sw.default_region out_bits out_base
+                when do_o.opaque. out_opaque <- true
+                unless do_o.terminated. all_term <- false
+                terminated <- all_term
+            .try_table tt => do
+                if wpf <= 8.
+                    tt_stack = local (array 8 U64) undefined
+                    w0 = local USize 0
+                    while w0 < wpf.
+                        tt_stack[w0] <- 0
+                        w0 <- w0 + 1
+                    tto = walkTryTableBody R ctx tt tt_stack[0 ..< wpf] out_bits out_base
+                    when tto.opaque. out_opaque <- true
+                    terminated <- tto.terminated
+                else
+                    tt_heap = local (/mem/ArrayList R U64).empty
+                    defer tt_heap.deinit ()
+                    tt_heap.ensureCapacity wpf
+                    w0 = local USize 0
+                    while w0 < wpf.
+                        tt_heap.append 0
+                        w0 <- w0 + 1
+                    tto = walkTryTableBody R ctx tt (tt_heap.slice ()) out_bits out_base
+                    when tto.opaque. out_opaque <- true
+                    terminated <- tto.terminated
+            _ => ()
+        i <- i + 1
+
+    RegionOutcome{ .terminated = terminated, .opaque = out_opaque }
+
+private walkTryTableBody = fun
+    R: Region
+    ctx: ptr $Rc (FnWalkCtx $Rm $Rmod $Rfn R $Rel)
+    tt: minst/TryTableData
+    tt_bits: ptr $Rt slice U64
+    out_bits: ptr $Ro slice U64
+    out_base: USize
+-> RegionOutcome with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rfn
+    /mem/ReadWrite Rel
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    body = ctx.body
+    wpf = ctx.wpf
+    tto = walkRegion R ctx tt.body tt_bits 0
+    rem_opaque = local tto.opaque
+
+    clauses = body.getCatchClauses tt.catches
+    ci = local USize 0
+    while ci < clauses.len.
+        match clauses[ci].
+            .catch_tag c => do
+                tidx = c.tag.toUSize ()
+                hit = rem_opaque or (wpf > 0 and hasBit tt_bits 0 tidx)
+                when hit.
+                    ctx.label_reachable[c.target.toUSize ()] <- true
+                    when wpf > 0. clearBit tt_bits 0 tidx
+            .catch_tag_ref c => do
+                tidx = c.tag.toUSize ()
+                hit = rem_opaque or (wpf > 0 and hasBit tt_bits 0 tidx)
+                when hit.
+                    tlid = c.target.toUSize ()
+                    ctx.label_reachable[tlid] <- true
+                    when body.labels[tlid].catch_exn_local is val eloc.
+                        when wpf > 0. setBit ctx.local_exn_bits (eloc.toUSize () * wpf) tidx
+                    when wpf > 0. clearBit tt_bits 0 tidx
+            .catch_all target => do
+                hit = rem_opaque or (wpf > 0 and anyBitSet tt_bits 0 wpf)
+                when hit.
+                    ctx.label_reachable[target.toUSize ()] <- true
+                when wpf > 0. zeroBits tt_bits 0 wpf
+                rem_opaque <- false
+                break
+            .catch_all_ref target => do
+                hit = rem_opaque or (wpf > 0 and anyBitSet tt_bits 0 wpf)
+                when hit.
+                    tlid = target.toUSize ()
+                    ctx.label_reachable[tlid] <- true
+                    when body.labels[tlid].catch_exn_local is val eloc.
+                        eli = eloc.toUSize ()
+                        when wpf > 0. orBits ctx.local_exn_bits (eli * wpf) tt_bits 0 wpf
+                        when rem_opaque. ctx.local_exn_opaque[eli] <- true
+                when wpf > 0. zeroBits tt_bits 0 wpf
+                rem_opaque <- false
+                break
+        ci <- ci + 1
+
+    when wpf > 0. orBits out_bits out_base tt_bits 0 wpf
+    RegionOutcome{ .terminated = tto.terminated, .opaque = rem_opaque }
+
+private scanConstForUnwindFnRef = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    cid: mids/ConstId
+    ty: mids/MirTypeId
+    forced_sl: ptr $Rf slice Bool
+-> () with [/mem/Read Rm, /mem/Read Rmod, /mem/ReadWrite Rf].
+    cv = mod.consts[cid.toUSize ()]
+    entry = mod.getType ty
+    match cv.
+        .func_ref fid => when entry.kind is .fn_ref sig.
+            when sig.can_unwind.
+                tidx = fid.toUSize ()
+                when tidx < forced_sl.len and mod.functions[tidx].body_kind == .defined.
+                    forced_sl[tidx] <- true
+        .aggregate rng => do
+            cargs = mod.const_args.getSlice rng
+            match entry.kind.
+                .struct_ty st => do
+                    flds = mod.types.getStructFields st.fields
+                    i = local USize 0
+                    while i < cargs.len and i < flds.len.
+                        scanConstForUnwindFnRef mod cargs[i] flds[i].ty forced_sl
+                        i <- i + 1
+                .array_ty ar => do
+                    i = local USize 0
+                    while i < cargs.len.
+                        scanConstForUnwindFnRef mod cargs[i] ar.elem forced_sl
+                        i <- i + 1
+                .optional_ty o => do
+                    when cargs.len >= 1.
+                        scanConstForUnwindFnRef mod cargs[0] o.payload forced_sl
+                _ => ()
+        _ => ()
+
+private walkFnBody = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    bp: ptr Rm (mmod/MirDefinedBody Rm)
+    wpf: USize
+    has_try: Bool
+    record_caller: U32
+    fn_bits: ptr R slice U64
+    fn_op: ptr R slice Bool
+    lreach_buf: ptr $Rlb (/mem/ArrayList R Bool)
+    exn_bits_buf: ptr $Reb (/mem/ArrayList R U64)
+    exn_op_buf: ptr $Reo (/mem/ArrayList R Bool)
+    stamp_sl: ptr R slice U32
+    cnt_sl: ptr R slice U32
+    edge_callees: ptr $Rel (/mem/ArrayList R U32)
+    edge_callers: ptr Rel (/mem/ArrayList R U32)
+    tb: ptr R slice U64
+-> RegionOutcome with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rlb
+    /mem/ReadWrite Reb
+    /mem/ReadWrite Reo
+    /mem/ReadWrite Rel
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    n_lbl = bp.labels.len ()
+    while lreach_buf.len () < n_lbl.
+        lreach_buf.append false
+    lr_sl = (lreach_buf.slice ())[0 ..< n_lbl]
+    li0 = local USize 0
+    while li0 < n_lbl.
+        lr_sl[li0] <- false
+        li0 <- li0 + 1
+
+    eb_sl = local /mem/emptySlice R U64
+    eo_sl = local /mem/emptySlice R Bool
+    when has_try.
+        n_loc = bp.locals.len ()
+        need_eb = n_loc * wpf
+        while exn_bits_buf.len () < need_eb.
+            exn_bits_buf.append 0
+        while exn_op_buf.len () < n_loc.
+            exn_op_buf.append false
+        eb_sl <- (exn_bits_buf.slice ())[0 ..< need_eb]
+        eo_sl <- (exn_op_buf.slice ())[0 ..< n_loc]
+        lo0 = local USize 0
+        while lo0 < n_loc.
+            eo_sl[lo0] <- false
+            lo0 <- lo0 + 1
+        eb0 = local USize 0
+        while eb0 < need_eb.
+            eb_sl[eb0] <- 0
+            eb0 <- eb0 + 1
+
+    wctx = local (FnWalkCtx Rm Rmod R R Rel){
+        .mod = mod
+        .body = bp
+        .wpf = wpf
+        .fn_tag_bits = fn_bits
+        .fn_opaque = fn_op
+        .label_reachable = lr_sl
+        .local_exn_bits = eb_sl
+        .local_exn_opaque = eo_sl
+        .record_caller = record_caller
+        .seen_callee_stamp = stamp_sl
+        .caller_cnt = cnt_sl
+        .edge_callees = edge_callees
+        .edge_callers = edge_callers
+    }
+
+    when wpf > 0. zeroBits tb 0 wpf
+    walkRegion R @wctx bp.entry tb 0
+
+public computeUnwindInfo = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+-> UnwindInfo R with [/mem/Read Rm, /mem/Read Rmod, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    nf = mod.functions.len ()
+    nt = mod.tags.len ()
+    wpf = (nt + 63) / 64
+
+    info = local (UnwindInfo R){ .tag_words_per_fn = wpf }
+    ok = local false
+    defer when not ok. info.deinit ()
+
+    info.can_unwind.ensureCapacity nf
+    info.fn_opaque.ensureCapacity nf
+    info.fn_tag_bits.ensureCapacity (nf * wpf)
+
+    forced_abi = local (/mem/ArrayList R Bool).empty
+    defer forced_abi.deinit ()
+    forced_abi.ensureCapacity nf
+
+    i0 = local USize 0
+    while i0 < nf.
+        info.can_unwind.append false
+        info.fn_opaque.append false
+        forced_abi.append false
+        w0 = local USize 0
+        while w0 < wpf.
+            info.fn_tag_bits.append 0
+            w0 <- w0 + 1
+        i0 <- i0 + 1
+
+    ;; Scan module for closure targets, unwinding fn_ref targets, module_uses_eh, and direct call edges
+    fs = mod.functions.slice ()
+    forced_sl = forced_abi.slice ()
+
+    fn_has_try = local (/mem/ArrayList R Bool).empty
+    defer fn_has_try.deinit ()
+    fn_has_try.ensureCapacity nf
+    seen_callee_stamp = local (/mem/ArrayList R U32).empty
+    defer seen_callee_stamp.deinit ()
+    seen_callee_stamp.ensureCapacity nf
+    caller_cnt = local (/mem/ArrayList R U32).empty
+    defer caller_cnt.deinit ()
+    caller_cnt.ensureCapacity nf
+    zi0 = local USize 0
+    while zi0 < nf.
+        fn_has_try.append false
+        seen_callee_stamp.append 0
+        caller_cnt.append 0
+        zi0 <- zi0 + 1
+
+    fn_has_try_sl = fn_has_try.slice ()
+    stamp_sl = seen_callee_stamp.slice ()
+    cnt_sl = caller_cnt.slice ()
+    edge_callees = local (/mem/ArrayList R U32).empty
+    defer edge_callees.deinit ()
+    edge_callers = local (/mem/ArrayList R U32).empty
+    defer edge_callers.deinit ()
+
+    fi0 = local USize 0
+    while fi0 < nf.
+        f = fs[fi0]
+        when f.body_kind == .defined.
+            when f.is_closure_body. forced_sl[fi0] <- true
+            when f.defined_body is val bp.
+                insts = bp.insts.slice ()
+                ii = local USize 0
+                while ii < insts.len.
+                    match insts[ii].op.
+                        .make_closure mc => do
+                            tidx = mc.func.toUSize ()
+                            when tidx < nf and fs[tidx].body_kind == .defined.
+                                forced_sl[tidx] <- true
+                        .func_ref fid => do
+                            when (mod.getType insts[ii].ty).kind is .fn_ref sig.
+                                when sig.can_unwind.
+                                    tidx = fid.toUSize ()
+                                    when tidx < nf and fs[tidx].body_kind == .defined.
+                                        forced_sl[tidx] <- true
+                        .const_ref cid => scanConstForUnwindFnRef mod cid insts[ii].ty forced_sl
+                        .try_table _ => do
+                            info.module_uses_eh <- true
+                            fn_has_try_sl[fi0] <- true
+                        .throw_ref _ => do
+                            info.module_uses_eh <- true
+                            fn_has_try_sl[fi0] <- true
+                        .throw _ | .effect_suspend _ | .cont_resume _ | .cont_resume_throw _ =>
+                            info.module_uses_eh <- true
+                        .unary u => when u.kind == .neg_checked. info.module_uses_eh <- true
+                        .binary b => when minst/binaryIsChecked b.kind. info.module_uses_eh <- true
+                        .cast c => when c.kind == .int_cast_checked or c.kind == .float_to_int_checked. info.module_uses_eh <- true
+                        _ => ()
+                    ii <- ii + 1
+                ;; For `try_table` / `throw_ref` functions, record all direct call edges upfront because
+                ;; newly caught tags can make catch labels (and their calls) newly reachable on later waves.
+                when fn_has_try_sl[fi0] and not mmod/exportForbidsUnwind mod.target f.export_spec.
+                    stamp = /instr/castWrap U32 (fi0 + 1)
+                    ii2 = local USize 0
+                    while ii2 < insts.len.
+                        when insts[ii2].op is .call_direct cd.
+                            ci = cd.func.toUSize ()
+                            when ci < nf and stamp_sl[ci] != stamp.
+                                stamp_sl[ci] <- stamp
+                                cnt_sl[ci] <- cnt_sl[ci] + 1
+                                edge_callees.append (/instr/castWrap U32 ci)
+                                edge_callers.append (/instr/castWrap U32 fi0)
+                        ii2 <- ii2 + 1
+        fi0 <- fi0 + 1
+
+    ;; Also scan global constant initializers for unwinding fn_refs (e.g. static vtables)
+    gs = mod.globals.slice ()
+    gi0 = local USize 0
+    while gi0 < gs.len.
+        when gs[gi0].init is .const_val cid.
+            scanConstForUnwindFnRef mod cid gs[gi0].ty forced_sl
+        gi0 <- gi0 + 1
+
+    ;; Single initial walk of every defined function: computes local/initial escaping tags
+    ;;    AND records exact reachable `.call_direct` edges for non-`try_table` functions so they
+    ;;    never need to be re-walked by `walkRegion` during fixpoint propagation.
+    tmp_buf = local (/mem/ArrayList R U64).empty
+    defer tmp_buf.deinit ()
+    tw0 = local USize 0
+    while tw0 < wpf.
+        tmp_buf.append 0
+        tw0 <- tw0 + 1
+
+    lreach_buf = local (/mem/ArrayList R Bool).empty
+    defer lreach_buf.deinit ()
+    exn_bits_buf = local (/mem/ArrayList R U64).empty
+    defer exn_bits_buf.deinit ()
+    exn_op_buf = local (/mem/ArrayList R Bool).empty
+    defer exn_op_buf.deinit ()
+
+    prop_queue = local (/mem/ArrayList R U32).empty
+    defer prop_queue.deinit ()
+    prop_queue.ensureCapacity nf
+    in_prop = local (/mem/ArrayList R Bool).empty
+    defer in_prop.deinit ()
+    in_prop.ensureCapacity nf
+    try_queue = local (/mem/ArrayList R U32).empty
+    defer try_queue.deinit ()
+    in_try = local (/mem/ArrayList R Bool).empty
+    defer in_try.deinit ()
+    in_try.ensureCapacity nf
+    wi_init = local USize 0
+    while wi_init < nf.
+        in_prop.append false
+        in_try.append false
+        wi_init <- wi_init + 1
+
+    in_prop_sl = in_prop.slice ()
+    in_try_sl = in_try.slice ()
+    fn_bits = info.fn_tag_bits.slice ()
+    fn_op = info.fn_opaque.slice ()
+    tb = tmp_buf.slice ()
+
+    ;; Walk bottom-up (`nf - 1` down to `0`) so callees lowered after callers populate first
+    fi_init = local nf
+    while fi_init > 0.
+        fi_init <- fi_init - 1
+        fi = fi_init
+        when
+            fs[fi].body_kind == .defined
+            not mmod/exportForbidsUnwind mod.target fs[fi].export_spec
+        .
+            when fs[fi].defined_body is val bp.
+                rec_caller = if fn_has_try_sl[fi]. U32 0 else /instr/castWrap U32 (fi + 1)
+                res = walkFnBody R mod bp wpf fn_has_try_sl[fi] rec_caller fn_bits fn_op @lreach_buf @exn_bits_buf @exn_op_buf stamp_sl cnt_sl @edge_callees @edge_callers tb
+
+                fn_changed = local false
+                base = fi * wpf
+                wi = local USize 0
+                while wi < wpf.
+                    nv = fn_bits[base + wi] bor tb[wi]
+                    when nv != fn_bits[base + wi].
+                        fn_bits[base + wi] <- nv
+                        fn_changed <- true
+                    wi <- wi + 1
+                when res.opaque and not fn_op[fi].
+                    fn_op[fi] <- true
+                    fn_changed <- true
+                when fn_changed.
+                    in_prop_sl[fi] <- true
+                    prop_queue.append (/instr/castWrap U32 fi)
+
+    ;; Build CSR reverse call graph `caller_off` / `caller_edges`
+    caller_off = local (/mem/ArrayList R U32).empty
+    defer caller_off.deinit ()
+    caller_off.ensureCapacity (nf + 1)
+    caller_cur = local (/mem/ArrayList R U32).empty
+    defer caller_cur.deinit ()
+    caller_cur.ensureCapacity nf
+    running = local U32 0
+    co0 = local USize 0
+    while co0 < nf.
+        caller_off.append running
+        caller_cur.append running
+        running <- running + cnt_sl[co0]
+        co0 <- co0 + 1
+    caller_off.append running
+
+    caller_edges = local (/mem/ArrayList R U32).empty
+    defer caller_edges.deinit ()
+    n_edges = USize running
+    caller_edges.ensureCapacity n_edges
+    ce0 = local USize 0
+    while ce0 < n_edges.
+        caller_edges.append 0
+        ce0 <- ce0 + 1
+
+    off_sl = caller_off.slice ()
+    cur_sl = caller_cur.slice ()
+    edges_sl = caller_edges.slice ()
+    ec_sl = edge_callees.slice ()
+    er_sl = edge_callers.slice ()
+    ei0 = local USize 0
+    while ei0 < ec_sl.len.
+        callee_i = USize ec_sl[ei0]
+        pos = USize cur_sl[callee_i]
+        edges_sl[pos] <- er_sl[ei0]
+        cur_sl[callee_i] <- cur_sl[callee_i] + 1
+        ei0 <- ei0 + 1
+
+    ;; Dual-FIFO wave propagation to fixpoint:
+    ;;    - Non-`try_table` callers update in O(wpf) bitwise-OR directly from CSR edges (no re-walk!).
+    ;;    - `try_table` callers are deferred until `prop_queue` drains so callees converge first.
+    prop_head = local USize 0
+    try_head = local USize 0
+    while prop_head < prop_queue.len () or try_head < try_queue.len ().
+        while prop_head < prop_queue.len ().
+            ci = USize prop_queue[prop_head]
+            prop_head <- prop_head + 1
+            in_prop_sl[ci] <- false
+            cbase = ci * wpf
+            cop = fn_op[ci]
+            c_lo = USize off_sl[ci]
+            c_hi = USize off_sl[ci + 1]
+            ei = local c_lo
+            while ei < c_hi.
+                caller_i = USize edges_sl[ei]
+                if fn_has_try_sl[caller_i].
+                    unless in_try_sl[caller_i].
+                        in_try_sl[caller_i] <- true
+                        try_queue.append (/instr/castWrap U32 caller_i)
+                else
+                    pbase = caller_i * wpf
+                    p_changed = local false
+                    wi = local USize 0
+                    while wi < wpf.
+                        nv = fn_bits[pbase + wi] bor fn_bits[cbase + wi]
+                        when nv != fn_bits[pbase + wi].
+                            fn_bits[pbase + wi] <- nv
+                            p_changed <- true
+                        wi <- wi + 1
+                    when cop and not fn_op[caller_i].
+                        fn_op[caller_i] <- true
+                        p_changed <- true
+                    when p_changed and not in_prop_sl[caller_i].
+                        in_prop_sl[caller_i] <- true
+                        prop_queue.append (/instr/castWrap U32 caller_i)
+                ei <- ei + 1
+
+        when try_head < try_queue.len ().
+            fi = USize try_queue[try_head]
+            try_head <- try_head + 1
+            in_try_sl[fi] <- false
+            when fs[fi].defined_body is val bp.
+                res = walkFnBody R mod bp wpf true 0 fn_bits fn_op @lreach_buf @exn_bits_buf @exn_op_buf stamp_sl cnt_sl @edge_callees @edge_callers tb
+
+                fn_changed = local false
+                base = fi * wpf
+                wi = local USize 0
+                while wi < wpf.
+                    nv = fn_bits[base + wi] bor tb[wi]
+                    when nv != fn_bits[base + wi].
+                        fn_bits[base + wi] <- nv
+                        fn_changed <- true
+                    wi <- wi + 1
+                when res.opaque and not fn_op[fi].
+                    fn_op[fi] <- true
+                    fn_changed <- true
+                when fn_changed and not in_prop_sl[fi].
+                    in_prop_sl[fi] <- true
+                    prop_queue.append (/instr/castWrap U32 fi)
+
+    ;; Finalize `can_unwind[fi]` (escaping tags OR opaque OR forced ABI contract)
+    cu = info.can_unwind.slice ()
+    fn_bits2 = info.fn_tag_bits.slice ()
+    fn_op2 = info.fn_opaque.slice ()
+    fi2 = local USize 0
+    while fi2 < nf.
+        when
+            fs[fi2].body_kind == .defined
+            not mmod/exportForbidsUnwind mod.target fs[fi2].export_spec
+        .
+            has_escape = fn_op2[fi2] or (wpf > 0 and anyBitSet fn_bits2 (fi2 * wpf) wpf)
+            when has_escape or forced_sl[fi2].
+                cu[fi2] <- true
+                info.module_uses_eh <- true
+        fi2 <- fi2 + 1
+
+    ok <- true
+    info
+
+public computeCanUnwindModule = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+-> /mem/ArrayList R Bool with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    info = local computeUnwindInfo R mod
+    defer info.deinit ()
+    out = local (/mem/ArrayList R Bool).empty
+    ok = local false
+    defer when not ok. out.deinit ()
+    out.appendSlice (info.can_unwind.slice ())
+    ok <- true
+    out

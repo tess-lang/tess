@@ -1,0 +1,2074 @@
+;;; Shared CLI driver & compilation pipeline.
+;;; Parameterized by a comptime `~/driver/runtime_iface/RuntimeBackend` so `tess-min`
+;;; (`src/main_min.tess` -> `StubRuntime`) stays zero-dep while production `tess`
+;;; (`src/main.tess` -> `WasmtimeRuntime`) activates embedded Wasmtime.
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+proj = ~/core/project
+tk = ~/text/token
+lex = ~/text/lexer
+psr = ~/text/parser
+red = ~/text/reduce
+dmp = ~/text/dump
+tm = ~/ir/term
+irmod = ~/ir/module
+pr = ~/ir/pretty
+elab = ~/sema/elab/elab
+mmod = ~/mir/module
+mfmt = ~/mir/format
+mver = ~/mir/verify
+vgpu = ~/mir/verify_gpu
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+mopt = ~/mir/opt/pipeline
+qem = ~/qbe/emitter
+cem = ~/c/emitter
+chem = ~/c/header_emit
+spvem = ~/spv/emitter
+spvdis = ~/spv/dis
+spvman = ~/spv/manifest
+wem = ~/wasm/emitter
+wabim = ~/wasm/abi_manifest
+cli = ~/driver/cli
+nat = ~/driver/native
+srb = ~/driver/soft_rt_build
+sopt = ~/driver/spirv_opt
+wopt = ~/driver/wasm_opt
+trun = ~/driver/test_runner
+cmds = ~/driver/commands
+docgen = ~/driver/docgen
+mm = ~/driver/module_meta
+cache = ~/driver/cache
+watch = ~/driver/watch
+bnat = ~/driver/build_native
+rif = ~/driver/runtime_iface
+qif = ~/driver/qbe_iface
+lsess = ~/lsp/session
+lsrv = ~/lsp/server
+
+public compiler_version : ptr 'Constant slice U8 = "0.1.0"
+
+private parseEmitKindStr = fun s: ptr $Rs slice U8 -> cli/EmitKind with [/mem/Read Rs].
+    if /str/eql s "staticlib". .static_lib
+    else if /str/eql s "sharedlib". .shared_lib
+    else if /str/eql s "exe". .exe
+    else .auto
+
+private appendDefaultNativeLibName = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    base_name: ptr $Rb slice U8
+    kind: nat/ArtifactKind
+    target: tgt/Target
+-> () with [
+    /mem/Read Rb
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /host/Interop
+    /ctrl/Err
+].
+    is_win = tgt/isWindowsResolved target
+    os = tgt/resolvedOs target
+    match kind.
+        .static_lib => do
+            if is_win.
+                out.appendSlice base_name
+                out.appendSlice ".lib"
+            else
+                unless /str/startsWith base_name "lib".
+                    out.appendSlice "lib"
+                out.appendSlice base_name
+                out.appendSlice ".a"
+        .shared_lib => do
+            if is_win.
+                out.appendSlice base_name
+                out.appendSlice ".dll"
+            else if os == .macos.
+                unless /str/startsWith base_name "lib".
+                    out.appendSlice "lib"
+                out.appendSlice base_name
+                out.appendSlice ".dylib"
+            else
+                unless /str/startsWith base_name "lib".
+                    out.appendSlice "lib"
+                out.appendSlice base_name
+                out.appendSlice ".so"
+        .exe => do
+            out.appendSlice base_name
+            when is_win and not /str/endsWith base_name ".exe".
+                out.appendSlice ".exe"
+
+private formatDefaultHeaderPath = fun
+    R: Region
+    out_path: ptr $Ro slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    hdr = local (/mem/ArrayList R U8).empty
+    unwind defer hdr.deinit ()
+    stem = local out_path
+    if /str/endsWith out_path ".dylib" and out_path.len > 6.
+        stem <- out_path[0 ..< (out_path.len - 6)]
+    else if (/str/endsWith out_path ".lib" or /str/endsWith out_path ".dll" or /str/endsWith out_path ".exe") and out_path.len > 4.
+        stem <- out_path[0 ..< (out_path.len - 4)]
+    else if /str/endsWith out_path ".so" and out_path.len > 3.
+        stem <- out_path[0 ..< (out_path.len - 3)]
+    else if /str/endsWith out_path ".a" and out_path.len > 2.
+        stem <- out_path[0 ..< (out_path.len - 2)]
+    else ()
+    hdr.appendSlice stem
+    hdr.appendSlice ".h"
+    hdr
+
+private makeLibSymPrefix = fun
+    R: Region
+    seed: ptr $Rs slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    h = /hash/fnv1aBytes seed
+    hex = "0123456789abcdef"
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.appendSlice "tess_l_"
+    i = local USize 0
+    while i < 8.
+        shift = /instr/castWrap U64 ((7 - i) * 4)
+        nib = /instr/castWrap USize ((h bshr shift) band 0xF)
+        out.append hex[nib]
+        i <- i + 1
+    out.append (U8 '_')
+    out
+
+public renderCollectedDiags = fun
+    cdb: ptr $Rc (db/CompilerDb $R)
+    dlist: ptr $Rd (dg/DiagList R)
+    stage: ptr 'Constant slice U8
+    render_opts: dg/RenderOptions
+-> dg/RenderSummary with [/mem/Read Rc, /mem/Read Rd, /mem/Read R, /host/Interop].
+    ds = dlist.items ()
+    summary = local dg/RenderSummary{}
+    i = local USize 0
+    while i < ds.len.
+        dp = dlist.items_buf.getPtr i catch unreachable
+        sev : dg/Severity = if
+            render_opts.warnings_as_errors
+            dp.severity == .warn
+        .
+            .fail else dp.severity
+        skip = local render_opts.quiet and sev == .warn
+        unless skip.
+            j = local USize 0
+            while j < i.
+                pp = dlist.items_buf.getPtr j catch unreachable
+                psev : dg/Severity = if
+                    render_opts.warnings_as_errors
+                    pp.severity == .warn
+                .
+                    .fail else pp.severity
+                when
+                    psev == sev
+                    pp.loc.source == dp.loc.source
+                    pp.loc.span.start == dp.loc.span.start
+                    pp.loc.span.end == dp.loc.span.end
+                    /str/eql (pp.msgSlice ()) (dp.msgSlice ())
+                .
+                    skip <- true
+                    break
+                j <- j + 1
+        unless skip.
+            if sev == .fail.
+                if summary.errors >= render_opts.max_errors.
+                    summary.suppressed_errors <- summary.suppressed_errors + 1
+                else
+                    summary.errors <- summary.errors + 1
+                    maybe_sf : opt ptr R (sp/SourceFile R) = if dp.loc.source.isValid ().
+                        cdb.sourcePtr dp.loc.source
+                    else null
+                    dg/renderDiagnosticWithOpts R dp stage maybe_sf render_opts
+            else
+                when sev == .warn. summary.warnings <- summary.warnings + 1
+                maybe_sf : opt ptr R (sp/SourceFile R) = if dp.loc.source.isValid ().
+                    cdb.sourcePtr dp.loc.source
+                else null
+                dg/renderDiagnosticWithOpts R dp stage maybe_sf render_opts
+        i <- i + 1
+
+    when summary.suppressed_errors > 0 and render_opts.format == .human.
+        /io/stderr.writeAll "note: "
+        /io/stderr.writeUInt (U64 summary.suppressed_errors)
+        /io/stderr.writeAll " additional error(s) suppressed (`--max-errors="
+        /io/stderr.writeUInt (U64 render_opts.max_errors)
+        /io/stderr.writeAll "`)\n"
+
+    when render_opts.format == .json.
+        total_errs = summary.errors + summary.suppressed_errors
+        dg/renderJsonSummary (total_errs == 0) total_errs summary.warnings
+
+    summary
+
+public hasEffectiveErrors = fun dlist: ptr $Rd (dg/DiagList $R), render_opts: dg/RenderOptions -> Bool
+    with [/mem/Read Rd].
+        dlist.hasErrors () or (render_opts.warnings_as_errors and dlist.warn_count > 0)
+
+private hasStdlibDir = fun R: Region, dir: ptr $Rs slice U8 -> Bool
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, db/SourceLoader R, /ctrl/Err].
+        probe = local proj/resolveJoin R dir "io.tess"
+        defer probe.deinit ()
+        (db/SourceLoader R).fileExists (probe.slice ())
+
+public resolveStdlibRoot = fun
+    R: Region
+    cli_stdlib: opt ptr 'Constant slice U8
+-> opt (/mem/ArrayList R U8) with [
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    db/SourceLoader R
+    /host/Interop
+    /ctrl/Err
+].
+    ;; Explicit `--stdlib-root`
+    when cli_stdlib is val s.
+        out = local proj/normalizePath R s
+        return out
+
+    ;; `$TESS_STDLIB_ROOT`
+    env_opt : opt ptr 'Constant slice U8 = (/host/envGet "TESS_STDLIB_ROOT") catch null
+    when env_opt is val es.
+        when es.len > 0.
+            out = local proj/normalizePath R es
+            return out
+
+    ;; Walk upward from the binary directory (`/proc/self/exe`) looking for `std/io.tess`
+    exe_opt : opt ptr R slice U8 = (/fs/realpath R "/proc/self/exe") catch null
+    when exe_opt is val exe_path.
+        defer /mem/free exe_path
+        cur = local proj/dirName exe_path
+        depth = local USize 0
+        while depth < 6.
+            dir = cur orelse break
+            cand = local proj/resolveJoin R dir "std"
+            if hasStdlibDir R (cand.slice ()). return cand else cand.deinit ()
+            parent = proj/dirName dir
+            when parent is val p, /str/eql p dir. break
+            cur <- parent
+            depth <- depth + 1
+
+    ;; Sibling `std/` relative to cwd
+    cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+    when cwd_opt is val cwd_p.
+        defer /mem/free cwd_p
+        c3 = local proj/resolveJoin R cwd_p "std"
+        if hasStdlibDir R (c3.slice ()). return c3 else c3.deinit ()
+        c4 = local proj/resolveJoin R cwd_p "../std"
+        if hasStdlibDir R (c4.slice ()). return c4 else c4.deinit ()
+
+    null
+
+private resolveAbsPath = fun
+    R: Region
+    path: ptr $Rp slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+    rp_opt : opt ptr R slice U8 = (/fs/realpath R path) catch null
+    when rp_opt is val rp.
+        defer /mem/free rp
+        return proj/normalizePath R rp
+    cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+    when cwd_opt is val cwd_p.
+        defer /mem/free cwd_p
+        return proj/resolveJoin R cwd_p path
+    proj/normalizePath R path
+
+private printTimingLine = fun
+    label: ptr 'Constant slice U8
+    ns_start: I64
+    ns_end: I64
+-> () with [/host/Interop].
+    delta = if ns_end > ns_start. /instr/castWrap U64 (ns_end - ns_start) else U64 0
+    ms = delta / U64 1_000_000
+    /io/stderr.writeAll "  "
+    /io/stderr.writeAll label
+    /io/stderr.writeAll ": "
+    /io/stderr.writeUInt ms
+    /io/stderr.writeAll " ms\n"
+
+private writeOutputFileOrStdout = fun
+    path: ptr $Rp slice U8
+    bytes: ptr $R slice U8
+    atomic: Bool
+    render_opts: dg/RenderOptions
+-> I32 with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsWrite R, /host/Interop].
+    when /str/eql path "-".
+        /io/stdout.writeAll bytes
+        return I32 0
+    when proj/dirName path is val od, od.len > 0.
+        (/fs/mkdir R od) catch ()
+    when atomic.
+        tmp = local (/mem/ArrayList R U8).empty
+        defer tmp.deinit ()
+        (do
+            tmp.appendSlice path
+            tmp.appendSlice ".tmp."
+            ns_buf = local [U8 0] ** 24
+            ns_s = /str/formatInt (@ns_buf)[0 ..< 24] (/host/clockNow ()) catch unreachable
+            tmp.appendSlice ns_s
+            /fs/writeFile (tmp.slice ()) bytes
+            /fs/rename R (tmp.slice ()) path) catch do
+                (/fs/remove R (tmp.slice ())) catch ()
+                dg/renderPlainErrorWithOpts "io" "failed to atomically write output file" render_opts
+                return I32 2
+        return I32 0
+    /fs/writeFile path bytes catch do
+        dg/renderPlainErrorWithOpts "io" "failed to write output file" render_opts
+        return I32 2
+    I32 0
+
+private isBuildStepArg = fun R: Region, ip: ptr 'Constant slice U8, has_manifest_flag: Bool -> Bool
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        when /str/eql ip "-" or /str/endsWith ip ".tess". return false
+        when has_manifest_flag. return true
+        st_opt : opt /fs/FileStat = (/fs/stat R ip) catch null
+        st = st_opt orelse return true
+        when st.kind == .directory.
+            man_cand = local proj/resolveJoin R ip proj/manifest_filename
+            defer man_cand.deinit ()
+            return not /fs/exists R (man_cand.slice ())
+        false
+
+private targetCacheName = fun t: tgt/Target -> ptr 'Constant slice U8 with [/host/Interop].
+    match tgt/resolvedArch t.
+        .wasm32 => "wasm32"
+        .x86_64 => match tgt/resolvedOs t.
+            .windows => "x86_64-windows"
+            .macos => "x86_64-macos"
+            _ => "x86_64-linux"
+        .aarch64 => match tgt/resolvedOs t.
+            .windows => "aarch64-windows"
+            .macos => "aarch64-macos"
+            _ => "aarch64-linux"
+        .spirv32 => "spirv32"
+        .spirv64 => "spirv64"
+
+private compileSpirvBuffer = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+    mm_mod: ptr $Rmod (mmod/MirModule R)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    mode: tgt/BuildMode
+    mir_opt: tgt/OptLevel
+    render_opts: dg/RenderOptions
+    out_spv: ptr $Rspv (/mem/ArrayList R U8)
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Rspv
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    ;; GPU MIR optimization (always runs on SPIR-V codegen)
+    t_go0 = /host/clockNow ()
+    gopt_ok = local true
+    (mopt/optimizeForGpu R mm_mod mir_opt opts.verify_each_pass) catch do
+        gopt_ok <- false
+    t_go1 = /host/clockNow ()
+    when opts.timings. printTimingLine "mir-opt" t_go0 t_go1
+    unless gopt_ok.
+        dg/renderPlainErrorWithOpts "mir-opt" "GPU MIR optimization failed" render_opts
+        return I32 1
+
+    ;; GPU legality verification
+    vrep = vgpu/check R mm_mod
+    unless vrep.ok.
+        vmsg = if vrep.message.len > 0. vrep.message else "module violates GPU shader legality rules"
+        dg/renderPlainErrorWithOpts "gpu-verify" vmsg render_opts
+        return I32 1
+
+    ;; Direct SPIR-V 1.6 emission
+    t_se0 = /host/clockNow ()
+    spv_opt_buf : opt (/mem/ArrayList R U8) = (spvem/emitModule R mm_mod interner spvem/EmitOptions{
+        .emit_debug_names = mode != .release_fast
+    }) catch null
+    t_se1 = /host/clockNow ()
+    when opts.timings. printTimingLine "spv-emit" t_se0 t_se1
+    spv_buf = local (spv_opt_buf orelse do
+        dg/renderPlainErrorWithOpts "codegen" "SPIR-V code generation failed" render_opts
+        return I32 1)
+    defer spv_buf.deinit ()
+
+    ;; Optional `spirv-opt` post-pass
+    eff_spv_opt : sopt/Level = opts.explicit_spirv_opt orelse sopt/modeDefaultLevel mode
+    when eff_spv_opt != .none.
+        t_so0 = /host/clockNow ()
+        ores_opt : opt (sopt/OptResult R) = (sopt/optimize R (spv_buf.slice ()) eff_spv_opt) catch null
+        t_so1 = /host/clockNow ()
+        if ores_opt is val ores_v.
+            ores = local ores_v
+            defer ores.deinit ()
+            match ores.status.
+                .ok => do
+                    spv_buf.deinit ()
+                    spv_buf <- ores.bytes
+                    ores.bytes <- (/mem/ArrayList R U8).empty
+                    when opts.timings. printTimingLine "spirv-opt" t_so0 t_so1
+                .not_found => do
+                    when opts.explicit_spirv_opt != null.
+                        dg/renderPlainErrorWithOpts "opt" "`spirv-opt` not found on PATH (pass `--no-spirv-opt` to skip)" render_opts
+                        return I32 1
+                    unless opts.quiet.
+                        /io/stderr.writeAll "warning: `spirv-opt` not found on PATH; emitting unoptimized SPIR-V\n"
+                .failed => do
+                    unless opts.quiet.
+                        summary = sopt/firstLine (ores.stderr.slice ())
+                        if summary.len > 0.
+                            /io/stderr.writeAll "warning: `spirv-opt` skipped ("
+                            /io/stderr.writeAll summary
+                            /io/stderr.writeAll "); using unoptimized SPIR-V\n"
+                        else
+                            /io/stderr.writeAll "warning: `spirv-opt` failed; using unoptimized SPIR-V\n"
+        else when not opts.quiet.
+            /io/stderr.writeAll "warning: spirv-opt failed to spawn; using unoptimized SPIR-V\n"
+
+    ;; Optional `spirv-val` validation (`--validate`)
+    when opts.validate_output.
+        t_sv0 = /host/clockNow ()
+        vres_opt : opt (sopt/ValResult R) = (sopt/validate R (spv_buf.slice ())) catch null
+        t_sv1 = /host/clockNow ()
+        vres = local (vres_opt orelse do
+            dg/renderPlainErrorWithOpts "validate" "SPIR-V validation failed to spawn" render_opts
+            return I32 1)
+        defer vres.deinit ()
+        match vres.status.
+            .ok => when opts.timings. printTimingLine "spirv-val" t_sv0 t_sv1
+            .not_found => do
+                dg/renderPlainErrorWithOpts "validate" "`spirv-val` not found on PATH (required for `--validate` on SPIR-V targets)" render_opts
+                return I32 1
+            .failed => do
+                err_sl = vres.stderr.slice ()
+                if err_sl.len > 0.
+                    dg/renderPlainErrorWithOpts "validate" err_sl render_opts
+                else
+                    dg/renderPlainErrorWithOpts "validate" "SPIR-V validation failed" render_opts
+                return I32 1
+
+    out_spv.clear ()
+    out_spv.appendSlice (spv_buf.slice ())
+    I32 0
+
+private storeCacheForDb = fun
+    cache_dir: ptr $Rcd slice U8
+    key_inputs: cache/KeyInputs $R
+    cdb: ptr $Rdb (db/CompilerDb R)
+    wasm_bytes: ptr $Rw slice U8
+    meta_opt: opt ptr $Rm (mm/ModuleMeta R)
+-> () with [
+    /mem/Read Rcd
+    /mem/Read Rdb
+    /mem/Read Rw
+    /mem/Read Rm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /ctrl/Err
+].
+    dep_owned = local cache/collectLoadedFilePaths R cdb
+    defer do
+        ds = dep_owned.slice ()
+        di = local USize 0
+        while di < ds.len.
+            ds[di].deinit ()
+            di <- di + 1
+        dep_owned.deinit ()
+
+    dep_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+    defer dep_slices.deinit ()
+    ds = dep_owned.slice ()
+    di = local USize 0
+    while di < ds.len.
+        dep_slices.append (ds[di].slice ())
+        di <- di + 1
+    cache/storeArtifact R cache_dir key_inputs (dep_slices.slice ()) wasm_bytes meta_opt
+
+private readStdinAll = fun R: Region -> /mem/ArrayList R U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        unwind defer out.deinit ()
+        buf = local [U8 0] ** 4096
+        loop do
+            n = /host/stdinRead (@buf)[0 ..< 4096]
+            when n == 0. break
+            out.appendSlice (@buf)[0 ..< n]
+        out
+
+private loadSourceOrStdin = fun
+    cdb: ptr $Rc (db/CompilerDb $R)
+    path: ptr $Rp slice U8
+-> db/SourceLoadResult with [
+    /mem/Read Rp
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    db/SourceLoader R
+    /host/Interop
+].
+    when /str/eql path "-".
+        buf_opt : opt (/mem/ArrayList R U8) = (readStdinAll R) catch null
+        buf = local buf_opt orelse return .err dg/SourceLoadError{ .kind = .out_of_memory }
+        defer buf.deinit ()
+        return cdb.loadSourceBytesResult "<stdin>" (buf.slice ())
+    cdb.loadSourceResult path
+
+private runCompilePipeline = fun
+    rt: (Rt: impl rif/RuntimeBackend)
+    use_embedded_qbe: Bool
+    opts: ptr $Ro (cli/CliOpts $R)
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    ...(rif/RuntimeBackend Rt).Effects
+].
+    ;; Direct `.wasm` file execution (`tess run foo.wasm [-- <args>]`)
+    when opts.cmd == .run, opts.input_path is val raw_ip, not /str/eql raw_ip "-".
+        is_wasm_ext = /str/endsWith raw_ip ".wasm"
+        raw_bytes_opt : opt ptr R slice U8 = if is_wasm_ext. (/fs/readFile R raw_ip) catch null else null
+        when is_wasm_ext.
+            wb = raw_bytes_opt orelse do
+                dg/renderSourceLoadErrorWithOpts R "io" "`.wasm` input file" raw_ip dg/SourceLoadError{ .kind = .io_read } render_opts true
+                return I32 2
+            defer /mem/free wb
+            return rt.runWasmFile R wb opts render_opts
+
+    is_spv_dump = opts.cmd == .dump and opts.dump_stage == .spv
+    is_abi_dump = opts.cmd == .dump and opts.dump_stage == .abi
+    is_wat_dump = opts.cmd == .dump and opts.dump_stage == .wat
+    is_native_only_cmd = opts.cmd == .dump and (opts.dump_stage == .qbe or opts.dump_stage == .c)
+    wants_c_output = opts.cmd == .build and (opts.emit_c or (match opts.out_path.
+        val op => /str/endsWith op ".c"
+        null => false))
+    default_target = if is_spv_dump. tgt/target_spirv32
+        else if is_native_only_cmd or wants_c_output. tgt/hostNative ()
+        else tgt/target_wasm32
+    init_target = opts.explicit_target orelse default_target
+
+    cdb_opt : opt (db/CompilerDb R) = (db/CompilerDb R).init init_target catch null
+    cdb = local (cdb_opt orelse do
+        dg/renderPlainErrorWithOpts "tessc" "out of memory" render_opts
+        return 1)
+    defer cdb.deinit ()
+
+    dlist = local (dg/DiagList R).empty
+    defer dlist.deinit ()
+
+    out_buf = local (/mem/ArrayList R U8).empty
+    defer out_buf.deinit ()
+
+    rc = (db/runDiskLoader R. fun ().
+        dg/collectDiags R (@dlist). fun ().
+            ;; Resolve stdlib root
+            std_opt = resolveStdlibRoot R opts.stdlib_flag
+            std_owned = local (/mem/ArrayList R U8).empty
+            defer std_owned.deinit ()
+            has_std = local false
+            when std_opt is val sr.
+                std_owned <- sr
+                has_std <- true
+                cdb.setStdlibRoot (std_owned.slice ())
+            std_sl : opt ptr R slice U8 = if has_std. std_owned.slice () else null
+
+            ;; Check for build-script step argument BEFORE converting input_path to abs path
+            is_potential_step = local false
+            when opts.cmd == .build, opts.input_path is val raw_ip.
+                when isBuildStepArg R raw_ip (opts.manifest_flag != null).
+                    is_potential_step <- true
+
+            ;; Resolve input path (handle `.tess` file, package directory, or potential build step)
+            abs_input = local (/mem/ArrayList R U8).empty
+            defer abs_input.deinit ()
+            has_input = local false
+            input_dir_for_manifest = local (/mem/ArrayList R U8).empty
+            defer input_dir_for_manifest.deinit ()
+            has_input_dir = local false
+
+            when opts.input_path is val ip, not is_potential_step.
+                if /str/eql ip "-".
+                    abs_input.appendSlice "-"
+                    has_input <- true
+                else
+                    ai = local resolveAbsPath R ip
+                    st_opt : opt /fs/FileStat = (/fs/stat R (ai.slice ())) catch null
+                    if st_opt is val st, st.kind == .directory.
+                        input_dir_for_manifest <- ai
+                        has_input_dir <- true
+                    else
+                        abs_input <- ai
+                        has_input <- true
+
+            manifest_path = local (/mem/ArrayList R U8).empty
+            defer manifest_path.deinit ()
+            has_manifest = local false
+            unless opts.no_manifest.
+                if opts.manifest_flag is val mf.
+                    am = resolveAbsPath R mf
+                    manifest_path <- am
+                    has_manifest <- true
+                else if has_input_dir.
+                    cand = local proj/resolveJoin R (input_dir_for_manifest.slice ()) proj/manifest_filename
+                    if (db/SourceLoader R).fileExists (cand.slice ()).
+                        manifest_path <- cand
+                        has_manifest <- true
+                    else
+                        cand.deinit ()
+                        when proj/discover R (input_dir_for_manifest.slice ()) is val found.
+                            manifest_path <- found
+                            has_manifest <- true
+                else
+                    start_dir = local (/mem/ArrayList R U8).empty
+                    defer start_dir.deinit ()
+                    if has_input and not /str/eql (abs_input.slice ()) "-".
+                        match proj/dirName (abs_input.slice ()).
+                            val d => start_dir.appendSlice d
+                            null => start_dir.append (U8 '.')
+                    else
+                        cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+                        match cwd_opt.
+                            val cp => do
+                                defer /mem/free cp
+                                start_dir.appendSlice cp
+                            null => start_dir.append (U8 '.')
+                    when proj/discover R (start_dir.slice ()) is val found.
+                        manifest_path <- found
+                        has_manifest <- true
+
+            has_loaded_man = local false
+            man = local (proj/Manifest R){}
+            defer when has_loaded_man. man.deinit ()
+            selected_target_idx : opt USize = null
+            sel_tgt_idx = local selected_target_idx
+
+            when has_manifest.
+                m_opt : opt (proj/Manifest R) = (proj/load R (manifest_path.slice ())) catch null
+                m_loaded = m_opt orelse do
+                    renderCollectedDiags @cdb @dlist "manifest" render_opts
+                    return I32 1
+                man <- m_loaded
+                has_loaded_man <- true
+                man.applyToDb @cdb
+
+                when opts.target_name is val tn.
+                    tidx = man.findTarget tn orelse do
+                        dg/renderPlainErrorWithOpts "cli" "unknown `--target-name` in `package.tess` `.targets`" render_opts
+                        return I32 2
+                    sel_tgt_idx <- tidx
+
+                when opts.explicit_target == null.
+                    man_tgt_sl = local (if man.has_target. man.target.slice () else /mem/emptySlice R U8)
+                    when sel_tgt_idx is val ti.
+                        ts = man.targets.slice ()
+                        when ts[ti].has_target.
+                            man_tgt_sl <- ts[ti].target.slice ()
+                    when man_tgt_sl.len > 0.
+                        when tgt/parseTarget man_tgt_sl is val mt.
+                            if is_spv_dump.
+                                when tgt/isSpirv mt. cdb.target <- mt
+                            else if is_wat_dump.
+                                when tgt/isWasm mt. cdb.target <- mt
+                            else when not is_native_only_cmd or tgt/isNative mt.
+                                cdb.target <- mt
+
+                ;; Tier-2 `build.tess` dispatch (skipped when explicit `.tess` file, `--no-build-script`, or `--target-name` is passed)
+                when
+                    opts.cmd == .build
+                    man.has_build_script
+                    not has_input
+                    not opts.no_build_script
+                    sel_tgt_idx == null
+                .
+                    use_sandbox = local opts.build_sandbox or man.build_sandbox
+                    unless use_sandbox.
+                        bs_raw_opt : opt ptr R slice U8 = (/fs/readFile R (man.build_script.slice ())) catch null
+                        when bs_raw_opt is val bs_raw.
+                            when bnat/isLegacyZeroArgBuild bs_raw.
+                                use_sandbox <- true
+                            when bs_raw.len > 0. /mem/free bs_raw
+
+                    if is_potential_step, opts.input_path is val step_name.
+                        step_opts = local opts.*
+                        step_opts.build_step <- step_name
+                        step_opts.input_path <- null
+                        bs_rc = if use_sandbox.
+                            rt.runBuildScript R @man @step_opts std_sl render_opts
+                        else
+                            bnat/runNativeBuildScript @man @step_opts std_sl compiler_version use_embedded_qbe render_opts
+                        return bs_rc
+                    else
+                        bs_rc = if use_sandbox.
+                            rt.runBuildScript R @man opts std_sl render_opts
+                        else
+                            bnat/runNativeBuildScript @man opts std_sl compiler_version use_embedded_qbe render_opts
+                        if use_sandbox.
+                            when bs_rc != 0. return bs_rc
+                            when not has_input and not /fs/exists R (man.entry_path.slice ()).
+                                return I32 0
+                        else
+                            return bs_rc
+
+                when not has_input and not is_potential_step.
+                    if sel_tgt_idx is val ti.
+                        ts = man.targets.slice ()
+                        if ts[ti].has_entry.
+                            abs_input.appendSlice (ts[ti].entry_path.slice ())
+                        else
+                            abs_input.appendSlice (man.entry_path.slice ())
+                    else
+                        abs_input.appendSlice (man.entry_path.slice ())
+                    has_input <- true
+
+            ;; If input looked like a step arg but no build_script was configured, treat as normal input path
+            when is_potential_step, opts.input_path is val raw_ip.
+                ai = resolveAbsPath R raw_ip
+                abs_input <- ai
+                has_input <- true
+
+            if opts.package_root_flag is val prf.
+                apr = local resolveAbsPath R prf
+                defer apr.deinit ()
+                cdb.setPackageRoot (apr.slice ())
+            else when not has_loaded_man and has_input.
+                if proj/dirName (abs_input.slice ()) is val in_dir.
+                    cdb.setPackageRoot in_dir
+                else
+                    cdb.setPackageRoot "."
+            when opts.package_name_flag is val pnf.
+                cdb.setPackageName pnf
+
+            ;; Resolve effective mode, safety, mir_opt, backend
+            mode = local opts.explicit_mode orelse .debug
+            when opts.explicit_mode == null and has_loaded_man.
+                when man.has_mode.
+                    when tgt/parseBuildMode (man.mode.slice ()) is val mm_mode.
+                        mode <- mm_mode
+                when sel_tgt_idx is val ti.
+                    ts = man.targets.slice ()
+                    when ts[ti].has_mode.
+                        when tgt/parseBuildMode (ts[ti].mode.slice ()) is val tm_mode.
+                            mode <- tm_mode
+            safety = opts.explicit_safety orelse tgt/modeDefaultSafety mode
+            mir_opt = opts.explicit_mir_opt orelse tgt/modeDefaultMirOpt mode
+            backend = local opts.explicit_backend orelse .qbe
+            when opts.explicit_backend == null and has_loaded_man.
+                when man.has_backend and /str/eql (man.backend.slice ()) "c".
+                    backend <- .c
+                when sel_tgt_idx is val ti.
+                    ts = man.targets.slice ()
+                    when ts[ti].has_backend.
+                        backend <- if /str/eql (ts[ti].backend.slice ()) "c". .c else .qbe
+            when opts.explicit_backend == null and wants_c_output.
+                backend <- .c
+                when opts.explicit_target == null and not tgt/isNative cdb.target.
+                    cdb.target <- tgt/hostNative ()
+            cdb.target <- tgt/resolveHostTarget cdb.target
+
+            eff_emit_kind = local opts.emit_kind
+            when eff_emit_kind == .auto and has_loaded_man.
+                when man.has_kind.
+                    eff_emit_kind <- parseEmitKindStr (man.kind.slice ())
+                when sel_tgt_idx is val ti.
+                    ts = man.targets.slice ()
+                    when ts[ti].has_kind.
+                        eff_emit_kind <- parseEmitKindStr (ts[ti].kind.slice ())
+
+            when opts.cmd == .build and not tgt/isNative cdb.target.
+                when eff_emit_kind == .static_lib or eff_emit_kind == .shared_lib.
+                    dg/renderPlainErrorWithOpts "cli" "`--emit=staticlib`/`sharedlib` (and manifest `.kind`) require a native target (`--target=native`)" render_opts
+                    return I32 2
+                when opts.emit_header.
+                    dg/renderPlainErrorWithOpts "cli" "`--emit-header` requires a native target (`--target=native`)" render_opts
+                    return I32 2
+
+            when opts.cmd == .run and tgt/isWasm cdb.target and not rt.isEnabled ().
+                dg/renderPlainErrorWithOpts "runtime" "built without embedded Wasmtime runtime (pass `--target=native` or build full `tess` via `tess build`)" render_opts
+                return I32 2
+
+            when is_native_only_cmd.
+                unless tgt/isNative cdb.target.
+                    dg/renderPlainErrorWithOpts "cli" "this command requires a native target (`native`/`x86_64`/`aarch64`)" render_opts
+                    return I32 2
+            when is_spv_dump.
+                unless tgt/isSpirv cdb.target.
+                    dg/renderPlainErrorWithOpts "cli" "`dump spv` requires a SPIR-V target (`spirv32` or `spirv64`)" render_opts
+                    return I32 2
+            when is_wat_dump.
+                unless tgt/isWasm cdb.target.
+                    dg/renderPlainErrorWithOpts "cli" "`dump wat` requires a Wasm32 target (`wasm32`)" render_opts
+                    return I32 2
+                unless rt.isEnabled ().
+                    dg/renderPlainErrorWithOpts "runtime" "built without embedded Wasmtime runtime (build full `tess` via `tess build`)" render_opts
+                    return I32 2
+
+            unless has_input.
+                dg/renderPlainErrorWithOpts "cli" "missing input file path (and no package.tess found)" render_opts
+                return I32 2
+
+            ;; Prepare cache key inputs for Wasm32 / SPIR-V `build` & Wasm32 `run`
+            tgt_stack = local (if has_loaded_man. man.stack_size else null)
+            tgt_heap = local (if has_loaded_man. man.extra_heap_pages else null)
+            when has_loaded_man, sel_tgt_idx is val ti.
+                ts = man.targets.slice ()
+                when ts[ti].stack_size is val ss. tgt_stack <- ss
+                when ts[ti].extra_heap_pages is val hp. tgt_heap <- hp
+            stack_size : U32 = opts.explicit_stack_size orelse (tgt_stack orelse U32 65536)
+            extra_heap_pages : U32 = opts.explicit_extra_heap_pages orelse (tgt_heap orelse U32 1)
+            eff_export_tags = if opts.cmd == .run. (opts.explicit_export_tags orelse true)
+                else (opts.explicit_export_tags orelse tgt/modeDefaultExportTags mode)
+            eff_wasm_opt : wopt/Level = if opts.cmd == .run. .none else (opts.explicit_wasm_opt orelse wopt/modeDefaultLevel mode)
+            eff_spv_opt : sopt/Level = opts.explicit_spirv_opt orelse sopt/modeDefaultLevel mode
+
+            ;; Compute output paths early for cache hit fast-path
+            wasm_out_path = local (/mem/ArrayList R U8).empty
+            defer wasm_out_path.deinit ()
+            spv_out_path = local (/mem/ArrayList R U8).empty
+            defer spv_out_path.deinit ()
+            should_emit_spv_man = local false
+
+            when opts.cmd == .build and tgt/isWasm cdb.target.
+                if opts.out_path is val op.
+                    wasm_out_path.appendSlice op
+                else if has_loaded_man.
+                    jp = local proj/resolveJoin R (man.out_dir.slice ()) (man.name.slice ())
+                    defer jp.deinit ()
+                    wasm_out_path.appendSlice (jp.slice ())
+                    wasm_out_path.appendSlice ".wasm"
+                else
+                    inp_sl = abs_input.slice ()
+                    if /str/eql inp_sl "-".
+                        wasm_out_path.appendSlice "out.wasm"
+                    else
+                        if /str/endsWith inp_sl ".tess" and inp_sl.len > 5.
+                            wasm_out_path.appendSlice inp_sl[0 ..< (inp_sl.len - 5)]
+                        else
+                            wasm_out_path.appendSlice inp_sl
+                        wasm_out_path.appendSlice ".wasm"
+
+            when opts.cmd == .build and tgt/isSpirv cdb.target.
+                if opts.out_path is val op.
+                    spv_out_path.appendSlice op
+                else if has_loaded_man.
+                    jp = local proj/resolveJoin R (man.out_dir.slice ()) (man.name.slice ())
+                    defer jp.deinit ()
+                    spv_out_path.appendSlice (jp.slice ())
+                    spv_out_path.appendSlice ".spv"
+                else
+                    inp_sl = abs_input.slice ()
+                    if /str/endsWith inp_sl ".tess" and inp_sl.len > 5.
+                        spv_out_path.appendSlice inp_sl[0 ..< (inp_sl.len - 5)]
+                    else
+                        spv_out_path.appendSlice inp_sl
+                    spv_out_path.appendSlice ".spv"
+                is_stdout_spv = /str/eql (spv_out_path.slice ()) "-"
+                should_emit_spv_man <- opts.emit_spv_manifest orelse (not is_stdout_spv)
+
+            ;; Determine if `.tess-cache/` is active for this invocation
+            has_custom_c_flags = opts.include_dirs.len () > 0 or opts.lib_dirs.len () > 0 or opts.libs.len () > 0 or opts.c_headers.len () > 0 or (has_loaded_man and (man.include_dirs.len () > 0 or man.lib_dirs.len () > 0 or man.libs.len () > 0 or man.c_headers.len () > 0 or man.link_cpp))
+            nat_out_c_or_ssa = match opts.out_path.
+                val op => /str/endsWith op ".c" or /str/endsWith op ".ssa" or /str/endsWith op ".a" or /str/endsWith op ".lib" or /str/endsWith op ".so" or /str/endsWith op ".dylib" or /str/endsWith op ".dll" or /str/eql op "-"
+                null => false
+            is_lib_emit = eff_emit_kind == .static_lib or eff_emit_kind == .shared_lib
+            can_cache_native = tgt/isNative cdb.target and not opts.no_cache and not /str/eql (abs_input.slice ()) "-" and not opts.emit_qbe and not opts.emit_rt_c and not opts.emit_c and not opts.emit_header and not is_lib_emit and not has_custom_c_flags and not nat_out_c_or_ssa
+            can_cache_build = opts.cmd == .build and not opts.no_cache and not /str/eql (abs_input.slice ()) "-" and ((tgt/isWasm cdb.target and not opts.emit_abi) or (tgt/isSpirv cdb.target and not should_emit_spv_man) or can_cache_native)
+            can_cache_run = opts.cmd == .run and not opts.no_cache and not opts.validate_output and not /str/eql (abs_input.slice ()) "-" and ((tgt/isWasm cdb.target and rt.isEnabled ()) or can_cache_native)
+            cache_dir_owned = local (/mem/ArrayList R U8).empty
+            defer cache_dir_owned.deinit ()
+            has_cache_dir = local false
+            when can_cache_build or can_cache_run.
+                cd_opt = if has_loaded_man. cache/resolveCacheDir R @man
+                    else do
+                        no_m : opt ptr R (proj/Manifest R) = null
+                        cache/resolveCacheDir R no_m
+                when cd_opt is val cd.
+                    cache_dir_owned <- cd
+                    has_cache_dir <- true
+
+            ;; Read root source and manifest bytes once for cache lookup (also validates file exists)
+            cache_man_bytes = local (/mem/ArrayList R U8).empty
+            defer cache_man_bytes.deinit ()
+            has_cache_man_bytes = local false
+            cache_src_bytes = local (/mem/ArrayList R U8).empty
+            defer cache_src_bytes.deinit ()
+            cache_roots = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer cache_roots.deinit ()
+            cache_pkg_name_buf = local (/mem/ArrayList R U8).empty
+            defer cache_pkg_name_buf.deinit ()
+
+            when has_cache_dir.
+                when has_loaded_man.
+                    mb_opt : opt ptr R slice U8 = (/fs/readFile R (man.manifest_path.slice ())) catch null
+                    when mb_opt is val mb.
+                        cache_man_bytes.appendSlice mb
+                        /mem/free mb
+                        has_cache_man_bytes <- true
+                    deps_sl = man.deps.slice ()
+                    di = local USize 0
+                    while di < deps_sl.len.
+                        cache_roots.append (deps_sl[di].src_dir.slice ())
+                        di <- di + 1
+                sb_opt : opt ptr R slice U8 = (/fs/readFile R (abs_input.slice ())) catch null
+                if sb_opt is val sb.
+                    cache_src_bytes.appendSlice sb
+                    /mem/free sb
+                else
+                    has_cache_dir <- false
+                when cdb.package_name != tm/invalid_name.
+                    cache_pkg_name_buf.appendSlice (cdb.interner.get cdb.package_name)
+
+            pkg_root_c : opt ptr R slice U8 = if cdb.has_package_root. cdb.packageRootSlice () else null
+            std_root_c : opt ptr R slice U8 = if cdb.has_stdlib_root. cdb.stdlibRootSlice () else null
+            pkg_name_c : opt ptr R slice U8 = if cache_pkg_name_buf.len () > 0. cache_pkg_name_buf.slice () else null
+            man_bytes_c : opt ptr R slice U8 = if has_cache_man_bytes. cache_man_bytes.slice () else null
+
+            compiler_fp = local cache/compilerFingerprint R compiler_version
+            defer compiler_fp.deinit ()
+
+            key_inputs = (cache/KeyInputs R){
+                .compiler_version = compiler_version
+                .compiler_fingerprint = compiler_fp.slice ()
+                .target_name = targetCacheName cdb.target
+                .backend = backend
+                .mode = mode
+                .safety = safety
+                .stack_size_bytes = stack_size
+                .extra_heap_pages = extra_heap_pages
+                .export_tags = eff_export_tags
+                .wasm_opt = eff_wasm_opt
+                .spirv_opt = eff_spv_opt
+                .mir_opt = mir_opt
+                .verify_mir = not opts.no_verify
+                .warnings_as_errors = opts.warnings_as_errors
+                .include_tests = false
+                .stdlib_root = std_root_c
+                .package_root = pkg_root_c
+                .package_name = pkg_name_c
+                .roots = cache_roots.slice ()
+                .manifest_bytes = man_bytes_c
+                .root_source_bytes = cache_src_bytes.slice ()
+            }
+
+            ;; fast-path cache hit
+            when has_cache_dir and can_cache_build.
+                hit_opt = cache/lookupWasm R (cache_dir_owned.slice ()) key_inputs
+                when hit_opt is val hit_v.
+                    hit = local hit_v
+                    defer hit.deinit ()
+                    if tgt/isNative cdb.target.
+                        nat_out = local (/mem/ArrayList R U8).empty
+                        defer nat_out.deinit ()
+                        if opts.out_path is val op.
+                            nat_out.appendSlice op
+                        else if has_loaded_man.
+                            jp = proj/resolveJoin R (man.out_dir.slice ()) (man.name.slice ())
+                            nat_out <- jp
+                        else
+                            inp_sl = abs_input.slice ()
+                            if /str/endsWith inp_sl ".tess" and inp_sl.len > 5.
+                                nat_out.appendSlice inp_sl[0 ..< (inp_sl.len - 5)]
+                            else
+                                nat_out.appendSlice inp_sl
+                                nat_out.appendSlice ".out"
+                        wrc = writeOutputFileOrStdout (nat_out.slice ()) (hit.slice ()) opts.atomic_output render_opts
+                        when wrc != 0. return wrc
+                        (/fs/setExecutable (nat_out.slice ())) catch ()
+                    else
+                        out_p = if tgt/isWasm cdb.target. wasm_out_path.slice () else spv_out_path.slice ()
+                        wrc = writeOutputFileOrStdout out_p (hit.slice ()) opts.atomic_output render_opts
+                        when wrc != 0. return wrc
+                    when opts.verbose and not opts.quiet.
+                        /io/stderr.writeAll "tess: cache hit ("
+                        /io/stderr.writeUInt (U64 (hit.len ()))
+                        /io/stderr.writeAll " bytes)\n"
+                    when render_opts.format == .json.
+                        dg/renderJsonSummary true 0 0
+                    return I32 0
+
+            when has_cache_dir and can_cache_run.
+                if tgt/isNative cdb.target.
+                    hit_opt = cache/lookupWasm R (cache_dir_owned.slice ()) key_inputs
+                    when hit_opt is val hit_v.
+                        hit = local hit_v
+                        defer hit.deinit ()
+                        tp = local nat/makeTempPath R "tessc_run_hit_" 0
+                        defer tp.deinit ()
+                        when tgt/isWindowsResolved cdb.target. tp.appendSlice ".exe"
+                        defer (/fs/remove R (tp.slice ())) catch ()
+                        wrc = writeOutputFileOrStdout (tp.slice ()) (hit.slice ()) false render_opts
+                        when wrc != 0. return wrc
+                        (/fs/setExecutable (tp.slice ())) catch ()
+                        when opts.verbose and not opts.quiet.
+                            /io/stderr.writeAll "tess: cache hit ("
+                            /io/stderr.writeUInt (U64 (hit.len ()))
+                            /io/stderr.writeAll " bytes)\n"
+                        rcmd = local nat/initNativeExecCommand R cdb.target (tp.slice ())
+                        defer rcmd.deinit ()
+                        cli/applySandboxEnv R @rcmd opts
+                        eargs = opts.entry_args.slice ()
+                        ei = local USize 0
+                        while ei < eargs.len.
+                            rcmd.arg eargs[ei]
+                            ei <- ei + 1
+                        use_ext = tgt/needsWine cdb.target or cli/hasSandboxFlags opts
+                        exit_code = (if use_ext. rcmd.runExt () else rcmd.run ()) catch do
+                            dg/renderPlainErrorWithOpts "run" "failed to execute cached native binary" render_opts
+                            return I32 1
+                        return exit_code
+                else
+                    art_opt = cache/lookupArtifact R (cache_dir_owned.slice ()) key_inputs
+                    when art_opt is val art_v.
+                        art = local art_v
+                        defer art.deinit ()
+                        when opts.verbose and not opts.quiet.
+                            /io/stderr.writeAll "tess: cache hit ("
+                            /io/stderr.writeUInt (U64 (art.wasm_bytes.len ()))
+                            /io/stderr.writeAll " bytes)\n"
+                        return rt.runWasmWithMeta R @art.meta (art.wasm_bytes.slice ()) opts render_opts
+
+            ;; Cache miss (or uncached command) -> run full compiler pipeline
+            sid = match loadSourceOrStdin @cdb (abs_input.slice ()).
+                .ok s => s
+                .err le => do
+                    dg/renderSourceLoadErrorWithOpts R "io" "source file" (abs_input.slice ()) le render_opts true
+                    return I32 2
+
+            ;; derive canonical module path (`~/...` or `/...`; unset -> `<anon>`)
+            pkg_root_opt : opt ptr R slice U8 = if cdb.has_package_root. cdb.packageRootSlice () else null
+            std_root_opt : opt ptr R slice U8 = if cdb.has_stdlib_root. cdb.stdlibRootSlice () else null
+            mod_name = local tm/invalid_name
+            when proj/deriveModulePath R (abs_input.slice ()) pkg_root_opt std_root_opt is val mp_buf.
+                mp = local mp_buf
+                defer mp.deinit ()
+                mod_name <- cdb.intern (mp.slice ())
+
+            pkg_name = if cdb.package_name != tm/invalid_name. cdb.package_name else cdb.intern "main"
+            t_start = /host/clockNow ()
+            mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid mod_name pkg_name true) catch null
+            t_elab = /host/clockNow ()
+            when opts.timings. printTimingLine "elab" t_start t_elab
+            ir_m = local (mod_opt orelse do
+                renderCollectedDiags @cdb @dlist "elaboration" render_opts
+                return I32 1)
+            defer ir_m.deinit ()
+
+            when hasEffectiveErrors @dlist render_opts.
+                renderCollectedDiags @cdb @dlist "elaboration" render_opts
+                return I32 1
+
+            when opts.cmd == .dump and opts.dump_stage == .core.
+                t_fmt0 = /host/clockNow ()
+                pr/formatModule @cdb.pool @cdb.interner @ir_m @out_buf
+                out_buf.append (U8 10)
+                t_fmt1 = /host/clockNow ()
+                when opts.timings.
+                    printTimingLine "format-core" t_fmt0 t_fmt1
+                    printTimingLine "total" t_start t_fmt1
+                return I32 0
+
+            when opts.cmd == .check and opts.frontend_only.
+                if dlist.len () > 0.
+                    _ = renderCollectedDiags @cdb @dlist "elaboration" render_opts
+                else when render_opts.format == .json.
+                    dg/renderJsonSummary true 0 0
+                when opts.timings. printTimingLine "total" t_start t_elab
+                return I32 0
+
+            ;; Core IR -> Runtime MIR lowering
+            lopts = lctx/LowerOptions{
+                .target = cdb.target
+                .safety = safety
+                .include_tests = false
+                .source_id = sid
+            }
+            t_low0 = /host/clockNow ()
+            mir_opt_res : opt (mmod/MirModule R) = (mlow/lowerModule R R @cdb @ir_m lopts) catch null
+            t_low1 = /host/clockNow ()
+            when opts.timings. printTimingLine "mir-lower" t_low0 t_low1
+            mir_m = local (mir_opt_res orelse do
+                renderCollectedDiags @cdb @dlist "lowering" render_opts
+                unless dlist.hasErrors ().
+                    dg/renderPlainErrorWithOpts "lowering" "MIR lowering failed" render_opts
+                return I32 1)
+            defer mir_m.deinit ()
+
+            when hasEffectiveErrors @dlist render_opts.
+                renderCollectedDiags @cdb @dlist "lowering" render_opts
+                return I32 1
+
+            ;; MIR verification
+            unless opts.no_verify.
+                t_v0 = /host/clockNow ()
+                rep = mver/verifyModule R @mir_m
+                t_v1 = /host/clockNow ()
+                when opts.timings. printTimingLine "mir-verify" t_v0 t_v1
+                unless mver/isOk rep.
+                    msg = if rep.detail.len > 0. rep.detail else "MIR verification failed"
+                    dg/renderPlainErrorWithOpts "verify" msg render_opts
+                    return I32 1
+
+            ;; MIR optimization
+            is_spirv_codegen = tgt/isSpirv cdb.target and (opts.cmd == .build or is_spv_dump)
+            when mir_opt != .none and not is_spirv_codegen and not is_abi_dump.
+                t_o0 = /host/clockNow ()
+                opt_ok = local true
+                (do
+                    if tgt/isSpirv cdb.target.
+                        mopt/optimizeForGpu R @mir_m mir_opt opts.verify_each_pass
+                    else
+                        mopt/optimizeModule R @mir_m mopt/OptOptions{
+                            .level = mir_opt
+                            .verify_each_pass = opts.verify_each_pass
+                        }) catch do
+                            opt_ok <- false
+                t_o1 = /host/clockNow ()
+                when opts.timings. printTimingLine "mir-opt" t_o0 t_o1
+                unless opt_ok.
+                    dg/renderPlainErrorWithOpts "mir-opt" "MIR optimization or post-pass verification failed" render_opts
+                    return I32 1
+                when not opts.no_verify and not opts.verify_each_pass.
+                    t_v2 = /host/clockNow ()
+                    rep2 = mver/verifyModule R @mir_m
+                    t_v3 = /host/clockNow ()
+                    when opts.timings. printTimingLine "mir-verify-post" t_v2 t_v3
+                    unless mver/isOk rep2.
+                        msg2 = if rep2.detail.len > 0. rep2.detail else "MIR verification failed"
+                        dg/renderPlainErrorWithOpts "verify" msg2 render_opts
+                        return I32 1
+
+            when opts.cmd == .check.
+                if dlist.len () > 0.
+                    _ = renderCollectedDiags @cdb @dlist "elaboration" render_opts
+                else when render_opts.format == .json.
+                    dg/renderJsonSummary true 0 0
+                t_end = /host/clockNow ()
+                when opts.timings. printTimingLine "total" t_start t_end
+                return I32 0
+
+            when opts.cmd == .dump and opts.dump_stage == .mir.
+                t_f0 = /host/clockNow ()
+                mfmt/formatModule @mir_m @cdb.interner @out_buf
+                t_f1 = /host/clockNow ()
+                when opts.timings.
+                    printTimingLine "mir-format" t_f0 t_f1
+                    printTimingLine "total" t_start t_f1
+                return I32 0
+
+            when is_abi_dump.
+                t_a0 = /host/clockNow ()
+                abi_json = wabim/emitJson R @mir_m @cdb.interner wabim/ManifestOptions{
+                    .export_tags = eff_export_tags
+                    .pretty = true
+                }
+                t_a1 = /host/clockNow ()
+                when opts.timings.
+                    printTimingLine "abi-manifest" t_a0 t_a1
+                    printTimingLine "total" t_start t_a1
+                out_buf.deinit ()
+                out_buf <- abi_json
+                return I32 0
+
+            when is_spv_dump.
+                spv_bytes = local (/mem/ArrayList R U8).empty
+                defer spv_bytes.deinit ()
+                src_rc = compileSpirvBuffer opts @mir_m @cdb.interner mode mir_opt render_opts @spv_bytes
+                when src_rc != 0. return src_rc
+                dis_ok = local true
+                (spvdis/disassembleInto (spv_bytes.slice ()) @out_buf) catch do
+                    dis_ok <- false
+                unless dis_ok.
+                    dg/renderPlainErrorWithOpts "spv" "failed to disassemble SPIR-V" render_opts
+                    return I32 1
+                t_spv_end = /host/clockNow ()
+                when opts.timings. printTimingLine "total" t_start t_spv_end
+                return I32 0
+
+            when opts.cmd == .dump and opts.dump_stage == .qbe.
+                t_q0 = /host/clockNow ()
+                qem/emitQbeInto R @mir_m @cdb.interner @out_buf
+                t_q1 = /host/clockNow ()
+                when opts.timings.
+                    printTimingLine "qbe-emit" t_q0 t_q1
+                    printTimingLine "total" t_start t_q1
+                return I32 0
+
+            ;; Merge manifest + target + CLI C link flags
+            merged_inc = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+            defer do
+                sl = merged_inc.slice ()
+                mi = local USize 0
+                while mi < sl.len.
+                    sl[mi].deinit ()
+                    mi <- mi + 1
+                merged_inc.deinit ()
+            merged_ld = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+            defer do
+                sl = merged_ld.slice ()
+                mi = local USize 0
+                while mi < sl.len.
+                    sl[mi].deinit ()
+                    mi <- mi + 1
+                merged_ld.deinit ()
+            merged_libs = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+            defer do
+                sl = merged_libs.slice ()
+                mi = local USize 0
+                while mi < sl.len.
+                    sl[mi].deinit ()
+                    mi <- mi + 1
+                merged_libs.deinit ()
+            merged_hdrs = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+            defer do
+                sl = merged_hdrs.slice ()
+                mi = local USize 0
+                while mi < sl.len.
+                    sl[mi].deinit ()
+                    mi <- mi + 1
+                merged_hdrs.deinit ()
+            eff_link_cpp = local false
+
+            when has_loaded_man.
+                when man.link_cpp. eff_link_cpp <- true
+                mi = local USize 0
+                while mi < man.include_dirs.len ().
+                    b = local (/mem/ArrayList R U8).empty
+                    b.appendSlice (man.include_dirs[mi].slice ())
+                    merged_inc.append b
+                    mi <- mi + 1
+                mi <- 0
+                while mi < man.lib_dirs.len ().
+                    b = local (/mem/ArrayList R U8).empty
+                    b.appendSlice (man.lib_dirs[mi].slice ())
+                    merged_ld.append b
+                    mi <- mi + 1
+                mi <- 0
+                while mi < man.libs.len ().
+                    b = local (/mem/ArrayList R U8).empty
+                    b.appendSlice (man.libs[mi].slice ())
+                    merged_libs.append b
+                    mi <- mi + 1
+                mi <- 0
+                while mi < man.c_headers.len ().
+                    b = local (/mem/ArrayList R U8).empty
+                    b.appendSlice (man.c_headers[mi].slice ())
+                    merged_hdrs.append b
+                    mi <- mi + 1
+                when sel_tgt_idx is val ti.
+                    ts = man.targets.slice ()
+                    when ts[ti].link_cpp. eff_link_cpp <- true
+                    mi <- 0
+                    while mi < ts[ti].include_dirs.len ().
+                        b = local (/mem/ArrayList R U8).empty
+                        b.appendSlice (ts[ti].include_dirs[mi].slice ())
+                        merged_inc.append b
+                        mi <- mi + 1
+                    mi <- 0
+                    while mi < ts[ti].lib_dirs.len ().
+                        b = local (/mem/ArrayList R U8).empty
+                        b.appendSlice (ts[ti].lib_dirs[mi].slice ())
+                        merged_ld.append b
+                        mi <- mi + 1
+                    mi <- 0
+                    while mi < ts[ti].libs.len ().
+                        b = local (/mem/ArrayList R U8).empty
+                        b.appendSlice (ts[ti].libs[mi].slice ())
+                        merged_libs.append b
+                        mi <- mi + 1
+                    mi <- 0
+                    while mi < ts[ti].c_headers.len ().
+                        b = local (/mem/ArrayList R U8).empty
+                        b.appendSlice (ts[ti].c_headers[mi].slice ())
+                        merged_hdrs.append b
+                        mi <- mi + 1
+
+            ci_m = local USize 0
+            while ci_m < opts.include_dirs.len ().
+                b = local (/mem/ArrayList R U8).empty
+                b.appendSlice opts.include_dirs[ci_m]
+                merged_inc.append b
+                ci_m <- ci_m + 1
+            ci_m <- 0
+            while ci_m < opts.lib_dirs.len ().
+                b = local (/mem/ArrayList R U8).empty
+                b.appendSlice opts.lib_dirs[ci_m]
+                merged_ld.append b
+                ci_m <- ci_m + 1
+            ci_m <- 0
+            while ci_m < opts.libs.len ().
+                b = local (/mem/ArrayList R U8).empty
+                b.appendSlice opts.libs[ci_m]
+                merged_libs.append b
+                ci_m <- ci_m + 1
+            ci_m <- 0
+            while ci_m < opts.c_headers.len ().
+                b = local (/mem/ArrayList R U8).empty
+                b.appendSlice opts.c_headers[ci_m]
+                merged_hdrs.append b
+                ci_m <- ci_m + 1
+
+            inc_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer inc_slices.deinit ()
+            ld_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer ld_slices.deinit ()
+            lib_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer lib_slices.deinit ()
+            hdr_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer hdr_slices.deinit ()
+            si_m = local USize 0
+            while si_m < merged_inc.len ().
+                inc_slices.append (merged_inc[si_m].slice ())
+                si_m <- si_m + 1
+            si_m <- 0
+            while si_m < merged_ld.len ().
+                ld_slices.append (merged_ld[si_m].slice ())
+                si_m <- si_m + 1
+            si_m <- 0
+            while si_m < merged_libs.len ().
+                lib_slices.append (merged_libs[si_m].slice ())
+                si_m <- si_m + 1
+            si_m <- 0
+            while si_m < merged_hdrs.len ().
+                hdr_slices.append (merged_hdrs[si_m].slice ())
+                si_m <- si_m + 1
+
+            when opts.cmd == .dump and opts.dump_stage == .c.
+                t_c0 = /host/clockNow ()
+                soft_c = local (srb/ensureSoftRtCFragment R cdb.target opts.no_cache) catch (/mem/ArrayList R U8).empty
+                defer soft_c.deinit ()
+                cout_opt : opt (/mem/ArrayList R U8) = (cem/emitModule R @mir_m @cdb.interner (cem/CEmitOptions R){
+                    .emit_main_wrapper = true
+                    .emit_test_runner_main = false
+                    .emit_tess_rt = true
+                    .emit_static_asserts = tgt/modeEmitStaticAsserts mode
+                    .soft_rt_c = soft_c.slice ()
+                    .c_headers = hdr_slices.slice ()
+                }) catch null
+                t_c1 = /host/clockNow ()
+                when opts.timings.
+                    printTimingLine "c-emit" t_c0 t_c1
+                    printTimingLine "total" t_start t_c1
+                cout = cout_opt orelse do
+                    dg/renderPlainErrorWithOpts "codegen" "C11 code generation failed" render_opts
+                    return I32 1
+                out_buf.deinit ()
+                out_buf <- cout
+                return I32 0
+
+            ;; Direct Wasm32 emission (`build`, `run --target=wasm32`, or `dump wat`)
+            when tgt/isWasm cdb.target.
+                t_we0 = /host/clockNow ()
+                wasm_opt_buf : opt (/mem/ArrayList R U8) = (wem/emit R @mir_m @cdb.interner wem/EmitOptions{
+                    .stack_size_bytes = stack_size
+                    .extra_heap_pages = extra_heap_pages
+                    .export_tags = eff_export_tags
+                    .optimize = mode != .debug
+                }) catch null
+                t_we1 = /host/clockNow ()
+                when opts.timings. printTimingLine "wasm-emit" t_we0 t_we1
+                wasm_buf = local (wasm_opt_buf orelse do
+                    dg/renderPlainErrorWithOpts "codegen" "Wasm32 code generation failed" render_opts
+                    return I32 1)
+                defer wasm_buf.deinit ()
+
+                when eff_wasm_opt != .none.
+                    t_wo0 = /host/clockNow ()
+                    wores_opt : opt (wopt/OptResult R) = (wopt/optimize R (wasm_buf.slice ()) eff_wasm_opt) catch null
+                    t_wo1 = /host/clockNow ()
+                    if wores_opt is val wores_v.
+                        wores = local wores_v
+                        defer wores.deinit ()
+                        match wores.status.
+                            .ok => do
+                                wasm_buf.deinit ()
+                                wasm_buf <- wores.bytes
+                                wores.bytes <- (/mem/ArrayList R U8).empty
+                                when opts.timings. printTimingLine "wasm-opt" t_wo0 t_wo1
+                            .not_found => do
+                                when opts.explicit_wasm_opt != null.
+                                    dg/renderPlainErrorWithOpts "opt" "`wasm-opt` not found on PATH (pass `--no-wasm-opt` to skip)" render_opts
+                                    return I32 1
+                                unless opts.quiet.
+                                    /io/stderr.writeAll "warning: `wasm-opt` not found on PATH; emitting unoptimized Wasm\n"
+                            .failed => do
+                                unless opts.quiet.
+                                    summary = wopt/firstLine (wores.stderr.slice ())
+                                    if summary.len > 0.
+                                        /io/stderr.writeAll "warning: `wasm-opt` skipped ("
+                                        /io/stderr.writeAll summary
+                                        /io/stderr.writeAll "); using unoptimized Wasm\n"
+                                    else
+                                        /io/stderr.writeAll "warning: `wasm-opt` failed; using unoptimized Wasm\n"
+                    else when not opts.quiet.
+                        /io/stderr.writeAll "warning: `wasm-opt` failed to spawn; using unoptimized Wasm\n"
+
+                when opts.validate_output.
+                    t_wv0 = /host/clockNow ()
+                    val_err = local (/mem/ArrayList R U8).empty
+                    defer val_err.deinit ()
+                    val_ok = rt.validateWasm R (wasm_buf.slice ()) @val_err
+                    t_wv1 = /host/clockNow ()
+                    if val_ok.
+                        when opts.timings. printTimingLine "wasm-val" t_wv0 t_wv1
+                    else
+                        esl = val_err.slice ()
+                        if esl.len > 0. dg/renderPlainErrorWithOpts "validate" esl render_opts
+                        else dg/renderPlainErrorWithOpts "validate" "Wasm validation failed" render_opts
+                        return I32 1
+
+                when is_wat_dump.
+                    wat_err = local (/mem/ArrayList R U8).empty
+                    defer wat_err.deinit ()
+                    wat_ok = rt.printWat R (wasm_buf.slice ()) @out_buf @wat_err
+                    unless wat_ok.
+                        esl = wat_err.slice ()
+                        if esl.len > 0. dg/renderPlainErrorWithOpts "wat" esl render_opts
+                        else dg/renderPlainErrorWithOpts "wat" "WAT disassembly failed" render_opts
+                        return I32 1
+                    t_wat_end = /host/clockNow ()
+                    when opts.timings. printTimingLine "total" t_start t_wat_end
+                    return I32 0
+
+                when opts.cmd == .run.
+                    meta_opt : opt (mm/ModuleMeta R) = (mm/fromMir R @mir_m @cdb.interner eff_export_tags) catch null
+                    meta = local (meta_opt orelse do
+                        dg/renderPlainErrorWithOpts "runtime" "failed to extract Wasm module metadata" render_opts
+                        return I32 1)
+                    defer meta.deinit ()
+                    when has_cache_dir and can_cache_run and dlist.warn_count == 0.
+                        storeCacheForDb (cache_dir_owned.slice ()) key_inputs @cdb (wasm_buf.slice ()) @meta catch ()
+                    return rt.runWasmWithMeta R @meta (wasm_buf.slice ()) opts render_opts
+
+                ;; `build --target=wasm32` (emit ABI manifest before atomic rename of `.wasm` so watchers see both)
+                when opts.emit_abi.
+                    abi_path = local (/mem/ArrayList R U8).empty
+                    defer abi_path.deinit ()
+                    if opts.emit_abi_path is val ap.
+                        abi_path.appendSlice ap
+                    else
+                        op_sl = wasm_out_path.slice ()
+                        if /str/endsWith op_sl ".wasm" and op_sl.len > 5.
+                            abi_path.appendSlice op_sl[0 ..< (op_sl.len - 5)]
+                        else if /str/endsWith op_sl ".spv" and op_sl.len > 4.
+                            abi_path.appendSlice op_sl[0 ..< (op_sl.len - 4)]
+                        else
+                            abi_path.appendSlice op_sl
+                        abi_path.appendSlice ".tess-abi.json"
+                    abi_json = local (wabim/emitJson R @mir_m @cdb.interner wabim/ManifestOptions{
+                        .export_tags = eff_export_tags
+                        .pretty = true
+                    })
+                    defer abi_json.deinit ()
+                    awrc = writeOutputFileOrStdout (abi_path.slice ()) (abi_json.slice ()) opts.atomic_output render_opts
+                    when awrc != 0. return awrc
+
+                wrc = writeOutputFileOrStdout (wasm_out_path.slice ()) (wasm_buf.slice ()) opts.atomic_output render_opts
+                when wrc != 0. return wrc
+
+                when has_cache_dir and can_cache_build and dlist.warn_count == 0.
+                    meta_opt : opt (mm/ModuleMeta R) = (mm/fromMir R @mir_m @cdb.interner eff_export_tags) catch null
+                    if meta_opt is val m_v.
+                        m_loc = local m_v
+                        defer m_loc.deinit ()
+                        storeCacheForDb (cache_dir_owned.slice ()) key_inputs @cdb (wasm_buf.slice ()) @m_loc catch ()
+                    else
+                        no_m : opt ptr R (mm/ModuleMeta R) = null
+                        storeCacheForDb (cache_dir_owned.slice ()) key_inputs @cdb (wasm_buf.slice ()) no_m catch ()
+
+                t_wasm_done = /host/clockNow ()
+                when opts.timings. printTimingLine "total" t_start t_wasm_done
+                when render_opts.format == .json.
+                    dg/renderJsonSummary true 0 dlist.warn_count
+                return I32 0
+
+            ;; Direct SPIR-V 1.6 build (`--target=spirv32|spirv64`)
+            when tgt/isSpirv cdb.target.
+                spv_bytes = local (/mem/ArrayList R U8).empty
+                defer spv_bytes.deinit ()
+                spv_rc = compileSpirvBuffer opts @mir_m @cdb.interner mode mir_opt render_opts @spv_bytes
+                when spv_rc != 0. return spv_rc
+
+                when should_emit_spv_man.
+                    man_path = local (/mem/ArrayList R U8).empty
+                    defer man_path.deinit ()
+                    if opts.emit_spv_manifest_path is val mp.
+                        man_path.appendSlice mp
+                    else
+                        op_sl = spv_out_path.slice ()
+                        if /str/endsWith op_sl ".spv" and op_sl.len > 4.
+                            man_path.appendSlice op_sl[0 ..< (op_sl.len - 4)]
+                        else
+                            man_path.appendSlice op_sl
+                        man_path.appendSlice ".tess-spv.json"
+                    spv_json = local spvman/emitJson R @mir_m @cdb.interner spvman/ManifestOptions{ .pretty = true }
+                    defer spv_json.deinit ()
+                    mwrc = writeOutputFileOrStdout (man_path.slice ()) (spv_json.slice ()) opts.atomic_output render_opts
+                    when mwrc != 0. return mwrc
+
+                wrc = writeOutputFileOrStdout (spv_out_path.slice ()) (spv_bytes.slice ()) opts.atomic_output render_opts
+                when wrc != 0. return wrc
+
+                when has_cache_dir and can_cache_build and dlist.warn_count == 0.
+                    no_m : opt ptr R (mm/ModuleMeta R) = null
+                    storeCacheForDb (cache_dir_owned.slice ()) key_inputs @cdb (spv_bytes.slice ()) no_m catch ()
+
+                t_spv_done = /host/clockNow ()
+                when opts.timings. printTimingLine "total" t_start t_spv_done
+                when render_opts.format == .json.
+                    dg/renderJsonSummary true 0 dlist.warn_count
+                return I32 0
+
+            ;; Native `build` or `run`: emit QBE IL or C11 and invoke native toolchain
+            out_path_buf = local (/mem/ArrayList R U8).empty
+            defer out_path_buf.deinit ()
+            is_run = opts.cmd == .run
+            art_kind : nat/ArtifactKind = if is_run.
+                .exe
+            else if eff_emit_kind == .static_lib.
+                .static_lib
+            else if eff_emit_kind == .shared_lib.
+                .shared_lib
+            else if eff_emit_kind == .exe.
+                .exe
+            else if opts.out_path is val op.
+                nat/inferArtifactKind op
+            else
+                .exe
+
+            if is_run.
+                tp = local nat/makeTempPath R "tessc_run_" 0
+                when tgt/isWindowsResolved cdb.target. tp.appendSlice ".exe"
+                out_path_buf <- tp
+            else if opts.out_path is val op.
+                out_path_buf.appendSlice op
+            else if has_loaded_man.
+                fname = local (/mem/ArrayList R U8).empty
+                defer fname.deinit ()
+                appendDefaultNativeLibName @fname (man.name.slice ()) art_kind cdb.target
+                jp = proj/resolveJoin R (man.out_dir.slice ()) (fname.slice ())
+                out_path_buf <- jp
+            else
+                inp_sl = abs_input.slice ()
+                base_raw = proj/baseName inp_sl
+                base_stem = if /str/endsWith base_raw ".tess" and base_raw.len > 5.
+                    base_raw[0 ..< (base_raw.len - 5)]
+                else
+                    base_raw
+                fname = local (/mem/ArrayList R U8).empty
+                defer fname.deinit ()
+                if art_kind == .exe.
+                    if /str/endsWith inp_sl ".tess" and inp_sl.len > 5.
+                        out_path_buf.appendSlice inp_sl[0 ..< (inp_sl.len - 5)]
+                    else
+                        out_path_buf.appendSlice inp_sl
+                        out_path_buf.appendSlice ".out"
+                else
+                    appendDefaultNativeLibName @fname base_stem art_kind cdb.target
+                    if proj/dirName inp_sl is val in_dir.
+                        jp = proj/resolveJoin R in_dir (fname.slice ())
+                        out_path_buf <- jp
+                    else
+                        out_path_buf.appendSlice (fname.slice ())
+            defer when is_run. (/fs/remove R (out_path_buf.slice ())) catch ()
+
+            emit_main = is_run or art_kind == .exe
+
+            ;; Assign a unique per-library symbol prefix so Tess hosts can link Tess static/shared libraries cleanly
+            when art_kind == .static_lib or art_kind == .shared_lib.
+                lib_pfx = local makeLibSymPrefix R (out_path_buf.slice ())
+                defer lib_pfx.deinit ()
+                mir_m.setSymPrefix (lib_pfx.slice ())
+
+            ;; QBE 1.3 emits non-PIC relocations on ELF/Mach-O; route shared libraries via C11 (`-fPIC -shared`)
+            eff_nat_backend = local backend
+            when
+                art_kind == .shared_lib
+                eff_nat_backend == .qbe
+                not tgt/isWindowsResolved cdb.target
+            .
+                if opts.explicit_backend == null.
+                    eff_nat_backend <- .c
+                else
+                    dg/renderPlainErrorWithOpts "native" "QBE backend does not emit PIC code for shared libraries on this target; use `--backend=c` (or omit `--backend`)" render_opts
+                    return I32 2
+
+            copts = (nat/CompileOptions R){
+                .target = cdb.target
+                .mode = mode
+                .kind = art_kind
+                .include_dirs = inc_slices.slice ()
+                .lib_dirs = ld_slices.slice ()
+                .libs = lib_slices.slice ()
+                .link_cpp = eff_link_cpp
+                .emit_qbe = opts.emit_qbe
+                .emit_qbe_path = opts.emit_qbe_path
+                .emit_rt_c = opts.emit_rt_c
+                .emit_rt_c_path = opts.emit_rt_c_path
+                .emit_c = opts.emit_c
+                .emit_c_path = opts.emit_c_path
+                .use_embedded_qbe = use_embedded_qbe
+                .no_cache = opts.no_cache
+            }
+
+            nat_build_target = local (/mem/ArrayList R U8).empty
+            defer nat_build_target.deinit ()
+            use_nat_atomic = not is_run and opts.atomic_output and not /str/endsWith (out_path_buf.slice ()) ".c" and not /str/endsWith (out_path_buf.slice ()) ".ssa"
+            if use_nat_atomic.
+                op_sl = out_path_buf.slice ()
+                ns_buf = local [U8 0] ** 24
+                ns_sl = /str/formatInt (@ns_buf)[0 ..< 24] (/host/clockNow ()) catch unreachable
+                if /str/endsWith op_sl ".exe".
+                    nat_build_target.appendSlice op_sl[0 ..< op_sl.len - 4]
+                    nat_build_target.appendSlice ".tmp."
+                    nat_build_target.appendSlice ns_sl
+                    nat_build_target.appendSlice ".exe"
+                else
+                    nat_build_target.appendSlice op_sl
+                    nat_build_target.appendSlice ".tmp."
+                    nat_build_target.appendSlice ns_sl
+            else
+                nat_build_target.appendSlice (out_path_buf.slice ())
+
+            if eff_nat_backend == .c.
+                t_c0 = /host/clockNow ()
+                soft_c_opt : opt (/mem/ArrayList R U8) = (srb/ensureSoftRtCFragment R cdb.target opts.no_cache) catch null
+                soft_c = local (soft_c_opt orelse do
+                    dg/renderPlainErrorWithOpts "codegen" "soft runtime C11 generation failed" render_opts
+                    return I32 1)
+                defer soft_c.deinit ()
+                cout_opt : opt (/mem/ArrayList R U8) = (cem/emitModule R @mir_m @cdb.interner (cem/CEmitOptions R){
+                    .emit_main_wrapper = emit_main
+                    .emit_test_runner_main = false
+                    .emit_tess_rt = true
+                    .emit_static_asserts = tgt/modeEmitStaticAsserts mode
+                    .soft_rt_c = soft_c.slice ()
+                    .c_headers = hdr_slices.slice ()
+                }) catch null
+                t_c1 = /host/clockNow ()
+                when opts.timings. printTimingLine "c-emit" t_c0 t_c1
+                cout = local (cout_opt orelse do
+                    dg/renderPlainErrorWithOpts "codegen" "C11 code generation failed" render_opts
+                    return I32 1)
+                defer cout.deinit ()
+
+                t_nat0 = /host/clockNow ()
+                cres = local nat/compileCBuffer R (cout.slice ()) (nat_build_target.slice ()) copts
+                t_nat1 = /host/clockNow ()
+                when opts.timings.
+                    printTimingLine "c-link" t_nat0 t_nat1
+                    printTimingLine "total" t_start t_nat1
+                defer cres.deinit ()
+                unless cres.ok.
+                    when use_nat_atomic. (/fs/remove R (nat_build_target.slice ())) catch ()
+                    dg/renderPlainErrorWithOpts "native" "native C11 compilation failed" render_opts
+                    when cres.stderr.len () > 0.
+                        /io/stderr.writeAll (cres.stderr.slice ())
+                        when cres.stderr[cres.stderr.len () - 1] != U8 10.
+                            /io/stderr.writeAll "\n"
+                    return I32 1
+            else
+                t_qbe0 = /host/clockNow ()
+                allow_qbe_shards = art_kind == .exe and not opts.emit_qbe and opts.emit_qbe_path == null and not /str/endsWith (nat_build_target.slice ()) ".ssa"
+                qout_opt : opt (qem/EmitOutput R) = (qem/emitModule R @mir_m @cdb.interner qem/EmitOptions{
+                    .emit_main_wrapper = emit_main
+                    .emit_test_runner_main = false
+                    .emit_tess_rt = true
+                    .emit_static_asserts = tgt/modeEmitStaticAsserts mode
+                    .max_shards = if allow_qbe_shards. 8 else 1
+                }) catch null
+                t_qbe1 = /host/clockNow ()
+                when opts.timings. printTimingLine "qbe-emit" t_qbe0 t_qbe1
+                qout = local (qout_opt orelse do
+                    dg/renderPlainErrorWithOpts "codegen" "QBE code generation failed" render_opts
+                    return I32 1)
+                defer qout.deinit ()
+
+                t_nat0 = /host/clockNow ()
+                cres = local if qout.qbe_shards.len () > 0.
+                    srb/compileQbeShardsWithSoftRt R (qout.qbe_shards.slice ()) (qout.runtime_c.slice ()) (nat_build_target.slice ()) copts
+                else
+                    srb/compileQbeBuffersWithSoftRt R (qout.qbe_il.slice ()) (qout.runtime_c.slice ()) (nat_build_target.slice ()) copts
+                t_nat1 = /host/clockNow ()
+                when opts.timings.
+                    printTimingLine "qbe-link" t_nat0 t_nat1
+                    printTimingLine "total" t_start t_nat1
+                defer cres.deinit ()
+                unless cres.ok.
+                    when use_nat_atomic. (/fs/remove R (nat_build_target.slice ())) catch ()
+                    dg/renderPlainErrorWithOpts "native" "native QBE compilation failed" render_opts
+                    when cres.stderr.len () > 0.
+                        /io/stderr.writeAll (cres.stderr.slice ())
+                        when cres.stderr[cres.stderr.len () - 1] != U8 10.
+                            /io/stderr.writeAll "\n"
+                    return I32 1
+
+            when use_nat_atomic.
+                /fs/rename R (nat_build_target.slice ()) (out_path_buf.slice ()) catch do
+                    (/fs/remove R (nat_build_target.slice ())) catch ()
+                    dg/renderPlainErrorWithOpts "io" "failed to atomically rename native artifact" render_opts
+                    return I32 2
+
+            when not is_run and opts.emit_header.
+                hdr_path = local (/mem/ArrayList R U8).empty
+                defer hdr_path.deinit ()
+                if opts.emit_header_path is val ehp.
+                    hdr_path.appendSlice ehp
+                else
+                    dhp = formatDefaultHeaderPath R (out_path_buf.slice ())
+                    hdr_path <- dhp
+                when proj/dirName (hdr_path.slice ()) is val hdir.
+                    when hdir.len > 0 and not /str/eql hdir ".".
+                        (/fs/mkdir R hdir) catch ()
+                hdr_src = local chem/emitCHeader R @mir_m @cdb.interner (proj/baseName (hdr_path.slice ()))
+                defer hdr_src.deinit ()
+                /fs/writeBytes R (hdr_path.slice ()) (hdr_src.slice ()) catch do
+                    dg/renderPlainErrorWithOpts "io" "failed to write C header file" render_opts
+                    return I32 2
+
+            when has_cache_dir and can_cache_native and dlist.warn_count == 0.
+                bin_bytes_opt : opt ptr R slice U8 = (/fs/readFile R (out_path_buf.slice ())) catch null
+                when bin_bytes_opt is val bb.
+                    defer when bb.len > 0. /mem/free bb
+                    no_m : opt ptr R (mm/ModuleMeta R) = null
+                    storeCacheForDb (cache_dir_owned.slice ()) key_inputs @cdb bb no_m catch ()
+
+            when is_run.
+                rcmd = local nat/initNativeExecCommand R cdb.target (out_path_buf.slice ())
+                defer rcmd.deinit ()
+                cli/applySandboxEnv R @rcmd opts
+                eargs = opts.entry_args.slice ()
+                ei = local USize 0
+                while ei < eargs.len.
+                    rcmd.arg eargs[ei]
+                    ei <- ei + 1
+                use_ext = tgt/needsWine cdb.target or cli/hasSandboxFlags opts
+                exit_code = (if use_ext. rcmd.runExt () else rcmd.run ()) catch do
+                    dg/renderPlainErrorWithOpts "run" "failed to execute compiled binary" render_opts
+                    return I32 1
+                return exit_code
+
+            I32 0) catch do
+                dg/renderPlainErrorWithOpts "tessc" "out of memory" render_opts
+                return 1
+
+    when rc != 0. return rc
+
+    when
+        opts.cmd == .dump
+        opts.dump_stage == .core or opts.dump_stage == .mir or opts.dump_stage == .wat or opts.dump_stage == .qbe or opts.dump_stage == .c or opts.dump_stage == .spv or opts.dump_stage == .abi
+    .
+        match opts.out_path.
+            null => /io/stdout.writeAll (out_buf.slice ())
+            val p => do
+                if /str/eql p "-".
+                    /io/stdout.writeAll (out_buf.slice ())
+                else
+                    /fs/writeFile p (out_buf.slice ()) catch do
+                        dg/renderPlainErrorWithOpts "io" "failed to write output file" render_opts
+                        return 2
+    0
+
+private runFrontendDump = fun
+    R: Region
+    stage: cli/DumpStage
+    input_path: ptr 'Constant slice U8
+    out_path: opt ptr 'Constant slice U8
+    show_trivia: Bool
+    show_origin: Bool
+    render_opts: dg/RenderOptions
+-> I32 with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /fs/FsWrite R, /host/Interop].
+    cdb_opt : opt (db/CompilerDb R) = (db/CompilerDb R).init (tgt/hostNative ()) catch null
+    cdb = local (cdb_opt orelse do
+        dg/renderPlainErrorWithOpts "tessc" "out of memory" render_opts
+        return 1)
+    defer cdb.deinit ()
+
+    dlist = local (dg/DiagList R).empty
+    defer dlist.deinit ()
+
+    out_buf = local (/mem/ArrayList R U8).empty
+    defer out_buf.deinit ()
+
+    rc = (db/runDiskLoader R. fun ().
+        dg/collectDiags R (@dlist). fun ().
+            abs_input = local (/mem/ArrayList R U8).empty
+            defer abs_input.deinit ()
+            if /str/eql input_path "-".
+                abs_input.appendSlice "-"
+            else
+                ai = resolveAbsPath R input_path
+                abs_input <- ai
+            sid = match loadSourceOrStdin @cdb (abs_input.slice ()).
+                .ok s => s
+                .err le => do
+                    dg/renderSourceLoadErrorWithOpts R "io" "source file" (abs_input.slice ()) le render_opts true
+                    return I32 2
+            sf = cdb.sourcePtr sid
+
+            toks_opt : opt (tk/TokenStream R) = lex/scanSource R sid sf catch null
+            stream = local (toks_opt orelse do
+                renderCollectedDiags @cdb @dlist "lex" render_opts
+                return I32 1)
+            defer stream.deinit ()
+
+            when stage == .tokens.
+                /io/withArrayListOut 'Dump @out_buf. fun ().
+                    dmp/dumpTokens sf @stream show_trivia show_origin
+                return I32 0
+
+            cst_opt : opt (~/text/cst/CstTree R) = psr/parseTokenStream R sid sf @stream catch null
+            cst_tree = local (cst_opt orelse do
+                renderCollectedDiags @cdb @dlist "parse" render_opts
+                return I32 1)
+            defer cst_tree.deinit ()
+
+            when stage == .cst.
+                /io/withArrayListOut 'Dump @out_buf. fun ().
+                    dmp/dumpCst sf @stream @cst_tree show_origin
+                return I32 0
+
+            ast_opt : opt (~/text/ast/AstTree R) = red/reduceCst R sid @stream @cst_tree catch null
+            ast_tree = local (ast_opt orelse do
+                renderCollectedDiags @cdb @dlist "parse" render_opts
+                return I32 1)
+            defer ast_tree.deinit ()
+
+            /io/withArrayListOut 'Dump @out_buf. fun ().
+                dmp/dumpAstWithOrigin sf @ast_tree show_origin
+            I32 0) catch do
+                dg/renderPlainErrorWithOpts "tessc" "out of memory" render_opts
+                return 1
+
+    when rc != 0. return rc
+
+    match out_path.
+        null => /io/stdout.writeAll (out_buf.slice ())
+        val p => do
+            if /str/eql p "-".
+                /io/stdout.writeAll (out_buf.slice ())
+            else
+                /fs/writeFile p (out_buf.slice ()) catch do
+                    dg/renderPlainErrorWithOpts "io" "failed to write output file" render_opts
+                    return 2
+    0
+
+private cmdLsp = fun opts: ptr $Ro (cli/CliOpts $R) -> I32
+    with [/mem/Read Ro, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop].
+        cfg = local (lsess/Config R).init ()
+        cfg_ok = local false
+        defer when not cfg_ok. cfg.deinit ()
+
+        do
+            when opts.package_root_flag is val pr.
+                cfg.setPackageRoot pr
+            db/runDiskLoader R. fun ().
+                when resolveStdlibRoot R opts.stdlib_flag is val sr.
+                    sr_loc = local sr
+                    defer sr_loc.deinit ()
+                    cfg.setStdlibRoot (sr_loc.slice ())
+            when opts.package_name_flag is val pn.
+                cfg.setPackageName pn
+            cfg.frontend_only <- opts.frontend_only
+            when opts.explicit_target is val t.
+                cfg.target <- t
+                cfg.explicit_target <- true
+            if opts.explicit_safety is val s.
+                cfg.safety <- s
+                cfg.explicit_safety <- true
+            else when opts.explicit_mode is val m.
+                cfg.safety <- tgt/modeDefaultSafety m
+                cfg.explicit_safety <- true
+            cfg_ok <- true
+            I32 (lsrv/runStdio cfg)
+        where
+            /ctrl/Unwind e => do
+                msg = local (/mem/ArrayList R U8).empty
+                defer msg.deinit ()
+                (do
+                    msg.appendSlice "internal LSP error: "
+                    msg.appendSlice e.msg) catch ()
+                if msg.len () > 0.
+                    dg/renderPlainError "tess-lsp" (msg.slice ())
+                else
+                    dg/renderPlainError "tess-lsp" "internal LSP error"
+                I32 1
+
+private resolveTestWasmMode = fun opts: ptr $Ro (cli/CliOpts $R) -> Bool
+    with [/mem/Read Ro, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R].
+        when opts.explicit_target is val et.
+            return tgt/isWasm et
+        when opts.no_manifest. return false
+        is_wasm = local false
+        (db/runDiskLoader R. fun ().
+            dg/suppressDiags R. fun ().
+                mp_opt : opt (/mem/ArrayList R U8) =
+                    if opts.manifest_flag is val mf. resolveAbsPath R mf
+                    else
+                        cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+                        if cwd_opt is val cp.
+                            do
+                                defer /mem/free cp
+                                (proj/discover R cp) catch null
+                        else (proj/discover R ".") catch null
+                when mp_opt is val mp_v.
+                    mp = local mp_v
+                    defer mp.deinit ()
+                    m_opt : opt (proj/Manifest R) = (proj/load R (mp.slice ())) catch null
+                    when m_opt is val m_v.
+                        m = local m_v
+                        defer m.deinit ()
+                        when m.has_target.
+                            when tgt/parseTarget (m.target.slice ()) is val mt.
+                                is_wasm <- tgt/isWasm mt) catch ()
+        is_wasm
+
+private dispatchOnce = fun
+    rt: (Rt: impl rif/RuntimeBackend)
+    use_embedded_qbe: Bool
+    opts: ptr $Ro (cli/CliOpts $R)
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    ...(rif/RuntimeBackend Rt).Effects
+].
+    when opts.cmd == .test_cmd.
+        std_buf = local (/mem/ArrayList R U8).empty
+        defer std_buf.deinit ()
+        has_std = local false
+        (db/runDiskLoader R. fun ().
+            when resolveStdlibRoot R opts.stdlib_flag is val sr.
+                std_buf <- sr
+                has_std <- true) catch ()
+        std_sl : opt ptr R slice U8 = if has_std. std_buf.slice () else null
+        when resolveTestWasmMode opts.
+            return rt.runWasmTests R opts std_sl render_opts
+        return trun/runTests opts std_sl compiler_version use_embedded_qbe render_opts
+
+    when
+        opts.cmd == .dump
+        opts.dump_stage == .tokens or opts.dump_stage == .cst or opts.dump_stage == .ast
+    .
+        path = opts.input_path orelse do
+            dg/renderPlainErrorWithOpts "cli" "missing input file path" render_opts
+            return I32 2
+        return runFrontendDump R opts.dump_stage path opts.out_path opts.show_trivia opts.show_origin render_opts
+
+    runCompilePipeline rt use_embedded_qbe opts render_opts
+
+public runMain = fun
+    rt: (Rt: impl rif/RuntimeBackend)
+    qbe: (Qb: impl qif/QbeBackend)
+-> I32 with [/host/Interop, ...(rif/RuntimeBackend Rt).Effects, ...(qif/QbeBackend Qb).Effects].
+    when /host/argsCount () >= 1 and /str/eql (/host/arg 0) "--internal-qbe".
+        return qbe.runInternal ()
+
+    use_embedded_qbe = qbe.isEmbedded ()
+    :'App do
+        (/c/cAllocator 'App).run. fun ().
+            (/fs/hostFsRead 'App).run. fun ().
+                (/fs/hostFsWrite 'App).run. fun ().
+                    (/process/hostProcess 'App).run. fun ().
+                        pr_opt : opt (cli/ParseResult 'App) = (cli/parseArgs 'App) catch null
+                        pr_res = local (pr_opt orelse do
+                            dg/renderPlainError "tess" "out of memory"
+                            return I32 1)
+                        defer pr_res.deinit ()
+
+                        when pr_res.exit_code != 0. return pr_res.exit_code
+                        when pr_res.opts.cmd == .version.
+                            /io/stdout.writeAll "tess "
+                            /io/stdout.writeAll compiler_version
+                            if rt.isEnabled ().
+                                /io/stdout.writeAll "\n"
+                            else if use_embedded_qbe.
+                                /io/stdout.writeAll " (min)\n"
+                            else
+                                /io/stdout.writeAll " (stage0)\n"
+                            return I32 0
+                        when pr_res.opts.cmd == .help.
+                            cli/printCommandUsage pr_res.opts.help_topic pr_res.opts.help_to_stderr
+                            return I32 0
+
+                        render_opts = cli/resolveRenderOptions @pr_res.opts
+
+                        when pr_res.opts.cmd == .fmt.
+                            return cmds/cmdFmt @pr_res.opts render_opts
+                        when pr_res.opts.cmd == .init.
+                            return cmds/cmdInit @pr_res.opts render_opts
+                        when pr_res.opts.cmd == .clean.
+                            return cmds/cmdClean @pr_res.opts render_opts
+                        when pr_res.opts.cmd == .bindgen.
+                            return cmds/cmdBindgen @pr_res.opts render_opts
+                        when pr_res.opts.cmd == .doc.
+                            std_buf = local (/mem/ArrayList 'App U8).empty
+                            defer std_buf.deinit ()
+                            has_std = local false
+                            (db/runDiskLoader 'App. fun ().
+                                when resolveStdlibRoot 'App pr_res.opts.stdlib_flag is val sr.
+                                    std_buf <- sr
+                                    has_std <- true) catch ()
+                            std_sl : opt ptr 'App slice U8 = if has_std. std_buf.slice () else null
+                            return (docgen/cmdDoc @pr_res.opts std_sl render_opts) where
+                                /ctrl/Unwind e => do
+                                    dg/renderPlainErrorWithOpts "doc" e.msg render_opts
+                                    I32 1
+                        when pr_res.opts.cmd == .lsp.
+                            return cmdLsp @pr_res.opts
+
+                        when pr_res.opts.cmd == .repl.
+                            std_buf = local (/mem/ArrayList 'App U8).empty
+                            defer std_buf.deinit ()
+                            has_std = local false
+                            has_man = local false
+                            man = local (proj/Manifest 'App){}
+                            defer when has_man. man.deinit ()
+                            (db/runDiskLoader 'App. fun ().
+                                dg/suppressDiags 'App. fun ().
+                                    when resolveStdlibRoot 'App pr_res.opts.stdlib_flag is val sr.
+                                        std_buf <- sr
+                                        has_std <- true
+                                    unless pr_res.opts.no_manifest.
+                                        mp_opt : opt (/mem/ArrayList 'App U8) =
+                                            if pr_res.opts.manifest_flag is val mf. resolveAbsPath 'App mf
+                                            else (proj/discover 'App ".") catch null
+                                        when mp_opt is val mp_v.
+                                            mp = local mp_v
+                                            defer mp.deinit ()
+                                            m_opt : opt (proj/Manifest 'App) = (proj/load 'App (mp.slice ())) catch null
+                                            when m_opt is val m_v.
+                                                man <- m_v
+                                                has_man <- true) catch ()
+                            std_sl : opt ptr 'App slice U8 = if has_std. std_buf.slice () else null
+                            if has_man.
+                                return rt.runRepl 'App @man @pr_res.opts std_sl render_opts
+                            else
+                                no_man : opt ptr 'App (proj/Manifest 'App) = null
+                                return rt.runRepl 'App no_man @pr_res.opts std_sl render_opts
+
+                        when pr_res.opts.watch_mode.
+                            use_clear = not pr_res.opts.watch_no_clear and render_opts.use_color
+                            return watch/runLoop @pr_res.opts use_clear. fun ().
+                                dispatchOnce rt use_embedded_qbe @pr_res.opts render_opts
+
+                        dispatchOnce rt use_embedded_qbe @pr_res.opts render_opts

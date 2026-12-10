@@ -1,0 +1,273 @@
+;;; Wasm32 backend, SIMD loop_vec, ABI manifest, and bindgen unit tests
+
+sp = ~/core/span
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+iop = ~/ir/op
+elab = ~/sema/elab/elab
+mids = ~/mir/ids
+mty = ~/mir/types
+mmod = ~/mir/module
+mfmt = ~/mir/format
+mopt = ~/mir/opt/pipeline
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+enc = ~/wasm/enc
+abi = ~/wasm/abi
+wem = ~/wasm/emitter
+wabim = ~/wasm/abi_manifest
+wbind = ~/wasm/bindgen
+mmt = ~/driver/module_meta
+
+private runNullLoader = fun R: Region, body: fun () -> $O with [db/SourceLoader R, ...$Rest] -> O
+    with [...Rest].
+        body () where
+            (db/SourceLoader R).readFile _ => /mem/emptySlice R U8
+            (db/SourceLoader R).fileExists _ => false
+
+test wasm_enc_and_abi_basics = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        ;; LEB128/SLEB32/SLEB64 and multi-memory memArg encoding
+        buf = local (enc/Buf 'C).empty
+        defer buf.deinit ()
+        buf.uleb32 624485
+        buf.sleb32 (-123456)
+        buf.memArg 2 0 16 2
+        buf.memArg 2 3 8 2
+        sl = buf.slice ()
+        /testing/expect. sl.len == 11
+        /testing/expect. sl[0] == 0xE5 and sl[1] == 0x8E and sl[2] == 0x26
+        /testing/expect. sl[3] == 0xC0 and sl[4] == 0xBB and sl[5] == 0x78
+        /testing/expect. sl[6] == 2 and sl[7] == 16
+        /testing/expect. sl[8] == 0x42 and sl[9] == 3 and sl[10] == 8
+
+        ;; TypeRegistry deduplication & blockTypeFor
+        reg = local (enc/TypeRegistry 'C).empty
+        defer reg.deinit ()
+        p1 : array 2 enc/ValType = [.i32, .i64]
+        r1 : array 1 enc/ValType = [.f64]
+        idx0 = reg.intern p1[0 ..< 2] r1[0 ..< 1]
+        idx1 = reg.intern p1[0 ..< 2] r1[0 ..< 1]
+        /testing/expect. idx0 == 0 and idx1 == 0
+        cidx = reg.internCont idx0
+        /testing/expect. cidx == 1
+        bt_empty = reg.blockTypeFor (/mem/emptySlice 'C enc/ValType)
+        /testing/expect. bt_empty is .empty
+        bt_single = reg.blockTypeFor r1[0 ..< 1]
+        /testing/expect. bt_single is .val_ty _
+        bt_multi = reg.blockTypeFor p1[0 ..< 2]
+        /testing/expect. bt_multi is .type_idx _
+
+        ;; FuncAbi classification: scalar, flat_mem (2-field struct), indirect_mem (sret)
+        interner = local (/mem/StringInterner 'C).empty
+        defer interner.deinit ()
+        mm = local (mmod/MirModule 'C).init tgt/target_wasm32 .safe (interner.intern "abi_t") @interner
+        defer mm.deinit ()
+        i32_ty = mm.types.internInt true 32
+        f32_ty = mm.types.internFloat .f32
+        pt_flds = local ((array 2 mty/FieldInput) [
+            mty/FieldInput{ .name = interner.intern "x", .ty = i32_ty }
+            mty/FieldInput{ .name = interner.intern "y", .ty = f32_ty }
+        ])
+        pt_ty = mm.types.internStruct .standard pt_flds[0 ..< 2] (interner.intern "Point")
+        big_ty = mm.types.internArray i32_ty 8 null
+
+        /testing/expect. abi/boundaryRepr @mm pt_ty is .flat_mem _
+        /testing/expect. abi/boundaryRepr @mm big_ty is .indirect_mem
+        /testing/expect. abi/tagPayloadRepr @mm big_ty is .packed_i64_words _
+
+        ps = local (array 1 mids/MirTypeId) [pt_ty]
+        sig = mty/FnSig{ .params = mm.types.type_lists.appendSlice ps[0 ..< 1], .result = big_ty }
+        fa = local abi/computeFuncAbi 'C @mm sig
+        defer fa.deinit ()
+        /testing/expect fa.has_sret
+        /testing/expect. fa.wasm_params.len () == 3 ;; sret: i32, x: i32, y: f32
+        /testing/expect. fa.wasm_results.len () == 0
+
+test wasm_loop_vec_transform = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        cdb = local (db/CompilerDb 'C).init tgt/target_wasm32
+        defer cdb.deinit ()
+        dlist = local (dg/DiagList 'C).empty
+        defer dlist.deinit ()
+
+        src = "public saxpy = fun a: F32, xs: ptr 'A slice F32, ys: ptr 'B slice F32, out: ptr 'Out slice F32 -> () with [/mem/Read 'A, /mem/Read 'B, /mem/Write 'Out].\n    n = if xs.len < ys.len. xs.len else ys.len\n    m = if n < out.len. n else out.len\n    i = local USize 0\n    while i < m.\n        out[i] <- a * xs[i] + ys[i]\n        i <- i + 1\n"
+
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@dlist). fun ().
+                sid = cdb.addSource "saxpy.tess" src
+                ir_m = local elab/elaborateSource 'C @cdb sid (cdb.intern "saxpy") (cdb.intern "test") true
+                defer ir_m.deinit ()
+                /testing/expect. not dlist.hasErrors ()
+
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                    .target = tgt/target_wasm32
+                    .safety = .unchecked
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+
+                mopt/optimizeModule 'C @mm mopt/OptOptions{ .level = .full, .verify_each_pass = true }
+                mir_txt = local (/mem/ArrayList 'C U8).empty
+                defer mir_txt.deinit ()
+                mfmt/formatModule @mm @cdb.interner @mir_txt
+                /testing/expect. /str/contains (mir_txt.slice ()) "vec(4, "
+
+                wasm_bytes = local wem/emit 'C @mm @cdb.interner wem/EmitOptions{ .optimize = true }
+                defer wasm_bytes.deinit ()
+                ws = wasm_bytes.slice ()
+                /testing/expect. ws.len > 32
+                /testing/expect. ws[0] == 0x00 and ws[1] == 0x61 and ws[2] == 0x73 and ws[3] == 0x6d
+
+test wasm_emit_abi_bindgen_e2e = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        cdb = local (db/CompilerDb 'C).init tgt/target_wasm32
+        defer cdb.deinit ()
+        dlist = local (dg/DiagList 'C).empty
+        defer dlist.deinit ()
+
+        src = "public Kind = enum [/attr/backing U32] { .alpha = 1, .beta = 2 }\npublic Vec2 = struct { .x: F32, .y: F32 }\npublic addVec = fun a: Vec2, b: Vec2 -> Vec2.\n    Vec2 { .x = a.x + b.x, .y = a.y + b.y }\npublic softTest = fun x: F64 -> I32.\n    u = /instr/floatToInt U128 x\n    h = /refl/convert F16 x\n    f = F64 h\n    /instr/castWrap I32 u + /instr/floatToInt I32 f\npublic on_init = fun () -> ().\n    ()\n"
+
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@dlist). fun ().
+                sid = cdb.addSource "guest.tess" src
+                ir_m = local elab/elaborateSource 'C @cdb sid (cdb.intern "guest") (cdb.intern "test") true
+                defer ir_m.deinit ()
+                /testing/expect. not dlist.hasErrors ()
+
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                    .target = tgt/target_wasm32
+                    .safety = .safe
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+
+                wasm_bytes = local wem/emit 'C @mm @cdb.interner wem/EmitOptions{}
+                defer wasm_bytes.deinit ()
+                ws = wasm_bytes.slice ()
+                /testing/expect. ws.len > 100
+                /testing/expect. ws[0] == 0x00 and ws[1] == 0x61 and ws[2] == 0x73 and ws[3] == 0x6d
+
+                abi_json = local wabim/emitJson 'C @mm @cdb.interner wabim/ManifestOptions{ .export_tags = true, .pretty = true }
+                defer abi_json.deinit ()
+                js = abi_json.slice ()
+                /testing/expect. /str/contains js "\"schema_version\": 1"
+                /testing/expect. /str/contains js "\"addVec\""
+                /testing/expect. /str/contains js "\"on_init\": true"
+
+                bopts = (wbind/BindgenOptions 'Constant){}
+                zig_out = local wbind/generate 'C js .zig bopts
+                defer zig_out.deinit ()
+                /testing/expect. /str/contains (zig_out.slice ()) "pub const abi_hash"
+
+                ts_out = local wbind/generate 'C js .ts bopts
+                defer ts_out.deinit ()
+                /testing/expect. /str/contains (ts_out.slice ()) "export const ABI_HASH"
+
+                c_out = local wbind/generate 'C js .c bopts
+                defer c_out.deinit ()
+                /testing/expect. /str/contains (c_out.slice ()) "TESS_ABI_HASH"
+
+                rs_out = local wbind/generate 'C js .rust bopts
+                defer rs_out.deinit ()
+                /testing/expect. /str/contains (rs_out.slice ()) "pub const ABI_HASH"
+
+                tess_out = local wbind/generate 'C js .tess bopts
+                defer tess_out.deinit ()
+                /testing/expect. /str/contains (tess_out.slice ()) "public verifyLayouts"
+                /testing/expect. /str/contains (tess_out.slice ()) "public Guest"
+
+test wasm_newtype_vec_preserves_abi_name = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        cdb = local (db/CompilerDb 'C).init tgt/target_wasm32
+        defer cdb.deinit ()
+        dlist = local (dg/DiagList 'C).empty
+        defer dlist.deinit ()
+
+        ;; ensure anonymous `vec 2 F32` lowered before `Position = newtype vec 2 F32` does not strip the `Position` name
+        src = "Vec2 = vec 2 F32\npublic Position = newtype vec 2 F32\npublic step = fun v: Vec2 -> Vec2.\n    off: Vec2 = [1.0, 2.0]\n    v + off\npublic abi_anchor = fun p: Position -> Position.\n    p\n"
+
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@dlist). fun ().
+                sid = cdb.addSource "vec_nt.tess" src
+                ir_m = local elab/elaborateSource 'C @cdb sid (cdb.intern "vec_nt") (cdb.intern "test") true
+                defer ir_m.deinit ()
+                /testing/expect. not dlist.hasErrors ()
+
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                    .target = tgt/target_wasm32
+                    .safety = .safe
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+
+                abi_json = local wabim/emitJson 'C @mm @cdb.interner wabim/ManifestOptions{ .export_tags = false, .pretty = true }
+                defer abi_json.deinit ()
+                js = abi_json.slice ()
+                /testing/expect. /str/contains js "\"name\": \"Position\""
+                /testing/expect. /str/contains js "\"kind\": \"vec\""
+
+test wasm_exported_externals_binary_and_manifest = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        cdb = local (db/CompilerDb 'C).init tgt/target_wasm32
+        defer cdb.deinit ()
+        dlist = local (dg/DiagList 'C).empty
+        defer dlist.deinit ()
+
+        src = "private step_impl = external \"wasm\"/\"ecs-step\" fun x: I32 -> I32 with [/ctrl/Unwind I32].\n    when x < 0. unwind (I32 1)\n    x + 1\nprivate mul_impl = external \"my_mul\" fun a: I32, b: I32 -> I32.\n    a * b\npublic add_impl = external \"c\"/\"c_add\" fun a: I32, b: I32 -> I32.\n    a + b\nprivate g_cnt = external \"my_counter\" shared I32 7\nprivate g_arr = external \"wasm\"/\"my-arr\" shared (array 2 I32) [10, 20]\npublic readArr = fun () -> I32 with [/mem/Read 'Shared].\n    g_arr[0] + g_arr[1] + g_cnt\n"
+
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@dlist). fun ().
+                sid = cdb.addSource "wasm_exp.tess" src
+                ir_m = local elab/elaborateSource 'C @cdb sid (cdb.intern "wasm_exp") (cdb.intern "test") true
+                defer ir_m.deinit ()
+                /testing/expect. not dlist.hasErrors ()
+
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                    .target = tgt/target_wasm32
+                    .safety = .safe
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+
+                ;; Run full optimizer to verify exported externals are pinned
+                mopt/optimizeModule 'C @mm mopt/OptOptions{ .level = .full }
+
+                ;; Verify Wasm binary contains custom export names
+                wbytes = local wem/emit 'C @mm @cdb.interner wem/EmitOptions{ .export_tags = true }
+                defer wbytes.deinit ()
+                wb = wbytes.slice ()
+                /testing/expect. wb.len > 8
+                /testing/expect. /str/contains wb "ecs-step"
+                /testing/expect. /str/contains wb "my_mul"
+                /testing/expect. /str/contains wb "c_add"
+                /testing/expect. /str/contains wb "my_counter"
+                /testing/expect. /str/contains wb "my-arr"
+
+                ;; Verify ABI manifest uses custom export names
+                abi_json = local wabim/emitJson 'C @mm @cdb.interner wabim/ManifestOptions{ .export_tags = true, .pretty = true }
+                defer abi_json.deinit ()
+                js = abi_json.slice ()
+                /testing/expect. /str/contains js "\"name\": \"ecs-step\""
+                /testing/expect. /str/contains js "\"name\": \"my_mul\""
+                /testing/expect. /str/contains js "\"name\": \"c_add\""
+                /testing/expect. /str/contains js "\"name\": \"my_counter\""
+                /testing/expect. /str/contains js "\"name\": \"my-arr\""
+                /testing/expectFalse. /str/contains js "\"name\": \"add_impl\""
+
+                ;; Verify module_meta uses custom export names
+                meta = local mmt/fromMir 'C @mm @cdb.interner true
+                defer meta.deinit ()
+                /testing/expect. meta.findExport "ecs-step" != null
+                /testing/expect. meta.findExport "my_mul" != null
+                /testing/expect. meta.findExport "c_add" != null
+                /testing/expect. meta.findExport "add_impl" == null

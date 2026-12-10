@@ -1,0 +1,866 @@
+;;; Path resolution (`/`, `~/`, `../`), multi-file module loading, and visibility enforcement
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+db = ~/core/db
+ast = ~/text/ast
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+irmod = ~/ir/module
+pre = ../prelude
+sidx = ../semantic_index
+tc = ~/sema/tc/tc
+ctx = ~/sema/elab/ctx
+expr_e = ~/sema/elab/expr
+
+private bapp1 = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), b: iop/Builtin, a0: ids/TermId -> ids/TermId
+    with [
+        /mem/Read Re
+        /mem/Read Rx
+        /mem/ReadWrite Rdb
+        /mem/ReadWrite Rd
+        /mem/Alloc Rd
+        /ctrl/Err
+    ].
+        p = ctx/poolPtr c
+        args = local (array 1 ids/TermId) [a0]
+        p.makeApp (p.builtinTerm b) args[0 ..< 1]
+
+private oapp2 = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), op: iop/Op, a0: ids/TermId, a1: ids/TermId -> ids/TermId
+    with [
+        /mem/Read Re
+        /mem/Read Rx
+        /mem/ReadWrite Rdb
+        /mem/ReadWrite Rd
+        /mem/Alloc Rd
+        /ctrl/Err
+    ].
+        p = ctx/poolPtr c
+        args = local (array 2 ids/TermId) [a0, a1]
+        p.makeApp (p.opTerm op) args[0 ..< 2]
+
+private segNameSlice = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    seg_aid: ids/AstId
+-> ptr Rd slice U8 with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    nd = ctx/nodeAt c seg_aid
+    unless nd.kind is .name.
+        ctx/fail c nd.span "expected identifier in module path"
+    ctx/cleanIdentSlice c seg_aid
+
+private makeModuleHandle = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    canonical_id: ids/NameId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    term = bapp1 c .module_kind (p.makeIdent canonical_id)
+    ctx/ElabResult{
+        .term = term
+        .ty = p.builtinTerm .module_kind
+        .effects = p.term_empty_row
+    }
+
+private recordModuleRef = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    seg_span: sp/Span
+    canonical_id: ids/NameId
+-> () with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    si = c.sidx orelse return
+    p = ctx/poolPtr c
+    mod_res = makeModuleHandle c canonical_id
+    si.recordBuiltinRef p (ctx/originOf c seg_span) canonical_id mod_res.term mod_res.ty null
+
+private joinPathSegments = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    prefix: ptr $Rp slice U8
+    segs: ptr $Rs slice ids/AstId
+-> ids/NameId with [/mem/Read Rp, /mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    buf = local (/mem/ArrayList Re U8).empty
+    defer buf.deinit ()
+
+    if /str/eql prefix "/".
+        i = local USize 0
+        while i < segs.len.
+            buf.append (U8 '/')
+            buf.appendSlice (segNameSlice c segs[i])
+            i <- i + 1
+        when buf.len () == 0. buf.append (U8 '/')
+    else
+        buf.appendSlice prefix
+        i = local USize 0
+        while i < segs.len.
+            buf.append (U8 '/')
+            buf.appendSlice (segNameSlice c segs[i])
+            i <- i + 1
+
+    c.db.intern (buf.slice ())
+
+private lastSlashIndex = fun s: ptr $Rs slice U8 -> opt USize with [/mem/Read Rs].
+    i = local s.len
+    while i > 0.
+        i <- i - 1
+        when s[i] == U8 '/'. return i
+    null
+
+private firstSlashIndex = fun s: ptr $Rs slice U8 -> opt USize with [/mem/Read Rs].
+    i = local USize 0
+    while i < s.len.
+        when s[i] == U8 '/'. return i
+        i <- i + 1
+    null
+
+private packageNameForPath = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    canonical_id: ids/NameId
+-> ids/NameId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    cp = c.db.nameSlice canonical_id
+    when /str/startsWith cp "~/".
+        when c.current_module_path != tm/invalid_name.
+            cur_s = c.db.nameSlice c.current_module_path
+            when /str/startsWith cur_s "/".
+                return packageNameForPath c c.current_module_path
+        return c.package_name
+    when /str/startsWith cp "/".
+        rest = cp[1 ..< cp.len]
+        fslash = firstSlashIndex rest
+        first_seg = match fslash.
+            val idx => rest[0 ..< idx]
+            null => rest
+        when first_seg.len > 0.
+            fs_id = c.db.intern first_seg
+            when c.db.findDepPackage fs_id is val dep.
+                return dep.package_name
+        when fslash is val idx.
+            when idx > 0.
+                return c.db.intern rest[0 ..< idx]
+        return c.db.intern "std"
+    c.package_name
+
+private trimTrailingSlash = fun p: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read Rs].
+    n = local p.len
+    while n > 1 and (p[n - 1] == U8 '/' or p[n - 1] == U8 '\\').
+        n <- n - 1
+    p[0 ..< n]
+
+private CandidatePathKind = enum {
+    .file_path
+    .missing_package_root
+    .missing_stdlib_root
+    .none
+}
+
+private CandidatePathResult = fun Rd: Region -> Type.
+    struct {
+        .kind: CandidatePathKind = .none
+        .dep_root: opt ptr Rd slice U8 = null
+    }
+
+private resolveCandidateFilePath = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    cp: ptr Rd slice U8
+    out: ptr $Ro (/mem/ArrayList Re U8)
+-> CandidatePathResult Rd with [/mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    out.clear ()
+    when /str/startsWith cp "/".
+        rest = cp[1 ..< cp.len]
+        fslash = firstSlashIndex rest
+        first_seg = match fslash.
+            val idx => rest[0 ..< idx]
+            null => rest
+        when first_seg.len > 0.
+            fs_id = c.db.intern first_seg
+            when c.db.findDepPackage fs_id is val dep.
+                dep_src = dep.src_dir.slice ()
+                dep_root = if dep_src.len > 0. dep_src else dep.root_dir.slice ()
+                trimmed = trimTrailingSlash dep_root
+                match fslash.
+                    val idx => do
+                        sub_rel = rest[(idx + 1) ..< rest.len]
+                        when sub_rel.len > 0.
+                            out.appendSlice trimmed
+                            out.append (U8 '/')
+                            out.appendSlice sub_rel
+                            out.appendSlice ".tess"
+                            return (CandidatePathResult Rd){ .kind = .file_path, .dep_root = dep_root }
+                        return (CandidatePathResult Rd){ .kind = .none, .dep_root = dep_root }
+                    null => do
+                        out.appendSlice trimmed
+                        out.appendSlice "/lib.tess"
+                        return (CandidatePathResult Rd){ .kind = .file_path, .dep_root = dep_root }
+        when rest.len == 0.
+            return (CandidatePathResult Rd){ .kind = .none }
+        unless c.db.has_stdlib_root.
+            return (CandidatePathResult Rd){ .kind = .missing_stdlib_root }
+        out.appendSlice (trimTrailingSlash (c.db.stdlibRootSlice ()))
+        out.append (U8 '/')
+        out.appendSlice rest
+        out.appendSlice ".tess"
+        return (CandidatePathResult Rd){ .kind = .file_path }
+
+    when /str/startsWith cp "~/".
+        rel = cp[2 ..< cp.len]
+        when rel.len == 0.
+            return (CandidatePathResult Rd){ .kind = .none }
+        unless c.db.has_package_root.
+            return (CandidatePathResult Rd){ .kind = .missing_package_root }
+        out.appendSlice (trimTrailingSlash (c.db.packageRootSlice ()))
+        out.append (U8 '/')
+        out.appendSlice rel
+        out.appendSlice ".tess"
+        return (CandidatePathResult Rd){ .kind = .file_path }
+
+    (CandidatePathResult Rd){ .kind = .none }
+
+private tryLoadSourcePath = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    file_path: ptr $Rp slice U8
+    span: sp/Span
+-> opt ids/SourceId with [/mem/Read Rp, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    path_id = c.db.intern file_path
+    when c.db.source_by_path.get path_id is val existing.
+        return existing
+    path_in_rd = c.db.nameSlice path_id
+    when (db/SourceLoader Rd).readFile path_in_rd is val bytes.
+        defer /mem/free bytes
+        err_out = local (opt dg/SourceLoadError) null
+        sid_opt : opt ids/SourceId = do
+            c.db.addSource path_in_rd bytes
+        where
+            /ctrl/Unwind e => do
+                if /str/contains e.msg "tab" or /str/contains e.msg "UTF-8".
+                    if sp/validateSourceBytes bytes is val ve.
+                        err_out <- dg/SourceLoadError{
+                            .kind = if ve.kind == .tab_character. .tab_character else .invalid_utf8
+                            .line = ve.line + 1
+                            .column = ve.column + 1
+                        }
+                    else
+                        err_out <- dg/SourceLoadError{
+                            .kind = if /str/contains e.msg "tab". .tab_character else .invalid_utf8
+                        }
+                    null
+                else
+                    unwind e
+        when sid_opt is val sid.
+            return sid
+        when err_out is val le.
+            msg = local (/mem/ArrayList Rd U8).empty
+            defer msg.deinit ()
+            dg/formatSourceLoadError "imported source file" path_in_rd le true @msg
+            ctx/failBuf c span (msg.slice ())
+    null
+
+private tryLoadModule = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    canonical_id: ids/NameId
+    span: sp/Span
+-> opt ptr Rd (irmod/IrModule Rd) with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    when c.db.getLoadedModule canonical_id is val loaded.
+        ctx/recordImportDep c canonical_id
+        when c.sidx is val si.
+            visited = local (/mem/HashMap Re /mem/InternId Bool).empty
+            defer visited.deinit ()
+            c.db.importTransitiveModuleDefs canonical_id si @visited
+        return loaded
+
+    when c.db.loading_modules.get canonical_id is val is_l.
+        when is_l.
+            msg = local (/mem/ArrayList Rd U8).empty
+            defer msg.deinit ()
+            msg.appendSlice "cyclic module import involving '"
+            msg.appendSlice (c.db.nameSlice canonical_id)
+            msg.appendSlice "'"
+            ctx/failBuf c span (msg.slice ())
+
+    cp = c.db.nameSlice canonical_id
+    src_init : opt ids/SourceId = null
+    src_opt = local src_init
+    dep_init : opt (ptr Rd slice U8) = null
+    dep_root_override = local dep_init
+
+    ;; Check in-memory virtual module table
+    if c.db.virtual_modules.get canonical_id is val vsid.
+        src_opt <- vsid
+    else
+        ;; Check registered dep packages (`/<dep>/...`), `package_root_dir` (`~/...`), or `stdlib_root` (`/...`)
+        pbuf = local (/mem/ArrayList Re U8).empty
+        defer pbuf.deinit ()
+        cand = resolveCandidateFilePath c cp @pbuf
+        dep_root_override <- cand.dep_root
+        when cand.kind == .file_path.
+            src_opt <- tryLoadSourcePath c (pbuf.slice ()) span
+
+    sid = match src_opt.
+        val s => s
+        null => return null
+
+    ctx/recordImportDep c canonical_id
+
+    c.db.loading_modules.put canonical_id true
+    defer (c.db.loading_modules.put canonical_id false catch ())
+
+    ;; Save/restore package_root_dir when crossing into a dependency package
+    saved_pkg_root = local (/mem/ArrayList Re U8).empty
+    defer saved_pkg_root.deinit ()
+    saved_has_pkg_root = c.db.has_package_root
+    when dep_root_override is val dro.
+        when saved_has_pkg_root. saved_pkg_root.appendSlice (c.db.packageRootSlice ())
+        c.db.setPackageRoot dro
+    defer when dep_root_override != null.
+        if saved_has_pkg_root.
+            c.db.setPackageRoot (saved_pkg_root.slice ()) catch ()
+        else
+            c.db.has_package_root <- false
+
+    child_pkg = packageNameForPath c canonical_id
+    when c.sidx is val parent_si.
+        child_sidx_ptr = /mem/create Rd (sidx/SemanticIndex Rd)
+        child_sidx_ptr.* <- (sidx/SemanticIndex Rd).empty
+        sidx_owned = local true
+        defer when sidx_owned.
+            child_sidx_ptr.deinit ()
+            /mem/destroy child_sidx_ptr
+        child_deps_ptr = /mem/create Re (/mem/ArrayList Re ids/NameId)
+        child_deps_ptr.* <- (/mem/ArrayList Re ids/NameId).empty
+        defer do
+            child_deps_ptr.deinit ()
+            /mem/destroy child_deps_ptr
+        mod_val = c.hooks.elab_document c sid canonical_id child_pkg c.use_prelude child_sidx_ptr child_deps_ptr
+        child_sidx_ptr.stripRefsAndExprs ()
+        parent_si.importDefsFrom child_sidx_ptr
+        res_ptr = c.db.storeLoadedModuleWithMeta canonical_id mod_val child_sidx_ptr (child_deps_ptr.slice ())
+        sidx_owned <- false
+        return res_ptr
+
+    no_sidx : opt ptr Rd (sidx/SemanticIndex Rd) = null
+    no_deps : opt ptr Re (/mem/ArrayList Re ids/NameId) = null
+    when c.track_imports.
+        child_deps_ptr = /mem/create Re (/mem/ArrayList Re ids/NameId)
+        child_deps_ptr.* <- (/mem/ArrayList Re ids/NameId).empty
+        defer do
+            child_deps_ptr.deinit ()
+            /mem/destroy child_deps_ptr
+        mod_val = c.hooks.elab_document c sid canonical_id child_pkg c.use_prelude no_sidx child_deps_ptr
+        return c.db.storeLoadedModuleWithMeta canonical_id mod_val no_sidx (child_deps_ptr.slice ())
+
+    mod_val = c.hooks.elab_document c sid canonical_id child_pkg c.use_prelude no_sidx no_deps
+    c.db.storeLoadedModule canonical_id mod_val
+
+private lookupModuleItemChecked = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    mod: ptr Rd (irmod/IrModule Rd)
+    item_name: ids/NameId
+    span: sp/Span
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    item = match mod.getItem item_name.
+        val it => it
+        null => do
+            msg = local (/mem/ArrayList Rd U8).empty
+            msg.appendSlice "module '"
+            if mod.name != tm/invalid_name. msg.appendSlice (c.db.nameSlice mod.name) else msg.appendSlice "<module>"
+            msg.appendSlice "' has no item '"
+            msg.appendSlice (c.db.nameSlice item_name)
+            msg.appendSlice "'"
+            ctx/failBuf c span (msg.slice ())
+
+    unless mod.isVisibleFrom item c.current_module_path c.package_name.
+        msg = local (/mem/ArrayList Rd U8).empty
+        msg.appendSlice "item '"
+        msg.appendSlice (c.db.nameSlice item_name)
+        msg.appendSlice "' in module '"
+        if mod.name != tm/invalid_name. msg.appendSlice (c.db.nameSlice mod.name) else msg.appendSlice "<module>"
+        msg.appendSlice "' is not accessible from this module"
+        ctx/failBuf c span (msg.slice ())
+
+    ty = match item.poly_lvl.
+        val plvl => tc/instantiateType c.tc item.ty plvl c.depth
+        null => item.ty
+
+    when c.sidx is val si.
+        si.recordModuleItemRef p (ctx/originOf c span) mod.source_id item
+
+    ctx/ElabResult{
+        .term = item.term
+        .ty = ty
+        .effects = p.term_empty_row
+    }
+
+private selectMemberOnResult = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    target: ctx/ElabResult
+    key_aid: ids/AstId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    knd = ctx/nodeAt c key_aid
+    norm_target = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth target.term)
+    when p.asBuiltinApp norm_target is val ba.
+        when ba.builtin == .module_kind and ba.args.len == 1.
+            when p.asIdent ba.args[0] is val mod_id.
+                one = local (array 1 ids/AstId) [key_aid]
+                res = resolveFromModuleHandleSegs c mod_id knd.span one[0 ..< 1]
+                return ctx/ElabResult{
+                    .term = res.term
+                    .ty = res.ty
+                    .effects = p.rowUnion target.effects res.effects
+                }
+
+    key = match knd.kind.
+        .name => p.makeIdent (c.db.intern (segNameSlice c key_aid))
+        .integer => (expr_e/inferInteger c key_aid).term
+        _ => ctx/fail c knd.span "expected member name or index"
+
+    app = oapp2 c .select_member target.term key
+    reduced = tc/whnf c.tc c.sem_env c.depth app
+    when reduced != app.
+        when p.asIdent key is val kname.
+            when sidx/newtypeIdOf p norm_target is val nt_id.
+                ctx/checkNewtypeMemberVisibility c knd.span nt_id kname
+        when c.sidx is val si.
+            when p.asIdent key is val kname.
+                if sidx/newtypeIdOf p norm_target is val nt_id.
+                    when si.lookupNewtypeMember nt_id kname is val did.
+                        si.addRef (ctx/originOf c knd.span) did false
+                else when p.getNode norm_target is .iface iidx.
+                    when si.lookupIfaceMember (p.getIface iidx).id kname is val did.
+                        si.addRef (ctx/originOf c knd.span) did false
+        ty = tc/typeof c.tc c.sem_env c.depth reduced
+        return ctx/ElabResult{
+            .term = reduced
+            .ty = ty
+            .effects = target.effects
+        }
+
+    ctx/failWithTerm c knd.span "value of type " target.ty " has no such member"
+
+private resolveLoadedPath = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    prefix: ptr $Rp slice U8
+    span: sp/Span
+    segs: ptr $Rs slice ids/AstId
+-> ctx/ElabResult with [/mem/Read Rp, /mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    split = local segs.len
+    while split > 0.
+        cand_id = joinPathSegments c prefix segs[0 ..< split]
+        when tryLoadModule c cand_id span is val mod.
+            recordModuleRef c (ctx/spanOf c segs[split - 1]) cand_id
+            when split == segs.len.
+                return makeModuleHandle c cand_id
+            item_name = c.db.intern (segNameSlice c segs[split])
+            acc = local lookupModuleItemChecked c mod item_name (ctx/spanOf c segs[split])
+            ri = local split + 1
+            while ri < segs.len.
+                acc <- selectMemberOnResult c acc segs[ri]
+                ri <- ri + 1
+            return acc
+        split <- split - 1
+
+    full_id = joinPathSegments c prefix segs
+    msg = local (/mem/ArrayList Rd U8).empty
+    defer msg.deinit ()
+    msg.appendSlice "could not resolve module or intrinsic path '"
+    msg.appendSlice (c.db.nameSlice full_id)
+    msg.appendSlice "'"
+
+    tried_count = local USize 0
+    missing_pkg = local false
+    missing_std = local false
+    pbuf = local (/mem/ArrayList Re U8).empty
+    defer pbuf.deinit ()
+    sp_i = local segs.len
+    while sp_i > 0.
+        cand_id = joinPathSegments c prefix segs[0 ..< sp_i]
+        cand = resolveCandidateFilePath c (c.db.nameSlice cand_id) @pbuf
+        match cand.kind.
+            .file_path => do
+                if tried_count == 0.
+                    msg.appendSlice " (tried '"
+                else
+                    msg.appendSlice ", '"
+                msg.appendSlice (pbuf.slice ())
+                msg.append (U8 '\'')
+                tried_count <- tried_count + 1
+            .missing_package_root => missing_pkg <- true
+            .missing_stdlib_root => missing_std <- true
+            .none => ()
+        sp_i <- sp_i - 1
+    if tried_count > 0.
+        msg.append (U8 ')')
+    else if missing_pkg.
+        msg.appendSlice " (no package root configured)"
+    else when missing_std.
+        msg.appendSlice " (no stdlib root configured)"
+    ctx/failBuf c span (msg.slice ())
+
+private resolveRootPath = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    segs: ptr $Rs slice ids/AstId
+-> ctx/ElabResult with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    when segs.len == 0.
+        return makeModuleHandle c (c.db.intern "/")
+
+    prl = ctx/preludePtr c
+    cur_ns = local prl.root_ns_idx
+    i = local USize 0
+    while i < segs.len.
+        seg_name = c.db.intern (segNameSlice c segs[i])
+        is_last = (i + 1 == segs.len)
+        if not is_last.
+            when prl.lookupSubspace cur_ns seg_name is val sub.
+                when c.sidx != null.
+                    sub_id = joinPathSegments c "/" segs[0 ..< i + 1]
+                    recordModuleRef c (ctx/spanOf c segs[i]) sub_id
+                cur_ns <- sub
+                i <- i + 1
+                continue
+            when prl.lookupNsEntry cur_ns seg_name is val entry.
+                when c.sidx is val si.
+                    qpath = joinPathSegments c "/" segs[0 ..< i + 1]
+                    si.recordBuiltinRef p (ctx/originOf c (ctx/spanOf c segs[i])) qpath entry.term entry.ty entry.doc
+                acc = local ctx/ElabResult{ .term = entry.term, .ty = entry.ty, .effects = p.term_empty_row }
+                ri = local i + 1
+                while ri < segs.len.
+                    acc <- selectMemberOnResult c acc segs[ri]
+                    ri <- ri + 1
+                return acc
+            break
+        else
+            when prl.lookupNsEntry cur_ns seg_name is val entry.
+                when c.sidx is val si.
+                    qpath = joinPathSegments c "/" segs[0 ..< i + 1]
+                    si.recordBuiltinRef p (ctx/originOf c (ctx/spanOf c segs[i])) qpath entry.term entry.ty entry.doc
+                return ctx/ElabResult{ .term = entry.term, .ty = entry.ty, .effects = p.term_empty_row }
+            when prl.lookupSubspace cur_ns seg_name is val _.
+                full_id = joinPathSegments c "/" segs
+                recordModuleRef c (ctx/spanOf c segs[i]) full_id
+                return makeModuleHandle c full_id
+            break
+        i <- i + 1
+
+    resolveLoadedPath c "/" span segs
+
+private depPrefixForCurrentModule = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+-> opt (ptr Rd slice U8) with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    when c.current_module_path == tm/invalid_name. return null
+    cur = c.db.nameSlice c.current_module_path
+    unless /str/startsWith cur "/". return null
+    rest = cur[1 ..< cur.len]
+    first_seg = match firstSlashIndex rest.
+        val idx => rest[0 ..< idx]
+        null => rest
+    when first_seg.len == 0. return null
+    fs_id = c.db.intern first_seg
+    when c.db.findDepPackage fs_id is val _.
+        return cur[0 ..< (1 + first_seg.len)]
+    null
+
+private resolvePackageOrParentPath = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    parent_steps: USize
+    span: sp/Span
+    segs: ptr $Rs slice ids/AstId
+-> ctx/ElabResult with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    prefix_buf = local (/mem/ArrayList Re U8).empty
+    defer prefix_buf.deinit ()
+
+    if parent_steps == 0.
+        if depPrefixForCurrentModule c is val dep_pfx.
+            prefix_buf.appendSlice dep_pfx
+        else
+            prefix_buf.appendSlice "~"
+    else
+        in_dep = depPrefixForCurrentModule c != null
+        when c.current_module_path == tm/invalid_name.
+            ctx/fail c span "cannot use '../' at the root module (no parent module)"
+        cur_mod = c.db.nameSlice c.current_module_path
+        when cur_mod.len == 0.
+            ctx/fail c span "cannot use '../' at the root module (no parent module)"
+        is_root_pkg = /str/startsWith cur_mod "/"
+        stripped = if /str/startsWith cur_mod "~/". cur_mod[2 ..< cur_mod.len]
+            else if is_root_pkg. cur_mod[1 ..< cur_mod.len]
+            else cur_mod
+
+        first_slash = match lastSlashIndex stripped.
+            val idx => idx
+            null => ctx/fail c span "cannot use '../' at the package root module"
+
+        cur_end_init : opt USize = first_slash
+        cur_end = local cur_end_init
+        step = local USize 0
+        while step < parent_steps.
+            d_end = match cur_end.
+                val e => e
+                null => ctx/fail c span "cannot use '../' beyond the package root"
+            d_slice = stripped[0 ..< d_end]
+            cur_end <- lastSlashIndex d_slice
+            step <- step + 1
+
+        match cur_end.
+            val e => do
+                if is_root_pkg. prefix_buf.appendSlice "/" else prefix_buf.appendSlice "~/"
+                prefix_buf.appendSlice stripped[0 ..< e]
+            null => do
+                when in_dep.
+                    ctx/fail c span "cannot use '../' beyond the package root"
+                if is_root_pkg. prefix_buf.appendSlice "/" else prefix_buf.appendSlice "~"
+
+    pfx = prefix_buf.slice ()
+    when segs.len == 0.
+        return makeModuleHandle c (c.db.intern pfx)
+
+    resolveLoadedPath c pfx span segs
+
+private resolveFromModuleHandleSegs = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    mod_path_id: ids/NameId
+    span: sp/Span
+    segs: ptr $Rs slice ids/AstId
+-> ctx/ElabResult with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    when segs.len == 0.
+        return makeModuleHandle c mod_path_id
+
+    mod_path = c.db.nameSlice mod_path_id
+    prl = ctx/preludePtr c
+
+    ;; Intrinsic root or namespace handle (e.g. `/mem` + `Read`)
+    when /str/startsWith mod_path "/".
+        cur_ns_init : opt U32 = prl.root_ns_idx
+        cur_ns = local cur_ns_init
+        pos = local USize 0
+        while pos < mod_path.len.
+            while pos < mod_path.len and mod_path[pos] == U8 '/'.
+                pos <- pos + 1
+            start : USize = pos
+            while pos < mod_path.len and mod_path[pos] != U8 '/'.
+                pos <- pos + 1
+            when pos > start.
+                part_id = c.db.intern mod_path[start ..< pos]
+                cur_ns <- match cur_ns.
+                    val ns => prl.lookupSubspace ns part_id
+                    null => null
+        when cur_ns is val start_ns.
+            walk = local start_ns
+            i = local USize 0
+            while i < segs.len.
+                seg_name = c.db.intern (segNameSlice c segs[i])
+                is_last = (i + 1 == segs.len)
+                if not is_last.
+                    when prl.lookupSubspace walk seg_name is val sub.
+                        when c.sidx != null.
+                            sub_id = joinPathSegments c mod_path segs[0 ..< i + 1]
+                            recordModuleRef c (ctx/spanOf c segs[i]) sub_id
+                        walk <- sub
+                        i <- i + 1
+                        continue
+                    when prl.lookupNsEntry walk seg_name is val entry.
+                        when c.sidx is val si.
+                            qpath = joinPathSegments c mod_path segs[0 ..< i + 1]
+                            si.recordBuiltinRef p (ctx/originOf c (ctx/spanOf c segs[i])) qpath entry.term entry.ty entry.doc
+                        acc = local ctx/ElabResult{ .term = entry.term, .ty = entry.ty, .effects = p.term_empty_row }
+                        ri = local i + 1
+                        while ri < segs.len.
+                            acc <- selectMemberOnResult c acc segs[ri]
+                            ri <- ri + 1
+                        return acc
+                    when /str/eql mod_path "/" or tryLoadModule c mod_path_id span != null. break
+                    ctx/fail c (ctx/spanOf c segs[i]) "unknown intrinsic in namespace"
+                else
+                    when prl.lookupNsEntry walk seg_name is val entry.
+                        when c.sidx is val si.
+                            qpath = joinPathSegments c mod_path segs[0 ..< i + 1]
+                            si.recordBuiltinRef p (ctx/originOf c (ctx/spanOf c segs[i])) qpath entry.term entry.ty entry.doc
+                        return ctx/ElabResult{ .term = entry.term, .ty = entry.ty, .effects = p.term_empty_row }
+                    when prl.lookupSubspace walk seg_name is val _.
+                        full_id = joinPathSegments c mod_path segs
+                        recordModuleRef c (ctx/spanOf c segs[i]) full_id
+                        return makeModuleHandle c full_id
+                    when /str/eql mod_path "/" or tryLoadModule c mod_path_id span != null. break
+                    ctx/fail c (ctx/spanOf c segs[i]) "unknown intrinsic in namespace"
+                i <- i + 1
+
+    ;; Loaded user / stdlib module handle
+    mod_opt : opt (ptr Rd (irmod/IrModule Rd)) = match c.db.getLoadedModule mod_path_id.
+        val m => m
+        null => tryLoadModule c mod_path_id span
+    when mod_opt is val mod.
+        first_name = c.db.intern (segNameSlice c segs[0])
+        when mod.getItem first_name != null.
+            acc = local lookupModuleItemChecked c mod first_name (ctx/spanOf c segs[0])
+            ri = local USize 1
+            while ri < segs.len.
+                acc <- selectMemberOnResult c acc segs[ri]
+                ri <- ri + 1
+            return acc
+        sub_cand = joinPathSegments c mod_path segs[0 ..< 1]
+        when tryLoadModule c sub_cand span == null.
+            _ = lookupModuleItemChecked c mod first_name (ctx/spanOf c segs[0])
+
+    resolveLoadedPath c mod_path span segs
+
+;;; Hook entry for `mod.item` member selection from `expr.tess`
+public resolveFromModuleHandle = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    mod_term: ids/TermId
+    field_name: ids/NameId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    norm_m = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth mod_term)
+    mod_id = match p.asBuiltinApp norm_m.
+        val ba => if ba.builtin == .module_kind and ba.args.len == 1.
+            p.asIdent ba.args[0] orelse ctx/fail c span "expected module handle"
+        else
+            ctx/fail c span "expected module handle"
+        null => ctx/fail c span "expected module handle"
+
+    mod_path = c.db.nameSlice mod_id
+    prl = ctx/preludePtr c
+    ;; Check intrinsic namespace entry first if `/` rooted
+    when /str/startsWith mod_path "/".
+        cur_ns_init : opt U32 = prl.root_ns_idx
+        cur_ns = local cur_ns_init
+        pos = local USize 0
+        while pos < mod_path.len.
+            while pos < mod_path.len and mod_path[pos] == U8 '/'.
+                pos <- pos + 1
+            start : USize = pos
+            while pos < mod_path.len and mod_path[pos] != U8 '/'.
+                pos <- pos + 1
+            when pos > start.
+                part_id = c.db.intern mod_path[start ..< pos]
+                cur_ns <- match cur_ns.
+                    val ns => prl.lookupSubspace ns part_id
+                    null => null
+        when cur_ns is val ns.
+            when prl.lookupNsEntry ns field_name is val entry.
+                when c.sidx is val si.
+                    buf = local (/mem/ArrayList Re U8).empty
+                    defer buf.deinit ()
+                    unless /str/eql mod_path "/". buf.appendSlice mod_path
+                    buf.append (U8 '/')
+                    buf.appendSlice (c.db.nameSlice field_name)
+                    qpath = c.db.intern (buf.slice ())
+                    si.recordBuiltinRef p (ctx/originOf c span) qpath entry.term entry.ty entry.doc
+                return ctx/ElabResult{ .term = entry.term, .ty = entry.ty, .effects = p.term_empty_row }
+            when prl.lookupSubspace ns field_name is val _.
+                buf = local (/mem/ArrayList Re U8).empty
+                defer buf.deinit ()
+                unless /str/eql mod_path "/". buf.appendSlice mod_path
+                buf.append (U8 '/')
+                buf.appendSlice (c.db.nameSlice field_name)
+                sub_id = c.db.intern (buf.slice ())
+                recordModuleRef c span sub_id
+                return makeModuleHandle c sub_id
+
+    mod_opt : opt (ptr Rd (irmod/IrModule Rd)) = match c.db.getLoadedModule mod_id.
+        val m => m
+        null => tryLoadModule c mod_id span
+    when mod_opt is val mod.
+        when mod.getItem field_name != null.
+            return lookupModuleItemChecked c mod field_name span
+        ;; Check submodule `mod_path/field_name`
+        buf = local (/mem/ArrayList Re U8).empty
+        defer buf.deinit ()
+        unless /str/eql mod_path "/". buf.appendSlice mod_path
+        buf.append (U8 '/')
+        buf.appendSlice (c.db.nameSlice field_name)
+        sub_id = c.db.intern (buf.slice ())
+        when tryLoadModule c sub_id span != null.
+            recordModuleRef c span sub_id
+            return makeModuleHandle c sub_id
+        return lookupModuleItemChecked c mod field_name span
+
+    ;; Try loading `mod_path/field_name` directly
+    buf = local (/mem/ArrayList Re U8).empty
+    defer buf.deinit ()
+    unless /str/eql mod_path "/". buf.appendSlice mod_path
+    buf.append (U8 '/')
+    buf.appendSlice (c.db.nameSlice field_name)
+    sub_id = c.db.intern (buf.slice ())
+    when tryLoadModule c sub_id span != null.
+        recordModuleRef c span sub_id
+        return makeModuleHandle c sub_id
+
+    msg = local (/mem/ArrayList Rd U8).empty
+    defer msg.deinit ()
+    msg.appendSlice "could not resolve '"
+    msg.appendSlice (c.db.nameSlice sub_id)
+    msg.appendSlice "' in module handle"
+    pbuf = local (/mem/ArrayList Re U8).empty
+    defer pbuf.deinit ()
+    cand = resolveCandidateFilePath c (c.db.nameSlice sub_id) @pbuf
+    match cand.kind.
+        .file_path => do
+            msg.appendSlice " (tried '"
+            msg.appendSlice (pbuf.slice ())
+            msg.appendSlice "')"
+        .missing_package_root => msg.appendSlice " (no package root configured)"
+        .missing_stdlib_root => msg.appendSlice " (no stdlib root configured)"
+        .none => ()
+    ctx/failBuf c span (msg.slice ())
+
+;;; Main entry: `/` `~/` `../` and `mod/seg` path selection
+public elabPathSelect = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    root_span = ctx/spanOf c aid
+
+    segs = local (/mem/ArrayList Re ids/AstId).empty
+    defer segs.deinit ()
+
+    curr = local aid
+    loop do
+        cnd = ctx/nodeAt c curr
+        match cnd.kind.
+            .path_select pp => do
+                segs.append pp.rhs
+                curr <- pp.lhs
+            _ => break
+
+    ;; Reverse `segs` in place
+    seg_mut = segs.slice ()
+    lo = local USize 0
+    hi = local seg_mut.len
+    while lo + 1 < hi.
+        hi <- hi - 1
+        tmp = seg_mut[lo]
+        seg_mut[lo] <- seg_mut[hi]
+        seg_mut[hi] <- tmp
+        lo <- lo + 1
+
+    seg_sl = segs.slice ()
+    base_nd = ctx/nodeAt c curr
+    match base_nd.kind.
+        .root_scope => resolveRootPath c root_span seg_sl
+        .package_scope => resolvePackageOrParentPath c 0 root_span seg_sl
+        .parent_scope => do
+            parent_steps = local USize 1
+            seg_start = local USize 0
+            while seg_start < seg_sl.len.
+                if (ctx/nodeAt c seg_sl[seg_start]).kind is .parent_scope.
+                    parent_steps <- parent_steps + 1
+                    seg_start <- seg_start + 1
+                else
+                    break
+            resolvePackageOrParentPath c parent_steps root_span seg_sl[seg_start ..< seg_sl.len]
+        _ => do
+            base_res = ctx/inferExpr c curr
+            base_norm = tc/whnf c.tc c.sem_env c.depth base_res.term
+            when p.asBuiltinApp base_norm is val ba.
+                when ba.builtin == .module_kind and ba.args.len == 1.
+                    when p.asIdent ba.args[0] is val mod_id.
+                        return resolveFromModuleHandleSegs c mod_id root_span seg_sl
+            acc = local base_res
+            i = local USize 0
+            while i < seg_sl.len.
+                acc <- selectMemberOnResult c acc seg_sl[i]
+                i <- i + 1
+            acc

@@ -1,0 +1,576 @@
+;;; Path-sensitive dependent type & range refinement
+;;; Extracts immutable-variable equality/value facts and `range_int` bounds from Core IR
+;;; conditions and patterns, and applies scoped refinements across conditional branches.
+
+ids = ~/core/ids
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+tc = ~/sema/tc/tc
+sidx = ../semantic_index
+ctx = ~/sema/elab/ctx
+
+public ValueFact = struct {
+    .var_term: ids/TermId = ids/TermId.invalid
+    .val_term: ids/TermId = ids/TermId.invalid
+    .is_ground: Bool = false
+}
+
+public RangeFact = struct {
+    .name: ids/NameId = tm/invalid_name
+    .term: ids/TermId = ids/TermId.invalid
+    .ty: ids/TermId = ids/TermId.invalid
+    .stage: iop/Stage = .runtime
+    .def_id: opt sidx/DefId = null
+}
+
+public BranchFacts = fun Re: Region -> Type.
+    newtype struct {
+        .values: /mem/ArrayList Re ValueFact = (/mem/ArrayList Re ValueFact).empty
+        .ranges: /mem/ArrayList Re RangeFact = (/mem/ArrayList Re RangeFact).empty
+        .eq_facts: /mem/ArrayList Re tc/EqFact = (/mem/ArrayList Re tc/EqFact).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite Re
+            /mem/Alloc Re
+        ].
+            self.values.deinit ()
+            self.ranges.deinit ()
+            self.eq_facts.deinit ()
+
+        isEmpty = fun self: ptr $R2 Self -> Bool with [/mem/Read R2, /mem/Read Re].
+            self.values.len () == 0 and self.ranges.len () == 0 and self.eq_facts.len () == 0
+
+        appendFrom = fun self: ptr $R2 Self, other: ptr $R3 Self -> ()
+            with [/mem/ReadWrite R2, /mem/Read R3, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+                self.values.appendSlice (other.values.slice ())
+                self.ranges.appendSlice (other.ranges.slice ())
+                self.eq_facts.appendSlice (other.eq_facts.slice ())
+
+public CondFacts = fun Re: Region -> Type.
+    newtype struct {
+        .on_true: BranchFacts Re = (BranchFacts Re).empty
+        .on_false: BranchFacts Re = (BranchFacts Re).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite Re
+            /mem/Alloc Re
+        ].
+            self.on_true.deinit ()
+            self.on_false.deinit ()
+
+private SavedLocalVal = struct {
+    .key: U32 = 0
+    .prev: opt ids/TermId = null
+}
+
+private SavedBreakTy = struct {
+    .idx: USize = 0
+    .prev: ids/TermId = ids/TermId.invalid
+}
+
+public PathScope = fun Re: Region -> Type.
+    newtype struct {
+        .active: Bool = false
+        .saved_bindings: USize = 0
+        .saved_eq_facts: USize = 0
+        .saved_ret_ty: opt ids/TermId = null
+        .saved_locals: /mem/ArrayList Re SavedLocalVal = (/mem/ArrayList Re SavedLocalVal).empty
+        .saved_breaks: /mem/ArrayList Re SavedBreakTy = (/mem/ArrayList Re SavedBreakTy).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite Re
+            /mem/Alloc Re
+        ].
+            self.saved_locals.deinit ()
+            self.saved_breaks.deinit ()
+
+private bapp2 = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), b: iop/Builtin, a0: ids/TermId, a1: ids/TermId -> ids/TermId
+    with [
+        /mem/Read Re
+        /mem/Read Rx
+        /mem/ReadWrite Rdb
+        /mem/ReadWrite Rd
+        /mem/Alloc Rd
+        /ctrl/Err
+    ].
+        p = ctx/poolPtr c
+        args = local (array 2 ids/TermId) [a0, a1]
+        p.makeApp (p.builtinTerm b) args[0 ..< 2]
+
+private unwrapConvertTerm = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), t_in: ids/TermId -> ids/TermId
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        p = ctx/poolPtr c
+        cur = local t_in
+        guard = local USize 0
+        while guard < 8.
+            when p.asOpApp cur is val oa.
+                when (oa.op == .convert or oa.op == .convert_checked) and oa.args.len == 2.
+                    ;; Only unwrap lossless, injective integer widening conversions
+                    dst = tc/whnf c.tc c.sem_env c.depth oa.args[0]
+                    dba = p.asBuiltinApp dst orelse break
+                    when dba.builtin != .bit_int and dba.builtin != .range_int. break
+                    inner = oa.args[1]
+                    b = findImmutableBinding c inner orelse break
+                    src_ty = tc/whnf c.tc c.sem_env c.depth b.ty
+                    sba = p.asBuiltinApp src_ty orelse break
+                    when sba.builtin != .bit_int and sba.builtin != .range_int. break
+                    when tc/canConvert c.tc c.sem_env c.depth src_ty dst.
+                        cur <- inner
+                        guard <- guard + 1
+                        continue
+            break
+        cur
+
+public isGroundRefinementVal = fun p: ptr $Rp (tir/TermPool $Rd), t: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        fl = p.getFlags t
+        when fl.index != 0 or fl.level != 0 or fl.meta != 0. return false
+        match p.getNode t.
+            .bool_val _ | .int_val _ | .str_val _ => true
+            .float_val fidx => p.getFloat fidx != F128 0.0
+            .builtin b => b == .unit
+            _ => match p.asBuiltinApp t.
+                val ba => (ba.builtin == .enumerant or ba.builtin == .symbol) and ba.args.len == 1 and p.asIdent ba.args[0] != null
+                null => false
+
+;;; Finds the innermost visible immutable binding matching level rigid `var_term`.
+;;; Returns `null` for mutable `Place` bindings or non-rigid terms.
+public findImmutableBinding = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    var_term: ids/TermId
+-> opt ctx/Binding with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    vd = p.asVar var_term orelse return null
+    when vd.scope != .level. return null
+    bs = c.bindings.slice ()
+    i = local bs.len
+    while i > 0.
+        i <- i - 1
+        b = bs[i]
+        when b.term == var_term.
+            when b.mutability != .immutable. return null
+            when ctx/asPlaceType c b.ty != null. return null
+            return b
+    null
+
+private extractPatternValInner = fun
+    p: ptr $Rp (tir/TermPool $Rd)
+    pat_ir: ids/TermId
+    bound_rigids: ptr $Rb slice ids/TermId
+    bind_idx: ptr $Ri USize
+-> opt ids/TermId with [
+    /mem/Read Rb
+    /mem/ReadWrite Ri
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /ctrl/Err
+].
+    when isGroundRefinementVal p pat_ir. return pat_ir
+    match p.getNode pat_ir.
+        .ident _ => do
+            idx = bind_idx.*
+            when idx >= bound_rigids.len. return null
+            bind_idx.* <- idx + 1
+            return bound_rigids[idx]
+        .app ap => do
+            args = p.getArgs ap.args
+            when ap.callee == p.opTerm .unwrap and args.len == 1.
+                return extractPatternValInner p args[0] bound_rigids bind_idx
+            when ap.callee == p.opTerm .variant and args.len == 3.
+                inner = extractPatternValInner p args[2] bound_rigids bind_idx orelse return null
+                vargs = local (array 3 ids/TermId) [args[0], args[1], inner]
+                return p.makeOpApp .variant vargs[0 ..< 3]
+            return null
+        _ => null
+
+public extractPatternFact = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    scrut_term: ids/TermId
+    pat_ir: ids/TermId
+    bound_rigids: ptr $Rb slice ids/TermId
+-> opt ValueFact with [/mem/Read Rb, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    u_scrut = unwrapConvertTerm c (c.tc.deepZonk scrut_term)
+    when findImmutableBinding c u_scrut == null. return null
+    bind_idx = local USize 0
+    pv = extractPatternValInner p pat_ir bound_rigids (@bind_idx) orelse return null
+    ValueFact{
+        .var_term = u_scrut
+        .val_term = pv
+        .is_ground = isGroundRefinementVal p pv
+    }
+
+private tryExtractRangeFacts = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    op: iop/Op
+    var_term: ids/TermId
+    k: I256
+    out: ptr $Ro (CondFacts Re)
+-> () with [/mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    b = findImmutableBinding c var_term orelse return
+    b_ty = tc/whnf c.tc c.sem_env c.depth b.ty
+    rba = p.asBuiltinApp b_ty orelse return
+    when rba.builtin != .range_int or rba.args.len != 2. return
+    lo = p.asInt rba.args[0] orelse return
+    hi = p.asInt rba.args[1] orelse return
+
+    t_lo = local lo
+    t_hi = local hi
+    e_lo = local lo
+    e_hi = local hi
+    match op.
+        .ge => do
+            when k > lo. t_lo <- k
+            when (/instr/subChecked I256 k (I256 1) catch null) is val km1.
+                when km1 < hi. e_hi <- km1
+        .gt => do
+            when (/instr/addChecked I256 k (I256 1) catch null) is val kp1.
+                when kp1 > lo. t_lo <- kp1
+            when k < hi. e_hi <- k
+        .le => do
+            when k < hi. t_hi <- k
+            when (/instr/addChecked I256 k (I256 1) catch null) is val kp1.
+                when kp1 > lo. e_lo <- kp1
+        .lt => do
+            when (/instr/subChecked I256 k (I256 1) catch null) is val km1.
+                when km1 < hi. t_hi <- km1
+            when k > lo. e_lo <- k
+        _ => return
+
+    when t_lo <= t_hi and (t_lo != lo or t_hi != hi).
+        then_ty = bapp2 c .range_int (p.makeInt t_lo) (p.makeInt t_hi)
+        out.on_true.ranges.append RangeFact{
+            .name = b.name
+            .term = b.term
+            .ty = then_ty
+            .stage = b.stage
+            .def_id = b.def_id
+        }
+    when e_lo <= e_hi and (e_lo != lo or e_hi != hi).
+        else_ty = bapp2 c .range_int (p.makeInt e_lo) (p.makeInt e_hi)
+        out.on_false.ranges.append RangeFact{
+            .name = b.name
+            .term = b.term
+            .ty = else_ty
+            .stage = b.stage
+            .def_id = b.def_id
+        }
+
+private flipCmpOp = fun op: iop/Op -> iop/Op.
+    match op.
+        .ge => .le
+        .gt => .lt
+        .le => .ge
+        .lt => .gt
+        _ => op
+
+private termHasMutableRead = fun p: ptr $Rp (tir/TermPool $Rd), t: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        match p.getNode t.
+            .app ap => do
+                ;; Any non-builtin, non-pure-op call may read mutable memory or perform effects
+                is_pure_head = match p.getNode ap.callee.
+                    .builtin _ => true
+                    .op o => match o.
+                        .read_place | .deref | .alloc_local | .alloc_shared | .assign | .perform_effect | .resume_cont | .external_import | .wasm_memory_size | .wasm_memory_grow => false
+                        _ => true
+                    _ => false
+                unless is_pure_head. return true
+                xs = p.getArgs ap.args
+                i = local USize 0
+                while i < xs.len.
+                    when termHasMutableRead p xs[i]. return true
+                    i <- i + 1
+                false
+            .branch br => termHasMutableRead p br.cond or termHasMutableRead p br.then_br or termHasMutableRead p br.else_br
+            .block _ | .sequence _ => true
+            _ => false
+
+private addPureCondExprFact = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    cond_term: ids/TermId
+    out: ptr $Ro (CondFacts Re)
+-> () with [/mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    fl = p.getFlags cond_term
+    when fl.level == 0 or fl.index != 0 or fl.meta != 0. return
+    when termHasMutableRead p cond_term. return
+    out.on_true.values.append ValueFact{ .var_term = cond_term, .val_term = p.term_true, .is_ground = false }
+    out.on_false.values.append ValueFact{ .var_term = cond_term, .val_term = p.term_false, .is_ground = false }
+
+public extractCondFacts = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    cond_in: ids/TermId
+    out: ptr $Ro (CondFacts Re)
+-> () with [/mem/ReadWrite Ro, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    t = c.tc.deepZonk cond_in
+
+    ;; Bare immutable `Bool` variable `b`
+    when p.asVar t != null.
+        when findImmutableBinding c t is val b.
+            b_ty = tc/whnf c.tc c.sem_env c.depth b.ty
+            when b_ty == p.builtinTerm .bool_ty.
+                out.on_true.values.append ValueFact{ .var_term = t, .val_term = p.term_true, .is_ground = true }
+                out.on_false.values.append ValueFact{ .var_term = t, .val_term = p.term_false, .is_ground = true }
+        return
+
+    match p.getNode t.
+        .branch br => do
+            ;; Short-circuit `a and b` (`branch(a, b, false)`)
+            when br.else_br == p.term_false.
+                sub1 = local (CondFacts Re).empty
+                defer sub1.deinit ()
+                sub2 = local (CondFacts Re).empty
+                defer sub2.deinit ()
+                extractCondFacts c br.cond (@sub1)
+                extractCondFacts c br.then_br (@sub2)
+                out.on_true.appendFrom (@sub1.on_true)
+                out.on_true.appendFrom (@sub2.on_true)
+                return
+            ;; Short-circuit `a or b` (`branch(a, true, b)`)
+            when br.then_br == p.term_true.
+                sub1 = local (CondFacts Re).empty
+                defer sub1.deinit ()
+                sub2 = local (CondFacts Re).empty
+                defer sub2.deinit ()
+                extractCondFacts c br.cond (@sub1)
+                extractCondFacts c br.else_br (@sub2)
+                out.on_false.appendFrom (@sub1.on_false)
+                out.on_false.appendFrom (@sub2.on_false)
+                return
+        .app _ => when p.asOpApp t is val oa.
+            ;; `not cond`
+            when oa.op == .not and oa.args.len == 1.
+                sub = local (CondFacts Re).empty
+                defer sub.deinit ()
+                extractCondFacts c oa.args[0] (@sub)
+                out.on_true.appendFrom (@sub.on_false)
+                out.on_false.appendFrom (@sub.on_true)
+                return
+
+            ;; `x == lit` / `x != lit` (both directions)
+            when (oa.op == .eq or oa.op == .ne) and oa.args.len == 2.
+                u0 = unwrapConvertTerm c (c.tc.deepZonk oa.args[0])
+                u1 = unwrapConvertTerm c (c.tc.deepZonk oa.args[1])
+                v_opt = local (opt ids/TermId) null
+                lit_opt = local (opt ids/TermId) null
+                if findImmutableBinding c u0 != null and isGroundRefinementVal p u1.
+                    v_opt <- u0
+                    lit_opt <- u1
+                else when findImmutableBinding c u1 != null and isGroundRefinementVal p u0.
+                    v_opt <- u1
+                    lit_opt <- u0
+                when v_opt is val vt, lit_opt is val lt.
+                    same_target = if oa.op == .eq. @out.on_true else @out.on_false
+                    opp_target = if oa.op == .eq. @out.on_false else @out.on_true
+                    same_target.values.append ValueFact{ .var_term = vt, .val_term = lt, .is_ground = true }
+                    when p.asBool lt is val bv.
+                        opp_target.values.append ValueFact{ .var_term = vt, .val_term = p.boolTerm (not bv), .is_ground = true }
+                ;; Comptime meta-equality refinement (e.g. `f.ty == I32`, `T == U32`)
+                when v_opt == null.
+                    t0 = tc/whnf c.tc c.sem_env c.depth (tc/typeof c.tc c.sem_env c.depth u0)
+                    when ctx/isComptimeMetaEqType c t0.
+                        eq_target = if oa.op == .eq. @out.on_true else @out.on_false
+                        is_sym0 = p.asVar u0 != null or (match p.asOpApp u0. val o0 => o0.op == .select_member; null => false)
+                        is_sym1 = p.asVar u1 != null or (match p.asOpApp u1. val o1 => o1.op == .select_member; null => false)
+                        if is_sym0 and not is_sym1.
+                            eq_target.eq_facts.append tc/EqFact{ .lhs = u0, .rhs = u1 }
+                        else if is_sym1 and not is_sym0.
+                            eq_target.eq_facts.append tc/EqFact{ .lhs = u1, .rhs = u0 }
+                        else when is_sym0 and is_sym1 and u0 != u1.
+                            eq_target.eq_facts.append tc/EqFact{ .lhs = u0, .rhs = u1 }
+                addPureCondExprFact c t out
+                return
+
+            ;; `x >= k` / `>` / `<=` / `<` (both `x op k` and `k op x`)
+            when
+                oa.op == .ge or oa.op == .gt or oa.op == .le or oa.op == .lt
+                oa.args.len == 2
+            .
+                u0 = unwrapConvertTerm c (c.tc.deepZonk oa.args[0])
+                u1 = unwrapConvertTerm c (c.tc.deepZonk oa.args[1])
+                if p.asInt u1 is val k1.
+                    tryExtractRangeFacts c oa.op u0 k1 out
+                else when p.asInt u0 is val k0.
+                    tryExtractRangeFacts c (flipCmpOp oa.op) u1 k0 out
+                addPureCondExprFact c t out
+                return
+
+            ;; `x is pat` (binder-free pattern test)
+            when oa.op == .match_is and oa.args.len == 2.
+                empty_r = p.getArgs ids/empty_range
+                when extractPatternFact c oa.args[0] oa.args[1] empty_r is val pf.
+                    out.on_true.values.append pf
+                    when p.asBool pf.val_term is val bv.
+                        out.on_false.values.append ValueFact{ .var_term = pf.var_term, .val_term = p.boolTerm (not bv), .is_ground = true }
+                addPureCondExprFact c t out
+                return
+        _ => ()
+
+public refineTypeWithFacts = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    ty_in: ids/TermId
+    facts: ptr $Rf (BranchFacts Re)
+-> ids/TermId with [/mem/Read Rf, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    vs = facts.values.slice ()
+    when vs.len == 0. return ty_in
+    p = ctx/poolPtr c
+    ty = c.tc.deepZonk ty_in
+
+    lvl_mask = local U64 0
+    vi = local USize 0
+    while vi < vs.len.
+        lvl_mask <- lvl_mask bor (p.getFlags vs[vi].var_term).level
+        vi <- vi + 1
+    mask_val : U64 = lvl_mask
+    when mask_val == 0. return ty
+    ty_fl = p.getFlags ty
+    when mask_val band tm/overflow_mask == 0 and ty_fl.level band mask_val == 0.
+        return ty
+
+    sub = p.mapTerm ty (fun fl, _. mask_val band tm/overflow_mask != 0 or fl.level band mask_val != 0) (fun _p, _d, tid. do
+        k = local vs.len
+        while k > 0.
+            k <- k - 1
+            when tid == vs[k].var_term.
+                return vs[k].val_term
+        null
+    )
+    when sub == ty. return ty
+    tc/quote c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth sub)
+
+public refineOptExpected = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    expected: opt ids/TermId
+    facts: ptr $Rf (BranchFacts Re)
+-> opt ids/TermId with [/mem/Read Rf, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    match expected.
+        val exp => refineTypeWithFacts c exp facts
+        null => null
+
+private nameSeenInSlice = fun xs: ptr $Rs slice ids/NameId, target: ids/NameId -> Bool with [/mem/Read Rs].
+    i = local USize 0
+    while i < xs.len.
+        when xs[i] == target. return true
+        i <- i + 1
+    false
+
+public enterPathScope = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    facts: ptr $Rf (BranchFacts Re)
+    scope_out: ptr $Rs (PathScope Re)
+-> () with [/mem/Read Rf, /mem/ReadWrite Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    when facts.isEmpty (). return
+    p = ctx/poolPtr c
+
+    scope_out.active <- true
+    scope_out.saved_bindings <- c.bindings.len ()
+    scope_out.saved_ret_ty <- c.current_ret_ty
+
+    vs = facts.values.slice ()
+    when vs.len > 0.
+        ;; Record ground facts in `c.local_values` (restored on scope exit)
+        vi = local USize 0
+        while vi < vs.len.
+            when vs[vi].is_ground.
+                key = vs[vi].var_term.raw ()
+                prev = c.local_values.get key
+                scope_out.saved_locals.append SavedLocalVal{ .key = key, .prev = prev }
+                c.local_values.put key vs[vi].val_term
+            vi <- vi + 1
+
+        ;; Refine enclosing return type (`return` inside refined branch)
+        when c.current_ret_ty is val rt.
+            c.current_ret_ty <- refineTypeWithFacts c rt facts
+
+        ;; Refine enclosing loop `break_ty`s (`break` inside refined branch)
+        li = local USize 0
+        while li < c.loop_stack.len ().
+            lp_ptr = c.loop_stack.getPtr li catch unreachable
+            old_bt = lp_ptr.break_ty
+            new_bt = refineTypeWithFacts c old_bt facts
+            when new_bt != old_bt.
+                scope_out.saved_breaks.append SavedBreakTy{ .idx = li, .prev = old_bt }
+                lp_ptr.break_ty <- new_bt
+            li <- li + 1
+
+        ;; Refine visible bindings whose types mention any refined variable
+        seen = local (/mem/ArrayList Re ids/NameId).empty
+        defer seen.deinit ()
+        to_push = local (/mem/ArrayList Re ctx/Binding).empty
+        defer to_push.deinit ()
+        n_orig = c.bindings.len ()
+        bi = local n_orig
+        while bi > 0.
+            bi <- bi - 1
+            b = c.bindings[bi]
+            when nameSeenInSlice (seen.slice ()) b.name. continue
+            seen.append b.name
+            new_ty = refineTypeWithFacts c b.ty facts
+            when new_ty != b.ty.
+                nb = local b
+                nb.ty <- new_ty
+                to_push.append nb
+        tps = to_push.slice ()
+        ti = local tps.len
+        while ti > 0.
+            ti <- ti - 1
+            c.bindings.append tps[ti]
+
+    ;; Apply `range_int` narrowing facts
+    rs = facts.ranges.slice ()
+    ri = local USize 0
+    while ri < rs.len.
+        rf = rs[ri]
+        ctx/bindStaged c rf.name rf.term rf.ty rf.stage
+        ctx/setLastBindingDefId c rf.def_id
+        ri <- ri + 1
+
+    ;; Apply comptime meta-equality facts (e.g. `f.ty == I32`)
+    scope_out.saved_eq_facts <- c.tc.eq_facts.len ()
+    efs = facts.eq_facts.slice ()
+    efi = local USize 0
+    while efi < efs.len.
+        c.tc.eq_facts.append efs[efi]
+        efi <- efi + 1
+
+public leavePathScope = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    scope: ptr $Rs (PathScope Re)
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Re, /mem/ReadWrite Rx, /mem/Alloc Re].
+    unless scope.active. return
+    c.tc.eq_facts.truncate scope.saved_eq_facts
+    c.bindings.truncate (/instr/castWrap U32 scope.saved_bindings)
+    c.current_ret_ty <- scope.saved_ret_ty
+    sbs = scope.saved_breaks.slice ()
+    bi = local sbs.len
+    while bi > 0.
+        bi <- bi - 1
+        sb = sbs[bi]
+        when sb.idx < c.loop_stack.len ().
+            lp_ptr = c.loop_stack.getPtr sb.idx catch unreachable
+            lp_ptr.break_ty <- sb.prev
+    scope.saved_breaks.clear ()
+    sls = scope.saved_locals.slice ()
+    i = local sls.len
+    while i > 0.
+        i <- i - 1
+        sv = sls[i]
+        match sv.prev.
+            val pv => (c.local_values.put sv.key pv) catch ()
+            null => _ = c.local_values.remove sv.key
+    scope.saved_locals.clear ()
+    scope.active <- false

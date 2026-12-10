@@ -1,0 +1,3147 @@
+;;; LSP completion, signature help, and inlay hint features:
+;;; - `textDocument/completion` (member `.field`/`.method`/`.assoc`, path `/...` & `~/...`, lexical scope + prelude + keywords)
+;;; - `textDocument/signatureHelp` (function/method/associate/effect-op parameter list + active parameter)
+;;; - `textDocument/inlayHint` (inferred types on unannotated bindings)
+
+ids = ~/core/ids
+sp = ~/core/span
+db = ~/core/db
+proj = ~/core/project
+tk = ~/text/token
+ast = ~/text/ast
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+irmod = ~/ir/module
+pr = ~/ir/pretty
+pre = ~/sema/prelude
+sidx = ~/sema/semantic_index
+sem = ~/sema/tc/sem
+tcmod = ~/sema/tc/tc
+pos = ~/lsp/position
+proto = ~/lsp/protocol
+docs = ~/lsp/doc_store
+sc = ~/lsp/scope_names
+
+private isIdentChar = fun c: U8 -> Bool.
+    /str/isAlphanumeric c or c == '_'
+
+private matchesPrefix = fun candidate: ptr $Rc slice U8, prefix: ptr $Rp slice U8 -> Bool
+    with [/mem/Read Rc, /mem/Read Rp].
+        when prefix.len == 0. return true
+        when candidate.len < prefix.len. return false
+        i = local USize 0
+        while i < prefix.len.
+            when /str/toLower candidate[i] != /str/toLower prefix[i]. return false
+            i <- i + 1
+        true
+
+private lastIndexOfByte = fun s: ptr $R slice U8, needle: U8 -> opt USize
+    with [/mem/Read R].
+        i = local s.len
+        while i > 0.
+            i <- i - 1
+            when s[i] == needle. return i
+        null
+
+private trimEndChar = fun s: ptr $R slice U8, ch: U8 -> ptr R slice U8
+    with [/mem/Read R].
+        n = local s.len
+        while n > 0, s[n - 1] == ch.
+            n <- n - 1
+        s[0 ..< n]
+
+private trimEndSep = fun s: ptr $R slice U8 -> ptr R slice U8
+    with [/mem/Read R].
+        n = local s.len
+        while n > 0, s[n - 1] == '/' or s[n - 1] == '\\'.
+            n <- n - 1
+        s[0 ..< n]
+
+private trimSpaceTab = fun s: ptr $R slice U8 -> ptr R slice U8
+    with [/mem/Read R].
+        a = local USize 0
+        b = local s.len
+        while a < b, s[a] == ' ' or s[a] == '\t'.
+            a <- a + 1
+        while b > a, s[b - 1] == ' ' or s[b - 1] == '\t'.
+            b <- b - 1
+        s[a ..< b]
+
+private cloneBytes = fun R: Region, s: ptr $Rs slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        buf = local (/mem/ArrayList R U8).empty
+        unwind defer buf.deinit ()
+        when s.len > 0. buf.appendSlice s
+        buf
+
+private isKnownTerm = fun pool: ptr $Rp (tir/TermPool $Rd), t: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        t.isValid () and t != pool.term_undef
+
+private isPiTerm = fun pool: ptr $Rp (tir/TermPool $Rd), t: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless t.isValid (). return false
+        match pool.getNode t.
+            .pi _ => true
+            _ => false
+
+private isFuncTerm = fun pool: ptr $Rp (tir/TermPool $Rd), t: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless t.isValid (). return false
+        match pool.getNode t.
+            .func _ => true
+            _ => false
+
+private isTypeOrIfaceKind = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty.isValid (). return false
+        match pool.getNode ty.
+            .builtin b => match b.
+                .ty | .effect_kind | .interface_kind | .constraint => true
+                _ => false
+            _ => false
+
+private extractRawNewtypeIdx = fun pool: ptr $Rp (tir/TermPool $Rd), val_id: ids/TermId -> opt U32
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless val_id.isValid (). return null
+        match pool.getNode val_id.
+            .newtype_val idx => idx
+            .fix fx => match pool.getNode fx.group.
+                .rec_group rg => do
+                    bods = pool.getArgs rg.bodies
+                    when USize fx.index >= bods.len. return null
+                    match pool.getNode bods[USize fx.index].
+                        .newtype_val idx => idx
+                        _ => null
+                _ => null
+            _ => null
+
+private structFieldsTable = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId -> opt ids/TermId
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty.isValid (). return null
+        ba = pool.asBuiltinApp ty orelse return null
+        when ba.builtin != .struct_ty or ba.args.len < 2. return null
+        match pool.getNode ba.args[1].
+            .table _ => ba.args[1]
+            _ => null
+
+private completionKindForType = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId -> U8
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty.isValid (). return proto/comp_constant
+        when isPiTerm pool ty. return proto/comp_function
+        when ty == pool.builtinTerm .ty. return proto/comp_struct
+        proto/comp_constant
+
+private extractFuncDebugNames = fun pool: ptr $Rp (tir/TermPool $Rd), term: ids/TermId -> opt ids/TermId
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless term.isValid (). return null
+        match pool.getNode term.
+            .func fd => fd.debug_names
+            _ => null
+
+private fmtValueWithDebug = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    debug_names: opt ids/TermId
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+-> /mem/ArrayList R U8
+    with [
+        /mem/Read Rp
+        /mem/Read Ri
+        /mem/Read Rd
+        /mem/Read Rn
+        /mem/Read Rnm
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        buf = local (/mem/ArrayList R U8).empty
+        unwind defer buf.deinit ()
+        no_local: opt ptr 'Constant (pr/NameMap 'Constant) = null
+        sc/formatValueInlineWithDebug pool interner term debug_names name_map no_local @buf
+        buf
+
+private fmtValue = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+-> /mem/ArrayList R U8
+    with [
+        /mem/Read Rp
+        /mem/Read Ri
+        /mem/Read Rd
+        /mem/Read Rn
+        /mem/Read Rnm
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        fmtValueWithDebug R pool interner term null name_map
+
+private makeSortText = fun R: Region, tier: U8, label: ptr $Rl slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Rl, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        buf = local (/mem/ArrayList R U8).empty
+        unwind defer buf.deinit ()
+        buf.append (U8 '0' + tier)
+        buf.append (U8 '_')
+        buf.appendSlice label
+        buf
+
+private extractDefDocOwned = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    def: sidx/Def
+-> opt (/mem/ArrayList R U8) with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when def.doc is val doc_s.
+        return cloneBytes R doc_s
+    when def.origin.source.isValid (), def.origin.source.toUSize () < cdb.sources.len ().
+        def_sf = cdb.sourcePtr def.origin.source
+        doc_buf = local (/mem/ArrayList R U8).empty
+        unwind defer doc_buf.deinit ()
+        when sc/extractDocComment def_sf def.origin.span (@doc_buf).
+            return doc_buf
+    null
+
+private tryWhnf = fun
+    tc: ptr $Rt (tcmod/Tc $Rd $Rdb $Re Rt)
+    term: ids/TermId
+-> ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+].
+    (tcmod/whnf tc (tc.emptyEnv ()) 0 term) catch term
+
+private tryTypeof = fun
+    tc: ptr $Rt (tcmod/Tc $Rd $Rdb $Re Rt)
+    term: ids/TermId
+-> ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+].
+    (tcmod/typeof tc (tc.emptyEnv ()) 0 term) catch ids/TermId.invalid
+
+private tryUnfoldFix = fun
+    tc: ptr $Rt (tcmod/Tc $Rd $Rdb $Re Rt)
+    fix_id: ids/TermId
+-> opt ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+].
+    (tc.unfoldFixNewtypeBody fix_id) catch null
+
+private addCompletionFull = fun
+    seen: ptr $Rseen (/mem/StringInterner $R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+    label: ptr $Rl slice U8
+    kind: U8
+    tier: U8
+    detail_opt: opt (/mem/ArrayList R U8)
+    doc_owned_opt: opt (/mem/ArrayList R U8)
+-> () with [
+    /mem/Read Rl
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when seen.lookup label != null.
+        when detail_opt is val d.
+            dl = local d
+            dl.deinit ()
+        when doc_owned_opt is val dm.
+            dml = local dm
+            dml.deinit ()
+        return
+    item = local (proto/CompletionItem R){
+        .kind = kind
+        .detail = detail_opt
+        .documentation_markdown = doc_owned_opt
+    }
+    unwind defer item.deinit ()
+    item.label.appendSlice label
+    item.sort_text <- makeSortText R tier label
+    seen.intern label
+    out.append item
+
+private addCompletionOwned = fun
+    seen: ptr $Rseen (/mem/StringInterner $R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+    label: ptr $Rl slice U8
+    kind: U8
+    detail_opt: opt (/mem/ArrayList R U8)
+    doc_opt: opt (ptr 'Constant slice U8)
+-> () with [
+    /mem/Read Rl
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    doc_owned: opt (/mem/ArrayList R U8) = match doc_opt.
+        val ds => cloneBytes R ds
+        null => null
+    tier: U8 = if kind == proto/comp_field or kind == proto/comp_enum_member or kind == proto/comp_property or kind == proto/comp_variable.
+        0
+    else if kind == proto/comp_method or kind == proto/comp_function.
+        1
+    else if kind == proto/comp_keyword.
+        4
+    else
+        2
+    addCompletionFull seen out label kind tier detail_opt doc_owned
+
+private addCompletionBorrowed = fun
+    seen: ptr $Rseen (/mem/StringInterner $R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+    label: ptr $Rl slice U8
+    kind: U8
+    detail_opt: opt ptr $Rdet slice U8
+    doc_opt: opt (ptr 'Constant slice U8)
+-> () with [
+    /mem/Read Rl
+    /mem/Read Rdet
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when seen.lookup label != null. return
+    det_owned = match detail_opt.
+        val ds => (opt (/mem/ArrayList R U8)) (cloneBytes R ds)
+        null => (opt (/mem/ArrayList R U8)) null
+    addCompletionOwned seen out label kind det_owned doc_opt
+
+private CompletionContext = fun Rd: Region, Rdb: Region, Re: Region, Rt: Region, Rsi: Region, Rds: Region, Rdsb: Region -> Type.
+    struct {
+        .cdb: ptr Rdb (db/CompilerDb Rd)
+        .tc: ptr Rt (tcmod/Tc Rd Rdb Re Rt)
+        .sid: ids/SourceId
+        .sidx: opt ptr Rsi (sidx/SemanticIndex Rd) = null
+        .docs: ptr Rds (docs/DocumentStore Rdsb)
+        .offset: USize = 0
+    }
+
+private PathPrefix = fun Rs: Region -> Type.
+    struct {
+        .full_prefix: ptr Rs slice U8
+        .leaf_prefix: ptr Rs slice U8
+    }
+
+private extractPathPrefix = fun before: ptr $Rs slice U8 -> opt (PathPrefix Rs)
+    with [/mem/Read Rs].
+        i = local before.len
+        while i > 0.
+            c = before[i - 1]
+            if /str/isAlphanumeric c or c == '_' or c == '/' or c == '~' or c == '.'.
+                i <- i - 1
+            else
+                break
+        token = before[i ..< before.len]
+        when token.len == 0. return null
+        when /str/startsWith token "~/" or /str/startsWith token "/" or /str/startsWith token "../".
+            last_slash = lastIndexOfByte token '/' orelse return null
+            return (PathPrefix Rs){
+                .full_prefix = token[0 ..< last_slash + 1]
+                .leaf_prefix = token[(last_slash + 1) ..< token.len]
+            }
+        null
+
+private LeadingDot = fun Rs: Region -> Type.
+    struct {
+        .dot_offset: USize
+        .prefix: ptr Rs slice U8
+    }
+
+;;; Matches standalone leading-dot `.` or `.prefix` (enum variant / struct literal field / pattern tag),
+;;; excluding `..`, `...`, and `receiver.member`.
+private extractLeadingDot = fun before: ptr $Rs slice U8, line_start: USize -> opt (LeadingDot Rs)
+    with [/mem/Read Rs].
+        i = local before.len
+        while i > 0, isIdentChar before[i - 1].
+            i <- i - 1
+        prefix = before[i ..< before.len]
+        when i == 0 or before[i - 1] != '.'. return null
+        dot_pos = i - 1
+        when dot_pos > 0.
+            prev_ch = before[dot_pos - 1]
+            when prev_ch == '.'. return null
+            is_delim = prev_ch == ' ' or prev_ch == '\t' or prev_ch == '(' or prev_ch == '[' or prev_ch == '{' or prev_ch == ',' or prev_ch == '=' or prev_ch == ':' or prev_ch == '|'
+            unless is_delim. return null
+        (LeadingDot Rs){
+            .dot_offset = line_start + dot_pos
+            .prefix = prefix
+        }
+
+private MemberAccess = fun Rs: Region -> Type.
+    struct {
+        .dot_offset: USize
+        .receiver_expr: ptr Rs slice U8
+        .member_prefix: ptr Rs slice U8
+    }
+
+private extractMemberAccess = fun before: ptr $Rs slice U8, line_start: USize -> opt (MemberAccess Rs)
+    with [/mem/Read Rs].
+        ;; match `<receiver_expr>.<partial_ident>` at the end of `before`
+        i = local before.len
+        while i > 0, isIdentChar before[i - 1].
+            i <- i - 1
+        member_prefix = before[i ..< before.len]
+        when i == 0 or before[i - 1] != '.'. return null
+        dot_pos = i - 1
+        when dot_pos == 0. return null
+        ;; ignore `..` / `...` (range / splat) and leading `.enumerant` (preceded by whitespace / delimiter)
+        prev_ch = before[dot_pos - 1]
+        when prev_ch == '.' or prev_ch == ' ' or prev_ch == '\t' or prev_ch == '(' or prev_ch == '[' or prev_ch == '{' or prev_ch == ',' or prev_ch == '=' or prev_ch == ':'.
+            return null
+
+        ;; walk backward over the receiver expression: chained `.`, `/`, `~`, identifiers, or balanced `(...)` / `[...]`
+        r_start = local dot_pos
+        paren_depth = local USize 0
+        bracket_depth = local USize 0
+        while r_start > 0.
+            c = before[r_start - 1]
+            if c == ')'.
+                paren_depth <- paren_depth + 1
+                r_start <- r_start - 1
+            else if c == '('.
+                when paren_depth == 0. break
+                paren_depth <- paren_depth - 1
+                r_start <- r_start - 1
+            else if c == ']'.
+                bracket_depth <- bracket_depth + 1
+                r_start <- r_start - 1
+            else if c == '['.
+                when bracket_depth == 0. break
+                bracket_depth <- bracket_depth - 1
+                r_start <- r_start - 1
+            else if paren_depth > 0 or bracket_depth > 0.
+                r_start <- r_start - 1
+            else if isIdentChar c or c == '.' or c == '/' or c == '~'.
+                r_start <- r_start - 1
+            else if (c == '*' or c == '?') and r_start >= 2 and before[r_start - 2] == '.'.
+                r_start <- r_start - 2
+            else
+                break
+
+        receiver_expr = before[r_start ..< dot_pos]
+        when receiver_expr.len == 0. return null
+        (MemberAccess Rs){
+            .dot_offset = line_start + dot_pos
+            .receiver_expr = receiver_expr
+            .member_prefix = member_prefix
+        }
+
+private extractIdentPrefix = fun before: ptr $Rs slice U8 -> ptr Rs slice U8
+    with [/mem/Read Rs].
+        i = local before.len
+        while i > 0, isIdentChar before[i - 1].
+            i <- i - 1
+        before[i ..< before.len]
+
+private emitModuleItems = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    mod: ptr $Rm (irmod/IrModule Rd)
+    leaf_prefix: ptr $Rp slice U8
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rm
+    /mem/Read Rn
+    /mem/Read Rnm
+    /mem/Read Rp
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    itms = mod.itemsSlice ()
+    i = local USize 0
+    while i < itms.len.
+        item = itms[i]
+        unless item.visibility == .private or item.visibility == .test_vis.
+            name = cdb.nameSlice item.name
+            when matchesPrefix name leaf_prefix, seen.lookup name == null.
+                dbg = extractFuncDebugNames @cdb.pool item.term
+                det = fmtValueWithDebug R @cdb.pool @cdb.interner item.ty dbg name_map
+                kind = completionKindForType @cdb.pool item.ty
+                addCompletionOwned seen out name kind det null
+        i <- i + 1
+
+private scanDirModules = fun
+    R: Region
+    dir_path: ptr $Rdir slice U8
+    leaf_prefix: ptr $Rp slice U8
+    detail: ptr $Rdet slice U8
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rdir
+    /mem/Read Rp
+    /mem/Read Rdet
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    when dir_path.len == 0. return
+    packed_opt: opt ptr R slice U8 = (/fs/readDirPacked R dir_path) catch null
+    packed = packed_opt orelse return
+    defer /mem/free packed
+
+    trimmed_dir = trimEndSep dir_path
+    entry_path = local (/mem/ArrayList R U8).empty
+    defer entry_path.deinit ()
+
+    it = local /fs/dirIter packed
+    while it.next () is val name.
+        when name.len > 0 and name[0] != '.'.
+            if /str/endsWith name ".tess".
+                when name.len > 5.
+                    stem = name[0 ..< (name.len - 5)]
+                    when matchesPrefix stem leaf_prefix.
+                        addCompletionBorrowed seen out stem proto/comp_module detail null
+            else when matchesPrefix name leaf_prefix, seen.lookup name == null.
+                entry_path.clear ()
+                entry_path.appendSlice trimmed_dir
+                entry_path.append '/'
+                entry_path.appendSlice name
+                ep_sl = entry_path.slice ()
+                is_dir = do
+                    st = /fs/stat R ep_sl
+                    st.kind == .directory
+                where
+                    /ctrl/Unwind _ => do
+                        sub_p = /fs/readDirPacked R ep_sl
+                        defer /mem/free sub_p
+                        sub_p.len > 0
+                    where
+                        /ctrl/Unwind _ => false
+                when is_dir.
+                    addCompletionBorrowed seen out name proto/comp_module detail null
+
+private emitNamespaceItems = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    prl: ptr Rdb (pre/Prelude Rd)
+    ns_idx: U32
+    sub_detail: ptr 'Constant slice U8
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    leaf_prefix: ptr $Rp slice U8
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rnm
+    /mem/Read Rp
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    subs = prl.nsSubspaces ns_idx
+    si = local USize 0
+    while si < subs.len.
+        name = cdb.nameSlice (prl.nsName subs[si])
+        when matchesPrefix name leaf_prefix.
+            addCompletionBorrowed seen out name proto/comp_module sub_detail null
+        si <- si + 1
+
+    ents = prl.nsEntries ns_idx
+    ei = local USize 0
+    while ei < ents.len.
+        entry = ents[ei]
+        name = cdb.nameSlice entry.name
+        when matchesPrefix name leaf_prefix, seen.lookup name == null.
+            det = fmtValue R @cdb.pool @cdb.interner entry.ty name_map
+            kind = completionKindForType @cdb.pool entry.ty
+            addCompletionOwned seen out name kind det entry.doc
+        ei <- ei + 1
+
+private OnDemandLoadFn = fun R: Region, Rd: Region, LoadEff: Row -> Type.
+    fun canonical_path: ptr R slice U8 -> opt ptr Rd (irmod/IrModule Rd) with [...LoadEff]
+
+private completePath = fun
+    R: Region
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    dir_prefix: ptr $Rp slice U8
+    leaf_prefix: ptr Rp slice U8
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+    on_demand_load: OnDemandLoadFn R Rd $LoadEff
+-> () with [
+    /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/Read Rn, /mem/Read Rnm, /mem/Read Rp
+    /mem/Read Rds, /mem/Read Rdsb
+    /mem/ReadWrite Rseen, /mem/ReadWrite Rout, /mem/ReadWrite R, /mem/Alloc R
+    /fs/FsRead R, /ctrl/Err, ...LoadEff
+].
+    when /str/startsWith dir_prefix "/".
+        prl = ctx.cdb.ensurePrelude ()
+
+        when /str/eql dir_prefix "/".
+            ;; root `/` intrinsics + stdlib modules + local dependency packages
+            emitNamespaceItems R ctx.cdb prl (prl.rootNs ()) "compiler intrinsic namespace" name_map leaf_prefix seen out
+
+            when ctx.cdb.has_stdlib_root.
+                sroot = ctx.cdb.stdlibRootSlice ()
+                ;; open virtual stdlib buffers under `stdlib_root`
+                ds = ctx.docs.docsSlice ()
+                di = local USize 0
+                while di < ds.len.
+                    when docs/canonicalStdlibModulePath R ds[di] sroot is val canon_buf.
+                        cl = local canon_buf
+                        defer cl.deinit ()
+                        canon = cl.slice ()
+                        when canon.len > 1, canon[0] == '/'.
+                            rel = canon[1 ..< canon.len]
+                            seg = match /str/indexOfByte rel '/'.
+                                val s => rel[0 ..< s]
+                                null => rel
+                            when matchesPrefix seg leaf_prefix.
+                                addCompletionBorrowed seen out seg proto/comp_module "standard library module" null
+                    di <- di + 1
+                ;; on-disk `.tess` files and subdirectories under `stdlib_root`
+                scanDirModules R sroot leaf_prefix "standard library module" seen out
+
+            deps = ctx.cdb.dep_packages.slice ()
+            kpi = local USize 0
+            while kpi < deps.len.
+                dname = ctx.cdb.nameSlice deps[kpi].name
+                when matchesPrefix dname leaf_prefix.
+                    addCompletionBorrowed seen out dname proto/comp_module "local dependency package" null
+                kpi <- kpi + 1
+            return
+
+        ;; sub-path under `/`, e.g. `/math/`, `/mem/`, or `/<dep>/...`
+        mod_path = trimEndChar dir_prefix '/'
+
+        ;; Check local dependency packages (`/<dep>/...`)
+        when mod_path.len > 1, mod_path[0] == '/'.
+            rel = mod_path[1 ..< mod_path.len]
+            first_slash = /str/indexOfByte rel '/'
+            dep_pkg = match first_slash.
+                val s => rel[0 ..< s]
+                null => rel
+            deps = ctx.cdb.dep_packages.slice ()
+            di = local USize 0
+            while di < deps.len.
+                dname = ctx.cdb.nameSlice deps[di].name
+                when /str/eql dname dep_pkg.
+                    sub_rel = match first_slash.
+                        val s => rel[(s + 1) ..< rel.len]
+                        null => rel[0 ..< 0]
+                    trimmed_dep = trimEndSep (deps[di].src_dir.slice ())
+                    scan_dir = local (/mem/ArrayList R U8).empty
+                    defer scan_dir.deinit ()
+                    scan_dir.appendSlice trimmed_dep
+                    when sub_rel.len > 0.
+                        scan_dir.append '/'
+                        scan_dir.appendSlice sub_rel
+                    scanDirModules R (scan_dir.slice ()) leaf_prefix "dependency module" seen out
+
+                    when ctx.cdb.interner.lookup mod_path is val pid.
+                        when ctx.cdb.getLoadedModule pid is val cached_mod.
+                            emitModuleItems R ctx.cdb name_map cached_mod leaf_prefix seen out
+                            return
+
+                    mp_buf = local cloneBytes R mod_path
+                    defer mp_buf.deinit ()
+                    when on_demand_load (mp_buf.slice ()) is val loaded_mod.
+                        emitModuleItems R ctx.cdb name_map loaded_mod leaf_prefix seen out
+                    return
+                di <- di + 1
+
+        ;; Check compiler intrinsic namespace
+        cur_ns = local (opt U32) (prl.rootNs ())
+        p_idx = local USize 0
+        while p_idx < mod_path.len.
+            while p_idx < mod_path.len, mod_path[p_idx] == '/'.
+                p_idx <- p_idx + 1
+            seg_start: USize = p_idx
+            while p_idx < mod_path.len, mod_path[p_idx] != '/'.
+                p_idx <- p_idx + 1
+            when p_idx > seg_start.
+                part = mod_path[seg_start ..< p_idx]
+                match cur_ns.
+                    val ns_idx => match ctx.cdb.interner.lookup part.
+                        val pid => cur_ns <- prl.lookupSubspace ns_idx pid
+                        null => cur_ns <- null
+                    null => ()
+        when cur_ns is val ns_idx.
+            emitNamespaceItems R ctx.cdb prl ns_idx "intrinsic namespace" name_map leaf_prefix seen out
+
+        ;; Scan stdlib subdirectories FIRST so cached modules (e.g. `/mem`) never shadow nested subdirs
+        when ctx.cdb.has_stdlib_root, mod_path.len > 1, mod_path[0] == '/'.
+            rel = mod_path[1 ..< mod_path.len]
+            trimmed_std = trimEndSep (ctx.cdb.stdlibRootSlice ())
+            sub_dir = local (/mem/ArrayList R U8).empty
+            defer sub_dir.deinit ()
+            sub_dir.appendSlice trimmed_std
+            sub_dir.append '/'
+            sub_dir.appendSlice rel
+            scanDirModules R (sub_dir.slice ()) leaf_prefix "standard library module" seen out
+
+        ;; Check cached loaded modules (O(1))
+        when ctx.cdb.interner.lookup mod_path is val pid.
+            when ctx.cdb.getLoadedModule pid is val cached_mod.
+                emitModuleItems R ctx.cdb name_map cached_mod leaf_prefix seen out
+                return
+
+        ;; On-demand stdlib module load (open buffer / disk)
+        mp_buf = local cloneBytes R mod_path
+        defer mp_buf.deinit ()
+        when on_demand_load (mp_buf.slice ()) is val loaded_mod.
+            emitModuleItems R ctx.cdb name_map loaded_mod leaf_prefix seen out
+        return
+
+    when /str/startsWith dir_prefix "../".
+        sf = ctx.cdb.sourcePtr ctx.sid
+        src_path = sf.nameSlice ()
+        cur_dir_opt = proj/dirName src_path
+        when cur_dir_opt is val cur_dir.
+            rel_trimmed = trimEndChar dir_prefix '/'
+            joined = local proj/resolveJoin R cur_dir rel_trimmed
+            defer joined.deinit ()
+            scanDirModules R (joined.slice ()) leaf_prefix "relative module" seen out
+            ;; Also check if `joined` corresponds to a `.tess` module under `package_root` for item completion (`../util/`)
+            pkg_root = trimEndSep (ctx.cdb.packageRootSlice ())
+            jsl = joined.slice ()
+            when pkg_root.len > 0, /str/startsWith jsl pkg_root, jsl.len > pkg_root.len + 1.
+                sep = jsl[pkg_root.len]
+                when sep == '/' or sep == '\\'.
+                    cbuf = local (/mem/ArrayList R U8).empty
+                    defer cbuf.deinit ()
+                    cbuf.appendSlice "~/"
+                    cbuf.appendSlice jsl[(pkg_root.len + 1) ..< jsl.len]
+                    if
+                        ctx.cdb.interner.lookup (cbuf.slice ()) is val pid
+                        ctx.cdb.getLoadedModule pid is val cached_mod
+                    .
+                        emitModuleItems R ctx.cdb name_map cached_mod leaf_prefix seen out
+                    else when on_demand_load (cbuf.slice ()) is val loaded_mod.
+                        emitModuleItems R ctx.cdb name_map loaded_mod leaf_prefix seen out
+        return
+
+    when /str/startsWith dir_prefix "~/".
+        mod_path = trimEndChar dir_prefix '/'
+        pkg_root = ctx.cdb.packageRootSlice ()
+
+        when /str/eql dir_prefix "~/".
+            ;; suggest open virtual modules under `~/`
+            ds = ctx.docs.docsSlice ()
+            di = local USize 0
+            while di < ds.len.
+                when docs/canonicalModulePath R ds[di] pkg_root is val canon_buf.
+                    cl = local canon_buf
+                    defer cl.deinit ()
+                    canon = cl.slice ()
+                    when /str/startsWith canon "~/".
+                        rel = canon[2 ..< canon.len]
+                        seg = match /str/indexOfByte rel '/'.
+                            val s => rel[0 ..< s]
+                            null => rel
+                        when matchesPrefix seg leaf_prefix.
+                            addCompletionBorrowed seen out seg proto/comp_module "workspace module" null
+                di <- di + 1
+            ;; also scan on-disk `.tess` files and subdirectories under `pkg_root`
+            when pkg_root.len > 0.
+                scanDirModules R pkg_root leaf_prefix "workspace module" seen out
+            return
+
+        ;; items inside `~/mod/` (and nested submodules under `<pkg_root>/mod/`)
+        sub_rel = if mod_path.len > 2. mod_path[2 ..< mod_path.len] else mod_path[0 ..< 0]
+        trimmed_root = trimEndSep pkg_root
+        when sub_rel.len > 0, trimmed_root.len > 0.
+            sub_dir = local (/mem/ArrayList R U8).empty
+            defer sub_dir.deinit ()
+            sub_dir.appendSlice trimmed_root
+            sub_dir.append '/'
+            sub_dir.appendSlice sub_rel
+            scanDirModules R (sub_dir.slice ()) leaf_prefix "workspace module" seen out
+
+            ;; also suggest unsaved open buffers under `dir_prefix` (`~/mod/...`)
+            ds = ctx.docs.docsSlice ()
+            di = local USize 0
+            while di < ds.len.
+                when docs/canonicalModulePath R ds[di] pkg_root is val canon_buf.
+                    cl = local canon_buf
+                    defer cl.deinit ()
+                    canon = cl.slice ()
+                    when /str/startsWith canon dir_prefix.
+                        tail = canon[dir_prefix.len ..< canon.len]
+                        seg = match /str/indexOfByte tail '/'.
+                            val s => tail[0 ..< s]
+                            null => tail
+                        when seg.len > 0, matchesPrefix seg leaf_prefix.
+                            addCompletionBorrowed seen out seg proto/comp_module "workspace module" null
+                di <- di + 1
+
+        when ctx.cdb.interner.lookup mod_path is val pid.
+            when ctx.cdb.getLoadedModule pid is val cached_mod.
+                emitModuleItems R ctx.cdb name_map cached_mod leaf_prefix seen out
+                return
+
+        mp_buf = local cloneBytes R mod_path
+        defer mp_buf.deinit ()
+        when on_demand_load (mp_buf.slice ()) is val loaded_mod.
+            emitModuleItems R ctx.cdb name_map loaded_mod leaf_prefix seen out
+
+private ResolvedReceiver = struct {
+    .term: ids/TermId = ids/TermId.invalid
+    .ty: ids/TermId = ids/TermId.invalid
+}
+
+private StrippedReceiverType = struct {
+    .inner: ids/TermId = ids/TermId.invalid
+    .was_ptr: Bool = false
+}
+
+private stripPlaceAndPtr = fun
+    tc: ptr $Rt (tcmod/Tc $Rd $Rdb $Re Rt)
+    ty_in: ids/TermId
+-> StrippedReceiverType with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+].
+    curr = local tryWhnf tc ty_in
+    was_ptr = local false
+    guard = local USize 0
+    while guard < 8.
+        stepped = local false
+        when tc.pool.asBuiltinApp curr is val ba.
+            if ba.builtin == .place and ba.args.len == 2.
+                curr <- tryWhnf tc ba.args[1]
+                stepped <- true
+            else when ba.builtin == .ptr and ba.args.len == 3.
+                was_ptr <- true
+                curr <- tryWhnf tc ba.args[2]
+                stepped <- true
+        unless stepped. break
+        guard <- guard + 1
+    StrippedReceiverType{ .inner = curr, .was_ptr = was_ptr }
+
+private resolveRootSymbol = fun
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    sym: ptr $Rs slice U8
+    offset: U32
+-> opt ResolvedReceiver with [
+    /mem/Read Rs, /mem/Read Rsi
+    /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd, /ctrl/Err
+].
+    ;; Module-qualified symbol (`~/client/Client`, `/mem/ArrayList`)
+    when /str/startsWith sym "~/" or /str/startsWith sym "/".
+        when lastIndexOfByte sym '/' is val slash.
+            mod_path = sym[0 ..< slash]
+            item_name_str = sym[(slash + 1) ..< sym.len]
+            when ctx.cdb.interner.lookup mod_path is val mpid.
+                when ctx.cdb.getLoadedModule mpid is val mod.
+                    when ctx.cdb.interner.lookup item_name_str is val iname.
+                        when mod.getItem iname is val item.
+                            return ResolvedReceiver{ .term = item.term, .ty = item.ty }
+        when ctx.cdb.interner.lookup sym is val mpid.
+            when ctx.cdb.getLoadedModule mpid != null.
+                mod_ident = ctx.cdb.pool.makeIdent mpid
+                args = local (array 1 ids/TermId) [mod_ident]
+                term = ctx.cdb.pool.makeBuiltinApp .module_kind args[0 ..< 1]
+                return ResolvedReceiver{ .term = term, .ty = ctx.cdb.pool.builtinTerm .module_kind }
+        ;; Fallback: check sidx defs by item leaf name
+        when ctx.sidx is val si.
+            leaf = match lastIndexOfByte sym '/'.
+                val s => sym[(s + 1) ..< sym.len]
+                null => sym
+            defs = si.defs.slice ()
+            i = local USize 0
+            while i < defs.len.
+                d = defs[i]
+                when d.visibility != null, /str/eql (ctx.cdb.nameSlice d.name) leaf.
+                    return ResolvedReceiver{ .term = d.term, .ty = d.ty }
+                i <- i + 1
+        return null
+
+    si = ctx.sidx orelse return null
+
+    ;; Prefer innermost in-scope local/parameter def in current file, else top-level def in current file
+    best_local = local (opt sidx/Def) null
+    best_scope_len = local U32 0xFFFFFFFF
+    best_decl_pos = local U32 0
+    best_top = local (opt sidx/Def) null
+
+    defs = si.defs.slice ()
+    i = local USize 0
+    while i < defs.len.
+        def = defs[i]
+        when /str/eql (ctx.cdb.nameSlice def.name) sym.
+            skip_kind = match def.kind.
+                .field | .enum_variant | .method | .associate | .interface_member => true
+                _ => false
+            when not skip_kind, def.selection_origin.source == ctx.sid.
+                if def.visibility != null.
+                    best_top <- def
+                else
+                    r = def.origin.span
+                    has_r = not sp/isSentinelSpan r
+                    visible = local true
+                    scope_len = local U32 0xFFFFFFFF
+                    if not sp/isSentinelSpan def.scope_range.
+                        if offset < def.scope_range.start or offset > def.scope_range.end.
+                            visible <- false
+                        else
+                            scope_len <- def.scope_range.end - def.scope_range.start
+                            when def.kind != .parameter and has_r and r.start > offset.
+                                visible <- false
+                    else
+                        when has_r and r.start > offset.
+                            visible <- false
+                    when visible.
+                        decl_pos: U32 = if has_r. r.start else 0
+                        take = best_local == null or scope_len < best_scope_len or (scope_len == best_scope_len and decl_pos >= best_decl_pos)
+                        when take.
+                            best_local <- def
+                            best_scope_len <- scope_len
+                            best_decl_pos <- decl_pos
+        i <- i + 1
+
+    when best_local is val d. return ResolvedReceiver{ .term = d.term, .ty = d.ty }
+    when best_top is val d. return ResolvedReceiver{ .term = d.term, .ty = d.ty }
+    null
+
+private stepMemberReceiver = fun
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    cur: ResolvedReceiver
+    field_name: ptr $Rf slice U8
+-> opt ResolvedReceiver with [
+    /mem/Read Rf, /mem/Read Rsi
+    /mem/ReadWrite Rt, /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err
+].
+    pool = @ctx.cdb.pool
+    when /str/eql field_name "*".
+        unless isKnownTerm pool cur.ty. return null
+        norm = tryWhnf ctx.tc cur.ty
+        when pool.asBuiltinApp norm is val ba.
+            when ba.builtin == .place and ba.args.len == 2.
+                inner = tryWhnf ctx.tc ba.args[1]
+                when pool.asBuiltinApp inner is val pba, pba.builtin == .ptr and pba.args.len == 3.
+                    return ResolvedReceiver{ .term = ids/TermId.invalid, .ty = pba.args[2] }
+            when ba.builtin == .ptr and ba.args.len == 3.
+                return ResolvedReceiver{ .term = ids/TermId.invalid, .ty = ba.args[2] }
+        return null
+
+    when /str/eql field_name "?".
+        unless isKnownTerm pool cur.ty. return null
+        norm = tryWhnf ctx.tc cur.ty
+        when pool.asBuiltinApp norm is val ba.
+            when ba.builtin == .place and ba.args.len == 2.
+                inner = tryWhnf ctx.tc ba.args[1]
+                when
+                    pool.asBuiltinApp inner is val oba
+                    oba.builtin == .optional
+                    oba.args.len == 1
+                .
+                    return ResolvedReceiver{ .term = ids/TermId.invalid, .ty = oba.args[0] }
+            when ba.builtin == .optional and ba.args.len == 1.
+                return ResolvedReceiver{ .term = ids/TermId.invalid, .ty = ba.args[0] }
+        return null
+
+    key_name = ctx.cdb.intern field_name
+    key = ctx.cdb.pool.makeIdent key_name
+
+    ;; Module handle step (`m.Item`)
+    when cur.ty == pool.builtinTerm .module_kind and isKnownTerm pool cur.term.
+        when pool.asBuiltinApp cur.term is val ba.
+            when ba.builtin == .module_kind and ba.args.len == 1.
+                when pool.asIdent ba.args[0] is val mod_id.
+                    when ctx.cdb.getLoadedModule mod_id is val mod.
+                        when mod.getItem key_name is val item.
+                            return ResolvedReceiver{ .term = item.term, .ty = item.ty }
+        return null
+
+    ;; Type/Newtype/Interface static member step (`Client.init`, `SampleCount.s1`)
+    when isTypeOrIfaceKind pool cur.ty and isKnownTerm pool cur.term.
+        when extractRawNewtypeIdx pool cur.term is val nt_idx.
+            nt = pool.getNewtype nt_idx
+            when ctx.sidx is val si.
+                when si.lookupNewtypeMember nt.id key_name is val did.
+                    when si.getDef did is val d.
+                        return ResolvedReceiver{ .term = d.term, .ty = d.ty }
+            env = ctx.tc.emptyEnv ()
+            member_opt: opt ids/TermId = match pool.getNode cur.term.
+                .newtype_val idx => (tcmod/lookupNewtypeMember ctx.tc env 0 cur.term idx key) catch null
+                .fix _ => (tcmod/lookupFixNewtypeMember ctx.tc env 0 cur.term key) catch null
+                _ => null
+            when member_opt is val member_val.
+                mty = tryTypeof ctx.tc member_val
+                return ResolvedReceiver{ .term = member_val, .ty = mty }
+        when pool.getNode cur.term is .iface idx.
+            iface = pool.getIface idx
+            when ctx.sidx is val si.
+                when si.lookupIfaceMember iface.id key_name is val did.
+                    when si.getDef did is val d.
+                        return ResolvedReceiver{ .term = d.term, .ty = d.ty }
+        return null
+
+    ;; Value/Place/Ptr field or method step
+    unless isKnownTerm pool cur.ty. return null
+    stripped = stripPlaceAndPtr ctx.tc cur.ty
+    walk = local stripped.inner
+    guard = local USize 0
+    while guard < 8.
+        match pool.getNode walk.
+            .newtype_val idx => do
+                nt = pool.getNewtype idx
+                when ctx.sidx is val si.
+                    when si.lookupNewtypeMember nt.id key_name is val did.
+                        when si.getDef did is val d.
+                            return ResolvedReceiver{ .term = d.term, .ty = d.ty }
+                walk <- tryWhnf ctx.tc nt.body
+            .fix _ => do
+                when extractRawNewtypeIdx pool walk is val raw_idx.
+                    raw_nt = pool.getNewtype raw_idx
+                    when ctx.sidx is val si.
+                        when si.lookupNewtypeMember raw_nt.id key_name is val did.
+                            when si.getDef did is val d.
+                                return ResolvedReceiver{ .term = d.term, .ty = d.ty }
+                body = tryUnfoldFix ctx.tc walk orelse break
+                walk <- tryWhnf ctx.tc body
+            _ => break
+        guard <- guard + 1
+
+    when structFieldsTable pool walk is val tbl_tid.
+        when pool.tableGet tbl_tid key is val fty.
+            return ResolvedReceiver{ .term = ids/TermId.invalid, .ty = fty }
+    null
+
+private resolveReceiverExprChain = fun
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    expr_in: ptr $Rx slice U8
+    offset: U32
+-> opt ResolvedReceiver with [
+    /mem/Read Rx, /mem/Read Rsi
+    /mem/ReadWrite Rt, /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err
+].
+    expr = local trimSpaceTab expr_in
+    while expr.len >= 2 and expr[0] == '(' and expr[expr.len - 1] == ')'.
+        expr <- trimSpaceTab expr[1 ..< (expr.len - 1)]
+    when expr.len == 0. return null
+
+    ;; split on `.`
+    first_dot = /str/indexOfByte expr '.'
+    first_seg = match first_dot.
+        val d => expr[0 ..< d]
+        null => expr
+    when first_seg.len == 0. return null
+
+    cur = local resolveRootSymbol ctx first_seg offset orelse return null
+
+    pos_i = local match first_dot.
+        val d => d + 1
+        null => expr.len
+    while pos_i < expr.len.
+        rem = expr[pos_i ..< expr.len]
+        next_dot = /str/indexOfByte rem '.'
+        field_seg = match next_dot.
+            val d => rem[0 ..< d]
+            null => rem
+        when field_seg.len == 0. return null
+        cur <- stepMemberReceiver ctx cur field_seg orelse return null
+        pos_i <- match next_dot.
+            val d => pos_i + d + 1
+            null => expr.len
+
+    cur
+
+private resolveReceiverAtDot = fun
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    info: MemberAccess $Rs
+-> opt ResolvedReceiver with [
+    /mem/Read Rs, /mem/Read Rsi
+    /mem/ReadWrite Rt, /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err
+].
+    dot_u32 = /instr/castWrap U32 info.dot_offset
+
+    ;; Direct SemanticIndex lookup at `dot_offset - 1` (works for arbitrary expressions, chains, paths, parens)
+    when ctx.sidx is val si, info.dot_offset > 0.
+        probe = dot_u32 - 1
+        when si.findRefAt ctx.sid probe is val r.
+            rr = r.origin.span
+            when not sp/isSentinelSpan rr and rr.end == dot_u32.
+                when si.getDef r.def_id is val d.
+                    return ResolvedReceiver{ .term = d.term, .ty = d.ty }
+        when si.findExprAt ctx.sid probe is val expr.
+            er = expr.origin.span
+            when not sp/isSentinelSpan er and er.end == dot_u32.
+                return ResolvedReceiver{ .term = ids/TermId.invalid, .ty = expr.ty }
+        when si.findDefAt ctx.sid probe is val def.
+            dr = def.selection_origin.span
+            when not sp/isSentinelSpan dr and dr.end == dot_u32.
+                return ResolvedReceiver{ .term = def.term, .ty = def.ty }
+
+    ;; Fallback: walk `receiver_expr` chain (`mw.swap_chain`, `~/client/Client`, `DynRing`, etc.)
+    resolveReceiverExprChain ctx info.receiver_expr dot_u32
+
+private isSelfTypeRef = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId, nt_id: ids/NewtypeId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty.isValid (). return false
+        when extractRawNewtypeIdx pool ty is val nidx.
+            return (pool.getNewtype nidx).id == nt_id
+        when pool.asBuiltinApp ty is val ba.
+            when ba.builtin == .ptr and ba.args.len == 3.
+                return isSelfTypeRef pool ba.args[2] nt_id
+            when ba.builtin == .place and ba.args.len == 2.
+                return isSelfTypeRef pool ba.args[1] nt_id
+        false
+
+private isMethodTakingSelf = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    pi_ty: ids/TermId
+    dbg_names: opt ids/TermId
+    nt_id: ids/NewtypeId
+-> Bool with [/mem/Read Rp, /mem/Read Ri, /mem/Read Rd].
+    unless pi_ty.isValid (). return false
+    pd = match pool.getNode pi_ty.
+        .pi x => x
+        _ => return false
+    ins = pool.getArgs pd.inputs
+    tys = pool.getArgs pd.input_types
+    i = local USize 0
+    while i < ins.len and i < tys.len.
+        is_imp = local false
+        when pool.asVar ins[i] is val v.
+            when v.has_config and v.implicity == .implicit.
+                is_imp <- true
+        unless is_imp.
+            when isSelfTypeRef pool tys[i] nt_id. return true
+            when dbg_names is val dmap, dmap.isValid () and dmap != pool.term_empty_map.
+                when
+                    pool.mapGet dmap ins[i] is val dn_t
+                    pool.asIdent dn_t is val nm
+                    /str/eql (interner.get nm) "self"
+                .
+                    return true
+                kvs = pool.mapSlice dmap
+                ki = local USize 0
+                while ki < kvs.len.
+                    is_slot_key = match pool.asInt kvs[ki].key.
+                        val iv => iv == I256 i
+                        null => match pool.getNode kvs[ki].key.
+                            .variable dv => dv.scope == .index and dv.level == 0 and dv.slot == /instr/castWrap U32 i
+                            _ => false
+                    when
+                        is_slot_key
+                        pool.asIdent kvs[ki].val is val nm
+                        /str/eql (interner.get nm) "self"
+                    .
+                        return true
+                    ki <- ki + 1
+            return false
+        i <- i + 1
+    false
+
+private emitNewtypeScopeCompletions = fun
+    R: Region
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    nt: tm/NewtypeData
+    methods_only: Bool
+    member_prefix: ptr $Rp slice U8
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rsi, /mem/Read Rn, /mem/Read Rnm, /mem/Read Rp
+    /mem/ReadWrite Rt, /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/ReadWrite Re, /mem/Alloc Re
+    /mem/ReadWrite Rseen, /mem/ReadWrite Rout, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err
+].
+    pool = @ctx.cdb.pool
+    tmpl = pool.getNewtypeScope nt.id orelse return
+    match pool.getNode tmpl.template.
+        .table td => do
+            ks = pool.getArgs td.keys
+            vs = pool.getArgs td.vals
+            i = local USize 0
+            while i < ks.len.
+                k = ks[i]
+                v = vs[i]
+                is_inst = match pool.getNode v.
+                    .inst _ => true
+                    _ => false
+                when k != pool.term_undef and not is_inst.
+                    when pool.asIdent k is val name_id.
+                        mname = ctx.cdb.nameSlice name_id
+                        when matchesPrefix mname member_prefix, seen.lookup mname == null.
+                            mty = local ids/TermId.invalid
+                            mterm = local v
+                            mdef_opt = local (opt sidx/Def) null
+                            when ctx.sidx is val si.
+                                when si.lookupNewtypeMember nt.id name_id is val did.
+                                    when si.getDef did is val d.
+                                        mty <- d.ty
+                                        when isKnownTerm pool d.term. mterm <- d.term
+                                        mdef_opt <- d
+                            unless isKnownTerm pool mty.
+                                match pool.getNode v.
+                                    .func fd => mty <- fd.ty
+                                    _ => mty <- tryTypeof ctx.tc v
+                            dbg = extractFuncDebugNames pool mterm
+                            is_fn = isPiTerm pool mty or isFuncTerm pool v
+                            allow = if methods_only.
+                                is_fn and isMethodTakingSelf pool @ctx.cdb.interner mty dbg nt.id
+                            else
+                                true
+                            when allow.
+                                kind: U8 = if is_fn.
+                                    if methods_only. proto/comp_method else proto/comp_function
+                                else
+                                    proto/comp_constant
+                                det: opt (/mem/ArrayList R U8) = if isKnownTerm pool mty. do
+                                    local_nm = local (pr/NameMap R).empty
+                                    defer local_nm.deinit ()
+                                    when ctx.sidx is val si, mdef_opt is val md.
+                                        sc/addDeclScopeParamsToNameMap pool @ctx.cdb.interner si md @local_nm
+                                    buf = local (/mem/ArrayList R U8).empty
+                                    unwind defer buf.deinit ()
+                                    sc/formatValueInlineWithDebug pool @ctx.cdb.interner mty dbg name_map @local_nm @buf
+                                    buf
+                                else
+                                    null
+                                doc_owned: opt (/mem/ArrayList R U8) = match mdef_opt.
+                                    val md => extractDefDocOwned R ctx.cdb md
+                                    null => null
+                                tier: U8 = if methods_only. 1 else if is_fn. 1 else 2
+                                addCompletionFull seen out mname kind tier det doc_owned
+                i <- i + 1
+        _ => ()
+
+private emitInterfaceTableCompletions = fun
+    R: Region
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    iface_id: ids/IfaceId
+    tbl_tid: ids/TermId
+    is_decl_table: Bool
+    member_prefix: ptr $Rp slice U8
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rsi, /mem/Read Rn, /mem/Read Rnm, /mem/Read Rp
+    /mem/ReadWrite Rt, /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/ReadWrite Re, /mem/Alloc Re
+    /mem/ReadWrite Rseen, /mem/ReadWrite Rout, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err
+].
+    pool = @ctx.cdb.pool
+    unless tbl_tid.isValid (). return
+    match pool.getNode tbl_tid.
+        .table td => do
+            ks = pool.getArgs td.keys
+            vs = pool.getArgs td.vals
+            i = local USize 0
+            while i < ks.len.
+                k = ks[i]
+                v = vs[i]
+                is_inst = match pool.getNode v.
+                    .inst _ => true
+                    _ => false
+                when k != pool.term_undef and not is_inst.
+                    when pool.asIdent k is val name_id.
+                        mname = ctx.cdb.nameSlice name_id
+                        when matchesPrefix mname member_prefix, seen.lookup mname == null.
+                            mty = local ids/TermId.invalid
+                            mterm = local v
+                            mdef_opt = local (opt sidx/Def) null
+                            when ctx.sidx is val si.
+                                when si.lookupIfaceMember iface_id name_id is val did.
+                                    when si.getDef did is val d.
+                                        mty <- d.ty
+                                        when isKnownTerm pool d.term. mterm <- d.term
+                                        mdef_opt <- d
+                            unless isKnownTerm pool mty.
+                                mty <- if is_decl_table. v else tryTypeof ctx.tc v
+                            kind: U8 = if isPiTerm pool mty.
+                                proto/comp_method
+                            else if mty == pool.builtinTerm .ty.
+                                proto/comp_struct
+                            else
+                                proto/comp_constant
+                            dbg = extractFuncDebugNames pool mterm
+                            det: opt (/mem/ArrayList R U8) = if isKnownTerm pool mty. do
+                                local_nm = local (pr/NameMap R).empty
+                                defer local_nm.deinit ()
+                                when ctx.sidx is val si, mdef_opt is val md.
+                                    sc/addDeclScopeParamsToNameMap pool @ctx.cdb.interner si md @local_nm
+                                buf = local (/mem/ArrayList R U8).empty
+                                unwind defer buf.deinit ()
+                                sc/formatValueInlineWithDebug pool @ctx.cdb.interner mty dbg name_map @local_nm @buf
+                                buf
+                            else
+                                null
+                            doc_owned: opt (/mem/ArrayList R U8) = match mdef_opt.
+                                val md => extractDefDocOwned R ctx.cdb md
+                                null => null
+                            addCompletionFull seen out mname kind 1 det doc_owned
+                i <- i + 1
+        _ => ()
+
+private emitInterfaceCompletions = fun
+    R: Region
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    iface_idx: U32
+    member_prefix: ptr $Rp slice U8
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rsi, /mem/Read Rn, /mem/Read Rnm, /mem/Read Rp
+    /mem/ReadWrite Rt, /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/ReadWrite Re, /mem/Alloc Re
+    /mem/ReadWrite Rseen, /mem/ReadWrite Rout, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err
+].
+    iface = ctx.cdb.pool.getIface iface_idx
+    emitInterfaceTableCompletions R ctx name_map iface.id iface.decls true member_prefix seen out
+    emitInterfaceTableCompletions R ctx name_map iface.id iface.scope false member_prefix seen out
+
+private emitAggregateMembers = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    ty: ids/TermId
+    variants_only: Bool
+    member_prefix: ptr $Rp slice U8
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rnm
+    /mem/Read Rp
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    pool = @cdb.pool
+    unless ty.isValid (). return
+    ba = pool.asBuiltinApp ty orelse return
+    when ba.args.len < 2. return
+    when variants_only and ba.builtin == .struct_ty. return
+    when ba.builtin != .struct_ty and ba.builtin != .union_ty and ba.builtin != .enum_ty. return
+
+    match pool.getNode ba.args[1].
+        .table td => do
+            kind: U8 = if ba.builtin == .struct_ty. proto/comp_field else proto/comp_enum_member
+            ks = pool.getArgs td.keys
+            vs = pool.getArgs td.vals
+            i = local USize 0
+            while i < ks.len.
+                when ks[i] != pool.term_undef.
+                    when pool.asIdent ks[i] is val name_id.
+                        fname = cdb.nameSlice name_id
+                        when matchesPrefix fname member_prefix, seen.lookup fname == null.
+                            det = fmtValue R pool @cdb.interner vs[i] name_map
+                            addCompletionOwned seen out fname kind det null
+                i <- i + 1
+        _ => ()
+
+private completeMember = fun
+    R: Region
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    info: MemberAccess $Rs
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rsi, /mem/Read Rn, /mem/Read Rnm, /mem/Read Rs
+    /mem/ReadWrite Rt, /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/ReadWrite Re, /mem/Alloc Re
+    /mem/ReadWrite Rseen, /mem/ReadWrite Rout, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err
+].
+    resolved = resolveReceiverAtDot ctx info orelse return
+    member_prefix = info.member_prefix
+    pool = @ctx.cdb.pool
+
+    ;; Module handle value (`m.foo`)
+    when resolved.ty == pool.builtinTerm .module_kind and isKnownTerm pool resolved.term.
+        when pool.asBuiltinApp resolved.term is val ba.
+            when ba.builtin == .module_kind and ba.args.len == 1.
+                when pool.asIdent ba.args[0] is val mod_id.
+                    when ctx.cdb.getLoadedModule mod_id is val mod.
+                        emitModuleItems R ctx.cdb name_map mod member_prefix seen out
+        return
+
+    ;; Type / Effect / Interface static receiver (`Client.`, `DynRing.`, `MyEff.`, `(Alloc R).`, or generic `ArrayList.`)
+    static_target = local (opt ids/TermId) null
+    if isTypeOrIfaceKind pool resolved.ty and isKnownTerm pool resolved.term.
+        static_target <- resolved.term
+    else when isPiTerm pool resolved.ty and isKnownTerm pool resolved.term.
+        when pool.getNode resolved.ty is .pi pd, isTypeOrIfaceKind pool pd.result.
+            when pool.getNode resolved.term is .func fd, isKnownTerm pool fd.body.
+                static_target <- fd.body
+
+    when static_target is val st_raw.
+        norm_term = tryWhnf ctx.tc st_raw
+
+        ;; Newtype or Fix(Newtype) static associates/constructors/methods (`Client.init`, `SampleCount.s1`, `ArrayList.empty`)
+        when extractRawNewtypeIdx pool norm_term is val nt_idx.
+            nt = pool.getNewtype nt_idx
+            emitNewtypeScopeCompletions R ctx name_map nt false member_prefix seen out
+            ;; Also expose enum/union variants if wrapped
+            body = match pool.getNode norm_term.
+                .fix _ => tryUnfoldFix ctx.tc norm_term orelse nt.body
+                _ => nt.body
+            norm_body = tryWhnf ctx.tc body
+            emitAggregateMembers R ctx.cdb name_map norm_body true member_prefix seen out
+            return
+
+        ;; Interface or Effect declarations, ops, and `with` scope (`MyEff.`, `Add.`)
+        match pool.getNode norm_term.
+            .iface idx => do
+                emitInterfaceCompletions R ctx name_map idx member_prefix seen out
+                return
+            .app ad => do
+                c_callee = tryWhnf ctx.tc ad.callee
+                when pool.getNode c_callee is .iface idx.
+                    emitInterfaceCompletions R ctx name_map idx member_prefix seen out
+                    return
+            _ => ()
+
+        ;; Plain enum/union type receiver
+        emitAggregateMembers R ctx.cdb name_map norm_term true member_prefix seen out
+        return
+
+    ;; Value / Place / Pointer receiver (`gpu.`, `client.`, `mw.swap_chain.`, `self.`, `slice_val.`)
+    unless isKnownTerm pool resolved.ty. return
+    stripped = stripPlaceAndPtr ctx.tc resolved.ty
+    curr = local stripped.inner
+
+    guard = local USize 0
+    while guard < 8.
+        match pool.getNode curr.
+            .newtype_val idx => do
+                nt = pool.getNewtype idx
+                emitNewtypeScopeCompletions R ctx name_map nt true member_prefix seen out
+                curr <- tryWhnf ctx.tc nt.body
+            .fix _ => do
+                when extractRawNewtypeIdx pool curr is val raw_idx.
+                    raw_nt = pool.getNewtype raw_idx
+                    emitNewtypeScopeCompletions R ctx name_map raw_nt true member_prefix seen out
+                body = tryUnfoldFix ctx.tc curr orelse break
+                curr <- tryWhnf ctx.tc body
+            _ => break
+        guard <- guard + 1
+
+    ;; Struct / union / enum fields & variants
+    emitAggregateMembers R ctx.cdb name_map curr false member_prefix seen out
+
+    ;; Interface-typed value (`inst.add` where `inst : Add T`)
+    when pool.getNode curr is .app ad.
+        callee = tryWhnf ctx.tc ad.callee
+        when pool.getNode callee is .iface idx.
+            emitInterfaceCompletions R ctx name_map idx member_prefix seen out
+
+    ;; Built-in `.len` / `.ptr` on slices, arrays, vecs, buffers, strings
+    when pool.asBuiltinApp curr is val ba.
+        match ba.builtin.
+            .slice => do
+                when matchesPrefix "len" member_prefix.
+                    addCompletionBorrowed seen out "len" proto/comp_property "USize" null
+                when stripped.was_ptr and matchesPrefix "ptr" member_prefix.
+                    addCompletionBorrowed seen out "ptr" proto/comp_property "buffer pointer" null
+            .array | .vec => do
+                when matchesPrefix "len" member_prefix.
+                    addCompletionBorrowed seen out "len" proto/comp_property "USize" null
+                when
+                    stripped.was_ptr
+                    ba.builtin == .array
+                    matchesPrefix "ptr" member_prefix
+                .
+                    addCompletionBorrowed seen out "ptr" proto/comp_property "buffer pointer" null
+            _ => ()
+
+private completeLeadingDot = fun
+    R: Region
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    before: ptr $Rs slice U8
+    info: LeadingDot Rs
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rsi, /mem/Read Rn, /mem/Read Rnm, /mem/Read Rs
+    /mem/ReadWrite Rt, /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/ReadWrite Re, /mem/Alloc Re
+    /mem/ReadWrite Rseen, /mem/ReadWrite Rout, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err
+].
+    pool = @ctx.cdb.pool
+    dot_u32 = /instr/castWrap U32 info.dot_offset
+
+    ;; Check enclosing expression type in SemanticIndex (`{ .x = 1, .| }`, `f .|`, `x = .|`)
+    target_ty = local ids/TermId.invalid
+    when ctx.sidx is val si.
+        when si.findExprAt ctx.sid dot_u32 is val expr, isKnownTerm pool expr.ty.
+            target_ty <- expr.ty
+
+    ;; Fallback: look backward on the current line for `TypeName {` or `: TypeName =`
+    unless isKnownTerm pool target_ty.
+        ;; Scan backward for `{` then preceding type name
+        when lastIndexOfByte before '{' is val lb.
+            t_end = local lb
+            while
+                t_end > 0
+                before[t_end - 1] == ' ' or before[t_end - 1] == '\t' or before[t_end - 1] == ')'
+            .
+                t_end <- t_end - 1
+            t_start = local t_end
+            while
+                t_start > 0
+                isIdentChar before[t_start - 1] or before[t_start - 1] == '/' or before[t_start - 1] == '~'
+            .
+                t_start <- t_start - 1
+            when t_end > t_start.
+                when resolveRootSymbol ctx before[t_start ..< t_end] dot_u32 is val rr.
+                    when isTypeOrIfaceKind pool rr.ty and isKnownTerm pool rr.term.
+                        target_ty <- rr.term
+        ;; Or `x: TypeName = .`
+        unless isKnownTerm pool target_ty.
+            when lastIndexOfByte before ':' is val col.
+                c_start = local col + 1
+                while c_start < before.len, before[c_start] == ' ' or before[c_start] == '\t'.
+                    c_start <- c_start + 1
+                c_end = local c_start
+                while
+                    c_end < before.len
+                    isIdentChar before[c_end] or before[c_end] == '/' or before[c_end] == '~'
+                .
+                    c_end <- c_end + 1
+                when c_end > c_start.
+                    when resolveRootSymbol ctx before[c_start ..< c_end] dot_u32 is val rr.
+                        when isTypeOrIfaceKind pool rr.ty and isKnownTerm pool rr.term.
+                            target_ty <- rr.term
+
+    unless isKnownTerm pool target_ty. return
+    stripped = stripPlaceAndPtr ctx.tc target_ty
+    curr = local stripped.inner
+    guard = local USize 0
+    while guard < 8.
+        match pool.getNode curr.
+            .newtype_val idx => curr <- tryWhnf ctx.tc (pool.getNewtype idx).body
+            .fix _ => do
+                body = tryUnfoldFix ctx.tc curr orelse break
+                curr <- tryWhnf ctx.tc body
+            _ => break
+        guard <- guard + 1
+    emitAggregateMembers R ctx.cdb name_map curr false info.prefix seen out
+
+private LexicalCandidate = struct {
+    .def: sidx/Def = sidx/Def{}
+    .scope_len: U32 = 0xFFFFFFFF
+    .decl_pos: U32 = 0
+    .is_local: Bool = false
+}
+
+private completeLexical = fun
+    R: Region
+    ctx: CompletionContext $Rd $Rdb $Re $Rt $Rsi $Rds $Rdsb
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    prefix: ptr $Rp slice U8
+    off_u32: U32
+    seen: ptr $Rseen (/mem/StringInterner R)
+    out: ptr $Rout (/mem/ArrayList R (proto/CompletionItem R))
+-> () with [
+    /mem/Read Rsi, /mem/Read Rn, /mem/Read Rnm, /mem/Read Rp
+    /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+    /mem/ReadWrite Rseen, /mem/ReadWrite Rout, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err
+].
+    pool = @ctx.cdb.pool
+
+    ;; Definitions in the current file from SemanticIndex with proper lexical shadowing & forward-visibility filtering
+    when ctx.sidx is val si.
+        best_by_name = local (/mem/HashMap R U32 USize).empty
+        defer best_by_name.deinit ()
+        cands = local (/mem/ArrayList R LexicalCandidate).empty
+        defer cands.deinit ()
+
+        defs = si.defs.slice ()
+        i = local USize 0
+        while i < defs.len.
+            def = defs[i]
+            skip_kind = match def.kind.
+                .field | .enum_variant | .method | .associate | .interface_member | .region_label => true
+                _ => false
+            when not skip_kind, def.selection_origin.source == ctx.sid.
+                dname = ctx.cdb.nameSlice def.name
+                unless /str/eql dname "_".
+                    when matchesPrefix dname prefix.
+                        is_local = def.visibility == null
+                        in_scope = local true
+                        scope_len = local U32 0xFFFFFFFF
+                        decl_pos = local U32 0
+                        r = def.origin.span
+                        has_r = not sp/isSentinelSpan r
+                        when has_r. decl_pos <- r.start
+                        when is_local.
+                            if not sp/isSentinelSpan def.scope_range.
+                                if off_u32 < def.scope_range.start or off_u32 > def.scope_range.end.
+                                    in_scope <- false
+                                else
+                                    scope_len <- def.scope_range.end - def.scope_range.start
+                                    when def.kind != .parameter and has_r and r.start > off_u32.
+                                        in_scope <- false
+                            else
+                                when has_r and r.start > off_u32.
+                                    in_scope <- false
+                        when in_scope.
+                            nkey = U32 def.name
+                            cand = LexicalCandidate{
+                                .def = def
+                                .scope_len = scope_len
+                                .decl_pos = decl_pos
+                                .is_local = is_local
+                            }
+                            match best_by_name.get nkey.
+                                val existing_idx => do
+                                    prev = cands[existing_idx]
+                                    better = (is_local and not prev.is_local)
+                                        or (is_local and prev.is_local and (scope_len < prev.scope_len or (scope_len == prev.scope_len and decl_pos >= prev.decl_pos)))
+                                    when better.
+                                        cands[existing_idx] <- cand
+                                null => do
+                                    best_by_name.put nkey (cands.len ())
+                                    cands.append cand
+            i <- i + 1
+
+        csl = cands.slice ()
+        ci = local USize 0
+        while ci < csl.len.
+            def = csl[ci].def
+            dname = ctx.cdb.nameSlice def.name
+            kind: U8 = match def.kind.
+                .function => proto/comp_function
+                .method | .interface_member => proto/comp_method
+                .type_def => proto/comp_struct
+                .module => proto/comp_module
+                .field => proto/comp_field
+                .enum_variant => proto/comp_enum_member
+                .parameter | .variable | .module_item | .region_label => proto/comp_variable
+                .builtin | .associate => proto/comp_constant
+            dbg = extractFuncDebugNames pool def.term
+            det: opt (/mem/ArrayList R U8) = if isKnownTerm pool def.ty.
+                fmtValueWithDebug R pool @ctx.cdb.interner def.ty dbg name_map
+            else
+                null
+            doc_owned = extractDefDocOwned R ctx.cdb def
+            tier: U8 = if csl[ci].is_local. 0 else 1
+            addCompletionFull seen out dname kind tier det doc_owned
+            ci <- ci + 1
+
+    ;; Prelude entries (`I32`, `U32`, `Bool`, `Type`, `String`, etc.)
+    prl = ctx.cdb.ensurePrelude ()
+    pents = prl.entriesSlice ()
+    pi = local USize 0
+    while pi < pents.len.
+        entry = pents[pi]
+        ename = ctx.cdb.nameSlice entry.name
+        when matchesPrefix ename prefix, seen.lookup ename == null.
+            det = fmtValue R pool @ctx.cdb.interner entry.ty name_map
+            kind = completionKindForType pool entry.ty
+            doc_owned: opt (/mem/ArrayList R U8) = match entry.doc.
+                val ds => cloneBytes R ds
+                null => null
+            addCompletionFull seen out ename kind 3 det doc_owned
+        pi <- pi + 1
+
+    ;; Language keywords
+    ki = local USize 0
+    while ki < tk/keyword_tags.len.
+        kw = tk/canonicalName tk/keyword_tags[ki]
+        when matchesPrefix kw prefix.
+            det = cloneBytes R "keyword"
+            no_doc: opt (/mem/ArrayList R U8) = null
+            addCompletionFull seen out kw proto/comp_keyword 4 det no_doc
+        ki <- ki + 1
+
+;;; Computes LSP `textDocument/completion` candidates with a caller-supplied
+;;; on-demand module loader callback (`on_demand_load`) for uncached `/...` & `~/...` targets.
+public computeCompletionWithLoader = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    tc: ptr $Rt (tcmod/Tc Rd Rdb $Re Rt)
+    sid: ids/SourceId
+    si_opt: opt ptr $Rsi (sidx/SemanticIndex Rd)
+    doc_store: ptr $Rds (docs/DocumentStore $Rdsb)
+    offset: USize
+    on_demand_load: OnDemandLoadFn R Rd $LoadEff
+-> proto/CompletionList R
+    with [
+        /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+        /mem/ReadWrite Re, /mem/Alloc Re
+        /mem/ReadWrite Rt
+        /mem/Read Rsi
+        /mem/Read Rds, /mem/Read Rdsb
+        /mem/ReadWrite R, /mem/Alloc R
+        /fs/FsRead R
+        /ctrl/Err
+        ...LoadEff
+    ].
+        ctx = (CompletionContext Rd Rdb Re Rt Rsi Rds Rdsb){
+            .cdb = cdb
+            .tc = tc
+            .sid = sid
+            .sidx = si_opt
+            .docs = doc_store
+            .offset = offset
+        }
+        sf = ctx.cdb.sourcePtr ctx.sid
+        content = sf.contentSlice ()
+        off = /math/min ctx.offset content.len
+        off_u32 = /instr/castWrap U32 off
+
+        ;; find start of current line
+        line_start = local off
+        while line_start > 0, content[line_start - 1] != '\n'.
+            line_start <- line_start - 1
+        before = content[line_start ..< off]
+
+        prl = ctx.cdb.ensurePrelude ()
+        prl_opt: opt ptr Rdb (pre/Prelude Rd) = prl
+        name_map = local match ctx.sidx.
+            val si => sc/buildScopeNameMap R @ctx.cdb.pool @ctx.cdb.interner prl_opt ctx.sid si off_u32
+            null => (pr/NameMap R).empty
+        defer name_map.deinit ()
+
+        out = local (proto/CompletionList R){}
+        unwind defer out.deinit ()
+        seen = local (/mem/StringInterner R).empty
+        defer seen.deinit ()
+
+        ;; check for member completion (`expr.`, `a.b.`, `p.*.`, `x.?.`, `~/mod/Type.`, `(expr).`) before path completion
+        when extractMemberAccess before line_start is val mem_info.
+            completeMember R ctx @name_map mem_info @seen @out.items
+            return out
+
+        ;; Check for leading-dot enum variant / struct field completion (`.`, `.foo`)
+        when extractLeadingDot before line_start is val dot_info.
+            completeLeadingDot R ctx @name_map before dot_info @seen @out.items
+            return out
+
+        ;; Check for path completion (`/`, `/foo/`, `~/`, `~/mod/`, `../`)
+        when extractPathPrefix before is val path_info.
+            completePath R ctx @name_map path_info.full_prefix path_info.leaf_prefix @seen @out.items on_demand_load
+            return out
+
+        ;; Lexical completion (locals/defs in SemanticIndex + Prelude + Keywords)
+        ident_prefix = extractIdentPrefix before
+        completeLexical R ctx @name_map ident_prefix off_u32 @seen @out.items
+        out
+
+;;; Computes LSP `textDocument/completion` candidates using already-loaded modules in `cdb`.
+public computeCompletion = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    tc: ptr $Rt (tcmod/Tc Rd Rdb $Re Rt)
+    sid: ids/SourceId
+    si_opt: opt ptr $Rsi (sidx/SemanticIndex Rd)
+    doc_store: ptr $Rds (docs/DocumentStore $Rdsb)
+    offset: USize
+-> proto/CompletionList R
+    with [
+        /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd
+        /mem/ReadWrite Re, /mem/Alloc Re
+        /mem/ReadWrite Rt
+        /mem/Read Rsi
+        /mem/Read Rds, /mem/Read Rdsb
+        /mem/ReadWrite R, /mem/Alloc R
+        /fs/FsRead R
+        /ctrl/Err
+    ].
+        no_load = fun _p: ptr R slice U8 -> opt ptr Rd (irmod/IrModule Rd). null
+        computeCompletionWithLoader R cdb tc sid si_opt doc_store offset no_load
+
+private isWordByte = fun c: U8 -> Bool.
+    /str/isAlphanumeric c or c == '_'
+
+private isIdentPrefixWord = fun s: ptr $Rs slice U8, kw: ptr 'Constant slice U8 -> Bool with [/mem/Read Rs].
+    when s.len < kw.len. return false
+    unless /str/startsWith s kw. return false
+    when s.len == kw.len. return true
+    not isWordByte s[kw.len]
+
+;;; Skips a Tess char literal starting at `s[i] == '\''` if valid (`'a'` or `'\x'`), returning the index past the closing `'`.
+;;; Returns null for symbol literals like `'Tag` so they are not misread as char literals.
+private skipCharLiteral = fun s: ptr $Rs slice U8, i: USize -> opt USize with [/mem/Read Rs].
+    when i >= s.len or s[i] != '\''. return null
+    when i + 2 >= s.len. return null
+    if s[i + 1] == '\\'.
+        ;; scan up to 12 bytes for closing `'` (covers `\n`, `\xNN`, `\u{...}`)
+        j = local i + 3
+        lim = /math/min s.len (i + 14)
+        while j < lim.
+            when s[j] == '\''. return j + 1
+            when s[j] == '\n' or s[j] == '\r'. return null
+            j <- j + 1
+        null
+    else if s[i + 1] != '\'' and s[i + 1] != '\n' and s[i + 2] == '\''.
+        i + 3
+    else
+        null
+
+;;; Skips a `;;` line comment starting at `s[i]`, returning the index of the newline (or `s.len`).
+private skipLineComment = fun s: ptr $Rs slice U8, i: USize -> opt USize with [/mem/Read Rs].
+    when i + 1 < s.len and s[i] == ';' and s[i + 1] == ';'.
+        j = local i + 2
+        while j < s.len and s[j] != '\n'.
+            j <- j + 1
+        return j
+    null
+
+;;; Finds the last top-level `=` or `<-` assignment operator in `s` (ignoring strings, chars, comments, nested delimiters, `==`, `!=`, `<=`, `>=`, `=>`, `..=`).
+private findTopLevelAssignEnd = fun s: ptr $Rs slice U8 -> opt USize with [/mem/Read Rs].
+    depth = local USize 0
+    in_str = local false
+    last_end = local (opt USize) null
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        when in_str.
+            if c == '\\' and i + 1 < s.len. i <- i + 2
+            else
+                when c == '"'. in_str <- false
+                i <- i + 1
+            continue
+        when skipLineComment s i is val next_i.
+            i <- next_i
+            continue
+        when skipCharLiteral s i is val next_i.
+            i <- next_i
+            continue
+        if c == '"'.
+            in_str <- true
+            i <- i + 1
+        else if c == '(' or c == '[' or c == '{'.
+            depth <- depth + 1
+            i <- i + 1
+        else if c == ')' or c == ']' or c == '}'.
+            when depth > 0. depth <- depth - 1
+            i <- i + 1
+        else if depth == 0 and c == '<' and i + 1 < s.len and s[i + 1] == '-'.
+            last_end <- i + 2
+            i <- i + 2
+        else if depth == 0 and c == '='.
+            prev_ch = if i > 0. s[i - 1] else U8 0
+            next_ch = if i + 1 < s.len. s[i + 1] else U8 0
+            is_cmp = prev_ch == '=' or prev_ch == '!' or prev_ch == '<' or prev_ch == '>' or prev_ch == '.' or next_ch == '=' or next_ch == '>'
+            unless is_cmp.
+                last_end <- i + 1
+            i <- i + 1
+        else
+            i <- i + 1
+    last_end
+
+;;; Finds the innermost unclosed `(` in `s` (ignoring strings, char literals, and `;;` comments). Returns its byte index inside `s`.
+private findInnermostUnclosedLParen = fun R: Region, s: ptr $Rs slice U8 -> opt USize
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        stack = local (/mem/ArrayList R USize).empty
+        defer stack.deinit ()
+        in_str = local false
+        i = local USize 0
+        while i < s.len.
+            c = s[i]
+            when in_str.
+                if c == '\\' and i + 1 < s.len. i <- i + 2
+                else
+                    when c == '"'. in_str <- false
+                    i <- i + 1
+                continue
+            when skipLineComment s i is val next_i.
+                i <- next_i
+                continue
+            when skipCharLiteral s i is val next_i.
+                i <- next_i
+                continue
+            if c == '"'.
+                in_str <- true
+            else if c == '('.
+                stack.append i
+            else when c == ')'.
+                when stack.len () > 0. _ = stack.pop ()
+            i <- i + 1
+        if stack.len () > 0. stack[stack.len () - 1] else null
+
+;;; Counts space-separated juxtaposition arguments in `rest`, properly handling nested `()`/`[]`/`{}`, strings, char literals, and comments.
+private countJuxtArgs = fun rest: ptr $Rs slice U8 -> U32 with [/mem/Read Rs].
+    in_tok = local false
+    toks = local U32 0
+    depth = local USize 0
+    in_str = local false
+    ri = local USize 0
+    while ri < rest.len.
+        c = rest[ri]
+        when in_str.
+            if c == '\\' and ri + 1 < rest.len. ri <- ri + 2
+            else
+                when c == '"'. in_str <- false
+                ri <- ri + 1
+            continue
+        when skipLineComment rest ri is val next_i.
+            when in_tok and depth == 0.
+                toks <- toks + 1
+                in_tok <- false
+            ri <- next_i
+            continue
+        when skipCharLiteral rest ri is val next_i.
+            in_tok <- true
+            ri <- next_i
+            continue
+        if c == '"'.
+            in_str <- true
+            in_tok <- true
+            ri <- ri + 1
+        else if c == '(' or c == '[' or c == '{'.
+            depth <- depth + 1
+            in_tok <- true
+            ri <- ri + 1
+        else if c == ')' or c == ']' or c == '}'.
+            when depth > 0. depth <- depth - 1
+            ri <- ri + 1
+        else if (c == ' ' or c == '\t' or c == '\n' or c == '\r') and depth == 0.
+            when in_tok.
+                toks <- toks + 1
+                in_tok <- false
+            ri <- ri + 1
+        else
+            in_tok <- true
+            ri <- ri + 1
+    toks
+
+private countDepth0Commas = fun s: ptr $Rs slice U8 -> U32 with [/mem/Read Rs].
+    depth = local USize 0
+    in_str = local false
+    commas = local U32 0
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        when in_str.
+            if c == '\\' and i + 1 < s.len. i <- i + 2
+            else
+                when c == '"'. in_str <- false
+                i <- i + 1
+            continue
+        when skipLineComment s i is val next_i.
+            i <- next_i
+            continue
+        when skipCharLiteral s i is val next_i.
+            i <- next_i
+            continue
+        if c == '"'. in_str <- true
+        else if c == '(' or c == '[' or c == '{'. depth <- depth + 1
+        else if c == ')' or c == ']' or c == '}'. when depth > 0. depth <- depth - 1
+        else when c == ',' and depth == 0. commas <- commas + 1
+        i <- i + 1
+    commas
+
+public computeSignatureHelp = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    prelude_opt: opt ptr $Rpr (pre/Prelude Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    offset: USize
+-> opt (proto/SignatureHelp R)
+    with [
+        /mem/Read Rp
+        /mem/Read Ri
+        /mem/Read Rpr
+        /mem/Read Rsf
+        /mem/Read Rsi
+        /mem/Read Rd
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        content = sf.contentSlice ()
+        off = /math/min offset content.len
+
+        ;; Find current line prefix; if multi-line (unclosed `(` or indented continuation), scan back up to 8 lines
+        line_start = local off
+        while line_start > 0, content[line_start - 1] != '\n'.
+            line_start <- line_start - 1
+        window_start = local line_start
+        when findInnermostUnclosedLParen R content[window_start ..< off] == null.
+            ;; Check if this line is an indented continuation of a multi-line call
+            cur_ws = local USize 0
+            while window_start + cur_ws < off, content[window_start + cur_ws] == ' '.
+                cur_ws <- cur_ws + 1
+            back_lines = local USize 0
+            probe_start = local window_start
+            while back_lines < 8 and probe_start > 1.
+                prev_end = probe_start - 1
+                prev_start = local prev_end
+                while prev_start > 0, content[prev_start - 1] != '\n'.
+                    prev_start <- prev_start - 1
+                prev_ws = local USize 0
+                while prev_start + prev_ws < prev_end, content[prev_start + prev_ws] == ' '.
+                    prev_ws <- prev_ws + 1
+                when prev_ws < cur_ws.
+                    ;; Join an enclosing unclosed `(` (any depth up to 8 lines), or a trailing-dot call on the immediately preceding line
+                    when findInnermostUnclosedLParen R content[prev_start ..< off] != null.
+                        window_start <- prev_start
+                        break
+                    when back_lines == 0.
+                        prev_trim = trimSpaceTab content[prev_start ..< prev_end]
+                        is_block_hdr = /str/contains prev_trim "->"
+                            or isIdentPrefixWord prev_trim "fun"
+                            or isIdentPrefixWord prev_trim "when"
+                            or isIdentPrefixWord prev_trim "unless"
+                            or isIdentPrefixWord prev_trim "if"
+                            or isIdentPrefixWord prev_trim "else"
+                            or isIdentPrefixWord prev_trim "while"
+                            or isIdentPrefixWord prev_trim "loop"
+                            or isIdentPrefixWord prev_trim "match"
+                            or isIdentPrefixWord prev_trim "where"
+                            or isIdentPrefixWord prev_trim "public"
+                            or isIdentPrefixWord prev_trim "private"
+                            or isIdentPrefixWord prev_trim "protected"
+                            or isIdentPrefixWord prev_trim "test"
+                        when
+                            not is_block_hdr
+                            prev_trim.len > 0
+                            prev_trim[prev_trim.len - 1] == '.'
+                        .
+                            window_start <- prev_start
+                    break
+                probe_start <- prev_start
+                back_lines <- back_lines + 1
+
+        raw_before = content[window_start ..< off]
+        leading_ws = local USize 0
+        while
+            leading_ws < raw_before.len
+            raw_before[leading_ws] == ' ' or raw_before[leading_ws] == '\t' or raw_before[leading_ws] == '\n' or raw_before[leading_ws] == '\r'
+        .
+            leading_ws <- leading_ws + 1
+        before = local raw_before[leading_ws ..< raw_before.len]
+        when before.len == 0. return null
+
+        expr_start = local window_start + leading_ws
+        expr_text = local before
+
+        ;; If cursor is inside an unclosed `(`, prefer an inner juxtaposition call `foo (bar a |)` over outer `foo`
+        use_comma_mode = local false
+        comma_slice = local expr_text[0 ..< 0]
+        when findInnermostUnclosedLParen R expr_text is val lp.
+            inside_raw = expr_text[(lp + 1) ..< expr_text.len]
+            in_ws = local USize 0
+            while
+                in_ws < inside_raw.len
+                inside_raw[in_ws] == ' ' or inside_raw[in_ws] == '\t' or inside_raw[in_ws] == '\n' or inside_raw[in_ws] == '\r'
+            .
+                in_ws <- in_ws + 1
+            inside = inside_raw[in_ws ..< inside_raw.len]
+            ;; Check if `(` is glued to a callee (`f(a, |`) or contains commas at depth 0
+            glued_to_callee = lp > 0 and (isIdentChar expr_text[lp - 1] or expr_text[lp - 1] == ')' or expr_text[lp - 1] == ']')
+            has_commas = countDepth0Commas inside > 0
+            if not glued_to_callee and not has_commas and /str/indexOfByte inside ' ' != null.
+                expr_start <- expr_start + lp + 1 + in_ws
+                expr_text <- inside
+            else when glued_to_callee or has_commas.
+                use_comma_mode <- true
+                comma_slice <- inside
+                expr_text <- expr_text[0 ..< lp]
+
+        ;; Strip top-level `x = ` / `x <- ` assignment prefix (ignoring `==`, `{ .x = 1 }`, etc.)
+        when findTopLevelAssignEnd expr_text is val after_eq_raw.
+            after_eq = local after_eq_raw
+            while
+                after_eq < expr_text.len
+                expr_text[after_eq] == ' ' or expr_text[after_eq] == '\t' or expr_text[after_eq] == '\n' or expr_text[after_eq] == '\r'
+            .
+                after_eq <- after_eq + 1
+            expr_start <- expr_start + after_eq
+            expr_text <- expr_text[after_eq ..< expr_text.len]
+
+        ;; Strip modern Tess keyword wrappers (`local `, `shared `, `defer `, `return `, `unwind `, `when `, `unless `, `if `, `while `, `not `, etc.)
+        kw_prefs = local (array 12 (ptr 'Constant slice U8)) [
+            "local", "shared", "defer", "return", "unwind"
+            "when", "unless", "if", "while", "else", "not", "try"
+        ]
+        stripped_kw = local true
+        while stripped_kw.
+            stripped_kw <- false
+            while expr_text.len > 0 and (expr_text[0] == ' ' or expr_text[0] == '\t').
+                expr_start <- expr_start + 1
+                expr_text <- expr_text[1 ..< expr_text.len]
+            ki = local USize 0
+            while ki < kw_prefs.len.
+                kp = kw_prefs[ki]
+                when isIdentPrefixWord expr_text kp.
+                    adv = local kp.len
+                    while adv < expr_text.len, expr_text[adv] == ' ' or expr_text[adv] == '\t'.
+                        adv <- adv + 1
+                    expr_start <- expr_start + adv
+                    expr_text <- expr_text[adv ..< expr_text.len]
+                    stripped_kw <- true
+                    break
+                ki <- ki + 1
+        when expr_text.len == 0. return null
+
+        ;; Extract callee token (allowing `/...`, `~/...`, `obj.method`, `p.*.method`, `xs[0].method`, `(Eff R).op`)
+        callee_end = local USize 0
+        pdepth = local USize 0
+        bdepth = local USize 0
+        while callee_end < expr_text.len.
+            c = expr_text[callee_end]
+            if c == '(' and callee_end == 0.
+                pdepth <- pdepth + 1
+                callee_end <- callee_end + 1
+            else if pdepth > 0.
+                if c == '('. pdepth <- pdepth + 1
+                else when c == ')'. pdepth <- pdepth - 1
+                callee_end <- callee_end + 1
+            else if c == '['.
+                bdepth <- bdepth + 1
+                callee_end <- callee_end + 1
+            else if bdepth > 0.
+                when c == ']'. bdepth <- bdepth - 1
+                callee_end <- callee_end + 1
+            else if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '(' or c == ','.
+                break
+            else
+                callee_end <- callee_end + 1
+
+        ;; Strip trailing block-dot `.` (`expect. a b` -> callee `expect`)
+        raw_callee_end = local callee_end
+        when raw_callee_end > 0 and expr_text[raw_callee_end - 1] == '.'.
+            raw_callee_end <- raw_callee_end - 1
+        callee_raw = expr_text[0 ..< raw_callee_end]
+        when callee_raw.len == 0. return null
+
+        callee_end_off = expr_start + raw_callee_end
+        rest = expr_text[callee_end ..< expr_text.len]
+
+        active_param: U32 = if use_comma_mode.
+            countDepth0Commas comma_slice
+        else
+            countJuxtArgs rest
+
+        callee_def = local (opt sidx/Def) null
+
+        ;; Prefer exact SemanticIndex ref at the end of `callee_raw` (handles methods, associates, effect ops, qualified paths)
+        when callee_end_off > 0.
+            when si.findRefAt sid (/instr/castWrap U32 (callee_end_off - 1)) is val r.
+                when si.getDef r.def_id is val d.
+                    when isPiTerm pool d.ty.
+                        callee_def <- d
+
+        ;; Check if this is a UFCS method call `value.method ...` where the first explicit param is supplied by `value`
+        is_ufcs_method = local false
+        when lastIndexOfByte callee_raw '.' is val dot_idx.
+            recv_slice = callee_raw[0 ..< dot_idx]
+            method_leaf = callee_raw[(dot_idx + 1) ..< callee_raw.len]
+            match callee_def.
+                val d => when d.kind == .method or d.kind == .function or d.kind == .interface_member.
+                    when expr_start + dot_idx > 0.
+                        probe = /instr/castWrap U32 (expr_start + dot_idx - 1)
+                        if si.findRefAt sid probe is val rref, si.getDef rref.def_id is val rdef.
+                            when
+                                not isTypeOrIfaceKind pool rdef.ty
+                                rdef.ty != pool.builtinTerm .module_kind
+                            .
+                                is_ufcs_method <- true
+                        else when si.findExprAt sid probe is val rexpr.
+                            when
+                                not isTypeOrIfaceKind pool rexpr.ty
+                                rexpr.ty != pool.builtinTerm .module_kind
+                            .
+                                is_ufcs_method <- true
+                null => when method_leaf.len > 0.
+                    defs = si.defs.slice ()
+                    ;; Prefer current-file method first, then imported
+                    di = local USize 0
+                    while di < defs.len.
+                        def = defs[di]
+                        when /str/eql (interner.get def.name) method_leaf, isPiTerm pool def.ty.
+                            when def.kind == .method or def.kind == .interface_member or def.kind == .function.
+                                when callee_def == null or def.selection_origin.source == sid.
+                                    callee_def <- def
+                                    is_ufcs_method <- def.kind == .method and recv_slice.len > 0 and (/str/isLower recv_slice[0] or recv_slice[0] == '(')
+                                    when def.selection_origin.source == sid. break
+                        di <- di + 1
+
+        ;; Fallback: match bare function name in SemanticIndex (prefer current-file def first)
+        when callee_def == null.
+            callee_name = match lastIndexOfByte callee_raw '/'.
+                val s => callee_raw[(s + 1) ..< callee_raw.len]
+                null => callee_raw
+            defs = si.defs.slice ()
+            di = local USize 0
+            while di < defs.len.
+                def = defs[di]
+                when /str/eql (interner.get def.name) callee_name, isPiTerm pool def.ty.
+                    when callee_def == null or def.selection_origin.source == sid.
+                        callee_def <- def
+                        when def.selection_origin.source == sid. break
+                di <- di + 1
+
+        def = callee_def orelse return null
+        unless isPiTerm pool def.ty. return null
+
+        ;; build idiomatic Tess signature label (`name : fun p1: T1, p2: T2 -> Ret with [...]`) with real debug_names
+        name_map = local sc/buildScopeNameMap R pool interner prelude_opt sid si (/instr/castWrap U32 off)
+        defer name_map.deinit ()
+        sc/addDeclScopeParamsToNameMap pool interner si def @name_map
+
+        dbg_names = extractFuncDebugNames pool def.term
+        sig = local pr/formatPiSignatureWithNameMap R pool interner def.ty dbg_names sc/lspPrettyConfig @name_map
+        defer sig.deinit ()
+
+        sig_info = local (proto/SignatureInformation R){}
+        unwind defer sig_info.deinit ()
+        sig_info.label.appendSlice (interner.get def.name)
+        sig_info.label.appendSlice " : fun "
+
+        explicit_count = local U32 0
+        skipped_self = local false
+        printed_any = local false
+
+        ps = sig.params.slice ()
+        pi = local USize 0
+        while pi < ps.len.
+            skip = local false
+            when is_ufcs_method and not skipped_self.
+                if ps[pi].is_implicit.
+                    skip <- true
+                else
+                    skipped_self <- true
+                    skip <- true
+            unless skip.
+                when printed_any. sig_info.label.appendSlice ", "
+                plbl = ps[pi].label.slice ()
+                sig_info.label.appendSlice plbl
+                printed_any <- true
+                unless ps[pi].is_implicit.
+                    pinfo = local (proto/ParameterInformation R){}
+                    unwind defer pinfo.deinit ()
+                    pinfo.label.appendSlice plbl
+                    sig_info.parameters.append pinfo
+                    explicit_count <- explicit_count + 1
+            pi <- pi + 1
+
+        unless printed_any.
+            sig_info.label.appendSlice "()"
+        sig_info.label.appendSlice " -> "
+        sig_info.label.appendSlice (sig.ret_str.slice ())
+        when sig.has_effects.
+            sig_info.label.appendSlice " with "
+            sig_info.label.appendSlice (sig.effects_str.slice ())
+
+        if def.doc is val doc_s.
+            sig_info.documentation_markdown <- cloneBytes R doc_s
+        else when def.origin.source == sid.
+            doc_buf = local (/mem/ArrayList R U8).empty
+            unwind defer doc_buf.deinit ()
+            when sc/extractDocComment sf def.origin.span (@doc_buf).
+                sig_info.documentation_markdown <- doc_buf
+
+        clamped_param: U32 = if explicit_count == 0. 0 else /math/min active_param (explicit_count - 1)
+
+        sh = local (proto/SignatureHelp R){
+            .active_signature = 0
+            .active_parameter = clamped_param
+        }
+        unwind defer sh.deinit ()
+        sh.signatures.append sig_info
+        sh
+
+private posInRange = fun p: proto/Position, r: proto/Range -> Bool.
+    after_start = p.line > r.start.line or (p.line == r.start.line and p.character >= r.start.character)
+    before_end = p.line < r.end.line or (p.line == r.end.line and p.character <= r.end.character)
+    after_start and before_end
+
+private isExplicitCastCallee = fun
+    sf: ptr $Rsf (sp/SourceFile $Rd)
+    span: sp/Span
+-> Bool with [/mem/Read Rsf, /mem/Read Rd].
+    content = sf.contentSlice ()
+    when sp/isSentinelSpan span or USize span.end > content.len. return false
+    text = sp/sliceSpan content span
+    /str/endsWith text "/bitCast" or /str/endsWith text "/convert" or /str/endsWith text "/convertChecked" or /str/endsWith text "/castWrap" or /str/endsWith text "/castChecked" or /str/endsWith text "/castSat" or /str/endsWith text "/intToFloat" or /str/endsWith text "/floatToInt" or /str/endsWith text "/floatToIntChecked" or /str/endsWith text "/floatToIntSat" or /str/eql text "bitCast" or /str/eql text "convert"
+
+private isTypeValueExpr = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    sid: ids/SourceId
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    aid: ids/AstId
+-> Bool with [/mem/Read Rp, /mem/Read Ra, /mem/Read Rsi, /mem/Read Rd].
+    unless aid.isValid (). return false
+    node = tree.nodeAt aid
+    match node.kind.
+        .struct_ty _ | .union_ty _ | .enum_ty _ | .newtype_expr _ | .ptr_ty _ | .slice_ty _ | .buffer_ty _ | .vec_ty _ | .array_ty _ | .opt_ty _ => return true
+        .callable cp => when cp.kind == .fun_type or cp.kind == .patt_type. return true
+        _ => ()
+
+    r = node.span
+    when sp/isSentinelSpan r. return false
+    ty_builtin = pool.builtinTerm .ty
+
+    ;; exact expression type match (handles compound type heads like `(List I32)`)
+    when si.findExprAt sid r.start is val expr.
+        er = expr.origin.span
+        when er.start == r.start and er.end == r.end and expr.ty == ty_builtin.
+            return true
+
+    ;; direct name or path reference to a `Type` (e.g. `U8`, `USize`, `Point`, `/mod/Type`)
+    is_name_or_path = match node.kind.
+        .name () | .path_select _ => true
+        _ => false
+    when is_name_or_path.
+        ref_off = if r.end > r.start. r.end - 1 else r.start
+        when si.findRefAt sid ref_off is val ref.
+            rr = ref.origin.span
+            when not sp/isSentinelSpan rr and rr.start >= r.start and rr.end <= r.end.
+                when si.getDef ref.def_id is val head_def.
+                    when head_def.ty == ty_builtin.
+                        return true
+
+    false
+
+private isExplicitTypeAppOrCast = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    app_rng: ids/IdRange
+-> Bool with [/mem/Read Rp, /mem/Read Rsf, /mem/Read Ra, /mem/Read Rsi, /mem/Read Rd].
+    kids = tree.childSlice app_rng
+    when kids.len < 2. return false
+    head_id = kids[0]
+    unless head_id.isValid (). return false
+    head_node = tree.nodeAt head_id
+
+    ;; explicit 2-arg cast intrinsics: `/refl/bitCast DstTy expr`, `/refl/convert DstTy expr`
+    when kids.len == 3 and isExplicitCastCallee sf head_node.span.
+        return true
+
+    ;; explicit type constructor application: `U8 0`, `USize x`, `Point { .x = 1, .y = 2 }`, etc.
+    isTypeValueExpr pool sid tree si head_id
+
+private shouldElideInlayHint = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    lhs_name: ptr $Rl slice U8
+    rhs_id: ids/AstId
+    def_ty: ids/TermId
+-> Bool with [/mem/Read Rp, /mem/Read Rsf, /mem/Read Ra, /mem/Read Rsi, /mem/Read Rl, /mem/Read Rd].
+    ;; skip wildcard discards (`_ = ...`)
+    when /str/eql lhs_name "_". return true
+
+    ;; skip `: Type` hints on type definitions and `: Module` hints on module imports (`sp = ~/core/span`)
+    when def_ty == pool.builtinTerm .ty or def_ty == pool.builtinTerm .module_kind. return true
+
+    ;; skip when the RHS syntax already makes the type self-evident
+    ;; Unwrap `local expr` / `shared expr` so `i = local USize 0` / `ok = local false` are elided while `x = local compute ()` still shows `Place 'local T`
+    unless rhs_id.isValid (). return false
+    cur_id = local rhs_id
+    loop do
+        nd = tree.nodeAt cur_id
+        match nd.kind.
+            .local_expr inner | .shared_expr inner => cur_id <- inner
+            _ => break
+
+    rhs_node = tree.nodeAt cur_id
+    match rhs_node.kind.
+        .callable _ | .iface_like _ | .struct_ty _ | .union_ty _ | .enum_ty _ | .newtype_expr _ | .decl _ | .bool_true () | .bool_false () | .string_lit () | .unit () | .integer () | .float_lit () | .codepoint () | .null_lit () | .undef () => true
+        .app rng => isExplicitTypeAppOrCast pool sid sf tree si rng
+        .binary_op bp => if bp.op == .repeat. do
+            ;; Elide typed repeat literals like `[U8 0] ** 64`
+            match (tree.nodeAt bp.lhs).kind.
+                .hom_list hrng => do
+                    hcs = tree.childSlice hrng
+                    if hcs.len == 1.
+                        match (tree.nodeAt hcs[0]).kind.
+                            .app arng => isExplicitTypeAppOrCast pool sid sf tree si arng
+                            _ => false
+                    else
+                        false
+                _ => false
+        else
+            false
+        _ => false
+
+private max_inlay_label_len : USize = 72
+
+private emitInlayHintForSpan = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    scope_cache: ptr $Rsc (sc/ScopeNameCache $R)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    r: sp/Span
+    req_range: proto/Range
+    encoding: pos/Encoding
+    out: ptr $Rout (/mem/ArrayList R (proto/InlayHint R))
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rsc
+    /mem/Read Rsf
+    /mem/Read Rsi
+    /mem/Read Rd
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    content = sf.contentSlice ()
+    when sp/isSentinelSpan r or USize r.end > content.len. return
+    lhs_name = sp/sliceSpan content r
+    when /str/eql lhs_name "_". return
+    end_pos = pos/byteOffsetToPosition sf (USize r.end) encoding
+    unless posInRange end_pos req_range. return
+    orig = sp/SourceSpan{ .source = sid, .span = r }
+    def_opt = match si.findDefExact orig.
+        val d => (opt sidx/Def) d
+        null => si.findDefAt sid r.start
+    def = def_opt orelse return
+    unless isKnownTerm pool def.ty. return
+    when def.ty == pool.builtinTerm .ty or def.ty == pool.builtinTerm .module_kind. return
+
+    local_map = local scope_cache.buildLocalMapAt pool r.start
+    defer local_map.deinit ()
+    full_buf = local (/mem/ArrayList R U8).empty
+    defer full_buf.deinit ()
+    full_buf.appendSlice ": "
+    is_place_ty = match pool.getNode def.ty.
+        .app ap => ap.callee == pool.builtinTerm .place or (match pool.getNode ap.callee.
+            .app ap2 => ap2.callee == pool.builtinTerm .place
+            _ => false)
+        _ => false
+    unless is_place_ty.
+        if def.mutability == .shared_mut.
+            full_buf.appendSlice "Place 'Shared "
+        else when def.mutability == .local_mut.
+            full_buf.appendSlice "Place 'local "
+    sc/formatValueInline pool interner def.ty @scope_cache.base_map @local_map @full_buf
+
+    hint = local (proto/InlayHint R){
+        .position = end_pos
+        .kind = proto/hint_type
+        .padding_left = false
+        .padding_right = false
+    }
+    unwind defer hint.deinit ()
+
+    fsl = full_buf.slice ()
+    if fsl.len > max_inlay_label_len.
+        ;; Truncate cleanly at a UTF-8 character boundary and attach full type as tooltip
+        cut = local USize (max_inlay_label_len - 1)
+        while cut > 0 and fsl[cut] band 0xC0 == 0x80.
+            cut <- cut - 1
+        hint.label.appendSlice fsl[0 ..< cut]
+        hint.label.appendSlice "…"
+        hint.tooltip <- cloneBytes R fsl[2 ..< fsl.len]
+    else
+        hint.label.appendSlice fsl
+    out.append hint
+
+private collectPatBindingHints = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    scope_cache: ptr $Rsc (sc/ScopeNameCache $R)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    pat_aid: ids/AstId
+    req_range: proto/Range
+    encoding: pos/Encoding
+    out: ptr $Rout (/mem/ArrayList R (proto/InlayHint R))
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rsc
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/Read Rd
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless pat_aid.isValid (). return
+    nd = tree.nodeAt pat_aid
+    match nd.kind.
+        .name () => emitInlayHintForSpan pool interner scope_cache sid sf si nd.span req_range encoding out
+        .val_expr inner => collectPatBindingHints pool interner scope_cache sid sf tree si inner req_range encoding out
+        .app rng => do
+            cs = tree.childSlice rng
+            when cs.len >= 2.
+                collectPatBindingHints pool interner scope_cache sid sf tree si cs[cs.len - 1] req_range encoding out
+        .het_list rng => do
+            cs = tree.childSlice rng
+            i = local USize 0
+            while i < cs.len.
+                collectPatBindingHints pool interner scope_cache sid sf tree si cs[i] req_range encoding out
+                i <- i + 1
+        _ => ()
+
+private collectAstRangeInlayHints = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    scope_cache: ptr $Rsc (sc/ScopeNameCache $R)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    rng: ids/IdRange
+    req_range: proto/Range
+    encoding: pos/Encoding
+    out: ptr $Rout (/mem/ArrayList R (proto/InlayHint R))
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rsc
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/Read Rd
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    kids = tree.childSlice rng
+    i = local USize 0
+    while i < kids.len.
+        collectAstInlayHints pool interner scope_cache sid sf tree si kids[i] req_range encoding out
+        i <- i + 1
+
+private collectAstInlayHints = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    scope_cache: ptr $Rsc (sc/ScopeNameCache $R)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    aid: ids/AstId
+    req_range: proto/Range
+    encoding: pos/Encoding
+    out: ptr $Rout (/mem/ArrayList R (proto/InlayHint R))
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rsc
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/Read Rd
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless aid.isValid (). return
+    node = tree.nodeAt aid
+    ;; Prune AST subtrees completely outside the requested viewport range
+    when not sp/isSentinelSpan node.span and node.span.end > node.span.start.
+        n_start = pos/byteOffsetToPosition sf (USize node.span.start) encoding
+        n_end = pos/byteOffsetToPosition sf (USize node.span.end) encoding
+        before_req = n_end.line < req_range.start.line or (n_end.line == req_range.start.line and n_end.character < req_range.start.character)
+        after_req = n_start.line > req_range.end.line or (n_start.line == req_range.end.line and n_start.character > req_range.end.character)
+        when before_req or after_req. return
+    match node.kind.
+        .def pair => do
+            ;; only emit inlay type hint when LHS is an unannotated `.name` (no explicit `: Type`)
+            when pair.lhs.isValid ().
+                lhs = tree.nodeAt pair.lhs
+                when lhs.kind is .name ().
+                    r = lhs.span
+                    content = sf.contentSlice ()
+                    when not sp/isSentinelSpan r and USize r.end <= content.len.
+                        end_pos = pos/byteOffsetToPosition sf (USize r.end) encoding
+                        when posInRange end_pos req_range.
+                            orig = sp/SourceSpan{ .source = sid, .span = r }
+                            def_opt = match si.findDefExact orig.
+                                val d => (opt sidx/Def) d
+                                null => si.findDefAt sid r.start
+                            when def_opt is val def, isKnownTerm pool def.ty.
+                                lhs_name = sp/sliceSpan content r
+                                unless shouldElideInlayHint pool sid sf tree si lhs_name pair.rhs def.ty.
+                                    emitInlayHintForSpan pool interner scope_cache sid sf si r req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si pair.lhs req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si pair.rhs req_range encoding out
+
+        ;; atoms
+        .name () | .builtin_con () | .parent_scope () | .package_scope () | .root_scope () | .integer () | .float_lit () | .codepoint () | .string_lit () | .unit () | .undef () | .null_lit () | .bool_true () | .bool_false () | .trap () | .unreachable_expr () => ()
+
+        ;; unary
+        .symbol c | .enumerant c | .infer c | .erase c | .use_expr c | .public_vis c | .private_vis c | .protected_vis c | .test_vis c | .local_expr c | .shared_expr c | .impl_expr c | .val_expr c | .unwrap_expr c | .deref_expr c | .addr_expr c | .select_expr c | .struct_ty c | .union_ty c | .enum_ty c | .opt_ty c | .ptr_ty c | .vec_ty c | .array_ty c | .slice_ty c | .buffer_ty c | .splat_prefix c | .splat_postfix c =>
+            collectAstInlayHints pool interner scope_cache sid sf tree si c req_range encoding out
+
+        .unary_op u =>
+            collectAstInlayHints pool interner scope_cache sid sf tree si u.operand req_range encoding out
+
+        ;; binary
+        .in_expr p => do
+            when p.lhs.isValid (), (tree.nodeAt p.lhs).kind is .name ().
+                emitInlayHintForSpan pool interner scope_cache sid sf si (tree.nodeAt p.lhs).span req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si p.lhs req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si p.rhs req_range encoding out
+
+        .is_expr p => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si p.lhs req_range encoding out
+            collectPatBindingHints pool interner scope_cache sid sf tree si p.rhs req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si p.rhs req_range encoding out
+
+        .arm p => do
+            collectPatBindingHints pool interner scope_cache sid sf tree si p.lhs req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si p.lhs req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si p.rhs req_range encoding out
+
+        .decl p | .assign p | .pat_or p | .type_inter p | .catch_expr p | .orelse_expr p | .path_select p | .member_select p | .sub_select p => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si p.lhs req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si p.rhs req_range encoding out
+
+        .binary_op b => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si b.lhs req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si b.rhs req_range encoding out
+
+        ;; variable-length lists
+        .het_list rng | .hom_list rng | .table rng | .app rng | .block rng | .external rng | .return_expr rng | .unwind_expr rng =>
+            collectAstRangeInlayHints pool interner scope_cache sid sf tree si rng req_range encoding out
+
+        ;; structured forms
+        .label_expr lp => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si lp.region_label req_range encoding out
+            when lp.body is val b.
+                collectAstInlayHints pool interner scope_cache sid sf tree si b req_range encoding out
+
+        .jump_expr jp => do
+            when jp.label is val l.
+                collectAstInlayHints pool interner scope_cache sid sf tree si l req_range encoding out
+            collectAstRangeInlayHints pool interner scope_cache sid sf tree si jp.args req_range encoding out
+
+        .defer_expr dp => do
+            when dp.filter is val f.
+                collectAstInlayHints pool interner scope_cache sid sf tree si f req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si dp.body req_range encoding out
+
+        .where_expr wp => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si wp.body req_range encoding out
+            collectAstRangeInlayHints pool interner scope_cache sid sf tree si wp.arms req_range encoding out
+
+        .if_expr ip => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si ip.cond req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si ip.then_body req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si ip.else_body req_range encoding out
+
+        .guard_expr gp => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si gp.cond req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si gp.body req_range encoding out
+
+        .match_expr mp => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si mp.scrutinee req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si mp.body req_range encoding out
+
+        .while_expr wp => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si wp.cond req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si wp.body req_range encoding out
+            when wp.else_body is val eb.
+                collectAstInlayHints pool interner scope_cache sid sf tree si eb req_range encoding out
+
+        .loop_expr lp => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si lp.body req_range encoding out
+            when lp.until_cond is val uc.
+                collectAstInlayHints pool interner scope_cache sid sf tree si uc req_range encoding out
+            when lp.else_body is val eb.
+                collectAstInlayHints pool interner scope_cache sid sf tree si eb req_range encoding out
+
+        .callable cp => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si cp.params req_range encoding out
+            when cp.ret_ty is val rt.
+                collectAstInlayHints pool interner scope_cache sid sf tree si rt req_range encoding out
+            when cp.eff_row is val er.
+                collectAstInlayHints pool interner scope_cache sid sf tree si er req_range encoding out
+            when cp.body is val b.
+                collectAstInlayHints pool interner scope_cache sid sf tree si b req_range encoding out
+
+        .newtype_expr np => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si np.underlying req_range encoding out
+            when np.with_decls is val wd.
+                collectAstInlayHints pool interner scope_cache sid sf tree si wd req_range encoding out
+
+        .iface_like ip => do
+            collectAstInlayHints pool interner scope_cache sid sf tree si ip.header_args req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si ip.header_with req_range encoding out
+            collectAstInlayHints pool interner scope_cache sid sf tree si ip.body req_range encoding out
+            when ip.trailing_with is val tw.
+                collectAstInlayHints pool interner scope_cache sid sf tree si tw req_range encoding out
+
+;;; Computes LSP `textDocument/inlayHint` type annotations for unannotated bindings within `req_range`.
+public computeInlayHints = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    prelude_opt: opt ptr $Rpr (pre/Prelude Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    req_range: proto/Range
+    encoding: pos/Encoding
+-> /mem/ArrayList R (proto/InlayHint R)
+    with [
+        /mem/Read Rp
+        /mem/Read Ri
+        /mem/Read Rpr
+        /mem/Read Rsf
+        /mem/Read Ra
+        /mem/Read Rsi
+        /mem/Read Rd
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        scope_cache = local (sc/ScopeNameCache R).build pool interner prelude_opt sid si
+        defer scope_cache.deinit ()
+
+        out = local (/mem/ArrayList R (proto/InlayHint R)).empty
+        unwind defer do
+            hs = out.slice ()
+            hi = local USize 0
+            while hi < hs.len.
+                hs[hi].deinit ()
+                hi <- hi + 1
+            out.deinit ()
+
+        ri = local USize 0
+        rc = tree.rootCount ()
+        while ri < rc.
+            collectAstInlayHints pool interner @scope_cache sid sf tree si (tree.rootAt ri) req_range encoding @out
+            ri <- ri + 1
+        out
+
+private hasCompletionLabel = fun list: ptr $Rl (proto/CompletionList $R), target: ptr $Rs slice U8 -> Bool
+    with [/mem/Read Rl, /mem/Read R, /mem/Read Rs].
+        xs = list.items.slice ()
+        i = local USize 0
+        while i < xs.len.
+            when /str/eql (xs[i].label.slice ()) target. return true
+            i <- i + 1
+        false
+
+private findCompletionKind = fun list: ptr $Rl (proto/CompletionList $R), target: ptr $Rs slice U8 -> opt U8
+    with [/mem/Read Rl, /mem/Read R, /mem/Read Rs].
+        xs = list.items.slice ()
+        i = local USize 0
+        while i < xs.len.
+            when /str/eql (xs[i].label.slice ()) target. return xs[i].kind
+            i <- i + 1
+        null
+
+test completion_extractors_and_prefix = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    ;; matchesPrefix is case-insensitive
+    /testing/expect. matchesPrefix "ArrayList" "arr"
+    /testing/expect. matchesPrefix "ArrayList" "ARR"
+    /testing/expect. matchesPrefix "ArrayList" ""
+    /testing/expectFalse (matchesPrefix "ArrayList" "vec")
+
+    ;; extractMemberAccess handles chained, module-qualified, and parenthesized receivers
+    m1 = extractMemberAccess "    ~/client/Client.in" 10 orelse unreachable
+    /testing/expect. /str/eql m1.receiver_expr "~/client/Client"
+    /testing/expect. /str/eql m1.member_prefix "in"
+    /testing/expectEqual (USize 29) m1.dot_offset
+
+    m2 = extractMemberAccess "x = (getFoo a).bar" 0 orelse unreachable
+    /testing/expect. /str/eql m2.receiver_expr "(getFoo a)"
+    /testing/expect. /str/eql m2.member_prefix "bar"
+
+    ;; ignores `..`, `...`, and standalone `.enumerant`
+    /testing/expect. extractMemberAccess "0 ..< 10" 0 == null
+    /testing/expect. extractMemberAccess "a.." 0 == null
+    /testing/expect. extractMemberAccess "x = .ok" 0 == null
+
+    ;; extractPathPrefix
+    p1 = extractPathPrefix "x = /refl/bit" orelse unreachable
+    /testing/expect. /str/eql p1.full_prefix "/refl/"
+    /testing/expect. /str/eql p1.leaf_prefix "bit"
+
+    p2 = extractPathPrefix "  ~/sub/mo" orelse unreachable
+    /testing/expect. /str/eql p2.full_prefix "~/sub/"
+    /testing/expect. /str/eql p2.leaf_prefix "mo"
+
+    /testing/expect. extractPathPrefix "plain_ident" == null
+
+    ;; posInRange
+    rng = proto/Range{
+        .start = proto/Position{ .line = 1, .character = 2 }
+        .end = proto/Position{ .line = 3, .character = 5 }
+    }
+    /testing/expect. posInRange proto/Position{ .line = 1, .character = 2 } rng
+    /testing/expect. posInRange proto/Position{ .line = 2, .character = 0 } rng
+    /testing/expect. posInRange proto/Position{ .line = 3, .character = 5 } rng
+    /testing/expectFalse (posInRange proto/Position{ .line = 1, .character = 1 } rng)
+    /testing/expectFalse (posInRange proto/Position{ .line = 3, .character = 6 } rng)
+
+test completion_lexical = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        :'TcFrame do
+            cdb = local (db/CompilerDb 'C).init ((~/core/target).hostNative ())
+            defer cdb.deinit ()
+            prl = cdb.ensurePrelude ()
+            tc_val = local (tcmod/Tc 'C 'TcFrame 'C 'TcFrame){
+                .pool = @cdb.pool
+                .interner = @cdb.interner
+                .prelude = prl
+                .target = cdb.target
+                .ops = prl.ops
+                .read_iface = prl.read_iface
+                .write_iface = prl.write_iface
+            }
+            defer tc_val.deinit ()
+            tc = @tc_val
+            store = local (docs/DocumentStore 'C).empty
+            defer store.deinit ()
+            mfs = local (/fs/MemoryFs 'C).empty
+            defer mfs.deinit ()
+            si = local (sidx/SemanticIndex 'C).empty
+            defer si.deinit ()
+
+            sid_lex = cdb.addSource "lex.tess" "wh"
+            _ = si.addDef sidx/Def{
+                .name = cdb.intern "whole_val"
+                .kind = .variable
+                .origin = sp/SourceSpan{ .source = sid_lex, .span = sp/Span{ .start = 0, .end = 2 } }
+                .selection_origin = sp/SourceSpan{ .source = sid_lex, .span = sp/Span{ .start = 0, .end = 2 } }
+                .ty = prl.i32_ty
+                .visibility = .public
+            }
+
+            mfs.runRead. fun ().
+                res_lex = local computeCompletion 'C @cdb tc sid_lex @si @store 2
+                defer res_lex.deinit ()
+                /testing/expect. hasCompletionLabel @res_lex "whole_val"
+                /testing/expect. hasCompletionLabel @res_lex "while"
+                /testing/expect. hasCompletionLabel @res_lex "when"
+
+test completion_path = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        :'TcFrame do
+            cdb = local (db/CompilerDb 'C).init ((~/core/target).hostNative ())
+            defer cdb.deinit ()
+            prl = cdb.ensurePrelude ()
+            cdb.setPackageRoot "/proj"
+            cdb.setStdlibRoot "/std"
+            cdb.registerDepPackage "dep1" "/deps/dep1" "/deps/dep1/src" "dep1"
+
+            tc_val = local (tcmod/Tc 'C 'TcFrame 'C 'TcFrame){
+                .pool = @cdb.pool
+                .interner = @cdb.interner
+                .prelude = prl
+                .target = cdb.target
+                .ops = prl.ops
+                .read_iface = prl.read_iface
+                .write_iface = prl.write_iface
+            }
+            defer tc_val.deinit ()
+            tc = @tc_val
+
+            store = local (docs/DocumentStore 'C).empty
+            defer store.deinit ()
+            store.open "file:///proj/util.tess" 1 "public helper = 1\n"
+
+            mfs = local (/fs/MemoryFs 'C).empty
+            defer mfs.deinit ()
+            mfs.putFile "/std/math.tess" "public pi = 3\n" 1
+            mfs.putFile "/proj/disk_mod.tess" "public x = 1\n" 1
+            mfs.putFile "/deps/dep1/src/sub.tess" "public y = 2\n" 1
+
+            foo_path_id = cdb.intern "~/foo"
+            foo_mod = local (irmod/IrModule 'C).init ids/SourceId.invalid foo_path_id tm/invalid_name
+            foo_mod.addItem irmod/IrItem{
+                .name = cdb.intern "pubVal"
+                .term = cdb.pool.makeIntI64 7
+                .ty = prl.i32_ty
+                .visibility = .public
+            }
+            foo_mod.addItem irmod/IrItem{
+                .name = cdb.intern "privVal"
+                .term = cdb.pool.makeIntI64 8
+                .ty = prl.i32_ty
+                .visibility = .private
+            }
+            cdb.storeLoadedModule foo_path_id foo_mod
+
+            si = local (sidx/SemanticIndex 'C).empty
+            defer si.deinit ()
+
+            mfs.runRead. fun ().
+                ;; Root `/` path completion (intrinsics + stdlib + dep packages)
+                sid_root = cdb.addSource "root.tess" "/"
+                res_root = local computeCompletion 'C @cdb tc sid_root @si @store 1
+                defer res_root.deinit ()
+                /testing/expect. hasCompletionLabel @res_root "refl"
+                /testing/expect. hasCompletionLabel @res_root "math"
+                /testing/expect. hasCompletionLabel @res_root "dep1"
+
+                ;; `/refl/` intrinsic namespace completion
+                sid_refl = cdb.addSource "refl.tess" "/refl/bit"
+                res_refl = local computeCompletion 'C @cdb tc sid_refl @si @store 9
+                defer res_refl.deinit ()
+                /testing/expect. hasCompletionLabel @res_refl "bitCast"
+
+                ;; `~/` workspace completion (virtual buffer + disk file)
+                sid_pkg = cdb.addSource "pkg.tess" "~/"
+                res_pkg = local computeCompletion 'C @cdb tc sid_pkg @si @store 2
+                defer res_pkg.deinit ()
+                /testing/expect. hasCompletionLabel @res_pkg "util"
+                /testing/expect. hasCompletionLabel @res_pkg "disk_mod"
+
+                ;; `~/foo/` cached module items (public included, private excluded)
+                sid_foo = cdb.addSource "foo_use.tess" "~/foo/"
+                res_foo = local computeCompletion 'C @cdb tc sid_foo @si @store 6
+                defer res_foo.deinit ()
+                /testing/expect. hasCompletionLabel @res_foo "pubVal"
+                /testing/expectFalse (hasCompletionLabel @res_foo "privVal")
+
+test completion_member = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        :'TcFrame do
+            cdb = local (db/CompilerDb 'C).init ((~/core/target).hostNative ())
+            defer cdb.deinit ()
+            prl = cdb.ensurePrelude ()
+            tc_val = local (tcmod/Tc 'C 'TcFrame 'C 'TcFrame){
+                .pool = @cdb.pool
+                .interner = @cdb.interner
+                .prelude = prl
+                .target = cdb.target
+                .ops = prl.ops
+                .read_iface = prl.read_iface
+                .write_iface = prl.write_iface
+            }
+            defer tc_val.deinit ()
+            tc = @tc_val
+
+            store = local (docs/DocumentStore 'C).empty
+            defer store.deinit ()
+            mfs = local (/fs/MemoryFs 'C).empty
+            defer mfs.deinit ()
+            si = local (sidx/SemanticIndex 'C).empty
+            defer si.deinit ()
+
+            kx = cdb.pool.makeIdent (cdb.intern "x")
+            ky = cdb.pool.makeIdent (cdb.intern "y")
+            ks = local (array 2 ids/TermId) [kx, ky]
+            vs = local (array 2 ids/TermId) [prl.i32_ty, cdb.pool.builtinTerm .bool_ty]
+            st_tbl = cdb.pool.makeTable ks[0 ..< 2] vs[0 ..< 2]
+            st_args = local (array 2 ids/TermId) [cdb.pool.term_empty_row, st_tbl]
+            pt_ty = cdb.pool.makeBuiltinApp .struct_ty st_args[0 ..< 2]
+
+            sid_mem = cdb.addSource "mem.tess" "pt.\ns."
+            _ = si.addDef sidx/Def{
+                .name = cdb.intern "pt"
+                .kind = .variable
+                .origin = sp/SourceSpan{ .source = sid_mem, .span = sp/Span{ .start = 0, .end = 2 } }
+                .selection_origin = sp/SourceSpan{ .source = sid_mem, .span = sp/Span{ .start = 0, .end = 2 } }
+                .ty = pt_ty
+                .visibility = .public
+            }
+            _ = si.addDef sidx/Def{
+                .name = cdb.intern "s"
+                .kind = .variable
+                .origin = sp/SourceSpan{ .source = sid_mem, .span = sp/Span{ .start = 4, .end = 5 } }
+                .selection_origin = sp/SourceSpan{ .source = sid_mem, .span = sp/Span{ .start = 4, .end = 5 } }
+                .ty = prl.string_ty
+                .visibility = .public
+            }
+
+            mfs.runRead. fun ().
+                res_pt = local computeCompletion 'C @cdb tc sid_mem @si @store 3
+                defer res_pt.deinit ()
+                /testing/expect. hasCompletionLabel @res_pt "x"
+                /testing/expect. hasCompletionLabel @res_pt "y"
+                /testing/expectEqual ((opt U8) proto/comp_field) (findCompletionKind @res_pt "x")
+
+                res_sl = local computeCompletion 'C @cdb tc sid_mem @si @store 6
+                defer res_sl.deinit ()
+                /testing/expect. hasCompletionLabel @res_sl "len"
+                /testing/expect. hasCompletionLabel @res_sl "ptr"
+
+test signature_help_basic_and_ufcs = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        cdb = local (db/CompilerDb 'C).init ((~/core/target).hostNative ())
+        defer cdb.deinit ()
+        prl = cdb.ensurePrelude ()
+
+        cfg_rt = iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
+        v0 = cdb.pool.makeIndexVar cfg_rt 0 0
+        v1 = cdb.pool.makeIndexVar cfg_rt 0 1
+        ins = local (array 2 ids/TermId) [v0, v1]
+        tys = local (array 2 ids/TermId) [prl.i32_ty, cdb.pool.builtinTerm .bool_ty]
+        pi_ty = cdb.pool.makePi ins[0 ..< 2] tys[0 ..< 2] cdb.pool.term_empty_row prl.i64_ty
+
+        src_text = "x = addTwo 1 "
+        sid = cdb.addSource "sig.tess" src_text
+        sf = cdb.sourcePtr sid
+
+        si = local (sidx/SemanticIndex 'C).empty
+        defer si.deinit ()
+        fn_def = si.addDef sidx/Def{
+            .name = cdb.intern "addTwo"
+            .kind = .function
+            .origin = sp/SourceSpan{ .source = sid, .span = sp/Span{ .start = 4, .end = 10 } }
+            .selection_origin = sp/SourceSpan{ .source = sid, .span = sp/Span{ .start = 4, .end = 10 } }
+            .ty = pi_ty
+            .visibility = .public
+        }
+        si.addRef sp/SourceSpan{ .source = sid, .span = sp/Span{ .start = 4, .end = 10 } } fn_def false
+
+        sh_opt = computeSignatureHelp 'C @cdb.pool @cdb.interner prl sid sf @si src_text.len
+        match sh_opt.
+            null => /testing/expect false
+            val sh_val => do
+                sh = local sh_val
+                defer sh.deinit ()
+                /testing/expectEqual (U32 0) sh.active_signature
+                /testing/expectEqual (U32 1) sh.active_parameter
+                sigs = sh.signatures.slice ()
+                /testing/expectEqual (USize 1) sigs.len
+                /testing/expect. /str/startsWith (sigs[0].label.slice ()) "addTwo : fun "
+                /testing/expectEqual (USize 2) (sigs[0].parameters.len ())
+
+test inlay_hints_emit_and_elide = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        cdb = local (db/CompilerDb 'C).init ((~/core/target).hostNative ())
+        defer cdb.deinit ()
+        prl = cdb.ensurePrelude ()
+
+        src_text = "a = foo\nb = 42\n_ = foo\n"
+        sid = cdb.addSource "inlay.tess" src_text
+        sf = cdb.sourcePtr sid
+
+        ;; Build minimal AST: three top-level `.def` nodes: `a = foo`, `b = 42`, `_ = foo`
+        tree = local (ast/AstTree 'C).init sid
+        defer tree.deinit ()
+        a_lhs = tree.pushNode sp/Span{ .start = 0, .end = 1 } (.name ())
+        a_rhs = tree.pushNode sp/Span{ .start = 4, .end = 7 } (.name ())
+        a_def = tree.pushNode sp/Span{ .start = 0, .end = 7 } (.def ast/PairPayload{ .lhs = a_lhs, .rhs = a_rhs })
+        tree.roots.append a_def
+
+        b_lhs = tree.pushNode sp/Span{ .start = 8, .end = 9 } (.name ())
+        b_rhs = tree.pushNode sp/Span{ .start = 12, .end = 14 } (.integer ())
+        b_def = tree.pushNode sp/Span{ .start = 8, .end = 14 } (.def ast/PairPayload{ .lhs = b_lhs, .rhs = b_rhs })
+        tree.roots.append b_def
+
+        u_lhs = tree.pushNode sp/Span{ .start = 15, .end = 16 } (.name ())
+        u_rhs = tree.pushNode sp/Span{ .start = 19, .end = 22 } (.name ())
+        u_def = tree.pushNode sp/Span{ .start = 15, .end = 22 } (.def ast/PairPayload{ .lhs = u_lhs, .rhs = u_rhs })
+        tree.roots.append u_def
+
+        si = local (sidx/SemanticIndex 'C).empty
+        defer si.deinit ()
+        _ = si.addDef sidx/Def{
+            .name = cdb.intern "a"
+            .kind = .variable
+            .origin = sp/SourceSpan{ .source = sid, .span = sp/Span{ .start = 0, .end = 1 } }
+            .selection_origin = sp/SourceSpan{ .source = sid, .span = sp/Span{ .start = 0, .end = 1 } }
+            .ty = prl.i32_ty
+            .visibility = .public
+        }
+        _ = si.addDef sidx/Def{
+            .name = cdb.intern "b"
+            .kind = .variable
+            .origin = sp/SourceSpan{ .source = sid, .span = sp/Span{ .start = 8, .end = 9 } }
+            .selection_origin = sp/SourceSpan{ .source = sid, .span = sp/Span{ .start = 8, .end = 9 } }
+            .ty = prl.i32_ty
+            .visibility = .public
+        }
+        _ = si.addDef sidx/Def{
+            .name = cdb.intern "_"
+            .kind = .variable
+            .origin = sp/SourceSpan{ .source = sid, .span = sp/Span{ .start = 15, .end = 16 } }
+            .selection_origin = sp/SourceSpan{ .source = sid, .span = sp/Span{ .start = 15, .end = 16 } }
+            .ty = prl.i32_ty
+            .visibility = .public
+        }
+
+        full_range = proto/Range{
+            .start = proto/Position{ .line = 0, .character = 0 }
+            .end = proto/Position{ .line = 10, .character = 0 }
+        }
+        hints = local computeInlayHints 'C @cdb.pool @cdb.interner prl sid sf @tree @si full_range .utf16
+        defer do
+            hs = hints.slice ()
+            i = local USize 0
+            while i < hs.len.
+                hs[i].deinit ()
+                i <- i + 1
+            hints.deinit ()
+
+        ;; Only `a` gets a hint (`b` elided for integer literal, `_` elided for wildcard)
+        hs = hints.slice ()
+        /testing/expectEqual (USize 1) hs.len
+        /testing/expectEqual (U32 0) hs[0].position.line
+        /testing/expectEqual (U32 1) hs[0].position.character
+        /testing/expect. /str/eql (hs[0].label.slice ()) ": I32"
+        /testing/expectEqual ((opt U8) proto/hint_type) hs[0].kind

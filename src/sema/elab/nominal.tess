@@ -1,0 +1,1344 @@
+;;; Nominal type elaboration
+;;; Structs, enums, unions, and newtypes (with scope abstraction and recursive `Self` tying).
+
+ids = ~/core/ids
+sp = ~/core/span
+ast = ~/text/ast
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+tc = ~/sema/tc/tc
+lyt = ~/sema/tc/layout
+sidx = ../semantic_index
+ctx = ~/sema/elab/ctx
+types = ~/sema/elab/types
+traits_e = ~/sema/elab/traits
+
+private bapp2 = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), b: iop/Builtin, a0: ids/TermId, a1: ids/TermId -> ids/TermId
+    with [
+        /mem/Read Re
+        /mem/Read Rx
+        /mem/ReadWrite Rdb
+        /mem/ReadWrite Rd
+        /mem/Alloc Rd
+        /ctrl/Err
+    ].
+        p = ctx/poolPtr c
+        args = local (array 2 ids/TermId) [a0, a1]
+        p.makeApp (p.builtinTerm b) args[0 ..< 2]
+
+private bapp3 = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), b: iop/Builtin, a0: ids/TermId, a1: ids/TermId, a2: ids/TermId -> ids/TermId
+    with [
+        /mem/Read Re
+        /mem/Read Rx
+        /mem/ReadWrite Rdb
+        /mem/ReadWrite Rd
+        /mem/Alloc Rd
+        /ctrl/Err
+    ].
+        p = ctx/poolPtr c
+        args = local (array 3 ids/TermId) [a0, a1, a2]
+        p.makeApp (p.builtinTerm b) args[0 ..< 3]
+
+private oapp2 = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), op: iop/Op, a0: ids/TermId, a1: ids/TermId -> ids/TermId
+    with [
+        /mem/Read Re
+        /mem/Read Rx
+        /mem/ReadWrite Rdb
+        /mem/ReadWrite Rd
+        /mem/Alloc Rd
+        /ctrl/Err
+    ].
+        p = ctx/poolPtr c
+        args = local (array 2 ids/TermId) [a0, a1]
+        p.makeApp (p.opTerm op) args[0 ..< 2]
+
+private tableIsClosed = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), tbl: ids/TermId -> Bool
+    with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
+        p = ctx/poolPtr c
+        match p.getNode tbl.
+            .table td => do
+                ks = p.getArgs td.keys
+                i = local USize 0
+                while i < ks.len.
+                    when ks[i] == p.term_undef. return false
+                    i <- i + 1
+                true
+            _ => false
+
+private validateIntInBacking = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), val_in: I256, ty_in: ids/TermId -> Bool
+    with [
+        /mem/ReadWrite Re
+        /mem/ReadWrite Rx
+        /mem/ReadWrite Rdb
+        /mem/ReadWrite Rd
+        /mem/Alloc Rd
+        /mem/Alloc Re
+        /ctrl/Err
+    ].
+        p = ctx/poolPtr c
+        ty = ctx/unwrapStructType c ty_in
+        when p.asVar ty != null. return true
+        ba = p.asBuiltinApp ty orelse return true
+        when ba.builtin != .bit_int or ba.args.len < 2. return true
+        signed = p.asBool ba.args[0] orelse return true
+        bits_i = p.asInt ba.args[1] orelse return true
+        when bits_i <= I256 0 or bits_i > I256 256. return false
+        if signed.
+            when bits_i == I256 256. return true
+            sh = /instr/castWrap U32 bits_i - 1
+            lim = I256 1 bshl sh
+            return val_in >= -lim and val_in < lim
+        else
+            when val_in < I256 0. return false
+            when bits_i >= I256 255. return true
+            sh = /instr/castWrap U32 bits_i
+            lim = I256 1 bshl sh
+            return val_in < lim
+
+private isAutoEnumerant = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), tid: ids/TermId -> Bool
+    with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
+        p = ctx/poolPtr c
+        ba = p.asBuiltinApp tid orelse return false
+        when ba.builtin != .enumerant or ba.args.len != 1. return false
+        nm = p.asIdent ba.args[0] orelse return false
+        /str/eql (c.db.nameSlice nm) "auto"
+
+private StructFieldsResult = struct {
+    .fields: ids/TermId = ids/TermId.invalid
+    .defaults: ids/TermId = ids/TermId.invalid
+    .effects: ids/TermId = ids/TermId.invalid
+}
+
+private PendingFieldDef = struct {
+    .name: ids/NameId = tm/invalid_name
+    .span: sp/Span = sp/span_sentinel
+    .sel_span: sp/Span = sp/span_sentinel
+    .ty: ids/TermId = ids/TermId.invalid
+}
+
+private elabStructFields = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), tbl_aid: ids/AstId -> StructFieldsResult
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        p = ctx/poolPtr c
+        nd = ctx/nodeAt c tbl_aid
+        rng = match nd.kind.
+            .table r => r
+            _ => ctx/fail c nd.span "expected field table for 'struct'"
+        entries = (ctx/astTree c).childSlice rng
+        fields = local p.term_empty_table
+        defaults = local p.term_empty_table
+        acc_eff = local p.term_empty_row
+        pending_fields = local (/mem/ArrayList Re PendingFieldDef).empty
+        defer pending_fields.deinit ()
+
+        i = local USize 0
+        while i < entries.len.
+            eaid = entries[i]
+            end_nd = ctx/nodeAt c eaid
+            match end_nd.kind.
+                .splat_prefix sp_aid => do
+                    sp_res = ctx/inferExpr c sp_aid
+                    acc_eff <- p.rowUnion acc_eff sp_res.effects
+                    norm_sp = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth sp_res.term)
+                    when p.getNode norm_sp is .table stbl.
+                        sks = p.getArgs stbl.keys
+                        svs = p.getArgs stbl.vals
+                        si = local USize 0
+                        while si < sks.len.
+                            when sks[si] != p.term_undef and ctx/isUnsizedType c svs[si].
+                                ctx/failWithTerm c end_nd.span "spliced struct field cannot have unsized type " svs[si] ""
+                            si <- si + 1
+                    fields <- p.tablePut fields p.term_undef sp_res.term
+                .decl d => do
+                    key = types/extractTableKey c d.lhs
+                    ty_res = ctx/checkExpr c d.rhs (p.builtinTerm .ty)
+                    when ctx/isUnsizedType c ty_res.term.
+                        ctx/failWithTerm c (ctx/spanOf c d.rhs) "struct field cannot have unsized type " ty_res.term ""
+                    acc_eff <- p.rowUnion acc_eff ty_res.effects
+                    when p.tableGet fields key != null.
+                        ctx/fail c end_nd.span "duplicate field in struct"
+                    fields <- p.tablePut fields key ty_res.term
+                    when c.sidx != null.
+                        when p.asIdent key is val kname.
+                            pending_fields.append PendingFieldDef{
+                                .name = kname
+                                .span = end_nd.span
+                                .sel_span = types/extractTableKeySpan c d.lhs
+                                .ty = ty_res.term
+                            }
+                .def d => do
+                    lhs_nd = ctx/nodeAt c d.lhs
+                    match lhs_nd.kind.
+                        .decl ld => do
+                            key = types/extractTableKey c ld.lhs
+                            ty_res = ctx/checkExpr c ld.rhs (p.builtinTerm .ty)
+                            when ctx/isUnsizedType c ty_res.term.
+                                ctx/failWithTerm c (ctx/spanOf c ld.rhs) "struct field cannot have unsized type " ty_res.term ""
+                            val_res = ctx/checkExpr c d.rhs ty_res.term
+                            acc_eff <- p.rowUnion (p.rowUnion acc_eff ty_res.effects) val_res.effects
+                            when p.tableGet fields key != null.
+                                ctx/fail c end_nd.span "duplicate field in struct"
+                            fields <- p.tablePut fields key ty_res.term
+                            defaults <- p.tablePut defaults key val_res.term
+                            when c.sidx != null.
+                                when p.asIdent key is val kname.
+                                    pending_fields.append PendingFieldDef{
+                                        .name = kname
+                                        .span = end_nd.span
+                                        .sel_span = types/extractTableKeySpan c ld.lhs
+                                        .ty = ty_res.term
+                                    }
+                        _ => do
+                            key = types/extractTableKey c d.lhs
+                            val_res = ctx/inferExpr c d.rhs
+                            when ctx/isUnsizedType c val_res.ty.
+                                ctx/failWithTerm c (ctx/spanOf c d.rhs) "struct field cannot have unsized type " val_res.ty ""
+                            acc_eff <- p.rowUnion acc_eff val_res.effects
+                            when p.tableGet fields key != null.
+                                ctx/fail c end_nd.span "duplicate field in struct"
+                            fields <- p.tablePut fields key val_res.ty
+                            defaults <- p.tablePut defaults key val_res.term
+                            when c.sidx != null.
+                                when p.asIdent key is val kname.
+                                    pending_fields.append PendingFieldDef{
+                                        .name = kname
+                                        .span = end_nd.span
+                                        .sel_span = types/extractTableKeySpan c d.lhs
+                                        .ty = val_res.ty
+                                    }
+                .enumerant _ => do
+                    key = types/extractTableKey c eaid
+                    when p.tableGet fields key != null.
+                        ctx/fail c end_nd.span "duplicate field in struct"
+                    fields <- p.tablePut fields key (p.builtinTerm .unit)
+                    when c.sidx != null.
+                        when p.asIdent key is val kname.
+                            pending_fields.append PendingFieldDef{
+                                .name = kname
+                                .span = end_nd.span
+                                .sel_span = types/extractTableKeySpan c eaid
+                                .ty = p.builtinTerm .unit
+                            }
+                _ => ctx/fail c end_nd.span "invalid struct field entry"
+            i <- i + 1
+
+        when c.sidx is val si.
+            pfs = pending_fields.slice ()
+            pi = local USize 0
+            while pi < pfs.len.
+                pf = pfs[pi]
+                did = si.addDef sidx/Def{
+                    .name = pf.name
+                    .kind = .field
+                    .origin = ctx/originOf c pf.span
+                    .selection_origin = ctx/originOf c pf.sel_span
+                    .ty = pf.ty
+                }
+                si.registerTableField fields pf.name did
+                pi <- pi + 1
+
+        StructFieldsResult{ .fields = fields, .defaults = defaults, .effects = acc_eff }
+
+private validateBitpackedFields = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), span: sp/Span, fields: ids/TermId -> ()
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        p = ctx/poolPtr c
+        td = match p.getNode fields.
+            .table t => t
+            _ => return
+        ks = p.getArgs td.keys
+        vs = p.getArgs td.vals
+        total_bits = local U64 0
+        all_concrete = local true
+        i = local USize 0
+        while i < ks.len.
+            when ks[i] == p.term_undef.
+                all_concrete <- false
+                i <- i + 1
+                continue
+            fty = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth vs[i])
+            unless lyt/isBitpackedCompatible p fty.
+                ctx/failWithTerm c span "field type " fty " is not allowed in a '/attr/bitpacked' struct"
+            match lyt/computeTypeLayout c.tc c.sem_env c.depth fty.
+                val l => do
+                    when l.size_bits > U64 256 or total_bits + l.size_bits > U64 256.
+                        ctx/fail c span "'/attr/bitpacked' struct exceeds maximum 256-bit size"
+                    total_bits <- total_bits + l.size_bits
+                null => all_concrete <- false
+            i <- i + 1
+        when all_concrete and total_bits > U64 256.
+            ctx/fail c span "'/attr/bitpacked' struct exceeds maximum 256-bit size"
+
+public elabStruct = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, inner_aid: ids/AstId -> ctx/ElabResult
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        p = ctx/poolPtr c
+        nd = ctx/nodeAt c aid
+        prev_ct = c.in_comptime
+        c.in_comptime <- true
+        defer c.in_comptime <- prev_ct
+
+        body_aid = local inner_aid
+        attr_aid = local (opt ids/AstId) null
+        bnd = ctx/nodeAt c inner_aid
+        when bnd.kind is .app arng.
+            when arng.len >= 2.
+                ops = (ctx/astTree c).childSlice arng
+                last = ops[ops.len - 1]
+                a0_is_list = match (ctx/nodeAt c ops[0]).kind. .hom_list _ => true; _ => false
+                last_is_tbl = match (ctx/nodeAt c last).kind. .table _ => true; _ => false
+                if arng.len == 2.
+                    when a0_is_list or last_is_tbl or not types/isCallableCalleeAst c ops[0].
+                        attr_aid <- ops[0]
+                        body_aid <- last
+                else when a0_is_list or last_is_tbl or not types/isCallableCalleeAst c ops[0].
+                    ctx/fail c nd.span "expected 'struct [attr_row] <body>' (at most one attribute row '[...]')"
+
+        attr_res = types/elabTypeAttrRow c attr_aid .struct_t null
+        acc_eff = local attr_res.effects
+        is_bp = match lyt/getAttr p (ctx/internerPtr c) attr_res.attrs "bitpacked".
+            val bv => bv == p.term_true
+            null => false
+
+        when (ctx/nodeAt c body_aid).kind is .table _.
+            sres = elabStructFields c body_aid
+            acc_eff <- p.rowUnion acc_eff sres.effects
+            ctx/checkComptimeEffects c nd.span acc_eff
+            when is_bp. validateBitpackedFields c nd.span sres.fields
+            ty = bapp3 c .struct_ty attr_res.attrs sres.fields sres.defaults
+            when c.sidx is val si.
+                wtbl = tc/whnf c.tc c.sem_env c.depth sres.fields
+                when wtbl != sres.fields, p.getNode wtbl is .table _.
+                    when p.getNode sres.fields is .table ftd.
+                        fks = p.getArgs ftd.keys
+                        fi = local USize 0
+                        while fi < fks.len.
+                            when fks[fi] != p.term_undef, p.asIdent fks[fi] is val kname.
+                                when si.lookupTableField sres.fields kname is val fdid.
+                                    si.registerTableField wtbl kname fdid
+                            fi <- fi + 1
+            return ctx/ElabResult{ .term = ty, .ty = p.builtinTerm .ty, .effects = acc_eff }
+
+        fres = ctx/inferExpr c body_aid
+        acc_eff <- p.rowUnion acc_eff fres.effects
+        ctx/checkComptimeEffects c nd.span acc_eff
+        nf = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth fres.term)
+        when p.getNode nf is .table ftbl.
+            fks = p.getArgs ftbl.keys
+            fvs = p.getArgs ftbl.vals
+            fi = local USize 0
+            while fi < fks.len.
+                when fks[fi] != p.term_undef.
+                    fty = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth fvs[fi])
+                    when ctx/isUnsizedType c fty.
+                        ctx/failWithTerm c nd.span "struct field cannot have unsized type " fty ""
+                fi <- fi + 1
+            when is_bp. validateBitpackedFields c nd.span nf
+        ty = bapp3 c .struct_ty attr_res.attrs fres.term p.term_empty_table
+        ctx/ElabResult{ .term = ty, .ty = p.builtinTerm .ty, .effects = acc_eff }
+
+private validateConcreteEnumTable = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), span: sp/Span, tbl: ids/TermId, backing_ty: opt ids/TermId, attrs_closed: Bool -> ()
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        p = ctx/poolPtr c
+        td = match p.getNode tbl.
+            .table t => t
+            _ => return
+        ks = p.getArgs td.keys
+        vs = p.getArgs td.vals
+        seen = local (/mem/ArrayList Re I256).empty
+        defer seen.deinit ()
+        next_disc = local I256 0
+        i = local USize 0
+        while i < ks.len.
+            when ks[i] == p.term_undef.
+                i <- i + 1
+                continue
+            vn = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth vs[i])
+            disc = local I256 0
+            has_d = local false
+            if p.asInt vn is val iv.
+                when backing_ty == null and attrs_closed and iv != I256 i.
+                    ctx/fail c span "explicit enum discriminant requires '/attr/backing'"
+                disc <- iv
+                next_disc <- iv + I256 1
+                has_d <- true
+            else when vn == p.builtinTerm .unit.
+                disc <- next_disc
+                next_disc <- next_disc + I256 1
+                has_d <- true
+            when has_d.
+                when backing_ty is val bt.
+                    unless validateIntInBacking c disc bt.
+                        ctx/failWithTerm c span "enum discriminant does not fit in backing type " bt ""
+                ss = seen.slice ()
+                si = local USize 0
+                while si < ss.len.
+                    when ss[si] == disc. ctx/fail c span "duplicate enum discriminant value"
+                    si <- si + 1
+                seen.append disc
+            i <- i + 1
+
+private PendingEnumVar = struct {
+    .name: ids/NameId = tm/invalid_name
+    .span: sp/Span = sp/span_sentinel
+    .sel_span: sp/Span = sp/span_sentinel
+    .val_t: ids/TermId = ids/TermId.invalid
+}
+
+public elabEnum = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, inner_aid: ids/AstId -> ctx/ElabResult
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        p = ctx/poolPtr c
+        nd = ctx/nodeAt c aid
+        prev_ct = c.in_comptime
+        c.in_comptime <- true
+        defer c.in_comptime <- prev_ct
+
+        body_aid = local inner_aid
+        attr_aid = local (opt ids/AstId) null
+        bnd = ctx/nodeAt c inner_aid
+        when bnd.kind is .app arng.
+            when arng.len >= 2.
+                ops = (ctx/astTree c).childSlice arng
+                last = ops[ops.len - 1]
+                a0_is_list = match (ctx/nodeAt c ops[0]).kind. .hom_list _ => true; _ => false
+                last_is_tbl = match (ctx/nodeAt c last).kind. .table _ => true; _ => false
+                if arng.len == 2.
+                    when a0_is_list or last_is_tbl or not types/isCallableCalleeAst c ops[0].
+                        attr_aid <- ops[0]
+                        body_aid <- last
+                else when a0_is_list or last_is_tbl or not types/isCallableCalleeAst c ops[0].
+                    ctx/fail c nd.span "expected 'enum [attr_row] <body>' (at most one attribute row '[...]')"
+
+        attr_res = types/elabTypeAttrRow c attr_aid .enum_t null
+        acc_eff = local attr_res.effects
+        backing_ty = lyt/getAttr p (ctx/internerPtr c) attr_res.attrs "backing"
+        attrs_closed = match p.getNode attr_res.attrs.
+            .row rd => rd.tails == p.term_empty_set
+            _ => false
+
+        tbl_term = if (ctx/nodeAt c body_aid).kind is .table erng. do
+            entries = (ctx/astTree c).childSlice erng
+            etbl = local p.term_empty_table
+            seen = local (/mem/ArrayList Re I256).empty
+            defer seen.deinit ()
+            pending_vars = local (/mem/ArrayList Re PendingEnumVar).empty
+            defer pending_vars.deinit ()
+            next_disc = local I256 0
+            sym_next = local (opt ids/TermId) null
+            i = local USize 0
+            while i < entries.len.
+                eaid = entries[i]
+                end_nd = ctx/nodeAt c eaid
+                match end_nd.kind.
+                    .enumerant _ => do
+                        key = types/extractTableKey c eaid
+                        dv = match sym_next.
+                            val sd => do
+                                sym_next <- oapp2 c .add sd (p.makeIntI64 1)
+                                sd
+                            null => do
+                                when backing_ty is val bt.
+                                    unless validateIntInBacking c next_disc bt.
+                                        ctx/failWithTerm c end_nd.span "enum discriminant does not fit in backing type " bt ""
+                                ss = seen.slice ()
+                                si = local USize 0
+                                while si < ss.len.
+                                    when ss[si] == next_disc. ctx/fail c end_nd.span "duplicate enum discriminant value"
+                                    si <- si + 1
+                                seen.append next_disc
+                                v = if not attrs_closed or backing_ty == null. p.builtinTerm .unit else p.makeInt next_disc
+                                next_disc <- next_disc + I256 1
+                                v
+                        when p.tableGet etbl key != null. ctx/fail c end_nd.span "duplicate variant in enum"
+                        etbl <- p.tablePut etbl key dv
+                        when c.sidx != null.
+                            when p.asIdent key is val kname.
+                                pending_vars.append PendingEnumVar{
+                                    .name = kname
+                                    .span = end_nd.span
+                                    .sel_span = types/extractTableKeySpan c eaid
+                                    .val_t = dv
+                                }
+                    .def d => do
+                        when backing_ty == null and attrs_closed.
+                            ctx/fail c end_nd.span "explicit enum discriminant requires '/attr/backing'"
+                        key = types/extractTableKey c d.lhs
+                        vres = ctx/inferExpr c d.rhs
+                        acc_eff <- p.rowUnion acc_eff vres.effects
+                        vnorm = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth vres.term)
+                        vty = tc/whnf c.tc c.sem_env c.depth vres.ty
+                        is_int = match p.asBuiltinApp vty.
+                            val vb => vb.builtin == .bit_int or vb.builtin == .range_int
+                            null => p.asVar vty != null
+                        unless is_int.
+                            ctx/failWithTerm c (ctx/spanOf c d.rhs) "enum discriminant must be an integer, got " vty ""
+                        if p.asInt vnorm is val iv.
+                            when backing_ty is val bt.
+                                unless validateIntInBacking c iv bt.
+                                    ctx/failWithTerm c (ctx/spanOf c d.rhs) "enum discriminant does not fit in backing type " bt ""
+                            ss = seen.slice ()
+                            si = local USize 0
+                            while si < ss.len.
+                                when ss[si] == iv. ctx/fail c (ctx/spanOf c d.rhs) "duplicate enum discriminant value"
+                                si <- si + 1
+                            seen.append iv
+                            next_disc <- iv + I256 1
+                            sym_next <- null
+                        else
+                            sym_next <- oapp2 c .add vnorm (p.makeIntI64 1)
+                        when p.tableGet etbl key != null. ctx/fail c end_nd.span "duplicate variant in enum"
+                        etbl <- p.tablePut etbl key vnorm
+                        when c.sidx != null.
+                            when p.asIdent key is val kname.
+                                pending_vars.append PendingEnumVar{
+                                    .name = kname
+                                    .span = end_nd.span
+                                    .sel_span = types/extractTableKeySpan c d.lhs
+                                    .val_t = vnorm
+                                }
+                    .splat_prefix sp_aid => do
+                        spr = ctx/inferExpr c sp_aid
+                        acc_eff <- p.rowUnion acc_eff spr.effects
+                        spn = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth spr.term)
+                        when p.getNode spn is .table stbl.
+                            sks = p.getArgs stbl.keys
+                            svs = p.getArgs stbl.vals
+                            si = local USize 0
+                            while si < sks.len.
+                                when sks[si] != p.term_undef.
+                                    sv = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth svs[si])
+                                    d_v = if p.asInt sv is val iv. do
+                                        when
+                                            backing_ty == null
+                                            attrs_closed
+                                            iv != next_disc
+                                        .
+                                            ctx/fail c end_nd.span "explicit enum discriminant in splice requires '/attr/backing'"
+                                        next_disc <- iv + I256 1
+                                        iv
+                                    else do
+                                        cur : I256 = next_disc
+                                        next_disc <- cur + I256 1
+                                        cur
+                                    when backing_ty is val bt.
+                                        unless validateIntInBacking c d_v bt.
+                                            ctx/failWithTerm c end_nd.span "enum discriminant in splice does not fit in backing type " bt ""
+                                    ss = seen.slice ()
+                                    sj = local USize 0
+                                    while sj < ss.len.
+                                        when ss[sj] == d_v. ctx/fail c end_nd.span "duplicate enum discriminant value in splice"
+                                        sj <- sj + 1
+                                    seen.append d_v
+                                si <- si + 1
+                        etbl <- p.tablePut etbl p.term_undef spr.term
+                    _ => ctx/fail c end_nd.span "invalid enum entry"
+                i <- i + 1
+            when c.sidx is val si.
+                var_ty = backing_ty orelse bapp2 c .enum_ty attr_res.attrs etbl
+                pvs = pending_vars.slice ()
+                pi = local USize 0
+                while pi < pvs.len.
+                    pv = pvs[pi]
+                    did = si.addDef sidx/Def{
+                        .name = pv.name
+                        .kind = .enum_variant
+                        .origin = ctx/originOf c pv.span
+                        .selection_origin = ctx/originOf c pv.sel_span
+                        .term = pv.val_t
+                        .ty = var_ty
+                    }
+                    si.registerTableField etbl pv.name did
+                    pi <- pi + 1
+            etbl_v : ids/TermId = etbl
+            etbl_v
+        else do
+            tres = ctx/inferExpr c body_aid
+            acc_eff <- p.rowUnion acc_eff tres.effects
+            nt = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth tres.term)
+            validateConcreteEnumTable c nd.span nt backing_ty attrs_closed
+            tres.term
+
+        ctx/checkComptimeEffects c nd.span acc_eff
+        ctx/ElabResult{
+            .term = bapp2 c .enum_ty attr_res.attrs tbl_term
+            .ty = p.builtinTerm .ty
+            .effects = acc_eff
+        }
+
+public elabUnion = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, inner_aid: ids/AstId -> ctx/ElabResult
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        p = ctx/poolPtr c
+        nd = ctx/nodeAt c aid
+        prev_ct = c.in_comptime
+        c.in_comptime <- true
+        defer c.in_comptime <- prev_ct
+
+        body_aid = local inner_aid
+        attr_aid = local (opt ids/AstId) null
+        bnd = ctx/nodeAt c inner_aid
+        when bnd.kind is .app arng.
+            when arng.len >= 2.
+                ops = (ctx/astTree c).childSlice arng
+                last = ops[ops.len - 1]
+                a0_is_list = match (ctx/nodeAt c ops[0]).kind. .hom_list _ => true; _ => false
+                last_is_tbl = match (ctx/nodeAt c last).kind. .table _ => true; _ => false
+                if arng.len == 2.
+                    when a0_is_list or last_is_tbl or not types/isCallableCalleeAst c ops[0].
+                        attr_aid <- ops[0]
+                        body_aid <- last
+                else when a0_is_list or last_is_tbl or not types/isCallableCalleeAst c ops[0].
+                    ctx/fail c nd.span "expected 'union [attr_row] <body>' (at most one attribute row '[...]')"
+
+        attr_res = types/elabTypeAttrRow c attr_aid .union_t null
+        acc_eff = local attr_res.effects
+        attrs_val = local attr_res.attrs
+
+        tbl_res = match (ctx/nodeAt c body_aid).kind.
+            .table _ => types/elabTable c body_aid true
+            _ => ctx/inferExpr c body_aid
+        acc_eff <- p.rowUnion acc_eff tbl_res.effects
+
+        nv = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth tbl_res.term)
+        when p.getNode nv is .table vt.
+            vks = p.getArgs vt.keys
+            vvs = p.getArgs vt.vals
+            vi = local USize 0
+            while vi < vks.len.
+                when vks[vi] != p.term_undef and ctx/isUnsizedType c vvs[vi].
+                    ctx/failWithTerm c nd.span "union variant cannot have unsized type " vvs[vi] ""
+                vi <- vi + 1
+            when c.sidx is val si.
+                when (ctx/nodeAt c body_aid).kind is .table brng.
+                    bentries = (ctx/astTree c).childSlice brng
+                    bi = local USize 0
+                    while bi < bentries.len.
+                        beid = bentries[bi]
+                        bend = ctx/nodeAt c beid
+                        key_aid_opt : opt ids/AstId = match bend.kind.
+                            .decl d => d.lhs
+                            .def d => match (ctx/nodeAt c d.lhs).kind.
+                                .decl ld => ld.lhs
+                                _ => d.lhs
+                            .enumerant _ => beid
+                            _ => null
+                        when key_aid_opt is val kt.
+                            sel_span = types/extractTableKeySpan c kt
+                            sf = c.db.sourcePtr c.source_id
+                            raw = sp/sliceSpan (sf.contentSlice ()) sel_span
+                            clean = if raw.len > 0 and raw[0] == '\\'. raw[1 ..< raw.len] else raw
+                            kname = c.db.intern clean
+                            when p.tableGet nv (p.makeIdent kname) is val v_ty.
+                                did = si.addDef sidx/Def{
+                                    .name = kname
+                                    .kind = .enum_variant
+                                    .origin = ctx/originOf c bend.span
+                                    .selection_origin = ctx/originOf c sel_span
+                                    .ty = v_ty
+                                }
+                                si.registerTableField nv kname did
+                                when tbl_res.term != nv and p.getNode tbl_res.term is .table _.
+                                    si.registerTableField tbl_res.term kname did
+                        bi <- bi + 1
+
+        when lyt/getAttr p (ctx/internerPtr c) attrs_val "tag" is val tag_attr.
+            if isAutoEnumerant c tag_attr.
+                synth_enum = match p.getNode tbl_res.term.
+                    .table vt => do
+                        tks = local p.term_empty_table
+                        ks = p.getArgs vt.keys
+                        vs = p.getArgs vt.vals
+                        ki = local USize 0
+                        while ki < ks.len.
+                            if ks[ki] == p.term_undef.
+                                tks <- p.tablePut tks p.term_undef vs[ki]
+                            else
+                                tks <- p.tablePut tks ks[ki] (p.builtinTerm .unit)
+                            ki <- ki + 1
+                        bapp2 c .enum_ty p.term_empty_row tks
+                    _ => bapp2 c .enum_ty p.term_empty_row tbl_res.term
+                when p.getNode attrs_val is .row _.
+                    stripped = types/rowRemoveAttrKeyStr c attrs_val "tag"
+                    attrs_val <- p.rowPutElem stripped (ctx/makeAttrTerm c (c.db.intern "tag") synth_enum)
+            else when p.getNode tbl_res.term is .table vt.
+                tu = ctx/unwrapStructType c tag_attr
+                when p.asBuiltinApp tu is val tba.
+                    when tba.builtin == .enum_ty and tba.args.len == 2.
+                        when tableIsClosed c tba.args[1].
+                            ks = p.getArgs vt.keys
+                            ki = local USize 0
+                            while ki < ks.len.
+                                when
+                                    ks[ki] != p.term_undef
+                                    p.tableGet tba.args[1] ks[ki] == null
+                                .
+                                    ctx/failWithTerm c nd.span "union variant does not exist in tag enum " tag_attr ""
+                                ki <- ki + 1
+
+        when lyt/getAttr p (ctx/internerPtr c) attrs_val "tag" == null.
+            when p.getNode tbl_res.term is .table uvt.
+                uvs = p.getArgs uvt.vals
+                uvi = local USize 0
+                while uvi < uvs.len.
+                    when ctx/typeContainsRuntimeClosure c uvs[uvi].
+                        ctx/failWithTerm c nd.span "untagged union variant cannot contain runtime closure type " uvs[uvi] ""
+                    uvi <- uvi + 1
+
+        ctx/checkComptimeEffects c nd.span acc_eff
+        ctx/ElabResult{
+            .term = bapp2 c .union_ty attrs_val tbl_res.term
+            .ty = p.builtinTerm .ty
+            .effects = acc_eff
+        }
+
+public astMentionsName = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, target: ids/NameId -> Bool
+    with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
+        nd = ctx/nodeAt c aid
+        t = ctx/astTree c
+        match nd.kind.
+            .name => /str/eql (ctx/cleanIdentSlice c aid) (c.db.nameSlice target)
+            .symbol x | .enumerant x | .infer x | .erase x | .use_expr x | .public_vis x | .private_vis x | .protected_vis x | .test_vis x | .local_expr x | .shared_expr x | .impl_expr x | .val_expr x | .unwrap_expr x | .deref_expr x | .addr_expr x | .select_expr x | .struct_ty x | .union_ty x | .enum_ty x | .opt_ty x | .ptr_ty x | .vec_ty x | .array_ty x | .slice_ty x | .buffer_ty x | .splat_prefix x | .splat_postfix x => astMentionsName c x target
+            .unary_op up => astMentionsName c up.operand target
+            .binary_op bp => astMentionsName c bp.lhs target or astMentionsName c bp.rhs target
+            .decl p | .def p | .assign p | .arm p | .pat_or p | .type_inter p | .is_expr p | .in_expr p | .catch_expr p | .orelse_expr p | .path_select p | .member_select p | .sub_select p =>
+                astMentionsName c p.lhs target or astMentionsName c p.rhs target
+            .het_list r | .hom_list r | .table r | .app r | .block r | .external r | .return_expr r | .unwind_expr r => do
+                cs = t.childSlice r
+                i = local USize 0
+                while i < cs.len.
+                    when astMentionsName c cs[i] target. return true
+                    i <- i + 1
+                false
+            .label_expr lp => astMentionsName c lp.region_label target or (match lp.body. val b => astMentionsName c b target; null => false)
+            .jump_expr jp => do
+                when jp.label is val l. when astMentionsName c l target. return true
+                cs = t.childSlice jp.args
+                i = local USize 0
+                while i < cs.len.
+                    when astMentionsName c cs[i] target. return true
+                    i <- i + 1
+                false
+            .defer_expr dp => astMentionsName c dp.body target or (match dp.filter. val f => astMentionsName c f target; null => false)
+            .where_expr wp => do
+                when astMentionsName c wp.body target. return true
+                cs = t.childSlice wp.arms
+                i = local USize 0
+                while i < cs.len.
+                    when astMentionsName c cs[i] target. return true
+                    i <- i + 1
+                false
+            .if_expr ip => astMentionsName c ip.cond target or astMentionsName c ip.then_body target or astMentionsName c ip.else_body target
+            .guard_expr gp => astMentionsName c gp.cond target or astMentionsName c gp.body target
+            .match_expr mp => astMentionsName c mp.scrutinee target or astMentionsName c mp.body target
+            .while_expr wp => astMentionsName c wp.cond target or astMentionsName c wp.body target or (match wp.else_body. val e => astMentionsName c e target; null => false)
+            .loop_expr lp => astMentionsName c lp.body target
+                or (match lp.until_cond. val u => astMentionsName c u target; null => false)
+                or (match lp.else_body. val e => astMentionsName c e target; null => false)
+            .callable cp => astMentionsName c cp.params target
+                or (match cp.ret_ty. val r => astMentionsName c r target; null => false)
+                or (match cp.eff_row. val e => astMentionsName c e target; null => false)
+                or (match cp.body. val b => astMentionsName c b target; null => false)
+            .newtype_expr np => astMentionsName c np.underlying target or (match np.with_decls. val w => astMentionsName c w target; null => false)
+            .iface_like il => astMentionsName c il.header_args target or astMentionsName c il.header_with target or astMentionsName c il.body target or (match il.trailing_with. val tw => astMentionsName c tw target; null => false)
+            _ => false
+
+private AbstractedScope = struct {
+    .tmpl: tm/NewtypeScopeTemplate = tm/NewtypeScopeTemplate{}
+    .scope_args_start: U32 = 0
+    .scope_args_len: U32 = 0
+}
+
+private collectLevelVarsInTerm = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    root: ids/TermId
+    local_self: opt ids/TermId
+    out: ptr $Ro (/mem/ArrayList Re ids/TermId)
+-> () with [
+    /mem/ReadWrite Re
+    /mem/Read Rx
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Ro
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    p = ctx/poolPtr c
+    when (p.getFlags root).level == 0. return
+    _ = p.mapTerm root (fun fl, _. fl.level != 0) (fun pool, _, tid. do
+        when pool.asVar tid is val vd.
+            when vd.scope == .level.
+                is_self = match local_self.
+                    val ls => ls == tid
+                    null => false
+                unless is_self.
+                    exs = out.slice ()
+                    found = local false
+                    ei = local USize 0
+                    while ei < exs.len.
+                        when exs[ei] == tid.
+                            found <- true
+                            break
+                        ei <- ei + 1
+                    unless found. out.append tid
+            return tid
+        null
+    )
+
+private computeScopeHasInstances = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), scope: ids/TermId -> Bool
+    with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
+        p = ctx/poolPtr c
+        td = match p.getNode scope.
+            .table t => t
+            _ => return false
+        vs = p.getArgs td.vals
+        i = local USize 0
+        while i < vs.len.
+            when p.getNode vs[i] is .inst _. return true
+            i <- i + 1
+        false
+
+private PendingNtMember = struct {
+    .name: ids/NameId = tm/invalid_name
+    .span: sp/Span = sp/span_sentinel
+    .sel_span: sp/Span = sp/span_sentinel
+    .term: ids/TermId = ids/TermId.invalid
+    .ty: ids/TermId = ids/TermId.invalid
+    .effects: ids/TermId = ids/TermId.invalid
+}
+
+private replaceRigidVarInTerm = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    val_t: ids/TermId
+    target_rigid: ids/TermId
+    replacement: ids/TermId
+-> ids/TermId with [
+    /mem/Read Re
+    /mem/Read Rx
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /ctrl/Err
+].
+    p = ctx/poolPtr c
+    tv = p.asVar target_rigid orelse return val_t
+    target_lvl = tv.level
+    unless tm/maskHasLevelAtOrAbove target_lvl (p.getFlags val_t).level.
+        return val_t
+    p.mapTerm val_t (fun fl, _. tm/maskHasLevelAtOrAbove target_lvl fl.level) (fun pool, _, tid. do
+        when pool.asVar tid != null.
+            return if tid == target_rigid. replacement else tid
+        null
+    )
+
+private bodyTableOf = fun p: ptr $Rdb (tir/TermPool $Rd), ty: ids/TermId -> opt ids/TermId
+    with [/mem/Read Rdb, /mem/Read Rd].
+        ba = p.asBuiltinApp ty orelse return null
+        when
+            ba.builtin == .struct_ty or ba.builtin == .enum_ty or ba.builtin == .union_ty
+            ba.args.len >= 2
+        .
+            when p.getNode ba.args[1] is .table _. return ba.args[1]
+        null
+
+private propagateBodyFieldsToNewtype = fun
+    p: ptr $Rdb (tir/TermPool $Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    nt_id: ids/NewtypeId
+    raw_body: ids/TermId
+    unwrapped_body: ids/TermId
+-> () with [/mem/Read Rdb, /mem/ReadWrite Rsi, /mem/ReadWrite Rd, /mem/Alloc Rd, /ctrl/Err].
+    raw_tbl = bodyTableOf p raw_body
+    unw_tbl = bodyTableOf p unwrapped_body
+    iter_tbl = raw_tbl orelse (unw_tbl orelse return)
+    ftd = match p.getNode iter_tbl.
+        .table td => td
+        _ => return
+    fks = p.getArgs ftd.keys
+    fi = local USize 0
+    while fi < fks.len.
+        when fks[fi] != p.term_undef, p.asIdent fks[fi] is val kname.
+            fdid_opt = local (opt sidx/DefId) null
+            when raw_tbl is val rt.
+                fdid_opt <- si.lookupTableField rt kname
+            when fdid_opt == null, unw_tbl is val ut.
+                fdid_opt <- si.lookupTableField ut kname
+            when fdid_opt is val fdid.
+                si.registerNewtypeMember nt_id kname fdid
+                when unw_tbl is val ut.
+                    si.registerTableField ut kname fdid
+        fi <- fi + 1
+
+private termContainsSelectMember = fun p: ptr $Rp (tir/TermPool $Rd), root: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        when p.asOpApp root is val oa.
+            when oa.op == .select_member and oa.args.len == 2. return true
+        when p.asBuiltinApp root is val ba.
+            when ba.builtin == .struct_ty and ba.args.len >= 2.
+                return termContainsSelectMember p ba.args[0] or termContainsSelectMember p ba.args[1]
+        match p.getNode root.
+            .newtype_val idx => do
+                nd = p.getNewtype idx
+                when not nd.type_args_complete. return true
+                tas = p.getArgs nd.type_args
+                i = local USize 0
+                while i < tas.len.
+                    when termContainsSelectMember p tas[i]. return true
+                    i <- i + 1
+                false
+            .fix fx => match p.getNode fx.group.
+                .rec_group rg => do
+                    bods = p.getArgs rg.bodies
+                    when
+                        USize fx.index < bods.len
+                        p.getNode bods[USize fx.index] is .newtype_val idx
+                    .
+                        nd = p.getNewtype idx
+                        when not nd.type_args_complete. return true
+                        tas = p.getArgs nd.type_args
+                        i = local USize 0
+                        while i < tas.len.
+                            when termContainsSelectMember p tas[i]. return true
+                            i <- i + 1
+                        return false
+                    false
+                _ => false
+            .app ad => do
+                when termContainsSelectMember p ad.callee. return true
+                xs = p.getArgs ad.args
+                i = local USize 0
+                while i < xs.len.
+                    when termContainsSelectMember p xs[i]. return true
+                    i <- i + 1
+                false
+            .table td => do
+                vs = p.getArgs td.vals
+                i = local USize 0
+                while i < vs.len.
+                    when termContainsSelectMember p vs[i]. return true
+                    i <- i + 1
+                false
+            .array rng | .set rng => do
+                xs = p.getArgs rng
+                i = local USize 0
+                while i < xs.len.
+                    when termContainsSelectMember p xs[i]. return true
+                    i <- i + 1
+                false
+            .row rd => termContainsSelectMember p rd.elements or termContainsSelectMember p rd.tails
+            .pack pd => do
+                xs = p.getArgs pd.elems
+                i = local USize 0
+                while i < xs.len.
+                    when termContainsSelectMember p xs[i]. return true
+                    i <- i + 1
+                false
+            .pi pd => do
+                ts = p.getArgs pd.input_types
+                i = local USize 0
+                while i < ts.len.
+                    when termContainsSelectMember p ts[i]. return true
+                    i <- i + 1
+                termContainsSelectMember p pd.context or termContainsSelectMember p pd.result
+            .branch br => termContainsSelectMember p br.cond or termContainsSelectMember p br.then_br or termContainsSelectMember p br.else_br
+            .sequence sd => do
+                es = p.getArgs sd.exprs
+                i = local USize 0
+                while i < es.len.
+                    when termContainsSelectMember p es[i]. return true
+                    i <- i + 1
+                termContainsSelectMember p sd.result
+            .block bl => termContainsSelectMember p bl.body
+            _ => false
+
+public elabNewtypeWithBody = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    hint_name: ids/NameId
+    self_rigid_in: opt ids/TermId
+    precomputed_body: opt ctx/ElabResult
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c aid
+    np = match nd.kind.
+        .newtype_expr x => x
+        _ => ctx/fail c nd.span "expected underlying type for 'newtype'"
+
+    self_name = c.db.intern "Self"
+    need_local_self = self_rigid_in == null and astMentionsName c aid self_name
+
+    saved_bindings = c.bindings.len ()
+    local_self_lvl = local U32 0
+    active_self = local self_rigid_in
+    when need_local_self.
+        local_self_lvl <- c.depth
+        c.depth <- local_self_lvl + 1
+        active_self <- c.tc.freshRigid local_self_lvl 0 (p.builtinTerm .ty)
+
+    saved_pending_ctor = c.pending_type_ctor
+    c.pending_type_ctor <- null
+    defer do
+        c.pending_type_ctor <- saved_pending_ctor
+        when need_local_self. c.depth <- local_self_lvl
+        c.bindings.truncate (/instr/castWrap U32 saved_bindings)
+
+    when active_self is val sr.
+        ctx/bind c self_name sr (p.builtinTerm .ty)
+
+    nt_name = local tm/invalid_name
+    nt_targs = local (/mem/ArrayList Re ids/TermId).empty
+    defer nt_targs.deinit ()
+    if hint_name != tm/invalid_name.
+        nt_name <- hint_name
+    else if saved_pending_ctor is val ctor.
+        nt_name <- ctor.name
+        ci = local USize 0
+        while ci < USize ctor.args.len.
+            nt_targs.append c.ctor_args_pool[USize ctor.args.start + ci]
+            ci <- ci + 1
+    else
+        nt_name <- c.db.intern "<newtype>"
+
+    body_res = match precomputed_body.
+        val pb => pb
+        null => ctx/checkExpr c np.underlying (p.builtinTerm .ty)
+    scope = local p.term_empty_table
+    member_vis_tbl = local p.term_empty_table
+    acc_eff = local body_res.effects
+
+    reg_pending = local false
+    when active_self is val sr.
+        when c.pending_newtypes.get (sr.raw ()) == null.
+            c.pending_newtypes.put (sr.raw ()) body_res.term
+            c.tc.pending_newtypes.put (sr.raw ()) tc/PendingNewtypeInfo{
+                .name = nt_name
+                .body = body_res.term
+            }
+            reg_pending <- true
+    defer when reg_pending.
+        when active_self is val sr.
+            _ = c.pending_newtypes.remove (sr.raw ())
+            _ = c.tc.pending_newtypes.remove (sr.raw ())
+
+    reg_pending_ctor = local (opt U32) null
+    when saved_pending_ctor is val ctor.
+        when nt_targs.len () > 0.
+            when ctx/lookup c ctor.name is val bptr.
+                ctor_term = bptr.*.term
+                ctor_ty = tc/whnf c.tc c.sem_env c.depth bptr.*.ty
+                when
+                    p.getNode ctor_term is .variable _
+                    c.pending_newtypes.get (ctor_term.raw ()) == null
+                .
+                    when p.getNode ctor_ty is .pi cpd.
+                        when USize cpd.inputs.len == nt_targs.len ().
+                            targs_s = nt_targs.slice ()
+                            when p.asVar targs_s[0] is val tv0.
+                                when tv0.scope == .level.
+                                    fn_lvl = tv0.level
+                                    ctor_app = p.makeApp ctor_term targs_s
+                                    body_for_ctor = match active_self.
+                                        val sr => p.mapTerm body_res.term (fun fl, _. fl.level != 0) (fun _p, _d, tid.
+                                            if tid == sr. ctor_app else null)
+                                        null => body_res.term
+                                    closed_body = tc/closeBinder c.tc body_for_ctor fn_lvl
+                                    ctor_body_fn = p.makeFunc ctor_ty closed_body p.term_empty_map
+                                    c.pending_newtypes.put (ctor_term.raw ()) ctor_body_fn
+                                    reg_pending_ctor <- ctor_term.raw ()
+    defer when reg_pending_ctor is val k.
+        _ = c.pending_newtypes.remove k
+
+    pending_nt_members = local (/mem/ArrayList Re PendingNtMember).empty
+    defer pending_nt_members.deinit ()
+
+    when np.with_decls is val with_aid.
+        with_nd = ctx/nodeAt c with_aid
+        stmts = local (/mem/ArrayList Re ids/AstId).empty
+        defer stmts.deinit ()
+        match with_nd.kind.
+            .block brng => stmts.appendSlice ((ctx/astTree c).childSlice brng)
+            _ => stmts.append with_aid
+
+        with_defs = local (/mem/ArrayList Re ctx/DefSpec).empty
+        with_def_vis = local (/mem/ArrayList Re iop/Visibility).empty
+        with_insts = local (/mem/ArrayList Re ids/AstId).empty
+        empty_uses = local (/mem/ArrayList Re ids/AstId).empty
+        defer do
+            with_defs.deinit ()
+            with_def_vis.deinit ()
+            with_insts.deinit ()
+            empty_uses.deinit ()
+
+        ss = stmts.slice ()
+        si = local USize 0
+        while si < ss.len.
+            raw_s = ss[si]
+            raw_nd = ctx/nodeAt c raw_s
+            cur_s = local raw_s
+            is_er = local false
+            mem_vis = local iop/Visibility .public
+            has_vis = local false
+            loop_mod = local true
+            while loop_mod.
+                mnd = ctx/nodeAt c cur_s
+                match mnd.kind.
+                    .erase ie => do
+                        is_er <- true
+                        cur_s <- ie
+                    .public_vis iv => do
+                        mem_vis <- .public
+                        has_vis <- true
+                        cur_s <- iv
+                    .protected_vis iv => do
+                        mem_vis <- .protected
+                        has_vis <- true
+                        cur_s <- iv
+                    .private_vis iv => do
+                        mem_vis <- .private
+                        has_vis <- true
+                        cur_s <- iv
+                    _ => loop_mod <- false
+            snd = ctx/nodeAt c cur_s
+            match snd.kind.
+                .iface_like il => if il.kind == .instance_def and not is_er and not has_vis.
+                    with_insts.append cur_s
+                else
+                    ctx/fail c raw_nd.span "expected 'name = value', 'instance', or compile-time deriving expression inside newtype 'with' scope"
+                .use_expr inner_use => if not is_er and not has_vis.
+                    with_insts.append inner_use
+                else
+                    ctx/fail c raw_nd.span "expected 'name = value', 'instance', or compile-time deriving expression inside newtype 'with' scope"
+                .def d => do
+                    lnd = ctx/nodeAt c d.lhs
+                    match lnd.kind.
+                        .name => do
+                            with_defs.append ctx/DefSpec{
+                                .name = ctx/nameFromAst c d.lhs
+                                .ty_ast = null
+                                .rhs_ast = d.rhs
+                                .span = raw_nd.span
+                                .name_span = lnd.span
+                                .is_erased = is_er
+                            }
+                            with_def_vis.append mem_vis
+                        .decl ld => do
+                            dn = ctx/nodeAt c ld.lhs
+                            if dn.kind is .name.
+                                with_defs.append ctx/DefSpec{
+                                    .name = ctx/nameFromAst c ld.lhs
+                                    .ty_ast = ld.rhs
+                                    .rhs_ast = d.rhs
+                                    .span = raw_nd.span
+                                    .name_span = dn.span
+                                    .is_erased = is_er
+                                }
+                                with_def_vis.append mem_vis
+                            else
+                                ctx/fail c raw_nd.span "expected 'name = value', 'instance', or compile-time deriving expression inside newtype 'with' scope"
+                        _ => ctx/fail c raw_nd.span "expected 'name = value', 'instance', or compile-time deriving expression inside newtype 'with' scope"
+                _ => if not is_er and not has_vis.
+                    with_insts.append cur_s
+                else
+                    ctx/fail c raw_nd.span "expected 'name = value', 'instance', or compile-time deriving expression inside newtype 'with' scope"
+            si <- si + 1
+
+        when with_defs.len () > 0.
+            drng = ctx/elabDefGroup c (with_defs.slice ()) (empty_uses.slice ()) true body_res.term
+            wds = with_defs.slice ()
+            wvs = with_def_vis.slice ()
+            wi = local USize 0
+            while wi < wds.len.
+                def = wds[wi]
+                res = c.def_results[USize drng.start + wi]
+                acc_eff <- p.rowUnion acc_eff res.effects
+                dkey = p.makeIdent def.name
+                when p.tableGet scope dkey != null.
+                    ctx/fail c def.span "duplicate member in newtype scope"
+                scope <- p.tablePut scope dkey res.term
+                when wvs[wi] != .public.
+                    member_vis_tbl <- p.tablePut member_vis_tbl dkey (p.makeVisibility wvs[wi])
+                when c.sidx != null.
+                    pending_nt_members.append PendingNtMember{
+                        .name = def.name
+                        .span = def.span
+                        .sel_span = def.name_span
+                        .term = res.term
+                        .ty = res.ty
+                        .effects = res.effects
+                    }
+                wi <- wi + 1
+
+        saved_with_insts = c.sem_env.active_instances
+        defer c.sem_env.active_instances <- saved_with_insts
+        wis = with_insts.slice ()
+        ii = local USize 0
+        while ii < wis.len.
+            istmt = wis[ii]
+            ires = ctx/inferExpr c istmt
+            acc_eff <- p.rowUnion acc_eff ires.effects
+            inst_val = ctx/resolveLocalValue c (tc/whnfFull c.tc c.sem_env c.depth (c.tc.deepZonk ires.term))
+            iidx = match p.getNode inst_val.
+                .inst ix => ix
+                _ => ctx/fail c (ctx/spanOf c istmt) "expected an 'instance' or compile-time deriving expression evaluating to a concrete instance inside newtype 'with' scope"
+            ;; ownership check: unnamed default `instance` must target `Self` or `ptr _ Self`
+            owns = local false
+            id = p.getInst iidx
+            when active_self is val sr.
+                when p.getNode id.target is .app tapp.
+                    targs = p.getArgs tapp.args
+                    ti = local USize 0
+                    while ti < targs.len.
+                        na = ctx/resolveLocalValue c (if id.params.len == 0. tc/whnf c.tc c.sem_env c.depth targs[ti] else targs[ti])
+                        when na == sr.
+                            owns <- true
+                            break
+                        when p.asBuiltinApp na is val ba.
+                            when ba.builtin == .ptr and ba.args.len == 3.
+                                pt = ctx/resolveLocalValue c (if id.params.len == 0. tc/whnf c.tc c.sem_env c.depth ba.args[2] else ba.args[2])
+                                when pt == sr.
+                                    owns <- true
+                                    break
+                        ti <- ti + 1
+            unless owns.
+                ctx/fail c (ctx/spanOf c istmt) "unnamed default 'instance' inside newtype 'with' scope must have 'Self' as a direct target argument"
+            inst_ty = if id.params.len == 0. id.target else tc/typeof c.tc c.sem_env c.depth inst_val
+            when p.tableGet scope inst_ty != null.
+                ctx/fail c (ctx/spanOf c istmt) "duplicate instance in newtype 'with' scope"
+            when p.getNode scope is .table std.
+                svs = p.getArgs std.vals
+                sci = local USize 0
+                while sci < svs.len.
+                    when p.getNode svs[sci] is .inst _.
+                        when traits_e/instancesConflict c svs[sci] inst_val.
+                            ctx/fail c (ctx/spanOf c istmt) "overlapping instance in newtype 'with' scope"
+                    sci <- sci + 1
+            scope <- p.tablePut scope inst_ty inst_val
+            c.sem_env.active_instances <- p.arrayAppend c.sem_env.active_instances inst_val
+            ii <- ii + 1
+
+    ;; abstract scope over captured level variables + optional local `Self`
+    local_self_opt : opt ids/TermId = if need_local_self. active_self else null
+    captures = local (/mem/ArrayList Re ids/TermId).empty
+    defer captures.deinit ()
+    has_insts = computeScopeHasInstances c scope
+    closed_scope = local scope
+
+    when scope != p.term_empty_table.
+        collectLevelVarsInTerm c scope local_self_opt @captures
+        when (p.getFlags scope).level != 0 and (captures.len () > 0 or need_local_self).
+            caps_s = captures.slice ()
+            closed_scope <- p.mapTerm scope (fun fl, _. fl.level != 0) (fun pool, bdepth, tid. do
+                when pool.asVar tid is val vd.
+                    when vd.scope == .level.
+                        tslot_init : opt U32 = null
+                        tslot = local tslot_init
+                        when local_self_opt is val ls.
+                            when tid == ls. tslot <- /instr/castWrap U32 caps_s.len
+                        when tslot == null.
+                            ci = local USize 0
+                            while ci < caps_s.len.
+                                when caps_s[ci] == tid.
+                                    tslot <- /instr/castWrap U32 ci
+                                    break
+                                ci <- ci + 1
+                        when tslot is val sl.
+                            if vd.has_config.
+                                cfg = iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity }
+                                return pool.makeIndexVar cfg bdepth sl
+                            else
+                                return pool.makeLocalIndex bdepth sl
+                    return tid
+                null
+            )
+
+    inner_vis_ir : iop/Visibility = match np.inner_vis.
+        .public => .public
+        .protected => .protected
+        .private => .private
+
+    nid = p.freshNewtypeId ()
+    when scope != p.term_empty_table or inner_vis_ir != .public.
+        p.registerNewtypeScope nid tm/NewtypeScopeTemplate{
+            .template = closed_scope
+            .type_param_count = /instr/castWrap U32 (captures.len ())
+            .has_self = need_local_self
+            .has_instances = has_insts
+            .def_module = c.current_module_path
+            .def_package = c.package_name
+            .member_vis = member_vis_tbl
+            .inner_vis = inner_vis_ir
+        }
+
+    z_body_flags = c.tc.deepZonk body_res.term
+    ;; For `struct` bodies, check attrs and field types (not field default value expressions, which
+    ;; frequently contain `.empty`/`.invalid` member selections that do not affect nominal identity).
+    body_has_assoc = local false
+    body_vf = match p.asBuiltinApp z_body_flags.
+        val sba => if sba.builtin == .struct_ty and sba.args.len >= 2. do
+            body_has_assoc <- termContainsSelectMember p sba.args[0] or termContainsSelectMember p sba.args[1]
+            tm/flagsUnify (p.getFlags sba.args[0]) (p.getFlags sba.args[1])
+        else do
+            body_has_assoc <- termContainsSelectMember p z_body_flags
+            p.getFlags z_body_flags
+        null => do
+            body_has_assoc <- termContainsSelectMember p z_body_flags
+            p.getFlags z_body_flags
+    self_lvl_mask = match active_self.
+        val sr => match p.asVar sr.
+            val sv => tm/levelMask sv.level
+            null => U64 0
+        null => U64 0
+    top_scc_mask = if c.in_top_level_scc. tm/levelMask 0 else U64 0
+    targs_lvl = (p.computeSliceFlags (nt_targs.slice ())).level
+    allowed_lvls = targs_lvl bor self_lvl_mask bor top_scc_mask
+    type_args_complete = not body_has_assoc and body_vf.index == 0 and body_vf.meta == 0 and allowed_lvls band tm/overflow_mask == 0 and body_vf.level band bnot allowed_lvls == 0
+    nt = p.makeNewtype nid nt_name (nt_targs.slice ()) (captures.slice ()) body_res.term has_insts type_args_complete
+    result_term = local nt
+    when need_local_self.
+        closed_nt = tc/closeBinder c.tc nt local_self_lvl
+        tys = local (array 1 ids/TermId) [p.builtinTerm .ty]
+        bods = local (array 1 ids/TermId) [closed_nt]
+        sv = p.makeLocalIndex 0 0
+        dbg = p.mapPut p.term_empty_map sv (p.makeIdent nt_name)
+        grp = p.makeRecGroup tys[0 ..< 1] bods[0 ..< 1] dbg
+        fx = p.makeFix grp 0
+        when
+            (p.getFlags fx).level == 0
+            not tc/hasUnsolvedMeta c.tc fx
+            not ctx/isUnsizedType c fx
+        .
+            when lyt/computeTypeLayout c.tc c.sem_env c.depth fx == null.
+                ctx/fail c nd.span "infinite by-value recursive newtype (wrap recursive reference in 'ptr <region> ...')"
+        result_term <- fx
+
+    when c.sidx is val si.
+        unwrapped_body = ctx/unwrapStructType c body_res.term
+        propagateBodyFieldsToNewtype p si nid body_res.term unwrapped_body
+
+        pms = pending_nt_members.slice ()
+        pmi = local USize 0
+        while pmi < pms.len.
+            pm = pms[pmi]
+            display_ty = match active_self.
+                val sr => replaceRigidVarInTerm c pm.ty sr result_term
+                null => pm.ty
+            base_kind = sidx/classifyValueKind p display_ty
+            member_kind : sidx/DefKind = match base_kind.
+                .function => .method
+                .type_def => .type_def
+                .module => .module
+                _ => .associate
+            did = si.addDef sidx/Def{
+                .name = pm.name
+                .kind = member_kind
+                .origin = ctx/originOf c pm.span
+                .selection_origin = ctx/originOf c pm.sel_span
+                .term = pm.term
+                .ty = display_ty
+                .effects = pm.effects
+            }
+            si.registerNewtypeMember nid pm.name did
+            pmi <- pmi + 1
+
+    ctx/ElabResult{ .term = result_term, .ty = p.builtinTerm .ty, .effects = acc_eff }
+
+public elabNewtype = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId -> ctx/ElabResult
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        elabNewtypeWithBody c aid tm/invalid_name null null

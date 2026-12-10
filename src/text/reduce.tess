@@ -1,0 +1,1176 @@
+;;; CST -> typed indexed AST reducer
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tk = ~/text/token
+syn = ~/text/syntax
+cst = ~/text/cst
+ast = ~/text/ast
+
+private isConstructorTag = fun tag: tk/TokenTag -> Bool.
+    match tag.
+        .kw_struct | .kw_union | .kw_enum | .kw_opt | .kw_ptr => true
+        .kw_vec | .kw_array | .kw_slice | .kw_buffer | .kw_select => true
+        _ => false
+
+private isSimpleName = fun n: cst/CstNode -> Bool.
+    match n.tag.
+        .user u =>
+            u.kind == .element and (u.id.style == .escaped or tk/isStdTag u.id .name or isConstructorTag u.id.tag)
+        _ => false
+
+private isMemberName = fun n: cst/CstNode -> Bool.
+    when isSimpleName n. return true
+    match n.tag.
+        .user u => u.kind == .element and tk/tagKind u.id.tag == .keyword
+        _ => false
+
+private isIntegerAtom = fun n: cst/CstNode -> Bool.
+    match n.tag.
+        .user u =>
+            u.kind == .element and match u.id.tag.
+                .bin_int | .dec_int | .hex_int => true
+                _ => false
+        _ => false
+
+private Reducer = fun R: Region, Rt: Region, Rc: Region -> Type.
+    newtype struct {
+        .source_id: ids/SourceId = ids/SourceId.invalid
+        .stream: ptr Rt (tk/TokenStream R)
+        .cst_tree: ptr Rc (cst/CstTree R)
+        .ast_tree: ast/AstTree R
+        .depth: U32 = 0
+        .scratch: /mem/ArrayList R ids/AstId = (/mem/ArrayList R ids/AstId).empty
+    } with
+        init = fun source_id: ids/SourceId, stream: ptr Rt (tk/TokenStream R), cst_tree: ptr Rc (cst/CstTree R) -> Self.
+            Self{
+                .source_id = source_id
+                .stream = stream
+                .cst_tree = cst_tree
+                .ast_tree = (ast/AstTree R).init source_id
+            }
+
+        deinitScratch = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.scratch.deinit ()
+
+        deinitAll = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.scratch.deinit ()
+            self.ast_tree.deinit ()
+
+        fail = fun self: ptr $R2 Self, span: sp/Span, msg: ptr 'Constant slice U8 -> ()
+            with [/mem/Read R2, dg/DiagSink R, /ctrl/Reject].
+                dg/emitError R sp/SourceSpan{ .source = self.source_id, .span = span } msg
+                unwind ()
+
+        firstTokSpan = fun self: ptr $R2 Self, nid: ids/NodeId -> sp/Span with [
+            /mem/Read R2
+            /mem/Read Rt
+            /mem/Read Rc
+            /mem/Read R
+        ].
+            tid = self.cst_tree.tokenAt nid 0
+            (self.stream.tokenAt (tid.toUSize ())).semantic.span
+
+        pushChildrenFromMark = fun self: ptr $R2 Self, mark: USize -> ids/IdRange
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                sl = (self.scratch.slice ())[mark ..< self.scratch.len ()]
+                r = self.ast_tree.pushChildren sl
+                self.scratch.truncate mark
+                r
+
+        reduce = fun self: ptr $R2 Self, nid: ids/NodeId -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                n = self.cst_tree.nodeAt nid
+                when self.depth >= 512.
+                    self.fail n.span "AST nesting exceeds maximum depth (512)"
+                self.depth <- self.depth + 1
+                defer self.depth <- self.depth - 1
+                match n.tag.
+                    .builtin b =>
+                        match b.
+                            .juxt | .tight_juxt => self.reduceAllList nid n.span true
+                            .seq => self.reduceAllList nid n.span false
+                    .user u =>
+                        if u.id.style == .escaped.
+                            when u.kind != .element or n.children.len != 0.
+                                self.fail n.span "escaped token must be an atomic element"
+                            self.ast_tree.pushNode n.span (.name ())
+                        else
+                            match u.kind.
+                                .element => self.reduceElement n u.id.tag
+                                .prefix => self.reducePrefix nid n u.id.tag
+                                .infix => self.reduceInfix nid n u.id.tag u.spacing
+                                .postfix => self.reducePostfix nid n u.id.tag
+
+        reduceAllList = fun self: ptr $R2 Self, nid: ids/NodeId, base_span: sp/Span, is_app: Bool -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                mark = self.scratch.len ()
+                unwind defer self.scratch.truncate mark
+                span = local base_span
+                klen = self.cst_tree.childCount nid
+                i = local USize 0
+                while i < klen.
+                    cid = self.reduce (self.cst_tree.childAt nid i)
+                    span <- sp/mergeSpan span (self.ast_tree.nodeAt cid).span
+                    self.scratch.append cid
+                    i <- i + 1
+                r = self.pushChildrenFromMark mark
+                if is_app. self.ast_tree.pushNode span (.app r)
+                else self.ast_tree.pushNode span (.block r)
+
+        reduceChildrenRange = fun self: ptr $R2 Self, nid: ids/NodeId, start_idx: USize, end_idx: USize, span_out: ptr $Rs sp/Span -> ids/IdRange
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite Rs
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                mark = self.scratch.len ()
+                unwind defer self.scratch.truncate mark
+                i = local start_idx
+                while i < end_idx.
+                    cid = self.reduce (self.cst_tree.childAt nid i)
+                    span_out.* <- sp/mergeSpan span_out.* (self.ast_tree.nodeAt cid).span
+                    self.scratch.append cid
+                    i <- i + 1
+                self.pushChildrenFromMark mark
+
+        reduceElement = fun self: ptr $R2 Self, n: cst/CstNode, tag: tk/TokenTag -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len != 0.
+                    self.fail n.span "unexpected operands on atomic token"
+                kind : ast/AstKind = match tag.
+                    .name | .kw_bnot | .kw_band | .kw_bor | .kw_bxor | .kw_bshl | .kw_bshr => .name ()
+                    .bin_int | .dec_int | .hex_int => .integer ()
+                    .dec_float | .sci_float | .kw_inf | .kw_nan => .float_lit ()
+                    .codepoint => .codepoint ()
+                    .string | .multiline_string_line => .string_lit ()
+                    .kw_undefined => .undef ()
+                    .kw_null => .null_lit ()
+                    .kw_true => .bool_true ()
+                    .kw_false => .bool_false ()
+                    .kw_trap => .trap ()
+                    .kw_unreachable => .unreachable_expr ()
+                    .op_parent_scope => .parent_scope ()
+                    .op_package_scope => .package_scope ()
+                    .kw_struct | .kw_union | .kw_enum | .kw_opt | .kw_ptr => .builtin_con ()
+                    .kw_vec | .kw_array | .kw_slice | .kw_buffer | .kw_select => .builtin_con ()
+                    _ => do
+                        self.fail n.span "cannot reduce atomic element"
+                        unreachable
+                self.ast_tree.pushNode n.span kind
+
+        reduceUnaryChild = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len != 1.
+                    self.fail n.span "expected 1 operand for unary construct"
+                self.reduce (self.cst_tree.childAt nid 0)
+
+        reduceUnarySymbol = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, is_infer: Bool, is_sym: Bool -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len != 1.
+                    self.fail n.span "expected identifier following prefix symbol"
+                target_id = self.cst_tree.childAt nid 0
+                target = self.cst_tree.nodeAt target_id
+                when is_infer.
+                    unless isSimpleName target.
+                        self.fail target.span "expected identifier in infer"
+                    child = self.ast_tree.pushNode target.span (.name ())
+                    return self.ast_tree.pushNode (sp/mergeSpan n.span target.span) (.infer child)
+                when not isMemberName target and not isIntegerAtom target.
+                    self.fail target.span "expected name or index in symbol/enumerant"
+                child = if isMemberName target.
+                    self.ast_tree.pushNode target.span (.name ())
+                else
+                    self.reduce target_id
+                span = sp/mergeSpan n.span (self.ast_tree.nodeAt child).span
+                if is_sym. self.ast_tree.pushNode span (.symbol child)
+                else self.ast_tree.pushNode span (.enumerant child)
+
+        prependParentScope = fun self: ptr $R2 Self, outer_span: sp/Span, parent_aid: ids/AstId, tree_aid: ids/AstId -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                tn = self.ast_tree.nodeAt tree_aid
+                match tn.kind.
+                    .path_select pair => do
+                        lhs_n = self.ast_tree.nodeAt pair.lhs
+                        match lhs_n.kind.
+                            .parent_scope _ => do
+                                chain = self.ast_tree.pushNode outer_span (.path_select ast/PairPayload{ .lhs = parent_aid, .rhs = pair.lhs })
+                                self.ast_tree.pushNode outer_span (.path_select ast/PairPayload{ .lhs = chain, .rhs = pair.rhs })
+                            _ => do
+                                new_lhs = self.prependParentScope outer_span parent_aid pair.lhs
+                                self.ast_tree.pushNode outer_span (.path_select ast/PairPayload{ .lhs = new_lhs, .rhs = pair.rhs })
+                    _ => tree_aid
+
+        isParentScopePath = fun self: ptr $R2 Self, aid: ids/AstId -> Bool with [
+            /mem/Read R2
+            /mem/Read Rt
+            /mem/Read Rc
+            /mem/Read R
+        ].
+            cur = local aid
+            while true.
+                match (self.ast_tree.nodeAt cur).kind.
+                    .parent_scope _ => return true
+                    .path_select p => cur <- p.lhs
+                    _ => return false
+            false
+
+        reduceScopeBase = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, base_kind: ast/AstKind, is_parent: Bool -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len != 1.
+                    self.fail n.span "expected path segment following scope prefix"
+                root_aid = self.ast_tree.pushNode (self.firstTokSpan nid) base_kind
+                c0_id = self.cst_tree.childAt nid 0
+                c0 = self.cst_tree.nodeAt c0_id
+                rhs = if isMemberName c0.
+                    self.ast_tree.pushNode c0.span (.name ())
+                else
+                    self.reduce c0_id
+                when is_parent and self.isParentScopePath rhs.
+                    return self.prependParentScope n.span root_aid rhs
+                self.ast_tree.pushNode n.span (.path_select ast/PairPayload{ .lhs = root_aid, .rhs = rhs })
+
+        reduceBodyAndOptWhere = fun self: ptr $R2 Self, body_nid: ids/NodeId, maybe_where: opt ids/NodeId -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                body = self.reduce body_nid
+                match maybe_where.
+                    null => body
+                    val w_nid => do
+                        wn = self.cst_tree.nodeAt w_nid
+                        wspan = local sp/mergeSpan (self.ast_tree.nodeAt body).span wn.span
+                        arms = self.reduceChildrenRange w_nid 0 (USize wn.children.len) @wspan
+                        self.ast_tree.pushNode wspan (.where_expr ast/WherePayload{ .body = body, .arms = arms })
+
+        reducePrefix = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, tag: tk/TokenTag -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                match tag.
+                    .op_lparen =>
+                        if n.children.len == 0.
+                            self.ast_tree.pushNode n.span (.unit ())
+                        else if n.children.len == 1.
+                            has_comma = local false
+                            ti = local USize 0
+                            while ti < USize n.tokens.len.
+                                tok = self.stream.tokenAt ((self.cst_tree.tokenAt nid ti).toUSize ())
+                                when tk/isStdTag tok.semantic.id .op_comma.
+                                    has_comma <- true
+                                    break
+                                ti <- ti + 1
+                            if has_comma.
+                                spn = local n.span
+                                r = self.reduceChildrenRange nid 0 1 @spn
+                                self.ast_tree.pushNode spn (.het_list r)
+                            else
+                                self.reduce (self.cst_tree.childAt nid 0)
+                        else
+                            spn = local n.span
+                            r = self.reduceChildrenRange nid 0 (USize n.children.len) @spn
+                            self.ast_tree.pushNode spn (.het_list r)
+                    .op_lbracket => do
+                        spn = local n.span
+                        r = self.reduceChildrenRange nid 0 (USize n.children.len) @spn
+                        self.ast_tree.pushNode spn (.hom_list r)
+                    .op_lbrace => do
+                        spn = local n.span
+                        r = self.reduceChildrenRange nid 0 (USize n.children.len) @spn
+                        self.ast_tree.pushNode spn (.table r)
+                    .multiline_string_line => self.ast_tree.pushNode n.span (.string_lit ())
+
+                    .op_quote => self.reduceUnarySymbol nid n false true
+                    .op_dot => self.reduceUnarySymbol nid n false false
+                    .op_dollar => self.reduceUnarySymbol nid n true false
+                    .op_colon => do
+                        when n.children.len != 2.
+                            self.fail n.span "expected region label and expression following ':'"
+                        lbl = self.reduce (self.cst_tree.childAt nid 0)
+                        body = self.reduce (self.cst_tree.childAt nid 1)
+                        self.ast_tree.pushNode n.span (.label_expr ast/LabelPayload{ .region_label = lbl, .body = body })
+                    .op_slash => self.reduceScopeBase nid n (.root_scope ()) false
+                    .op_package_scope => self.reduceScopeBase nid n (.package_scope ()) false
+                    .op_parent_scope => self.reduceScopeBase nid n (.parent_scope ()) true
+
+                    .op_plus => do
+                        c = self.reduceUnaryChild nid n
+                        self.ast_tree.pushNode n.span (.unary_op ast/UnaryPayload{ .op = .abs, .operand = c })
+                    .op_minus => do
+                        c = self.reduceUnaryChild nid n
+                        self.ast_tree.pushNode n.span (.unary_op ast/UnaryPayload{ .op = .neg, .operand = c })
+                    .kw_not => do
+                        c = self.reduceUnaryChild nid n
+                        self.ast_tree.pushNode n.span (.unary_op ast/UnaryPayload{ .op = .not_op, .operand = c })
+                    .kw_bnot => do
+                        c = self.reduceUnaryChild nid n
+                        self.ast_tree.pushNode n.span (.unary_op ast/UnaryPayload{ .op = .bit_not, .operand = c })
+                    .op_ellipsis => self.ast_tree.pushNode n.span (.splat_prefix (self.reduceUnaryChild nid n))
+                    .op_at => self.ast_tree.pushNode n.span (.addr_expr (self.reduceUnaryChild nid n))
+
+                    .kw_use => self.ast_tree.pushNode n.span (.use_expr (self.reduceUnaryChild nid n))
+                    .kw_erase => self.ast_tree.pushNode n.span (.erase (self.reduceUnaryChild nid n))
+                    .kw_infer => self.ast_tree.pushNode n.span (.infer (self.reduceUnaryChild nid n))
+                    .kw_public => self.ast_tree.pushNode n.span (.public_vis (self.reduceUnaryChild nid n))
+                    .kw_private => self.ast_tree.pushNode n.span (.private_vis (self.reduceUnaryChild nid n))
+                    .kw_protected => self.ast_tree.pushNode n.span (.protected_vis (self.reduceUnaryChild nid n))
+                    .kw_test => self.ast_tree.pushNode n.span (.test_vis (self.reduceUnaryChild nid n))
+                    .kw_local => self.ast_tree.pushNode n.span (.local_expr (self.reduceUnaryChild nid n))
+                    .kw_shared => self.ast_tree.pushNode n.span (.shared_expr (self.reduceUnaryChild nid n))
+                    .kw_impl => self.ast_tree.pushNode n.span (.impl_expr (self.reduceUnaryChild nid n))
+                    .kw_val => self.ast_tree.pushNode n.span (.val_expr (self.reduceUnaryChild nid n))
+                    .kw_select => self.ast_tree.pushNode n.span (.select_expr (self.reduceUnaryChild nid n))
+
+                    .kw_struct => self.ast_tree.pushNode n.span (.struct_ty (self.reduceUnaryChild nid n))
+                    .kw_union => self.ast_tree.pushNode n.span (.union_ty (self.reduceUnaryChild nid n))
+                    .kw_enum => self.ast_tree.pushNode n.span (.enum_ty (self.reduceUnaryChild nid n))
+                    .kw_opt => self.ast_tree.pushNode n.span (.opt_ty (self.reduceUnaryChild nid n))
+                    .kw_ptr => self.ast_tree.pushNode n.span (.ptr_ty (self.reduceUnaryChild nid n))
+                    .kw_vec => self.ast_tree.pushNode n.span (.vec_ty (self.reduceUnaryChild nid n))
+                    .kw_array => self.ast_tree.pushNode n.span (.array_ty (self.reduceUnaryChild nid n))
+                    .kw_slice => self.ast_tree.pushNode n.span (.slice_ty (self.reduceUnaryChild nid n))
+                    .kw_buffer => self.ast_tree.pushNode n.span (.buffer_ty (self.reduceUnaryChild nid n))
+
+                    .kw_do => self.reduceDoBlock nid n
+                    .kw_defer => self.reduceDefer nid n
+                    .kw_return => self.reduceReturnOrDefer nid n
+                    .kw_unwind => self.reduceUnwindOrDefer nid n
+                    .kw_break => self.reduceJump nid n false
+                    .kw_continue => self.reduceJump nid n true
+
+                    .kw_match => self.reduceHeaderDot nid n 0
+                    .kw_when => self.reduceHeaderDot nid n 1
+                    .kw_unless => self.reduceHeaderDot nid n 2
+
+                    .kw_interface => self.reduceInterfaceOrInstance nid n .interface_def
+                    .kw_effect => self.reduceInterfaceOrInstance nid n .effect_def
+                    .kw_instance => self.reduceInterfaceOrInstance nid n .instance_def
+
+                    .kw_if => self.reduceIf nid n
+                    .kw_while => self.reduceWhile nid n
+                    .kw_loop => self.reduceLoop nid n
+                    .kw_fun => self.reduceCallable nid n false
+                    .kw_patt => self.reduceCallable nid n true
+                    .kw_external => do
+                        spn = local n.span
+                        r = self.reduceChildrenRange nid 0 (USize n.children.len) @spn
+                        self.ast_tree.pushNode spn (.external r)
+                    .kw_newtype => self.reduceNewtype nid n
+                    _ => do
+                        self.fail n.span "unhandled prefix construct"
+                        unreachable
+
+        reduceDoBlock = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                klen = USize n.children.len
+                when klen > 0.
+                    last_nid = self.cst_tree.childAt nid (klen - 1)
+                    last_n = self.cst_tree.nodeAt last_nid
+                    when cst/isPrefixStd last_n .kw_where.
+                        body_count = klen - 1
+                        body = if body_count == 1.
+                            self.reduce (self.cst_tree.childAt nid 0)
+                        else
+                            bsp = local n.span
+                            br = self.reduceChildrenRange nid 0 body_count @bsp
+                            self.ast_tree.pushNode bsp (.block br)
+                        wsp = local n.span
+                        arms = self.reduceChildrenRange last_nid 0 (USize last_n.children.len) @wsp
+                        return self.ast_tree.pushNode wsp (.where_expr ast/WherePayload{ .body = body, .arms = arms })
+                self.reduceAllList nid n.span false
+
+        reduceDefer = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                body = if n.children.len == 1.
+                    self.reduce (self.cst_tree.childAt nid 0)
+                else
+                    self.reduceAllList nid n.span false
+                self.ast_tree.pushNode n.span (.defer_expr ast/DeferPayload{ .filter = null, .body = body })
+
+        reduceReturnOrDefer = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len == 1.
+                    c0_id = self.cst_tree.childAt nid 0
+                    c0 = self.cst_tree.nodeAt c0_id
+                    when cst/isPrefixStd c0 .kw_defer.
+                        def_aid = self.reduce c0_id
+                        def_body = match (self.ast_tree.nodeAt def_aid).kind.
+                            .defer_expr d => d.body
+                            _ => def_aid
+                        kw_sp = self.firstTokSpan nid
+                        name_aid = self.ast_tree.pushNode kw_sp (.name ())
+                        filter_sym = self.ast_tree.pushNode kw_sp (.symbol name_aid)
+                        return self.ast_tree.pushNode n.span (.defer_expr ast/DeferPayload{ .filter = filter_sym, .body = def_body })
+                spn = local n.span
+                r = self.reduceChildrenRange nid 0 (USize n.children.len) @spn
+                self.ast_tree.pushNode spn (.return_expr r)
+
+        reduceUnwindOrDefer = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len == 1.
+                    c0_id = self.cst_tree.childAt nid 0
+                    c0 = self.cst_tree.nodeAt c0_id
+                    when cst/isPrefixStd c0 .kw_defer.
+                        def_aid = self.reduce c0_id
+                        def_body = match (self.ast_tree.nodeAt def_aid).kind.
+                            .defer_expr d => d.body
+                            _ => def_aid
+                        kw_sp = self.firstTokSpan nid
+                        name_aid = self.ast_tree.pushNode kw_sp (.name ())
+                        filter_sym = self.ast_tree.pushNode kw_sp (.symbol name_aid)
+                        return self.ast_tree.pushNode n.span (.defer_expr ast/DeferPayload{ .filter = filter_sym, .body = def_body })
+                    when cst/isBuiltinNode c0 .juxt and c0.children.len >= 2.
+                        last_idx = USize c0.children.len - 1
+                        last_cid = self.cst_tree.childAt c0_id last_idx
+                        when cst/isPrefixStd (self.cst_tree.nodeAt last_cid) .kw_defer.
+                            def_aid = self.reduce last_cid
+                            def_body = match (self.ast_tree.nodeAt def_aid).kind.
+                                .defer_expr d => d.body
+                                _ => def_aid
+                            err_aid = if last_idx == 1.
+                                self.reduce (self.cst_tree.childAt c0_id 0)
+                            else
+                                esp = local c0.span
+                                er = self.reduceChildrenRange c0_id 0 last_idx @esp
+                                self.ast_tree.pushNode esp (.app er)
+                            mark = self.scratch.len ()
+                            unwind defer self.scratch.truncate mark
+                            self.scratch.append err_aid
+                            ur = self.pushChildrenFromMark mark
+                            err_sp = (self.ast_tree.nodeAt err_aid).span
+                            flt_sp = if
+                                not sp/isSentinelSpan err_sp
+                                not sp/isSentinelSpan n.span
+                            .
+                                sp/Span{ .start = n.span.start, .end = err_sp.end }
+                            else
+                                self.firstTokSpan nid
+                            filter_aid = self.ast_tree.pushNode flt_sp (.unwind_expr ur)
+                            return self.ast_tree.pushNode n.span (.defer_expr ast/DeferPayload{ .filter = filter_aid, .body = def_body })
+                spn = local n.span
+                r = self.reduceChildrenRange nid 0 (USize n.children.len) @spn
+                self.ast_tree.pushNode spn (.unwind_expr r)
+
+        reduceJump = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, is_continue: Bool -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                lbl = local (opt ids/AstId) null
+                start_i = local USize 0
+                klen = USize n.children.len
+                when klen > 0.
+                    c0_id = self.cst_tree.childAt nid 0
+                    c0 = self.cst_tree.nodeAt c0_id
+                    when cst/isPrefixStd c0 .op_colon.
+                        when c0.children.len != 1.
+                            self.fail c0.span "expected region label after ':'"
+                        target = self.reduce (self.cst_tree.childAt c0_id 0)
+                        lbl <- self.ast_tree.pushNode c0.span (.label_expr ast/LabelPayload{ .region_label = target, .body = null })
+                        start_i <- 1
+                spn = local n.span
+                args = self.reduceChildrenRange nid start_i klen @spn
+                self.ast_tree.pushNode spn (.jump_expr ast/JumpPayload{
+                    .is_continue = is_continue
+                    .label = lbl
+                    .args = args
+                })
+
+        reduceHeaderDot = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, kind_code: U8 -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len < 2.
+                    self.fail n.span "incomplete header-dot construct"
+                hdr = self.reduce (self.cst_tree.childAt nid 0)
+                maybe_w : opt ids/NodeId = if
+                    n.children.len > 2
+                    cst/isPrefixStd (self.cst_tree.nodeAt (self.cst_tree.childAt nid 2)) .kw_where
+                .
+                    self.cst_tree.childAt nid 2
+                else null
+                body = self.reduceBodyAndOptWhere (self.cst_tree.childAt nid 1) maybe_w
+                if kind_code == 0.
+                    self.ast_tree.pushNode n.span (.match_expr ast/MatchPayload{ .scrutinee = hdr, .body = body })
+                else
+                    self.ast_tree.pushNode n.span (.guard_expr ast/GuardPayload{
+                        .is_unless = kind_code == 2
+                        .cond = hdr
+                        .body = body
+                    })
+
+        reduceInterfaceOrInstance = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, kind: ast/IfaceKind -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len == 0.
+                    self.fail n.span "incomplete interface/effect/instance definition"
+                end_idx = local USize (USize n.children.len)
+                trailing_with = local (opt ids/NodeId) null
+                when kind != .instance_def and end_idx >= 2.
+                    cand = self.cst_tree.childAt nid (end_idx - 1)
+                    when cst/isPrefixStd (self.cst_tree.nodeAt cand) .kw_with.
+                        end_idx <- end_idx - 1
+                        trailing_with <- cand
+
+                maybe_where = local (opt ids/NodeId) null
+                when end_idx >= 2.
+                    cand = self.cst_tree.childAt nid (end_idx - 1)
+                    when cst/isPrefixStd (self.cst_tree.nodeAt cand) .kw_where.
+                        end_idx <- end_idx - 1
+                        maybe_where <- cand
+
+                when end_idx == 0.
+                    self.fail n.span "incomplete interface/effect/instance definition"
+
+                body_nid = self.cst_tree.childAt nid (end_idx - 1)
+                pre_len = local USize (end_idx - 1)
+                header_with = local (opt ids/NodeId) null
+                when pre_len > 0.
+                    cand = self.cst_tree.childAt nid (pre_len - 1)
+                    when cst/isPrefixStd (self.cst_tree.nodeAt cand) .kw_with.
+                        header_with <- cand
+                        pre_len <- pre_len - 1
+
+                when pre_len > 1.
+                    self.fail n.span "unexpected header operands in interface/effect/instance definition"
+
+                hdr_args = if pre_len == 1.
+                    self.reduce (self.cst_tree.childAt nid 0)
+                else
+                    self.ast_tree.pushNode sp/span_sentinel (.unit ())
+
+                hdr_with = match header_with.
+                    null => self.ast_tree.pushNode sp/span_sentinel (.unit ())
+                    val hw_id => do
+                        hwn = self.cst_tree.nodeAt hw_id
+                        when hwn.children.len != 1.
+                            self.fail hwn.span "expected constraint row following 'with'"
+                        self.reduce (self.cst_tree.childAt hw_id 0)
+
+                body_aid = self.reduceBodyAndOptWhere body_nid maybe_where
+
+                tw_aid : opt ids/AstId = match trailing_with.
+                    null => null
+                    val tw_id => do
+                        twn = self.cst_tree.nodeAt tw_id
+                        tsp = local n.span
+                        tr = self.reduceChildrenRange tw_id 0 (USize twn.children.len) @tsp
+                        self.ast_tree.pushNode tsp (.block tr)
+
+                self.ast_tree.pushNode n.span (.iface_like ast/IfacePayload{
+                    .kind = kind
+                    .header_args = hdr_args
+                    .header_with = hdr_with
+                    .body = body_aid
+                    .trailing_with = tw_aid
+                })
+
+        reduceIf = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                klen = USize n.children.len
+                when klen < 3.
+                    self.fail n.span "incomplete 'if' expression"
+                cond = self.reduce (self.cst_tree.childAt nid 0)
+                idx = local USize 1
+                then_nid = self.cst_tree.childAt nid idx
+                idx <- idx + 1
+                then_where = local (opt ids/NodeId) null
+                when idx < klen.
+                    cand = self.cst_tree.childAt nid idx
+                    when cst/isPrefixStd (self.cst_tree.nodeAt cand) .kw_where.
+                        then_where <- cand
+                        idx <- idx + 1
+                then_aid = self.reduceBodyAndOptWhere then_nid then_where
+
+                when idx >= klen.
+                    self.fail n.span "expected 'else' branch in 'if' expression"
+                else_nid = self.cst_tree.childAt nid idx
+                idx <- idx + 1
+                else_where = local (opt ids/NodeId) null
+                when idx < klen.
+                    cand = self.cst_tree.childAt nid idx
+                    when cst/isPrefixStd (self.cst_tree.nodeAt cand) .kw_where.
+                        else_where <- cand
+                else_aid = self.reduceBodyAndOptWhere else_nid else_where
+
+                self.ast_tree.pushNode n.span (.if_expr ast/IfPayload{
+                    .cond = cond
+                    .then_body = then_aid
+                    .else_body = else_aid
+                })
+
+        reduceWhile = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                klen = USize n.children.len
+                when klen < 2.
+                    self.fail n.span "incomplete 'while' loop"
+                cond = self.reduce (self.cst_tree.childAt nid 0)
+                idx = local USize 1
+                body_nid = self.cst_tree.childAt nid idx
+                idx <- idx + 1
+                body_where = local (opt ids/NodeId) null
+                when idx < klen.
+                    cand = self.cst_tree.childAt nid idx
+                    when cst/isPrefixStd (self.cst_tree.nodeAt cand) .kw_where.
+                        body_where <- cand
+                        idx <- idx + 1
+                body_aid = self.reduceBodyAndOptWhere body_nid body_where
+
+                else_aid = local (opt ids/AstId) null
+                when idx < klen.
+                    cand = self.cst_tree.childAt nid idx
+                    cn = self.cst_tree.nodeAt cand
+                    when cst/isPrefixStd cn .kw_else.
+                        ew : opt ids/NodeId = if
+                            cn.children.len > 1
+                            cst/isPrefixStd (self.cst_tree.nodeAt (self.cst_tree.childAt cand 1)) .kw_where
+                        .
+                            self.cst_tree.childAt cand 1
+                        else null
+                        else_aid <- self.reduceBodyAndOptWhere (self.cst_tree.childAt cand 0) ew
+
+                self.ast_tree.pushNode n.span (.while_expr ast/WhilePayload{
+                    .cond = cond
+                    .body = body_aid
+                    .else_body = else_aid
+                })
+
+        reduceLoop = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                klen = USize n.children.len
+                when klen < 1.
+                    self.fail n.span "incomplete 'loop' expression"
+                idx = local USize 0
+                body_nid = self.cst_tree.childAt nid idx
+                idx <- idx + 1
+                body_where = local (opt ids/NodeId) null
+                when idx < klen.
+                    cand = self.cst_tree.childAt nid idx
+                    when cst/isPrefixStd (self.cst_tree.nodeAt cand) .kw_where.
+                        body_where <- cand
+                        idx <- idx + 1
+                body_aid = self.reduceBodyAndOptWhere body_nid body_where
+
+                until_aid = local (opt ids/AstId) null
+                when idx < klen.
+                    cand = self.cst_tree.childAt nid idx
+                    cn = self.cst_tree.nodeAt cand
+                    when cst/isPrefixStd cn .kw_until.
+                        idx <- idx + 1
+                        when cn.children.len != 1.
+                            self.fail cn.span "expected condition following 'until'"
+                        until_aid <- self.reduce (self.cst_tree.childAt cand 0)
+
+                else_aid = local (opt ids/AstId) null
+                when idx < klen.
+                    cand = self.cst_tree.childAt nid idx
+                    cn = self.cst_tree.nodeAt cand
+                    when cst/isPrefixStd cn .kw_else.
+                        ew : opt ids/NodeId = if
+                            cn.children.len > 1
+                            cst/isPrefixStd (self.cst_tree.nodeAt (self.cst_tree.childAt cand 1)) .kw_where
+                        .
+                            self.cst_tree.childAt cand 1
+                        else null
+                        else_aid <- self.reduceBodyAndOptWhere (self.cst_tree.childAt cand 0) ew
+
+                self.ast_tree.pushNode n.span (.loop_expr ast/LoopPayload{
+                    .body = body_aid
+                    .until_cond = until_aid
+                    .else_body = else_aid
+                })
+
+        reduceCallable = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, is_patt: Bool -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                klen = USize n.children.len
+                when klen == 0.
+                    self.fail n.span "expected parameters following 'fun'/'patt'"
+                last_cid = self.cst_tree.childAt nid (klen - 1)
+                has_body = cst/isPrefixStd (self.cst_tree.nodeAt last_cid) .op_dot
+                kind : ast/CallableKind = if is_patt.
+                    if has_body. .pattern else .patt_type
+                else
+                    if has_body. .function else .fun_type
+
+                params = self.reduce (self.cst_tree.childAt nid 0)
+                idx = local USize 1
+                end_i = if has_body. klen - 1 else klen
+
+                ret_ty = local (opt ids/AstId) null
+                eff_row = local (opt ids/AstId) null
+
+                when idx < end_i.
+                    cand = self.cst_tree.childAt nid idx
+                    when cst/isPrefixStd (self.cst_tree.nodeAt cand) .op_arrow.
+                        ret_ty <- self.reduce (self.cst_tree.childAt cand 0)
+                        idx <- idx + 1
+                when idx < end_i.
+                    cand = self.cst_tree.childAt nid idx
+                    when cst/isPrefixStd (self.cst_tree.nodeAt cand) .kw_with.
+                        eff_row <- self.reduce (self.cst_tree.childAt cand 0)
+                        idx <- idx + 1
+
+                body = local (opt ids/AstId) null
+                when has_body.
+                    dot_n = self.cst_tree.nodeAt last_cid
+                    mw : opt ids/NodeId = if
+                        dot_n.children.len > 1
+                        cst/isPrefixStd (self.cst_tree.nodeAt (self.cst_tree.childAt last_cid 1)) .kw_where
+                    .
+                        self.cst_tree.childAt last_cid 1
+                    else null
+                    body <- self.reduceBodyAndOptWhere (self.cst_tree.childAt last_cid 0) mw
+
+                self.ast_tree.pushNode n.span (.callable ast/CallablePayload{
+                    .kind = kind
+                    .params = params
+                    .ret_ty = ret_ty
+                    .eff_row = eff_row
+                    .body = body
+                })
+
+        reduceNewtype = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len == 0.
+                    self.fail n.span "expected underlying type for 'newtype'"
+                raw_u = self.reduce (self.cst_tree.childAt nid 0)
+                inner_vis = local ast/NewtypeInnerVis .public
+                underlying = local raw_u
+                match (self.ast_tree.nodeAt raw_u).kind.
+                    .private_vis iv => do
+                        inner_vis <- .private
+                        underlying <- iv
+                    .protected_vis iv => do
+                        inner_vis <- .protected
+                        underlying <- iv
+                    .public_vis iv => do
+                        inner_vis <- .public
+                        underlying <- iv
+                    _ => ()
+                decls = local (opt ids/AstId) null
+                when n.children.len > 1.
+                    w_id = self.cst_tree.childAt nid 1
+                    wn = self.cst_tree.nodeAt w_id
+                    when cst/isPrefixStd wn .kw_with.
+                        spn = local n.span
+                        r = self.reduceChildrenRange w_id 0 (USize wn.children.len) @spn
+                        decls <- self.ast_tree.pushNode spn (.block r)
+                self.ast_tree.pushNode n.span (.newtype_expr ast/NewtypePayload{
+                    .underlying = underlying
+                    .with_decls = decls
+                    .inner_vis = inner_vis
+                })
+
+        reduceBinaryPair = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, lhs_simple: Bool, lhs_member: Bool, rhs_member: Bool -> ast/PairPayload
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                when n.children.len != 2.
+                    self.fail n.span "expected 2 operands for binary construct"
+                c0_id = self.cst_tree.childAt nid 0
+                c1_id = self.cst_tree.childAt nid 1
+                c0 = self.cst_tree.nodeAt c0_id
+                c1 = self.cst_tree.nodeAt c1_id
+                lhs = if lhs_simple and isSimpleName c0.
+                    self.ast_tree.pushNode c0.span (.name ())
+                else if lhs_member and isMemberName c0.
+                    self.ast_tree.pushNode c0.span (.name ())
+                else
+                    self.reduce c0_id
+                rhs = if rhs_member and isMemberName c1.
+                    self.ast_tree.pushNode c1.span (.name ())
+                else
+                    self.reduce c1_id
+                ast/PairPayload{ .lhs = lhs, .rhs = rhs }
+
+        reduceBinOp = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, op: ast/BinaryOp -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                p = self.reduceBinaryPair nid n false false false
+                self.ast_tree.pushNode n.span (.binary_op ast/BinaryPayload{ .op = op, .lhs = p.lhs, .rhs = p.rhs })
+
+        reduceDotCall = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                klen = USize n.children.len
+                when klen < 2.
+                    self.fail n.span "expected block body following '.'"
+                mark = self.scratch.len ()
+                unwind defer self.scratch.truncate mark
+                lhs = self.reduce (self.cst_tree.childAt nid 0)
+                match (self.ast_tree.nodeAt lhs).kind.
+                    .app r => do
+                        i = local USize 0
+                        while i < USize r.len.
+                            self.scratch.append (self.ast_tree.childAt r i)
+                            i <- i + 1
+                    _ => self.scratch.append lhs
+
+                if klen == 2.
+                    self.scratch.append (self.reduce (self.cst_tree.childAt nid 1))
+                else
+                    c1 = self.cst_tree.nodeAt (self.cst_tree.childAt nid 1)
+                    bsp = local c1.span
+                    br = self.reduceChildrenRange nid 1 klen @bsp
+                    blk = self.ast_tree.pushNode bsp (.block br)
+                    self.scratch.append blk
+
+                ar = self.pushChildrenFromMark mark
+                self.ast_tree.pushNode n.span (.app ar)
+
+        reduceInfix = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, tag: tk/TokenTag, spacing: syn/Spacing -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                match tag.
+                    .op_colon => self.ast_tree.pushNode n.span (.decl (self.reduceBinaryPair nid n true false false))
+                    .op_eq => self.ast_tree.pushNode n.span (.def (self.reduceBinaryPair nid n true false false))
+                    .op_assign => self.ast_tree.pushNode n.span (.assign (self.reduceBinaryPair nid n false false false))
+                    .op_fat_arrow => self.ast_tree.pushNode n.span (.arm (self.reduceBinaryPair nid n false false false))
+                    .kw_catch => self.ast_tree.pushNode n.span (.catch_expr (self.reduceBinaryPair nid n false false false))
+                    .kw_orelse => self.ast_tree.pushNode n.span (.orelse_expr (self.reduceBinaryPair nid n false false false))
+                    .kw_in => self.ast_tree.pushNode n.span (.in_expr (self.reduceBinaryPair nid n false false false))
+                    .kw_is => self.ast_tree.pushNode n.span (.is_expr (self.reduceBinaryPair nid n false false false))
+                    .op_pipe => self.ast_tree.pushNode n.span (.pat_or (self.reduceBinaryPair nid n false false false))
+                    .op_amp => self.ast_tree.pushNode n.span (.type_inter (self.reduceBinaryPair nid n false false false))
+                    .op_lbracket => self.ast_tree.pushNode n.span (.sub_select (self.reduceBinaryPair nid n false false false))
+
+                    .kw_and => self.reduceBinOp nid n .and_op
+                    .kw_or => self.reduceBinOp nid n .or_op
+                    .kw_band => self.reduceBinOp nid n .bit_and
+                    .kw_bor => self.reduceBinOp nid n .bit_or
+                    .kw_bxor => self.reduceBinOp nid n .bit_xor
+                    .kw_bshl => self.reduceBinOp nid n .bshl
+                    .kw_bshr => self.reduceBinOp nid n .bshr
+                    .op_eq_eq => self.reduceBinOp nid n .eq
+                    .op_ne => self.reduceBinOp nid n .ne
+                    .op_lt => self.reduceBinOp nid n .lt
+                    .op_le => self.reduceBinOp nid n .le
+                    .op_gt => self.reduceBinOp nid n .gt
+                    .op_ge => self.reduceBinOp nid n .ge
+                    .op_plus_plus => self.reduceBinOp nid n .cat
+                    .op_minus_minus => self.reduceBinOp nid n .drop
+                    .op_star_star => self.reduceBinOp nid n .repeat
+                    .op_range_excl => self.reduceBinOp nid n .exclusive
+                    .op_range_incl => self.reduceBinOp nid n .inclusive
+                    .op_plus => self.reduceBinOp nid n .add
+                    .op_minus => self.reduceBinOp nid n .sub
+                    .op_star => self.reduceBinOp nid n .mul
+                    .op_percent => self.reduceBinOp nid n .mod
+                    .op_caret => self.reduceBinOp nid n .pow
+
+                    .op_slash =>
+                        if spacing.touches_left.
+                            self.ast_tree.pushNode n.span (.path_select (self.reduceBinaryPair nid n false true true))
+                        else
+                            self.reduceBinOp nid n .div
+
+                    .op_dot =>
+                        if spacing.touches_left and spacing.touches_right.
+                            self.ast_tree.pushNode n.span (.member_select (self.reduceBinaryPair nid n false false true))
+                        else
+                            self.reduceDotCall nid n
+                    _ => do
+                        self.fail n.span "unhandled infix construct"
+                        unreachable
+
+        reducePostfix = fun self: ptr $R2 Self, nid: ids/NodeId, n: cst/CstNode, tag: tk/TokenTag -> ids/AstId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rt
+                /mem/Read Rc
+                /mem/ReadWrite R
+                /mem/Alloc R
+                dg/DiagSink R
+                /ctrl/Reject
+                /ctrl/Err
+            ].
+                match tag.
+                    .op_ellipsis => self.ast_tree.pushNode n.span (.splat_postfix (self.reduceUnaryChild nid n))
+                    .op_dot_star => self.ast_tree.pushNode n.span (.deref_expr (self.reduceUnaryChild nid n))
+                    .op_dot_qmark => self.ast_tree.pushNode n.span (.unwrap_expr (self.reduceUnaryChild nid n))
+                    _ => do
+                        self.fail n.span "unhandled postfix construct"
+                        unreachable
+
+;;; reduce a CST document into a typed indexed AST
+public reduceCst = fun
+    R: Region
+    source_id: ids/SourceId
+    stream: ptr $Rt (tk/TokenStream R)
+    cst_tree: ptr $Rc (cst/CstTree R)
+-> ast/AstTree R with [
+    /mem/Read Rt
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Reject
+    /ctrl/Err
+].
+    r = local (Reducer R Rt Rc).init source_id stream cst_tree
+    unwind defer r.deinitAll ()
+
+    rcount = cst_tree.rootCount ()
+    i = local USize 0
+    while i < rcount.
+        aid = r.reduce (cst_tree.rootAt i)
+        r.ast_tree.roots.append aid
+        i <- i + 1
+
+    r.deinitScratch ()
+    r.ast_tree
+
+;;; multi-error recovering CST -> AST reduction
+public reduceCstRecovering = fun
+    R: Region
+    source_id: ids/SourceId
+    stream: ptr $Rt (tk/TokenStream R)
+    cst_tree: ptr $Rc (cst/CstTree R)
+-> ast/AstTree R with [
+    /mem/Read Rt
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Reject
+    /ctrl/Err
+].
+    r = local (Reducer R Rt Rc).init source_id stream cst_tree
+    unwind defer r.deinitAll ()
+
+    had_err = local false
+    rcount = cst_tree.rootCount ()
+    i = local USize 0
+    while i < rcount.
+        aid = r.reduce (cst_tree.rootAt i) catch do
+            had_err <- true
+            i <- i + 1
+            continue
+        r.ast_tree.roots.append aid
+        i <- i + 1
+
+    when had_err. unwind ()
+    r.deinitScratch ()
+    r.ast_tree

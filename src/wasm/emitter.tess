@@ -1,0 +1,876 @@
+;;; Direct WebAssembly 32-bit binary module emitter
+
+ids = ~/core/ids
+tm = ~/ir/term
+mids = ~/mir/ids
+mty = ~/mir/types
+mmod = ~/mir/module
+enc = ~/wasm/enc
+abi = ~/wasm/abi
+wst = ~/wasm/state
+fnb = ~/wasm/fn_body
+
+public EmitOptions = wst/EmitOptions
+
+private appendU32Decimal = fun out: ptr $Ro (/mem/ArrayList $Ra U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        /json/writeUIntBuf out (U64 v)
+
+private ensureTableSlot = fun
+    R: Region
+    st: ptr $Rst (wst/EmitterState R)
+    fid: mids/FuncId
+-> () with [/mem/ReadWrite Rst, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    idx = fid.toUSize ()
+    when st.table_slot_map[idx] != 0. return
+    ;; 1-based slot index (slot 0 is reserved null trap)
+    slot = /instr/castWrap U32 (st.table_wasm_funcs.len () + 1)
+    st.table_slot_map[idx] <- slot
+    st.table_wasm_funcs.append st.func_map[idx]
+
+private ensureDeclaredFunc = fun
+    R: Region
+    st: ptr $Rst (wst/EmitterState R)
+    fid: mids/FuncId
+-> () with [/mem/ReadWrite Rst, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    wf = st.func_map[fid.toUSize ()]
+    ds = st.declared_wasm_funcs.slice ()
+    i = local USize 0
+    while i < ds.len.
+        when ds[i] == wf. return
+        i <- i + 1
+    st.declared_wasm_funcs.append wf
+
+private ensureContTypeIdx = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rst (wst/EmitterState R)
+    ti: USize
+    ready: ptr $Rr slice Bool
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rst
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/ReadWrite Rr
+    /ctrl/Err
+].
+    when ready[ti]. return
+    ready[ti] <- true
+    entry = mod.getType (mids/MirTypeId.fromUSize ti)
+    cr = match entry.kind.
+        .cont_ref c => c
+        _ => return
+
+    p_vts = local (/mem/ArrayList R enc/ValType).empty
+    defer p_vts.deinit ()
+    ps = mod.types.getTypeList cr.params
+    i = local USize 0
+    while i < ps.len.
+        p_tid = ps[i]
+        if (mod.getType p_tid).kind is .cont_ref _.
+            ensureContTypeIdx R mod st (p_tid.toUSize ()) ready
+            p_vts.append (.ref_null_cont st.cont_type_idxs[p_tid.toUSize ()])
+        else
+            p_repr = abi/tagPayloadRepr mod p_tid
+            abi/appendTagPayloadValTypes R p_repr @p_vts
+        i <- i + 1
+
+    r_vts = local (/mem/ArrayList R enc/ValType).empty
+    defer r_vts.deinit ()
+    empty_sig = mty/FnSig{ .params = ids/empty_range, .result = cr.result }
+    cts_opt : opt ptr R slice U32 = st.cont_type_idxs.slice ()
+    r_abi = local abi/computeFuncAbiEx R mod empty_sig cts_opt
+    defer r_abi.deinit ()
+    r_vts.appendSlice (r_abi.wasm_results.slice ())
+
+    ft_idx = st.types.intern (p_vts.slice ()) (r_vts.slice ())
+    st.cont_type_idxs[ti] <- st.types.internCont ft_idx
+
+private planModule = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rst (wst/EmitterState R)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rst
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ;; Partition memories (imported first, then defined)
+    nmems = mod.memories.len ()
+    mi = local USize 0
+    while mi < nmems.
+        mid = mids/MemoryId.fromUSize mi
+        m = mod.getMemory mid
+        if m.kind == .imported and m.import_spec != null.
+            st.imported_mems.append mid
+        else
+            st.defined_mems.append mid
+        mi <- mi + 1
+
+    mem_idx = local U32 0
+    im_sl = st.imported_mems.slice ()
+    i = local USize 0
+    while i < im_sl.len.
+        st.mem_map[im_sl[i].toUSize ()] <- mem_idx
+        mem_idx <- mem_idx + 1
+        i <- i + 1
+    dm_sl = st.defined_mems.slice ()
+    i <- 0
+    while i < dm_sl.len.
+        st.mem_map[dm_sl[i].toUSize ()] <- mem_idx
+        mem_idx <- mem_idx + 1
+        i <- i + 1
+    st.default_mem_wasm_idx <- st.wasmMemIdx mod.default_memory
+
+    ;; Intern WasmFX continuation types for all `.cont_ref` MIR types BEFORE computing FuncAbis
+    ntypes = mod.types.len ()
+    cont_ready = local (/mem/ArrayList R Bool).empty
+    defer cont_ready.deinit ()
+    i <- 0
+    while i < ntypes.
+        cont_ready.append false
+        i <- i + 1
+    i <- 0
+    while i < ntypes.
+        tentry = mod.getType (mids/MirTypeId.fromUSize i)
+        when tentry.kind is .cont_ref _.
+            ensureContTypeIdx R mod st i (cont_ready.slice ())
+        i <- i + 1
+
+    ;; Partition functions (imported first, then defined) & compute Wasm ABIs
+    nfuncs = mod.functions.len ()
+    i <- 0
+    while i < nfuncs.
+        fid = mids/FuncId.fromUSize i
+        fp = mod.getFuncPtr fid
+        cts_opt : opt ptr R slice U32 = st.cont_type_idxs.slice ()
+        fa = local abi/computeFuncAbiEx R mod fp.sig cts_opt
+        tidx = st.types.intern (fa.wasm_params.slice ()) (fa.wasm_results.slice ())
+        fap = st.func_abis.getPtr i catch unreachable
+        fap.* <- fa
+        st.func_type_idxs[i] <- tidx
+        if fp.body_kind == .external.
+            st.imported_funcs.append fid
+        else
+            st.defined_funcs.append fid
+        i <- i + 1
+
+    fn_idx = local U32 0
+    if_sl = st.imported_funcs.slice ()
+    i <- 0
+    while i < if_sl.len.
+        st.func_map[if_sl[i].toUSize ()] <- fn_idx
+        fn_idx <- fn_idx + 1
+        i <- i + 1
+    df_sl = st.defined_funcs.slice ()
+    i <- 0
+    while i < df_sl.len.
+        st.func_map[df_sl[i].toUSize ()] <- fn_idx
+        fn_idx <- fn_idx + 1
+        i <- i + 1
+
+    ;; Plan effect tags (TagId 0..N -> Wasm tag 0..N)
+    ntags = mod.tags.len ()
+    i <- 0
+    while i < ntags.
+        tag = mod.getTag (mids/TagId.fromUSize i)
+        repr = abi/tagPayloadRepr mod tag.payload_ty
+        st.tag_reprs[i] <- repr
+        reply_repr : abi/TagPayloadRepr = if tag.is_resumptive. abi/tagPayloadRepr mod tag.reply_ty else .void_rep
+        st.tag_reply_reprs[i] <- reply_repr
+
+        param_buf = local (/mem/ArrayList R enc/ValType).empty
+        defer param_buf.deinit ()
+        abi/appendTagPayloadValTypes R repr @param_buf
+
+        res_buf = local (/mem/ArrayList R enc/ValType).empty
+        defer res_buf.deinit ()
+        when tag.is_resumptive.
+            abi/appendTagPayloadValTypes R reply_repr @res_buf
+        st.tag_type_idxs[i] <- st.types.intern (param_buf.slice ()) (res_buf.slice ())
+        i <- i + 1
+
+    ;; Pre-scan constants & defined functions
+    nglobals = mod.globals.len ()
+    addr_taken_globals = local (/mem/ArrayList R Bool).empty
+    defer addr_taken_globals.deinit ()
+    i <- 0
+    while i < nglobals.
+        addr_taken_globals.append false
+        i <- i + 1
+
+    nconsts = mod.consts.len ()
+    i <- 0
+    while i < nconsts.
+        when mod.getConst (mids/ConstId.fromUSize i) is .func_ref fid.
+            ensureTableSlot R st fid
+        i <- i + 1
+
+    i <- 0
+    while i < nfuncs.
+        fp = mod.getFuncPtr (mids/FuncId.fromUSize i)
+        when fp.defined_body is val bp.
+            insts = bp.insts.slice ()
+            ii = local USize 0
+            while ii < insts.len.
+                match insts[ii].op.
+                    .global_addr gid => addr_taken_globals[gid.toUSize ()] <- true
+                    .func_ref fid => ensureTableSlot R st fid
+                    .make_closure mc => ensureTableSlot R st mc.func
+                    .call_indirect _ | .call_closure _ => st.has_indirect_calls <- true
+                    .cont_new fid => do
+                        st.has_wasmfx <- true
+                        ensureDeclaredFunc R st fid
+                    .cont_stack_alloc | .cont_stack_free _ => st.has_wasmfx <- true
+                    _ => ()
+                ii <- ii + 1
+        i <- i + 1
+
+    ;; Track static data high-water marks per memory from MIR data segments
+    mem_cursors = local (/mem/ArrayList R U32).empty
+    defer mem_cursors.deinit ()
+    i <- 0
+    while i < nmems.
+        mem_cursors.append 16
+        i <- i + 1
+    ndsegs = mod.data_segments.len ()
+    i <- 0
+    while i < ndsegs.
+        did = mids/DataId.fromUSize i
+        seg = mod.getData did
+        dbytes = mod.getDataBytes did
+        end_off = seg.offset + /instr/castWrap U32 dbytes.len
+        m_i = seg.memory.toUSize ()
+        when end_off > mem_cursors[m_i]. mem_cursors[m_i] <- end_off
+        i <- i + 1
+
+    ;; Plan globals (`wasm_global` vs `static_memory_slot`)
+    next_wasm_global = local (if st.has_wasmfx. U32 4 else U32 3)
+    i <- 0
+    while i < nglobals.
+        gid = mids/GlobalId.fromUSize i
+        g = mod.getGlobal gid
+        repr = abi/internalRepr mod g.ty
+        if repr is .void_rep.
+            st.global_locs[i] <- .void_loc
+        else
+            is_data_seg = g.init is .data_segment _
+            can_use_wasm_global = g.storage == .wasm_global
+                and not addr_taken_globals[i]
+                and repr is .scalar _
+                and not is_data_seg
+            if can_use_wasm_global.
+                st.global_locs[i] <- .wasm_global next_wasm_global
+                when g.ev_slot != null.
+                    st.ev_wasm_globals.append next_wasm_global
+                next_wasm_global <- next_wasm_global + 1
+                st.wasm_user_globals.append gid
+            else
+                match g.init.
+                    .data_segment did => do
+                        seg = mod.getData did
+                        st.global_locs[i] <- .static_mem wst/StaticMemLoc{ .memory = g.memory, .addr = seg.offset }
+                    _ => do
+                        entry = mod.getType g.ty
+                        byte_size = /instr/castWrap U32 (mty/entryByteSize entry)
+                        gm_idx = g.memory.toUSize ()
+                        aligned = /instr/castWrap U32 (mty/alignForward (U64 mem_cursors[gm_idx]) (entry.layout.align.toByteUnits ()))
+                        mem_cursors[gm_idx] <- aligned + byte_size
+                        st.global_locs[i] <- .static_mem wst/StaticMemLoc{ .memory = g.memory, .addr = aligned }
+                        when byte_size > 0.
+                            match g.init.
+                                .const_val cid => do
+                                    bytes = local (/mem/ArrayList R U8).empty
+                                    unwind defer bytes.deinit ()
+                                    bi = local U32 0
+                                    while bi < byte_size.
+                                        bytes.append 0
+                                        bi <- bi + 1
+                                    wst/serializeConstBytes mod st g.ty cid (bytes.slice ())
+                                    st.extra_data.append (wst/ExtraDataSeg R){ .memory = g.memory, .offset = aligned, .bytes = bytes }
+                                .undef => when mod.safety == .safe.
+                                    bytes = local (/mem/ArrayList R U8).empty
+                                    unwind defer bytes.deinit ()
+                                    bi = local U32 0
+                                    while bi < byte_size.
+                                        bytes.append 0
+                                        bi <- bi + 1
+                                    wst/fillUndefBytes mod g.ty (bytes.slice ())
+                                    st.extra_data.append (wst/ExtraDataSeg R){ .memory = g.memory, .offset = aligned, .bytes = bytes }
+                                _ => ()
+        i <- i + 1
+
+    ;; Allocate immutable `i32` address globals for exported `.static_mem` globals
+    i <- 0
+    while i < nglobals.
+        g = mod.getGlobal (mids/GlobalId.fromUSize i)
+        when g.export_spec != null.
+            when st.global_locs[i] is .static_mem sm.
+                st.exported_static_globals[i] <- next_wasm_global
+                st.static_addr_globals.append sm.addr
+                next_wasm_global <- next_wasm_global + 1
+        i <- i + 1
+
+    ;; Compute Memory 0 shadow stack layout & initial page counts for all memories
+    m0_idx = mod.default_memory.toUSize ()
+    static_end_m0 = wst/alignUp mem_cursors[m0_idx] 16
+    st.stack_limit <- static_end_m0
+    st.stack_top <- wst/alignUp (static_end_m0 + st.opts.stack_size_bytes) 16
+    if st.has_wasmfx.
+        st.cont_slab_top <- wst/alignUp (st.stack_top + wst/cont_slab_bytes * wst/cont_slab_count) 16
+        st.heap_base <- st.cont_slab_top
+    else
+        st.cont_slab_top <- st.stack_top
+        st.heap_base <- st.stack_top
+
+    i <- 0
+    while i < nmems.
+        m = mod.getMemory (mids/MemoryId.fromUSize i)
+        if m.kind == .imported.
+            st.mem_initial_pages[i] <- m.initial_pages
+        else
+            needed_bytes = if i == m0_idx.
+                U64 st.heap_base + U64 st.opts.extra_heap_pages * 65536
+            else
+                U64 mem_cursors[i]
+            clamped = if needed_bytes < 1. U64 1 else needed_bytes
+            needed_pages = /instr/castWrap U32 ((clamped + 65535) / 65536)
+            st.mem_initial_pages[i] <- if m.initial_pages > needed_pages. m.initial_pages else needed_pages
+        i <- i + 1
+
+private emitActiveDataSegment = fun
+    st: ptr $Rst (wst/EmitterState $R)
+    sec: ptr $Rb (enc/Buf $Rbuf)
+    memory: mids/MemoryId
+    offset: U32
+    bytes: ptr $Rd slice U8
+-> () with [
+    /mem/Read Rst
+    /mem/Read R
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rbuf
+    /mem/Alloc Rbuf
+    /mem/Read Rd
+    /ctrl/Err
+].
+    wmem = st.wasmMemIdx memory
+    if wmem == 0.
+        sec.uleb32 0
+    else
+        sec.uleb32 2
+        sec.uleb32 wmem
+    sec.i32Const (/refl/bitCast I32 offset)
+    sec.op .end
+    sec.uleb32 (/instr/castWrap U32 bytes.len)
+    sec.raw bytes
+
+private emitGlobalInitExpr = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rst (wst/EmitterState $R)
+    sec: ptr $Rb (enc/Buf $Rbuf)
+    ty: mids/MirTypeId
+    vt: enc/ValType
+    init: mmod/GlobalInit
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rst
+    /mem/Read R
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rbuf
+    /mem/Alloc Rbuf
+    /ctrl/Err
+].
+    match init.
+        .zero => wst/emitZeroConst sec vt
+        .undef => if mod.safety == .safe. wst/emitPoisonConst sec vt else wst/emitZeroConst sec vt
+        .const_val cid => do
+            c = mod.getConst cid
+            match c.
+                .unit | .null_val => wst/emitZeroConst sec vt
+                .undef => if mod.safety == .safe. wst/emitPoisonConst sec vt else wst/emitZeroConst sec vt
+                .bool_val b => sec.i32Const (if b. I32 1 else I32 0)
+                .int_val idx => do
+                    v = mod.getConstInt idx
+                    match vt.
+                        .i32 => sec.i32Const (wst/normalizeConstI32 mod ty v)
+                        .i64 => sec.i64Const (wst/normalizeConstI64 mod ty v)
+                        _ => wst/emitZeroConst sec vt
+                .float_val idx => do
+                    v = mod.getConstFloat idx
+                    match vt.
+                        .f32 => do
+                            entry = mod.getType ty
+                            is_f16 = match entry.kind.
+                                .float_ty ft => ft == .f16
+                                _ => false
+                            f : F32 = if is_f16. F32 (/refl/convert F16 v) else /refl/convert F32 v
+                            sec.f32Const f
+                        .f64 => sec.f64Const (/refl/convert F64 v)
+                        _ => wst/emitZeroConst sec vt
+                .func_ref fid => sec.i32Const (/refl/bitCast I32 (st.tableSlot fid))
+                .data_ptr dp => do
+                    seg = mod.getData dp.data
+                    sec.i32Const (/refl/bitCast I32 (seg.offset + dp.byte_offset))
+                _ => wst/emitZeroConst sec vt
+        .data_segment _ => unreachable
+
+private ExportItem = fun R: Region -> Type.
+    struct {
+        .name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .kind: enc/ExportKind = .func
+        .idx: U32 = 0
+    }
+
+private addExport = fun
+    R: Region
+    exports: ptr $Rl (/mem/ArrayList R (ExportItem R))
+    name_sl: ptr $Rs slice U8
+    kind: enc/ExportKind
+    idx: U32
+-> () with [/mem/Read Rs, /mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    n = exports.len ()
+    i = local USize 0
+    while i < n.
+        ep = exports.getPtr i catch unreachable
+        when /str/eql (ep.name.slice ()) name_sl. return
+        i <- i + 1
+    nb = local (/mem/ArrayList R U8).empty
+    unwind defer nb.deinit ()
+    nb.appendSlice name_sl
+    exports.append (ExportItem R){ .name = nb, .kind = kind, .idx = idx }
+
+private assembleBinary = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    st: ptr $Rst (wst/EmitterState R)
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Rst
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ;; emit all defined function bodies first so block types, indirect signatures,
+    ;; and lazily emitted soft-float helpers are interned into `st.types` before Section 1
+    code_bodies = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    defer do
+        ncb = code_bodies.len ()
+        ci = local USize 0
+        while ci < ncb.
+            cbp = code_bodies.getPtr ci catch unreachable
+            cbp.deinit ()
+            ci <- ci + 1
+        code_bodies.deinit ()
+
+    ndf = st.defined_funcs.len ()
+    di = local USize 0
+    while di < ndf.
+        fid = st.defined_funcs[di]
+        body_bytes = fnb/emitFunction R mod st fid
+        code_bodies.append body_bytes
+        di <- di + 1
+
+    out = local (enc/Buf R).empty
+    ok = local false
+    defer when not ok. out.deinit ()
+
+    out.raw enc/magic_and_version[0 ..< 8]
+
+    ;; Section 1: Type
+    ntds = st.types.types.len ()
+    when ntds > 0.
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        sec.uleb32 (/instr/castWrap U32 ntds)
+        ti = local USize 0
+        while ti < ntds.
+            tdp = st.types.types.getPtr ti catch unreachable
+            match tdp.*.
+                .func ft => do
+                    ft_loc = local ft
+                    sec.byte 0x60
+                    ps = ft_loc.params.slice ()
+                    sec.uleb32 (/instr/castWrap U32 ps.len)
+                    pi = local USize 0
+                    while pi < ps.len.
+                        sec.valType ps[pi]
+                        pi <- pi + 1
+                    rs = ft_loc.results.slice ()
+                    sec.uleb32 (/instr/castWrap U32 rs.len)
+                    ri = local USize 0
+                    while ri < rs.len.
+                        sec.valType rs[ri]
+                        ri <- ri + 1
+                .cont ft_idx => do
+                    sec.byte 0x5d
+                    sec.uleb32 ft_idx
+            ti <- ti + 1
+        out.section .type_sec (sec.slice ())
+
+    ;; Section 2: Import
+    total_imports = st.imported_funcs.len () + st.imported_mems.len ()
+    when total_imports > 0.
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        sec.uleb32 (/instr/castWrap U32 total_imports)
+        ifs = st.imported_funcs.slice ()
+        ii = local USize 0
+        while ii < ifs.len.
+            fid = ifs[ii]
+            fp = mod.getFuncPtr fid
+            sec.name (interner.get fp.external_spec.module_name)
+            sec.name (interner.get fp.external_spec.symbol_name)
+            sec.byte (U8 (enc/ImportKind .func))
+            sec.uleb32 st.func_type_idxs[fid.toUSize ()]
+            ii <- ii + 1
+        ims = st.imported_mems.slice ()
+        ii <- 0
+        while ii < ims.len.
+            mid = ims[ii]
+            m = mod.getMemory mid
+            ext = m.import_spec orelse unreachable
+            sec.name (interner.get ext.module_name)
+            sec.name (interner.get ext.symbol_name)
+            sec.byte (U8 (enc/ImportKind .memory))
+            sec.limits st.mem_initial_pages[mid.toUSize ()] m.max_pages
+            ii <- ii + 1
+        out.section .import_sec (sec.slice ())
+
+    ;; Section 3: Function
+    total_defined_funcs = st.defined_funcs.len () + st.helper_type_idxs.len ()
+    when total_defined_funcs > 0.
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        sec.uleb32 (/instr/castWrap U32 total_defined_funcs)
+        dfs = st.defined_funcs.slice ()
+        fi = local USize 0
+        while fi < dfs.len.
+            sec.uleb32 st.func_type_idxs[dfs[fi].toUSize ()]
+            fi <- fi + 1
+        hts = st.helper_type_idxs.slice ()
+        fi <- 0
+        while fi < hts.len.
+            sec.uleb32 hts[fi]
+            fi <- fi + 1
+        out.section .function_sec (sec.slice ())
+
+    ;; Section 4: Table (only if indirect calls / closures exist)
+    when st.table_wasm_funcs.len () > 0 or st.has_indirect_calls.
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        sec.uleb32 1
+        sec.valType .funcref
+        table_size = /instr/castWrap U32 (st.table_wasm_funcs.len () + 1)
+        sec.limits table_size table_size
+        out.section .table_sec (sec.slice ())
+
+    ;; Section 5: Memory
+    when st.defined_mems.len () > 0.
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        dms = st.defined_mems.slice ()
+        sec.uleb32 (/instr/castWrap U32 dms.len)
+        mi = local USize 0
+        while mi < dms.len.
+            mid = dms[mi]
+            m = mod.getMemory mid
+            sec.limits st.mem_initial_pages[mid.toUSize ()] m.max_pages
+            mi <- mi + 1
+        out.section .memory_sec (sec.slice ())
+
+    ;; section 13: tag (must appear after Memory(5) and before Global(6) per Wasm EH spec)
+    ntags = mod.tags.len ()
+    when ntags > 0.
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        sec.uleb32 (/instr/castWrap U32 ntags)
+        ti = local USize 0
+        while ti < ntags.
+            sec.byte 0x00
+            sec.uleb32 st.tag_type_idxs[ti]
+            ti <- ti + 1
+        out.section .tag_sec (sec.slice ())
+
+    ;; Section 6: Global
+    do
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        builtin_globals = if st.has_wasmfx. USize 4 else USize 3
+        sec.uleb32 (/instr/castWrap U32 (builtin_globals + st.wasm_user_globals.len () + st.static_addr_globals.len ()))
+
+        ;; Global 0: $__sp (mut i32 = stack_top)
+        sec.valType .i32
+        sec.byte 0x01
+        sec.i32Const (/refl/bitCast I32 st.stack_top)
+        sec.op .end
+
+        ;; Global 1: $__heap_base (const i32 = heap_base)
+        sec.valType .i32
+        sec.byte 0x00
+        sec.i32Const (/refl/bitCast I32 st.heap_base)
+        sec.op .end
+
+        ;; Global 2: $__stack_limit (mut i32 = stack_limit)
+        sec.valType .i32
+        sec.byte 0x01
+        sec.i32Const (/refl/bitCast I32 st.stack_limit)
+        sec.op .end
+
+        ;; Global 3 (when WasmFX is used): $__cont_slab_free_mask (mut i32 = -1)
+        when st.has_wasmfx.
+            sec.valType .i32
+            sec.byte 0x01
+            sec.i32Const -1
+            sec.op .end
+
+        ;; User scalar globals
+        wugs = st.wasm_user_globals.slice ()
+        gi = local USize 0
+        while gi < wugs.len.
+            g = mod.getGlobal wugs[gi]
+            vt = match abi/internalRepr mod g.ty.
+                .scalar sv => sv
+                _ => unreachable
+            sec.valType vt
+            sec.byte (if g.mutable. U8 0x01 else U8 0x00)
+            emitGlobalInitExpr mod st @sec g.ty vt g.init
+            sec.op .end
+            gi <- gi + 1
+
+        ;; Exported static-memory address globals (`const i32 = addr`)
+        sags = st.static_addr_globals.slice ()
+        sgi = local USize 0
+        while sgi < sags.len.
+            sec.valType .i32
+            sec.byte 0x00
+            sec.i32Const (/refl/bitCast I32 sags[sgi])
+            sec.op .end
+            sgi <- sgi + 1
+        out.section .global_sec (sec.slice ())
+
+    ;; Section 7: Export
+    do
+        exports = local (/mem/ArrayList R (ExportItem R)).empty
+        defer do
+            ne = exports.len ()
+            ei = local USize 0
+            while ei < ne.
+                ep = exports.getPtr ei catch unreachable
+                ep.name.deinit ()
+                ei <- ei + 1
+            exports.deinit ()
+
+        ;; Export all `public` / `test` / `export_spec` defined functions and `entry_func`
+        dfs = st.defined_funcs.slice ()
+        fi = local USize 0
+        while fi < dfs.len.
+            fid = dfs[fi]
+            fp = mod.getFuncPtr fid
+            is_entry = match mod.entry_func.
+                val ef => ef == fid
+                null => false
+            when fp.visibility == .public or fp.visibility == .test_vis or is_entry or fp.export_spec != null.
+                addExport R @exports (interner.get (mmod/funcExportName fp)) .func (st.wasmFuncIdx fid)
+            fi <- fi + 1
+
+        ;; Export all `public` / `export_spec` globals
+        nglobals = mod.globals.len ()
+        gi = local USize 0
+        while gi < nglobals.
+            g = mod.getGlobal (mids/GlobalId.fromUSize gi)
+            when g.visibility == .public or g.export_spec != null.
+                exp_name = interner.get (mmod/globalExportName g)
+                match st.global_locs[gi].
+                    .wasm_global gidx => addExport R @exports exp_name .global gidx
+                    .static_mem _ => when st.exported_static_globals[gi] is val gidx.
+                        addExport R @exports exp_name .global gidx
+                    .void_loc => ()
+            gi <- gi + 1
+
+        ;; Export defined memories
+        nmems = mod.memories.len ()
+        mi = local USize 0
+        while mi < nmems.
+            mid = mids/MemoryId.fromUSize mi
+            m = mod.getMemory mid
+            when m.kind != .imported.
+                widx = st.wasmMemIdx mid
+                if mid == mod.default_memory.
+                    addExport R @exports "memory" .memory widx
+                else if m.name != tm/invalid_name.
+                    addExport R @exports (interner.get m.name) .memory widx
+                else
+                    tmp = local (/mem/ArrayList R U8).empty
+                    defer tmp.deinit ()
+                    tmp.appendSlice "mem"
+                    appendU32Decimal @tmp widx
+                    addExport R @exports (tmp.slice ()) .memory widx
+            mi <- mi + 1
+
+        ;; Export `__heap_base`
+        addExport R @exports "__heap_base" .global st.heap_base_global_idx
+
+        ;; Export abort effect tags
+        when st.opts.export_tags.
+            ti = local USize 0
+            while ti < ntags.
+                tid = mids/TagId.fromUSize ti
+                tag = mod.getTag tid
+                is_abort_cont = match mod.abort_cont_tag.
+                    val act => act == tid
+                    null => false
+                when not tag.is_resumptive and not is_abort_cont.
+                    tmp = local (/mem/ArrayList R U8).empty
+                    defer tmp.deinit ()
+                    tmp.appendSlice "__tag_"
+                    if tag.name != tm/invalid_name.
+                        tmp.appendSlice (interner.get tag.name)
+                    else
+                        appendU32Decimal @tmp (/instr/castWrap U32 ti)
+                    addExport R @exports (tmp.slice ()) .tag (/instr/castWrap U32 ti)
+                ti <- ti + 1
+
+        when exports.len () > 0.
+            sec = local (enc/Buf R).empty
+            defer sec.deinit ()
+            ne = exports.len ()
+            sec.uleb32 (/instr/castWrap U32 ne)
+            ei = local USize 0
+            while ei < ne.
+                ep = exports.getPtr ei catch unreachable
+                sec.name (ep.name.slice ())
+                sec.byte (U8 ep.kind)
+                sec.uleb32 ep.idx
+                ei <- ei + 1
+            out.section .export_sec (sec.slice ())
+
+    ;; Section 9: Element
+    has_active_elem = st.table_wasm_funcs.len () > 0
+    has_decl_elem = st.declared_wasm_funcs.len () > 0
+    when has_active_elem or has_decl_elem.
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        seg_count = (if has_active_elem. U32 1 else U32 0) + (if has_decl_elem. U32 1 else U32 0)
+        sec.uleb32 seg_count
+        when has_active_elem.
+            sec.uleb32 0
+            sec.i32Const 1
+            sec.op .end
+            tfs = st.table_wasm_funcs.slice ()
+            sec.uleb32 (/instr/castWrap U32 tfs.len)
+            ti = local USize 0
+            while ti < tfs.len.
+                sec.uleb32 tfs[ti]
+                ti <- ti + 1
+        when has_decl_elem.
+            sec.uleb32 3
+            sec.byte 0x00
+            dfs = st.declared_wasm_funcs.slice ()
+            sec.uleb32 (/instr/castWrap U32 dfs.len)
+            ti = local USize 0
+            while ti < dfs.len.
+                sec.uleb32 dfs[ti]
+                ti <- ti + 1
+        out.section .element_sec (sec.slice ())
+
+    ;; Section 10: Code
+    total_code_bodies = code_bodies.len () + st.helper_bodies.len ()
+    when total_code_bodies > 0.
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        sec.uleb32 (/instr/castWrap U32 total_code_bodies)
+        ncb = code_bodies.len ()
+        ci = local USize 0
+        while ci < ncb.
+            cbp = code_bodies.getPtr ci catch unreachable
+            sl = cbp.slice ()
+            sec.uleb32 (/instr/castWrap U32 sl.len)
+            sec.raw sl
+            ci <- ci + 1
+        nhb = st.helper_bodies.len ()
+        hi = local USize 0
+        while hi < nhb.
+            hbp = st.helper_bodies.getPtr hi catch unreachable
+            sl = hbp.slice ()
+            sec.uleb32 (/instr/castWrap U32 sl.len)
+            sec.raw sl
+            hi <- hi + 1
+        out.section .code_sec (sec.slice ())
+
+    ;; Section 11: Data
+    total_segs = local U32 0
+    ndsegs = mod.data_segments.len ()
+    si = local USize 0
+    while si < ndsegs.
+        when (mod.getDataBytes (mids/DataId.fromUSize si)).len > 0.
+            total_segs <- total_segs + 1
+        si <- si + 1
+    ned = st.extra_data.len ()
+    si <- 0
+    while si < ned.
+        edp = st.extra_data.getPtr si catch unreachable
+        when edp.bytes.len () > 0.
+            total_segs <- total_segs + 1
+        si <- si + 1
+
+    when total_segs > 0.
+        sec = local (enc/Buf R).empty
+        defer sec.deinit ()
+        sec.uleb32 total_segs
+        si <- 0
+        while si < ndsegs.
+            did = mids/DataId.fromUSize si
+            dbytes = mod.getDataBytes did
+            when dbytes.len > 0.
+                seg = mod.getData did
+                emitActiveDataSegment st @sec seg.memory seg.offset dbytes
+            si <- si + 1
+        si <- 0
+        while si < ned.
+            edp = st.extra_data.getPtr si catch unreachable
+            when edp.bytes.len () > 0.
+                emitActiveDataSegment st @sec edp.memory edp.offset (edp.bytes.slice ())
+            si <- si + 1
+        out.section .data_sec (sec.slice ())
+
+    ok <- true
+    out.bytes
+
+public emit = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    opts: EmitOptions
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when mod.target.arch != .wasm32.
+        /ctrl/fail 'UnsupportedTarget "Wasm32 emitter requires target `wasm32`"
+
+    st = local ((wst/EmitterState R).init
+        (mod.memories.len ())
+        (mod.functions.len ())
+        (mod.tags.len ())
+        (mod.types.len ())
+        (mod.globals.len ())
+        opts)
+    defer st.deinit ()
+
+    planModule R mod @st
+    assembleBinary R mod interner @st

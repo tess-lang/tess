@@ -1,0 +1,1475 @@
+;;; lossless CST-validated canonical formatter for Tess source files
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tk = ~/text/token
+syn = ~/text/syntax
+lex = ~/text/lexer
+cst = ~/text/cst
+psr = ~/text/parser
+pp = ~/text/pretty
+
+private max_line_width : U32 = 100
+
+private SpanRewrite = fun R: Region -> Type.
+    struct {
+        .start_tok: USize = 0
+        .end_tok: USize = 0
+        .text: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .force_newline_after: Bool = false
+        .after_indent: U32 = 0
+    }
+
+private TokAction = enum {
+    .keep
+    .skip_comma
+    .skip_fun_lparen
+    .skip_fun_rparen
+    .skip_expr_lparen
+    .skip_expr_rparen
+}
+
+private FmtPlan = fun R: Region -> Type.
+    newtype struct {
+        .actions: /mem/ArrayList R TokAction = (/mem/ArrayList R TokAction).empty
+        .glue_left: /mem/ArrayList R Bool = (/mem/ArrayList R Bool).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.actions.deinit ()
+            self.glue_left.deinit ()
+
+private exprPrec = fun tree: ptr $Rc (cst/CstTree $R), nid: ids/NodeId -> U8 with [
+    /mem/Read Rc
+    /mem/Read R
+].
+    n = tree.nodeAt nid
+    match n.tag.
+        .builtin b => match b.
+            .juxt => syn/prec_juxtaposition
+            .tight_juxt => syn/prec_member
+            .seq => 0
+        .user u => match u.kind.
+            .element => syn/prec_atom
+            .postfix => syn/prec_member
+            .prefix => match u.id.tag.
+                .op_lparen => if
+                    n.children.len == 1
+                    n.tokens.len == 2
+                .
+                    exprPrec tree (tree.childAt nid 0) else syn/prec_atom
+                .op_lbracket | .op_lbrace | .multiline_string_line => syn/prec_atom
+                _ => match syn/lookupNud u.spacing u.id.
+                    .ok nud =>
+                        if nud.cont != .none. 0
+                        else if nud.rbp >= syn/prec_member. syn/prec_atom
+                        else if nud.rbp >= syn/prec_action. nud.rbp
+                        else 0
+                    _ => 0
+            .infix => match syn/lookupLed u.spacing u.id.
+                .ok led =>
+                    if led.cont == .sub_select_led. syn/prec_member
+                    else if led.cont != .none or u.id.tag == .op_colon. 0
+                    else if led.lbp >= syn/prec_action. led.lbp
+                    else 0
+                _ => 0
+
+private hasCommentInRange = fun triv: ptr $Rst slice tk/Lexeme, r: ids/IdRange -> Bool with [/mem/Read Rst].
+    i = local USize 0
+    while i < USize r.len.
+        when triv[USize r.start + i].id.tag == .comment. return true
+        i <- i + 1
+    false
+
+private isUpperStart = fun content: ptr $Rs slice U8, span: sp/Span -> Bool with [/mem/Read Rs].
+    when sp/isSentinelSpan span or USize span.start >= content.len. return false
+    b = content[USize span.start]
+    b >= U8 'A' and b <= U8 'Z'
+
+private isUpperTypeHead = fun
+    content: ptr $Rs slice U8
+    tree: ptr $Rc (cst/CstTree $R)
+    nid: ids/NodeId
+-> Bool with [/mem/Read Rs, /mem/Read Rc, /mem/Read R].
+    n = tree.nodeAt nid
+    match n.tag.
+        .user u => match u.kind.
+            .element => u.id.style == .standard and u.id.tag == .name and isUpperStart content n.span
+            .prefix => match u.id.tag.
+                .op_slash | .op_package_scope | .op_parent_scope =>
+                    n.children.len == 1 and isUpperTypeHead content tree (tree.childAt nid 0)
+                _ => false
+            .infix => match u.id.tag.
+                .op_slash => u.spacing.touches_left and n.children.len == 2 and isUpperTypeHead content tree (tree.childAt nid 1)
+                .op_dot => u.spacing.touches_left and u.spacing.touches_right and n.children.len == 2 and isUpperTypeHead content tree (tree.childAt nid 1)
+                _ => false
+            _ => false
+        _ => false
+
+private isTightBraceCallee = fun
+    content: ptr $Rs slice U8
+    tree: ptr $Rc (cst/CstTree $R)
+    nid: ids/NodeId
+-> Bool with [/mem/Read Rs, /mem/Read Rc, /mem/Read R].
+    when isUpperTypeHead content tree nid. return true
+    n = tree.nodeAt nid
+    when cst/isPrefixStd n .op_lparen and n.children.len == 1 and n.tokens.len == 2.
+        inner_id = local tree.childAt nid 0
+        guard = local USize 0
+        max_guard = tree.nodes.len ()
+        while guard <= max_guard.
+            in_n = tree.nodeAt inner_id
+            unless
+                cst/isPrefixStd in_n .op_lparen
+                in_n.children.len == 1
+                in_n.tokens.len == 2
+            .
+                break
+            inner_id <- tree.childAt inner_id 0
+            guard <- guard + 1
+        in_node = tree.nodeAt inner_id
+        when
+            cst/isBuiltinNode in_node .juxt or cst/isBuiltinNode in_node .tight_juxt
+            in_node.children.len >= 2
+        .
+            return isUpperTypeHead content tree (tree.childAt inner_id 0)
+        return isUpperTypeHead content tree inner_id
+    false
+
+private isTightCollection = fun
+    tree: ptr $Rc (cst/CstTree $R)
+    glued_juxt: ptr $Rg slice Bool
+    nid: ids/NodeId
+-> Bool with [/mem/Read Rc, /mem/Read Rg, /mem/Read R].
+    cur = local nid
+    guard = local USize 0
+    max_guard = tree.nodes.len ()
+    while guard <= max_guard.
+        n = tree.nodeAt cur
+        when cst/isPrefixStd n .op_lparen and n.children.len == 1 and n.tokens.len == 2.
+            cur <- tree.childAt cur 0
+            guard <- guard + 1
+            continue
+        when cst/isBuiltinNode n .tight_juxt. return true
+        when
+            cst/isBuiltinNode n .juxt
+            cur.toUSize () < glued_juxt.len
+            glued_juxt[cur.toUSize ()]
+        .
+            return true
+        return false
+    false
+
+private isSimpleGroupParen = fun
+    sf: ptr $Rsf (sp/SourceFile $R)
+    toks: ptr $Rst slice tk/Token
+    triv: ptr Rst slice tk/Lexeme
+    tree: ptr $Rc (cst/CstTree R)
+    nid: ids/NodeId
+    allow_tight: Bool
+-> Bool with [/mem/Read R, /mem/Read Rsf, /mem/Read Rst, /mem/Read Rc].
+    pn = tree.nodeAt nid
+    unless cst/isPrefixStd pn .op_lparen and pn.children.len == 1 and pn.tokens.len == 2.
+        return false
+    open_ti = (tree.tokenAt nid 0).toUSize ()
+    close_ti = (tree.tokenAt nid 1).toUSize ()
+    when open_ti >= close_ti or close_ti >= toks.len. return false
+
+    open_line = (sf.lookupPos toks[open_ti].semantic.span.start).line
+    close_line = (sf.lookupPos toks[close_ti].semantic.span.start).line
+    when open_line != close_line.
+        unless allow_tight. return false
+        inner_node = tree.nodeAt (tree.childAt nid 0)
+        inner_start_line = (sf.lookupPos inner_node.span.start).line
+        inner_end_line = (sf.lookupPos inner_node.span.end).line
+        when open_line != inner_start_line or close_line != inner_end_line.
+            return false
+
+    ;; Do not strip if comments live inside the parens' attached trivia
+    ot = toks[open_ti]
+    when hasCommentInRange triv ot.trailing. return false
+    ct = toks[close_ti]
+    when hasCommentInRange triv ct.leading. return false
+
+    ;; Do not strip if `(` is glued to a preceding non-delimiter token (e.g. `@(x)`, `-(x)`, `f(x)`)
+    when open_ti > 0.
+        prev_t = toks[open_ti - 1]
+        when prev_t.semantic.span.end == ot.semantic.span.start.
+            ptag = prev_t.semantic.id.tag
+            when ptag != .op_lparen and ptag != .op_lbracket. return false
+
+    ;; Do not strip if `)` is glued to a member/subscript/deref/unwrap/splat/path token
+    ;; (for tight collections at `prec_member`, postfix/member/subscript chains are left-associative and safe)
+    when close_ti + 1 < toks.len.
+        nxt_t = toks[close_ti + 1]
+        when ct.semantic.span.end == nxt_t.semantic.span.start.
+            ntag = nxt_t.semantic.id.tag
+            if ntag == .op_rparen or ntag == .op_rbracket or ntag == .op_comma or ntag == .op_semi.
+                ()
+            else if ntag == .op_dot.
+                ;; Allow `.field` when `allow_tight`; otherwise only trailing block-dot `.`
+                when
+                    not allow_tight
+                    close_ti + 2 < toks.len
+                    nxt_t.semantic.span.end == toks[close_ti + 2].semantic.span.start
+                .
+                    return false
+            else if allow_tight and (ntag == .op_dot_star or ntag == .op_dot_qmark or ntag == .op_ellipsis or ntag == .op_lbracket or ntag == .op_lparen or ntag == .op_lbrace).
+                ()
+            else
+                return false
+
+    true
+
+private markSkipExprParen = fun
+    tree: ptr $Rc (cst/CstTree $R)
+    actions: ptr $Ra (/mem/ArrayList R TokAction)
+    pn_id: ids/NodeId
+-> () with [/mem/Read Rc, /mem/ReadWrite Ra, /mem/ReadWrite R].
+    open_ti = (tree.tokenAt pn_id 0).toUSize ()
+    close_ti = (tree.tokenAt pn_id 1).toUSize ()
+    when actions[open_ti] == .keep and actions[close_ti] == .keep.
+        actions[open_ti] <- .skip_expr_lparen
+        actions[close_ti] <- .skip_expr_rparen
+
+;; Precedence-driven paren stripping via `syntax.tess` nud/led binding powers,
+;; preserving readability parens around mixed bitwise, arithmetic, applied type
+;; constructors (`opt (ArrayList R U8)`), and comparison chains (`(a < b) == (c < d)`).
+private canStripInContext = fun
+    tree: ptr $Rc (cst/CstTree $R)
+    glued_juxt: ptr $Rg slice Bool
+    parent: cst/CstNode
+    child_idx: USize
+    inner_id: ids/NodeId
+-> Bool with [/mem/Read Rc, /mem/Read Rg, /mem/Read R].
+    is_tight = isTightCollection tree glued_juxt inner_id
+    inner_bp = if is_tight. syn/prec_member else exprPrec tree inner_id
+    when inner_bp == 0. return false
+    match parent.tag.
+        .builtin _ => is_tight
+        .user u => match u.kind.
+            .prefix => match u.id.tag.
+                .op_lparen => parent.children.len == 1 or is_tight
+                .kw_if | .kw_when | .kw_unless | .kw_while | .kw_match =>
+                    (child_idx == 0 and inner_bp > syn/prec_header) or is_tight
+                ;; Optional clause wrappers emitted by `contOpt*` (`else`, `until`, `with`, `where`, `->`, `.`)
+                .kw_else | .kw_until | .kw_with | .kw_where | .op_arrow | .op_dot => is_tight
+                _ => match syn/lookupNud u.spacing u.id.
+                    .ok nud =>
+                        if nud.cont == .none and nud.rbp <= syn/prec_bit_not.
+                            inner_bp > nud.rbp
+                        else if nud.cont == .none and nud.rbp >= syn/prec_inline_prefix.
+                            false
+                        else
+                            is_tight
+                    _ => false
+            .infix => match syn/lookupLed u.spacing u.id.
+                .ok led => match u.id.tag.
+                    .kw_and | .kw_or => inner_bp > led.lbp
+                    .op_eq_eq | .op_ne | .op_lt | .op_le | .op_gt | .op_ge => inner_bp > syn/prec_range
+                    .kw_band | .kw_bxor | .kw_bor => inner_bp == syn/prec_bit_not or is_tight
+                    .op_eq | .op_assign | .op_colon => child_idx == 1 and is_tight
+                    .op_slash => led.lbp != syn/prec_member and is_tight
+                    .op_dot => (led.cont == .dot_block_led or child_idx == 0) and is_tight
+                    _ => is_tight
+                _ => false
+            .postfix => is_tight
+            _ => false
+
+private cstHasParamDecl = fun tree: ptr $Rc (cst/CstTree $R), pn_id: ids/NodeId -> Bool with [
+    /mem/Read Rc
+    /mem/Read R
+].
+    kc = tree.childCount pn_id
+    ci = local USize 0
+    while ci < kc.
+        cn = tree.nodeAt (tree.childAt pn_id ci)
+        match cn.tag.
+            .user u => match u.kind.
+                .infix => when u.id.tag == .op_colon. return true
+                .prefix => match u.id.tag.
+                    .op_dollar | .kw_infer | .kw_erase | .op_ellipsis => return true
+                    _ => ()
+                _ => ()
+            _ => ()
+        ci <- ci + 1
+    false
+
+private isUnsafeFunParamToken = fun tag: tk/TokenTag -> Bool.
+    match tag.
+        .op_eq | .op_assign | .op_fat_arrow | .kw_fun | .kw_patt | .op_arrow | .kw_with | .kw_where | .kw_else | .kw_until | .kw_if | .kw_while | .kw_loop | .kw_match | .kw_when | .kw_unless | .kw_do | .kw_defer | .kw_interface | .kw_effect | .kw_instance | .kw_external | .kw_newtype | .kw_return | .kw_break | .kw_continue | .kw_unwind | .op_semi => true
+        _ => false
+
+private buildTokActions = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile R)
+    stream: ptr $Rst (tk/TokenStream R)
+    tree: ptr $Rc (cst/CstTree R)
+-> FmtPlan R with [
+    /mem/Read Rsf
+    /mem/Read Rst
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    toks = stream.tokenSlice ()
+    triv = stream.triviaSlice ()
+    content = sf.contentSlice ()
+    plan = local (FmtPlan R){}
+    unwind defer plan.deinit ()
+    plan.actions.ensureCapacity toks.len
+    plan.glue_left.ensureCapacity toks.len
+    i = local USize 0
+    while i < toks.len.
+        plan.actions.append .keep
+        plan.glue_left.append false
+        i <- i + 1
+
+    ;; Strip redundant trailing commas on multiline constructs and before `}` / `]`
+    ;;    (never strip the sole comma of a 1-tuple `(x,)` or multiline `(\n x,\n)`)
+    node_count = tree.nodes.len ()
+    protected_commas = local (/mem/ArrayList R Bool).empty
+    unwind defer protected_commas.deinit ()
+    protected_commas.ensureCapacity toks.len
+    pi = local USize 0
+    while pi < toks.len.
+        protected_commas.append false
+        pi <- pi + 1
+    pc_i = local USize 0
+    while pc_i < node_count.
+        pc_nid = ids/NodeId.fromUSize pc_i
+        pc_n = tree.nodeAt pc_nid
+        when cst/isPrefixStd pc_n .op_lparen and pc_n.children.len == 1 and pc_n.tokens.len > 2.
+            tk_k = local USize 0
+            while tk_k < USize pc_n.tokens.len.
+                cti = (tree.tokenAt pc_nid tk_k).toUSize ()
+                when cti < toks.len and toks[cti].semantic.id.tag == .op_comma.
+                    protected_commas[cti] <- true
+                tk_k <- tk_k + 1
+        pc_i <- pc_i + 1
+
+    ti = local USize 0
+    while ti + 1 < toks.len.
+        t = toks[ti]
+        when t.semantic.id.tag == .op_comma and not protected_commas[ti].
+            cur_line = (sf.lookupPos t.semantic.span.start).line
+            nxt_t = toks[ti + 1]
+            nxt_line = (sf.lookupPos nxt_t.semantic.span.start).line
+            nxt_tag = nxt_t.semantic.id.tag
+            when nxt_line != cur_line or nxt_tag == .op_rbrace or nxt_tag == .op_rbracket.
+                plan.actions[ti] <- .skip_comma
+        ti <- ti + 1
+
+    ;; strip redundant outer single-line `fun (...)` parameter paren pairs
+    ;;    (never strip 1-tuples `fun (T,)` or unnamed tuple params `fun (A, B) -> C` in fun types)
+    nid_i = local USize 0
+    while nid_i < node_count.
+        nid = ids/NodeId.fromUSize nid_i
+        n = tree.nodeAt nid
+        when cst/isPrefixStd n .kw_fun and n.children.len > 0.
+            last_child = tree.nodeAt (tree.childAt nid (USize n.children.len - 1))
+            is_fun_type = not cst/isPrefixStd last_child .op_dot
+            ;; Unwrap outer single-line parameter-list parens, and any nested non-tuple single-item grouping parens
+            ;; (never unwrap an inner tuple `(a, b)` or 1-tuple `(T,)` inside `fun ((a, b))`)
+            cur_nid = local tree.childAt nid 0
+            unwrapped_outer = local false
+            loop do
+                pn = tree.nodeAt cur_nid
+                unless
+                    cst/isPrefixStd pn .op_lparen
+                    pn.children.len > 0
+                    pn.tokens.len >= 2
+                .
+                    break
+                ;; After unwrapping the outer param-list parens, only strip inner single-element non-tuple parens
+                when unwrapped_outer and (pn.children.len != 1 or pn.tokens.len > 2). break
+                ;; Preserve 1-tuple `(T,)` and unnamed tuple params `(A, B)` in function types `fun (A, B) -> C`
+                is_one_tuple = pn.children.len == 1 and pn.tokens.len > 2
+                is_unnamed_tuple_fn_ty = is_fun_type and pn.children.len >= 2 and not cstHasParamDecl tree cur_nid
+                when is_one_tuple or is_unnamed_tuple_fn_ty. break
+                open_ti = (tree.tokenAt cur_nid 0).toUSize ()
+                close_ti = (tree.tokenAt cur_nid (USize pn.tokens.len - 1)).toUSize ()
+                when open_ti >= close_ti. break
+                open_line = (sf.lookupPos toks[open_ti].semantic.span.start).line
+                close_line = (sf.lookupPos toks[close_ti].semantic.span.start).line
+                when open_line != close_line. break
+                safe = local true
+                depth = local USize 0
+                k = local open_ti + 1
+                while k < close_ti.
+                    kt = toks[k].semantic.id.tag
+                    if kt == .op_lparen or kt == .op_lbracket or kt == .op_lbrace.
+                        depth <- depth + 1
+                    else if kt == .op_rparen or kt == .op_rbracket or kt == .op_rbrace.
+                        when depth > 0. depth <- depth - 1
+                    else when depth == 0.
+                        if isUnsafeFunParamToken kt.
+                            safe <- false
+                            break
+                        else when kt == .op_dot.
+                            when k + 1 >= close_ti or toks[k].semantic.span.end != toks[k + 1].semantic.span.start.
+                                safe <- false
+                                break
+                    k <- k + 1
+                unless safe. break
+                plan.actions[open_ti] <- .skip_fun_lparen
+                plan.actions[close_ti] <- .skip_fun_rparen
+                unwrapped_outer <- true
+                when pn.children.len != 1. break
+                cur_nid <- tree.childAt cur_nid 0
+        nid_i <- nid_i + 1
+
+    ;; 2.5 Canonicalize `Type { ... }` and `(GenericType Args) { ... }` to tight `Type{ ... }`
+    glued_juxt = local (/mem/ArrayList R Bool).empty
+    defer glued_juxt.deinit ()
+    glued_juxt.ensureCapacity node_count
+    gi = local USize 0
+    while gi < node_count.
+        glued_juxt.append false
+        gi <- gi + 1
+
+    gj_i = local USize 0
+    while gj_i < node_count.
+        gj_nid = ids/NodeId.fromUSize gj_i
+        gj_n = tree.nodeAt gj_nid
+        when cst/isBuiltinNode gj_n .juxt and gj_n.children.len == 2.
+            lhs_id = tree.childAt gj_nid 0
+            rhs_id = tree.childAt gj_nid 1
+            rhs_n = tree.nodeAt rhs_id
+            when
+                cst/isPrefixStd rhs_n .op_lbrace
+                rhs_n.tokens.len >= 1
+                isTightBraceCallee content tree lhs_id
+            .
+                lbrace_ti = (tree.tokenAt rhs_id 0).toUSize ()
+                when lbrace_ti > 0 and lbrace_ti < toks.len.
+                    prev_t = toks[lbrace_ti - 1]
+                    lb_t = toks[lbrace_ti]
+                    lhs_n = tree.nodeAt lhs_id
+                    prev_line = (sf.lookupPos prev_t.semantic.span.end).line
+                    lb_line = (sf.lookupPos lb_t.semantic.span.start).line
+                    when
+                        prev_t.semantic.span.end == lhs_n.span.end
+                        prev_line == lb_line
+                        not hasCommentInRange triv prev_t.trailing
+                        not hasCommentInRange triv lb_t.leading
+                    .
+                        plan.glue_left[lbrace_ti] <- true
+                        glued_juxt[gj_i] <- true
+        gj_i <- gj_i + 1
+
+    ;; Strip safe redundant grouping parens based on CST parent/child precedence
+    glued_sl = glued_juxt.slice ()
+    pn_i = local USize 0
+    while pn_i < node_count.
+        p_nid = ids/NodeId.fromUSize pn_i
+        p_node = tree.nodeAt p_nid
+        kc = tree.childCount p_nid
+        ci = local USize 0
+        while ci < kc.
+            cid = tree.childAt p_nid ci
+            cn = tree.nodeAt cid
+            when cst/isPrefixStd cn .op_lparen and cn.children.len == 1 and cn.tokens.len == 2.
+                inner_id = tree.childAt cid 0
+                allow_tight = isTightCollection tree glued_sl inner_id
+                when isSimpleGroupParen sf toks triv tree cid allow_tight.
+                    when canStripInContext tree glued_sl p_node ci inner_id.
+                        markSkipExprParen tree @plan.actions cid
+            ci <- ci + 1
+        pn_i <- pn_i + 1
+
+    plan
+
+private shouldInsertSpace = fun prev_opt: opt tk/TokenTag, cur: tk/TokenTag, had_space: Bool -> Bool.
+    prev = prev_opt orelse return false
+
+    ;; empty braces stay tight: `{}`
+    when prev == .op_lbrace and cur == .op_rbrace. return false
+    ;; non-empty curly braces get single interior spaces: `{ .x = 1 }`
+    when prev == .op_lbrace or cur == .op_rbrace. return true
+
+    ;; never insert space right after `(`, `[` or right before `)`, `]`, `,`, `;`
+    when prev == .op_lparen or prev == .op_lbracket. return false
+    when cur == .op_rparen or cur == .op_rbracket. return false
+    when cur == .op_comma or cur == .op_semi. return false
+
+    ;; always put a single space after `,` and `;` when followed by another token on the same line
+    when prev == .op_comma or prev == .op_semi. return true
+
+    ;; preserve spacing intent for all other token pairs (collapse multi-spaces to 1 space)
+    had_space
+
+private trimEndSpacesCr = fun s: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    end_i = local s.len
+    while end_i > 0.
+        c = s[end_i - 1]
+        when c == ' ' or c == '\t' or c == '\r'.
+            end_i <- end_i - 1
+            continue
+        break
+    s[0 ..< end_i]
+
+private FmtEmitter = fun Rs: Region, Ro: Region, Ra: Region -> Type.
+    newtype struct {
+        .content: ptr Rs slice U8
+        .out: ptr Ro (/mem/ArrayList Ra U8)
+        .prev_sig_tag: opt tk/TokenTag = null
+        .at_line_start: Bool = true
+        .blank_line_count: USize = 0
+        .pending_spaces: USize = 0
+    } with
+        emitLexeme = fun self: ptr $R2 Self, l: tk/Lexeme -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rs
+                /mem/ReadWrite Ro
+                /mem/ReadWrite Ra
+                /mem/Alloc Ra
+                /ctrl/Err
+            ].
+                tag = l.id.tag
+                when tag == .sentinel or sp/isSentinelSpan l.span. return
+                text = sp/sliceSpan self.content l.span
+
+                when tag == .space.
+                    if self.at_line_start.
+                        i = local USize 0
+                        while i < text.len.
+                            self.pending_spaces <- self.pending_spaces + (if text[i] == '\t'. 4 else 1)
+                            i <- i + 1
+                    else
+                        self.pending_spaces <- self.pending_spaces + 1
+                    return
+
+                when tag == .linebreak.
+                    self.pending_spaces <- 0
+                    nl_count = local USize 0
+                    i = local USize 0
+                    while i < text.len.
+                        when text[i] == '\n'. nl_count <- nl_count + 1
+                        i <- i + 1
+                    when nl_count == 0. nl_count <- 1
+                    k = local USize 0
+                    while k < nl_count.
+                        if self.at_line_start.
+                            self.blank_line_count <- self.blank_line_count + 1
+                            ;; collapse 2+ consecutive blank lines into at most 1 blank line
+                            when self.blank_line_count <= 1 and self.out.len () > 0.
+                                self.out.append '\n'
+                        else
+                            self.out.append '\n'
+                            self.at_line_start <- true
+                            self.blank_line_count <- 0
+                        k <- k + 1
+                    self.prev_sig_tag <- null
+                    return
+
+                when tag == .comment or tag == .shebang.
+                    trimmed = trimEndSpacesCr text
+                    if self.at_line_start.
+                        s_i = local USize 0
+                        while s_i < self.pending_spaces.
+                            self.out.append ' '
+                            s_i <- s_i + 1
+                    else when self.pending_spaces > 0.
+                        self.out.append ' '
+                    self.pending_spaces <- 0
+                    self.out.appendSlice trimmed
+                    self.at_line_start <- false
+                    self.blank_line_count <- 0
+                    return
+
+                ;; significant token
+                if self.at_line_start.
+                    s_i = local USize 0
+                    while s_i < self.pending_spaces.
+                        self.out.append ' '
+                        s_i <- s_i + 1
+                else
+                    when shouldInsertSpace self.prev_sig_tag tag (self.pending_spaces > 0).
+                        self.out.append ' '
+                self.pending_spaces <- 0
+                self.out.appendSlice text
+                self.at_line_start <- false
+                self.blank_line_count <- 0
+                self.prev_sig_tag <- tag
+
+private findTokStartingAt = fun toks: ptr $Rt slice tk/Token, off: U32 -> opt USize with [/mem/Read Rt].
+    lo = local USize 0
+    hi = local toks.len
+    while lo < hi.
+        mid = lo + (hi - lo) / 2
+        st = toks[mid].semantic.span.start
+        if st == off. return mid
+        else if st < off. lo <- mid + 1
+        else hi <- mid
+    null
+
+private findTokEndingAt = fun toks: ptr $Rt slice tk/Token, end_off: U32 -> opt USize with [/mem/Read Rt].
+    lo = local USize 0
+    hi = local toks.len
+    while lo < hi.
+        mid = lo + (hi - lo) / 2
+        en = toks[mid].semantic.span.end
+        if en == end_off. return mid
+        else if en < end_off. lo <- mid + 1
+        else hi <- mid
+    null
+
+private hasCommentInsideTokRange = fun
+    toks: ptr $Rt slice tk/Token
+    triv: ptr $Rv slice tk/Lexeme
+    start_ti: USize
+    end_ti: USize
+-> Bool with [/mem/Read Rt, /mem/Read Rv].
+    i = local start_ti
+    while i <= end_ti.
+        when i > start_ti and hasCommentInRange triv toks[i].leading. return true
+        when i < end_ti and hasCommentInRange triv toks[i].trailing. return true
+        i <- i + 1
+    false
+
+private formatTokSubrange = fun
+    R: Region
+    content: ptr $Rs slice U8
+    toks: ptr $Rt slice tk/Token
+    triv: ptr $Rv slice tk/Lexeme
+    plan: ptr $Rp (FmtPlan R)
+    start_ti: USize
+    end_ti: USize
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/Read Rt
+    /mem/Read Rv
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    em = local fmtEmitter content @out
+    ti = local start_ti
+    while ti <= end_ti.
+        t = toks[ti]
+        act = plan.actions[ti]
+        l_start = USize t.leading.start
+        l_len = USize t.leading.len
+        r_start = USize t.trailing.start
+        r_len = USize t.trailing.len
+        emit_l = ti > start_ti
+        emit_r = ti < end_ti
+
+        match act.
+            .keep => do
+                when emit_l.
+                    li = local USize 0
+                    while li < l_len.
+                        em.emitLexeme triv[l_start + li]
+                        li <- li + 1
+                when plan.glue_left[ti] and not em.at_line_start.
+                    em.pending_spaces <- 0
+                em.emitLexeme t.semantic
+                when emit_r.
+                    ri = local USize 0
+                    while ri < r_len.
+                        em.emitLexeme triv[r_start + ri]
+                        ri <- ri + 1
+            .skip_comma => do
+                when emit_l.
+                    li = local USize 0
+                    while li < l_len.
+                        em.emitLexeme triv[l_start + li]
+                        li <- li + 1
+                when emit_r.
+                    ri = local USize 0
+                    while ri < r_len.
+                        em.emitLexeme triv[r_start + ri]
+                        ri <- ri + 1
+            .skip_fun_lparen | .skip_expr_lparen => do
+                when emit_l.
+                    li = local USize 0
+                    while li < l_len.
+                        em.emitLexeme triv[l_start + li]
+                        li <- li + 1
+                when not em.at_line_start and em.pending_spaces == 0.
+                    when em.prev_sig_tag is val pt.
+                        when pt != .op_lparen and pt != .op_lbracket.
+                            em.pending_spaces <- 1
+                when emit_r.
+                    ri = local USize 0
+                    while ri < r_len.
+                        when triv[r_start + ri].id.tag != .space.
+                            em.emitLexeme triv[r_start + ri]
+                        ri <- ri + 1
+            .skip_fun_rparen | .skip_expr_rparen => do
+                when emit_l.
+                    li = local USize 0
+                    while li < l_len.
+                        when triv[l_start + li].id.tag != .space.
+                            em.emitLexeme triv[l_start + li]
+                        li <- li + 1
+                when emit_r.
+                    ri = local USize 0
+                    while ri < r_len.
+                        em.emitLexeme triv[r_start + ri]
+                        ri <- ri + 1
+                when ti < end_ti and not em.at_line_start and em.pending_spaces == 0.
+                    nt = toks[ti + 1].semantic.id.tag
+                    when
+                        nt != .op_rparen
+                        nt != .op_rbracket
+                        nt != .op_comma
+                        nt != .op_semi
+                        nt != .op_dot
+                        nt != .op_dot_star
+                        nt != .op_dot_qmark
+                        nt != .op_ellipsis
+                        nt != .op_lbracket
+                        nt != .op_lparen
+                        nt != .op_lbrace
+                    .
+                        em.pending_spaces <- 1
+        ti <- ti + 1
+    out
+
+private collectHeaderConjuncts = fun
+    R: Region
+    tree: ptr $Rc (cst/CstTree R)
+    nid: ids/NodeId
+    out: ptr $Ro (/mem/ArrayList R ids/NodeId)
+-> () with [/mem/Read Rc, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    n = tree.nodeAt nid
+    when cst/isBuiltinNode n .seq.
+        kc = tree.childCount nid
+        i = local USize 0
+        while i < kc.
+            collectHeaderConjuncts R tree (tree.childAt nid i) out
+            i <- i + 1
+        return
+    when
+        n.tag is .user u
+        u.kind == .infix
+        u.id.style == .standard
+        u.id.tag == .kw_and
+        n.children.len == 2
+    .
+        collectHeaderConjuncts R tree (tree.childAt nid 0) out
+        collectHeaderConjuncts R tree (tree.childAt nid 1) out
+        return
+    ;; Unwrap redundant grouping parens around a single conjunct (e.g. `(not a or b)` in an `and` chain)
+    cur = local nid
+    while true.
+        cn = tree.nodeAt cur
+        when cst/isPrefixStd cn .op_lparen and cn.children.len == 1 and cn.tokens.len == 2.
+            cur <- tree.childAt cur 0
+            continue
+        break
+    out.append cur
+
+private nodeContainsIsExpr = fun tree: ptr $Rc (cst/CstTree $R), nid: ids/NodeId -> Bool with [
+    /mem/Read Rc
+    /mem/Read R
+].
+    n = tree.nodeAt nid
+    when n.tag is .user u, u.id.style == .standard and u.id.tag == .kw_is.
+        return true
+    kc = tree.childCount nid
+    i = local USize 0
+    while i < kc.
+        when nodeContainsIsExpr tree (tree.childAt nid i). return true
+        i <- i + 1
+    false
+
+private lineByteLen = fun sf: ptr $Rs (sp/SourceFile $R), line_idx: U32 -> U32 with [
+    /mem/Read Rs
+    /mem/Read R
+].
+    li = USize line_idx
+    when li >= sf.lineCount (). return 0
+    sl = sf.lineSlice li
+    end_clean = local sl.len
+    while end_clean > 0 and (sl[end_clean - 1] == '\n' or sl[end_clean - 1] == '\r').
+        end_clean <- end_clean - 1
+    /instr/castWrap U32 end_clean
+
+private buildLayoutRewrites = fun
+    R: Region
+    sf: ptr $Rs (sp/SourceFile R)
+    stream: ptr $Rt (tk/TokenStream R)
+    tree: ptr $Rc (cst/CstTree R)
+    plan: ptr $Rp (FmtPlan R)
+-> /mem/ArrayList R (SpanRewrite R) with [
+    /mem/Read Rs
+    /mem/Read Rt
+    /mem/Read Rc
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R (SpanRewrite R)).empty
+    unwind defer do
+        rws = out.slice ()
+        di = local USize 0
+        while di < rws.len.
+            rws[di].text.deinit ()
+            di <- di + 1
+        out.deinit ()
+
+    toks = stream.tokenSlice ()
+    triv = stream.triviaSlice ()
+    content = sf.contentSlice ()
+    node_count = tree.nodes.len ()
+
+    ;; Collect candidate rewrites (guard headers and `with [...]` effect rows exceeding `max_line_width`)
+    ni = local USize 0
+    while ni < node_count.
+        nid = ids/NodeId.fromUSize ni
+        n = tree.nodeAt nid
+
+        ;; Long single-line `when` / `unless` / `if` / `while` headers -> indented multi-condition form
+        when
+            n.tag is .user u
+            u.kind == .prefix
+            u.id.style == .standard
+            u.id.tag == .kw_when or u.id.tag == .kw_unless or u.id.tag == .kw_if or u.id.tag == .kw_while
+        .
+            when n.children.len >= 2 and n.tokens.len >= 2.
+                kw_ti = (tree.tokenAt nid 0).toUSize ()
+                dot_ti = (tree.tokenAt nid 1).toUSize ()
+                when
+                    kw_ti < dot_ti
+                    dot_ti < toks.len
+                    tk/isStdTag toks[dot_ti].semantic.id .op_dot
+                .
+                    kw_pos = sf.lookupPos toks[kw_ti].semantic.span.start
+                    dot_pos = sf.lookupPos toks[dot_ti].semantic.span.end
+                    ;; Only rewrite single-line headers that exceed `max_line_width` and contain no comments
+                    when
+                        kw_pos.line == dot_pos.line
+                        lineByteLen sf kw_pos.line > max_line_width
+                    .
+                        unless hasCommentInsideTokRange toks triv kw_ti dot_ti.
+                            cond_nid = tree.childAt nid 0
+                            ;; Avoid splitting `else if` on same line as `else` (keep `else if` intact on its keyword line)
+                            is_else_if = kw_ti > 0 and tk/isStdTag toks[kw_ti - 1].semantic.id .kw_else and (sf.lookupPos toks[kw_ti - 1].semantic.span.end).line == kw_pos.line
+                            unless is_else_if.
+                                conjs = local (/mem/ArrayList R ids/NodeId).empty
+                                defer conjs.deinit ()
+                                collectHeaderConjuncts R tree cond_nid @conjs
+                                when conjs.len () >= 2.
+                                    ;; Do not split across `is` bindings if any conjunct mixes `or` in a subtle way; standard `and` chains with `is` work cleanly in comma headers
+                                    _ = nodeContainsIsExpr tree cond_nid
+                                    base_ind = kw_pos.indent
+                                    pool = local (pp/DocPool R).init ()
+                                    defer pool.deinit ()
+                                    c_docs = local (/mem/ArrayList R pp/DocId).empty
+                                    defer c_docs.deinit ()
+                                    all_ok = local true
+                                    ci = local USize 0
+                                    while ci < conjs.len ().
+                                        cn = tree.nodeAt conjs[ci]
+                                        cs_opt = findTokStartingAt toks cn.span.start
+                                        ce_opt = findTokEndingAt toks cn.span.end
+                                        if
+                                            cs_opt is val cst_i
+                                            ce_opt is val cen_i
+                                            cst_i <= cen_i
+                                        .
+                                            piece = local formatTokSubrange R content toks triv plan cst_i cen_i
+                                            c_docs.append (pool.text (piece.slice ()))
+                                            piece.deinit ()
+                                        else
+                                            all_ok <- false
+                                            break
+                                        ci <- ci + 1
+                                    when all_ok and c_docs.len () >= 2.
+                                        kw_txt = sp/sliceSpan content toks[kw_ti].semantic.span
+                                        body_doc = pool.nest 4 (pool.concat (pool.hardline ()) (pool.join (pool.hardline ()) (c_docs.slice ())))
+                                        full_doc = pool.concat (pool.text kw_txt) (pool.concat body_doc (pool.concat (pool.hardline ()) (pool.text ".")))
+                                        rendered = local (/mem/ArrayList R U8).empty
+                                        pool.render full_doc max_line_width base_ind base_ind @rendered
+                                        body_same_line = dot_ti + 1 < toks.len and (sf.lookupPos toks[dot_ti + 1].semantic.span.start).line == dot_pos.line
+                                        out.append (SpanRewrite R){
+                                            .start_tok = kw_ti
+                                            .end_tok = dot_ti
+                                            .text = rendered
+                                            .force_newline_after = body_same_line
+                                            .after_indent = base_ind + 4
+                                        }
+
+        ;; Long single-line `with [...]` effect/constraint rows -> indented multi-line `[...]`
+        when cst/isPrefixStd n .kw_with and n.children.len == 1 and n.tokens.len >= 1.
+            br_nid = tree.childAt nid 0
+            br_n = tree.nodeAt br_nid
+            when
+                cst/isPrefixStd br_n .op_lbracket
+                br_n.children.len >= 2
+                br_n.tokens.len >= 2
+            .
+                with_ti = (tree.tokenAt nid 0).toUSize ()
+                open_ti = (tree.tokenAt br_nid 0).toUSize ()
+                close_ti = (tree.tokenAt br_nid (USize br_n.tokens.len - 1)).toUSize ()
+                when
+                    open_ti < close_ti
+                    close_ti < toks.len
+                    tk/isStdTag toks[close_ti].semantic.id .op_rbracket
+                .
+                    open_pos = sf.lookupPos toks[open_ti].semantic.span.start
+                    close_pos = sf.lookupPos toks[close_ti].semantic.span.end
+                    when
+                        open_pos.line == close_pos.line
+                        lineByteLen sf open_pos.line > max_line_width
+                    .
+                        unless hasCommentInsideTokRange toks triv open_ti close_ti.
+                            base_ind = (sf.lookupPos toks[with_ti].semantic.span.start).indent
+                            pool = local (pp/DocPool R).init ()
+                            defer pool.deinit ()
+                            e_docs = local (/mem/ArrayList R pp/DocId).empty
+                            defer e_docs.deinit ()
+                            all_ok = local true
+                            ei = local USize 0
+                            while ei < USize br_n.children.len.
+                                en = tree.nodeAt (tree.childAt br_nid ei)
+                                es_opt = findTokStartingAt toks en.span.start
+                                ee_opt = findTokEndingAt toks en.span.end
+                                if es_opt is val est_i and ee_opt is val een_i and est_i <= een_i.
+                                    piece = local formatTokSubrange R content toks triv plan est_i een_i
+                                    e_docs.append (pool.text (piece.slice ()))
+                                    piece.deinit ()
+                                else
+                                    all_ok <- false
+                                    break
+                                ei <- ei + 1
+                            when all_ok and e_docs.len () >= 2.
+                                items_doc = pool.nest 4 (pool.concat (pool.hardline ()) (pool.join (pool.hardline ()) (e_docs.slice ())))
+                                full_doc = pool.concat (pool.text "[") (pool.concat items_doc (pool.concat (pool.hardline ()) (pool.text "]")))
+                                rendered = local (/mem/ArrayList R U8).empty
+                                pool.render full_doc max_line_width base_ind base_ind @rendered
+                                out.append (SpanRewrite R){
+                                    .start_tok = open_ti
+                                    .end_tok = close_ti
+                                    .text = rendered
+                                }
+        ni <- ni + 1
+
+    ;; Sort rewrites by start_tok ascending and drop any overlapping inner rewrites
+    n_rw = out.len ()
+    when n_rw > 1.
+        i = local USize 1
+        while i < n_rw.
+            j = local i
+            while j > 0 and out[j - 1].start_tok > out[j].start_tok.
+                tmp = out[j - 1]
+                out[j - 1] <- out[j]
+                out[j] <- tmp
+                j <- j - 1
+            i <- i + 1
+
+        filtered = local (/mem/ArrayList R (SpanRewrite R)).empty
+        last_end = local (opt USize) null
+        fi = local USize 0
+        while fi < n_rw.
+            rw = out[fi]
+            overlaps = match last_end.
+                val le => rw.start_tok <= le
+                null => false
+            if overlaps.
+                tmp_rw = local rw
+                tmp_rw.text.deinit ()
+            else
+                last_end <- rw.end_tok
+                filtered.append rw
+            fi <- fi + 1
+        out.deinit ()
+        return filtered
+
+    out
+
+private fmtEmitter = fun content: ptr $Rs slice U8, out: ptr $Ro (/mem/ArrayList $Ra U8) -> FmtEmitter Rs Ro Ra.
+    (FmtEmitter Rs Ro Ra){
+        .content = content
+        .out = out
+    }
+
+;;; pre-normalizes CRLF/CR line endings to LF and expands tab characters outside
+;;; string/codepoint literals to 4 spaces before `SourceFile` encoding validation
+public preNormalizeText = fun R: Region, input: ptr $Ri slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        unwind defer out.deinit ()
+        out.ensureCapacity input.len
+
+        in_string = local false
+        in_char = local false
+        i = local USize 0
+        while i < input.len.
+            c = input[i]
+            when in_string.
+                when c == '\\' and i + 1 < input.len.
+                    out.append c
+                    i <- i + 1
+                    out.append input[i]
+                    i <- i + 1
+                    continue
+                when c == '"'. in_string <- false
+                out.append c
+                i <- i + 1
+                continue
+            when in_char.
+                when c == '\\' and i + 1 < input.len.
+                    out.append c
+                    i <- i + 1
+                    out.append input[i]
+                    i <- i + 1
+                    continue
+                when c == '\''. in_char <- false
+                out.append c
+                i <- i + 1
+                continue
+            when i == 0 and c == '#' and i + 1 < input.len and input[i + 1] == '!'.
+                ;; shebang line at start of file; strip CR and expand tabs to 4 spaces
+                while i < input.len and input[i] != '\n'.
+                    ch = input[i]
+                    if ch == '\r'. ()
+                    else if ch == '\t'. out.appendSlice "    "
+                    else out.append ch
+                    i <- i + 1
+                when i < input.len and input[i] == '\n'.
+                    out.append '\n'
+                    i <- i + 1
+                continue
+            when c == ';' and i + 1 < input.len and input[i + 1] == ';'.
+                ;; comment until end of line; strip CR and expand tabs to 4 spaces
+                while i < input.len and input[i] != '\n'.
+                    ch = input[i]
+                    if ch == '\r'. ()
+                    else if ch == '\t'. out.appendSlice "    "
+                    else out.append ch
+                    i <- i + 1
+                when i < input.len and input[i] == '\n'.
+                    out.append '\n'
+                    i <- i + 1
+                continue
+            when c == '\\' and i + 1 < input.len and input[i + 1] == '\\'.
+                ;; multiline string line: strip CR before LF, preserve tabs verbatim
+                while i < input.len and input[i] != '\n'.
+                    ch = input[i]
+                    if ch == '\r' and i + 1 < input.len and input[i + 1] == '\n'. ()
+                    else out.append ch
+                    i <- i + 1
+                when i < input.len and input[i] == '\n'.
+                    out.append '\n'
+                    i <- i + 1
+                continue
+            when c == '"'.
+                in_string <- true
+                out.append c
+                i <- i + 1
+                continue
+            ;; only treat genuine closed codepoint literals (`'x'`, `'\n'`, `'\xHH'`, `'\u{...}'`) as char literals,
+            ;; NOT symbols (`'Symbol`) or escaped keyword symbols (`'\fun`)
+            when c == '\'' and i + 2 < input.len.
+                is_char_lit = local false
+                if
+                    input[i + 1] != '\\'
+                    input[i + 1] != '\n'
+                    input[i + 1] != '\r'
+                    input[i + 2] == '\''
+                .
+                    is_char_lit <- true
+                else when input[i + 1] == '\\' and i + 3 < input.len.
+                    esc = input[i + 2]
+                    if input[i + 3] == '\''.
+                        is_char_lit <- true
+                    else if esc == 'x' and i + 5 < input.len and input[i + 5] == '\''.
+                        is_char_lit <- true
+                    else when esc == 'u' and input[i + 3] == '{'.
+                        j = local i + 4
+                        while j < input.len and input[j] != '}' and input[j] != '\n'.
+                            j <- j + 1
+                        when j + 1 < input.len and input[j] == '}' and input[j + 1] == '\''.
+                            is_char_lit <- true
+                when is_char_lit.
+                    in_char <- true
+                    out.append c
+                    i <- i + 1
+                    continue
+            when c == '\r'.
+                when i + 1 < input.len and input[i + 1] == '\n'.
+                    i <- i + 1
+                out.append '\n'
+                i <- i + 1
+                continue
+            when c == '\t'.
+                out.appendSlice "    "
+                i <- i + 1
+                continue
+            out.append c
+            i <- i + 1
+        out
+
+;;; formats `source_text` into canonical Tess style.
+;;; Validates clean CST parse before formatting; unwinds `/ctrl/Reject` on syntax/encoding error
+;;; (emitting diagnostics to `DiagSink R`), or `/ctrl/Err` on allocation failure.
+public formatSource = fun
+    R: Region
+    file_label: ptr $Rl slice U8
+    source_text: ptr $Rs slice U8
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rl
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Reject
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    when source_text.len == 0. return out
+
+    normalized = local preNormalizeText R source_text
+    defer normalized.deinit ()
+
+    sf_opt : opt (sp/SourceFile R) = ((sp/SourceFile R).init file_label (normalized.slice ())) catch null
+    sf = local (sf_opt orelse do
+        msg = local (/mem/ArrayList R U8).empty
+        defer msg.deinit ()
+        le = if sp/validateSourceBytes (normalized.slice ()) is val ve.
+            dg/SourceLoadError{
+                .kind = if ve.kind == .tab_character. .tab_character else .invalid_utf8
+                .line = ve.line + 1
+                .column = ve.column + 1
+            }
+        else
+            dg/SourceLoadError{ .kind = .invalid_utf8 }
+        dg/formatSourceLoadError "source file" file_label le true @msg
+        dg/emitErrorBuf R sp/SourceSpan{ .source = ids/SourceId.invalid, .span = sp/span_none } (msg.slice ())
+        unwind ())
+    defer sf.deinit ()
+
+    sid = ids/SourceId.fromUSize 0
+    ;; scan full lossless token stream (including leading/trailing trivia)
+    stream = local lex/scanSource R sid @sf
+    defer stream.deinit ()
+
+    ;; validate clean CST parse before formatting
+    tree = local psr/parseTokenStream R sid @sf @stream
+    defer tree.deinit ()
+
+    ;; emit formatted text from lossless token + trivia stream with style normalizations
+    plan = local buildTokActions R @sf @stream @tree
+    defer plan.deinit ()
+
+    rewrites = local buildLayoutRewrites R @sf @stream @tree @plan
+    defer do
+        rws = rewrites.slice ()
+        ri_d = local USize 0
+        while ri_d < rws.len.
+            rws[ri_d].text.deinit ()
+            ri_d <- ri_d + 1
+        rewrites.deinit ()
+
+    raw = local (/mem/ArrayList R U8).empty
+    defer raw.deinit ()
+    raw.ensureCapacity (normalized.len () + 16)
+
+    content = sf.contentSlice ()
+    em = local fmtEmitter content @raw
+    toks = stream.tokenSlice ()
+    triv = stream.triviaSlice ()
+    rw_idx = local USize 0
+    rws_sl = rewrites.slice ()
+    ti = local USize 0
+    while ti < toks.len.
+        while rw_idx < rws_sl.len and rws_sl[rw_idx].start_tok < ti.
+            rw_idx <- rw_idx + 1
+        when rw_idx < rws_sl.len and rws_sl[rw_idx].start_tok == ti.
+            rw = rws_sl[rw_idx]
+            ;; Emit leading trivia of start_tok verbatim to preserve blank lines & leading comments
+            t_start = toks[rw.start_tok]
+            ls0 = USize t_start.leading.start
+            ll0 = USize t_start.leading.len
+            li0 = local USize 0
+            while li0 < ll0.
+                em.emitLexeme triv[ls0 + li0]
+                li0 <- li0 + 1
+            if em.at_line_start.
+                sp_i = local USize 0
+                while sp_i < em.pending_spaces.
+                    em.out.append ' '
+                    sp_i <- sp_i + 1
+            else when em.pending_spaces > 0.
+                em.out.append ' '
+            em.pending_spaces <- 0
+            em.out.appendSlice (rws_sl[rw_idx].text.slice ())
+            em.at_line_start <- false
+            em.blank_line_count <- 0
+            t_end = toks[rw.end_tok]
+            em.prev_sig_tag <- t_end.semantic.id.tag
+            rs0 = USize t_end.trailing.start
+            rl0 = USize t_end.trailing.len
+            ri0 = local USize 0
+            while ri0 < rl0.
+                em.emitLexeme triv[rs0 + ri0]
+                ri0 <- ri0 + 1
+            when rw.force_newline_after and not em.at_line_start.
+                em.out.append '\n'
+                em.at_line_start <- true
+                em.blank_line_count <- 0
+                em.pending_spaces <- USize rw.after_indent
+                em.prev_sig_tag <- null
+            ti <- rw.end_tok + 1
+            rw_idx <- rw_idx + 1
+            continue
+
+        t = toks[ti]
+        act = plan.actions[ti]
+        l_start = USize t.leading.start
+        l_len = USize t.leading.len
+        r_start = USize t.trailing.start
+        r_len = USize t.trailing.len
+
+        match act.
+            .keep => do
+                li = local USize 0
+                while li < l_len.
+                    em.emitLexeme triv[l_start + li]
+                    li <- li + 1
+                when plan.glue_left[ti] and not em.at_line_start.
+                    em.pending_spaces <- 0
+                em.emitLexeme t.semantic
+                ri = local USize 0
+                while ri < r_len.
+                    em.emitLexeme triv[r_start + ri]
+                    ri <- ri + 1
+            .skip_comma => do
+                li = local USize 0
+                while li < l_len.
+                    em.emitLexeme triv[l_start + li]
+                    li <- li + 1
+                when
+                    r_len > 0
+                    triv[r_start].id.tag == .comment
+                    not em.at_line_start
+                    em.pending_spaces == 0
+                .
+                    em.pending_spaces <- 1
+                ri = local USize 0
+                while ri < r_len.
+                    em.emitLexeme triv[r_start + ri]
+                    ri <- ri + 1
+            .skip_fun_lparen => do
+                li = local USize 0
+                while li < l_len.
+                    em.emitLexeme triv[l_start + li]
+                    li <- li + 1
+                when not em.at_line_start and em.pending_spaces == 0.
+                    em.pending_spaces <- 1
+                ri = local USize 0
+                while ri < r_len.
+                    when triv[r_start + ri].id.tag != .space.
+                        em.emitLexeme triv[r_start + ri]
+                    ri <- ri + 1
+            .skip_fun_rparen => do
+                li = local USize 0
+                while li < l_len.
+                    when triv[l_start + li].id.tag != .space.
+                        em.emitLexeme triv[l_start + li]
+                    li <- li + 1
+                ri = local USize 0
+                while ri < r_len.
+                    em.emitLexeme triv[r_start + ri]
+                    ri <- ri + 1
+                when ti + 1 < toks.len and not em.at_line_start and em.pending_spaces == 0.
+                    nt = toks[ti + 1].semantic.id.tag
+                    when nt == .op_arrow or nt == .kw_with.
+                        em.pending_spaces <- 1
+            .skip_expr_lparen => do
+                li = local USize 0
+                while li < l_len.
+                    em.emitLexeme triv[l_start + li]
+                    li <- li + 1
+                when not em.at_line_start and em.pending_spaces == 0.
+                    when em.prev_sig_tag is val pt.
+                        when pt != .op_lparen and pt != .op_lbracket.
+                            em.pending_spaces <- 1
+                ri = local USize 0
+                while ri < r_len.
+                    when triv[r_start + ri].id.tag != .space.
+                        em.emitLexeme triv[r_start + ri]
+                    ri <- ri + 1
+            .skip_expr_rparen => do
+                li = local USize 0
+                while li < l_len.
+                    when triv[l_start + li].id.tag != .space.
+                        em.emitLexeme triv[l_start + li]
+                    li <- li + 1
+                ri = local USize 0
+                while ri < r_len.
+                    em.emitLexeme triv[r_start + ri]
+                    ri <- ri + 1
+                when ti + 1 < toks.len and not em.at_line_start and em.pending_spaces == 0.
+                    nt = toks[ti + 1].semantic.id.tag
+                    when
+                        nt != .op_rparen
+                        nt != .op_rbracket
+                        nt != .op_comma
+                        nt != .op_semi
+                        nt != .op_dot
+                        nt != .op_dot_star
+                        nt != .op_dot_qmark
+                        nt != .op_ellipsis
+                        nt != .op_lbracket
+                        nt != .op_lparen
+                        nt != .op_lbrace
+                    .
+                        em.pending_spaces <- 1
+        ti <- ti + 1
+
+    ;; Trim trailing blank lines and guarantee a single trailing newline
+    sl = raw.slice ()
+    end_i = local sl.len
+    while end_i > 0.
+        ch = sl[end_i - 1]
+        when ch == U8 '\n' or ch == U8 ' ' or ch == U8 '\t'.
+            end_i <- end_i - 1
+            continue
+        break
+    when end_i > 0.
+        out.ensureCapacity (end_i + 1)
+        out.appendSlice sl[0 ..< end_i]
+        out.append (U8 '\n')
+    out
+
+test format_idempotent = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        messy = ";;; doc comment   \r\n\r\n\r\n\r\npublic Empty = struct {   }\r\npublic Point = struct {.x: I32, .y: I32}\r\npublic add = fun ( a: I32 ,  b: I32 ) -> I32.   \r\n\ta +   b   ;; inline comment  \r\n\r\n\r\n"
+        expected = ";;; doc comment\n\npublic Empty = struct {}\npublic Point = struct { .x: I32, .y: I32 }\npublic add = fun a: I32, b: I32 -> I32.\n    a + b ;; inline comment\n"
+        dlist = local (dg/DiagList 'C).empty
+        defer dlist.deinit ()
+        r1 = local (dg/collectDiags 'C (@dlist). fun ().
+            (formatSource 'C "messy.tess" messy) catch unreachable)
+        defer r1.deinit ()
+        /testing/expectEqualStrings expected (r1.slice ())
+        r2 = local (dg/collectDiags 'C (@dlist). fun ().
+            (formatSource 'C "messy.tess" (r1.slice ())) catch unreachable)
+        defer r2.deinit ()
+        /testing/expectEqualStrings expected (r2.slice ())
+
+private expectFmtCase = fun src: ptr 'Constant slice U8, expected: ptr 'Constant slice U8 -> () with [
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    dlist = local (dg/DiagList 'C).empty
+    defer dlist.deinit ()
+    r1 = local (dg/collectDiags 'C (@dlist). fun ().
+        (formatSource 'C "fmt_case.tess" src) catch unreachable)
+    defer r1.deinit ()
+    /testing/expectEqualStrings expected (r1.slice ())
+    r2 = local (dg/collectDiags 'C (@dlist). fun ().
+        (formatSource 'C "fmt_case.tess" (r1.slice ())) catch unreachable)
+    defer r2.deinit ()
+    /testing/expectEqualStrings expected (r2.slice ())
+
+test format_trailing_commas_and_fun_parens = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        ;; Strip multiline trailing commas (including before inline comments and closing braces/brackets)
+        expectFmtCase
+            "Point = struct {\n    .x: I32, ;; x\n    .y: I32,\n}\nxs = [\n    1,\n    2,\n]\nRowEff = [/mem/Read 'C, ]\np = { .a = 1, }\n"
+            "Point = struct {\n    .x: I32 ;; x\n    .y: I32\n}\nxs = [\n    1\n    2\n]\nRowEff = [/mem/Read 'C]\np = { .a = 1 }\n"
+
+        ;; Preserve same-line commas in inline structs, arrays, tuples, and param lists
+        expectFmtCase
+            "q = struct { .x: I32, .y: I32 }\narr = [1, 2, 3]\ntup = (1, 2)\nadd = fun a: I32, b: I32 -> I32. a + b\n"
+            "q = struct { .x: I32, .y: I32 }\narr = [1, 2, 3]\ntup = (1, 2)\nadd = fun a: I32, b: I32 -> I32. a + b\n"
+
+        ;; Strip single-line outer fun (...) parens, including tight spacing and nested parens
+        expectFmtCase
+            "f1 = fun (a: I32, b: I32) -> I32. a + b\nf2 = fun (a, b). a + b\nf3 = fun ((a: I32)) -> I32. a\nf4 = fun(a: I32)-> I32. a\n"
+            "f1 = fun a: I32, b: I32 -> I32. a + b\nf2 = fun a, b. a + b\nf3 = fun a: I32 -> I32. a\nf4 = fun a: I32 -> I32. a\n"
+
+        ;; Preserve unit params, nested fun param types, default values, and multiline param parens
+        expectFmtCase
+            "u = fun () -> I32. 0\nho = fun (f: fun I32 -> I32) -> I32. f 1\ndef = fun (x: I32 = 0) -> I32. x\nml = fun (\n    a: I32,\n    b: I32,\n) -> I32. a + b\n"
+            "u = fun () -> I32. 0\nho = fun (f: fun I32 -> I32) -> I32. f 1\ndef = fun (x: I32 = 0) -> I32. x\nml = fun (\n    a: I32\n    b: I32\n) -> I32. a + b\n"
+
+test format_redundant_parens = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        ;; Strip safe redundant parens on modifiers (`use`), local/shared, not, bnot, bitwise/arith/cmp/logic, headers
+        expectFmtCase
+            "f = fun a: U32, b: U32, ok: Bool -> Bool.\n    use (/ops/Eq.derive Self)\n    use (my_inst)\n    x = local (a + b)\n    m = bnot (a - 1)\n    y = x band (bnot m)\n    when (y band b) != 0.\n        return not (ok)\n    when (not ok) or (a < b).\n        return (a + b) >= m\n    match (ok).\n        true => not (f a b ok)\n        false => false\n"
+            "f = fun a: U32, b: U32, ok: Bool -> Bool.\n    use /ops/Eq.derive Self\n    use my_inst\n    x = local a + b\n    m = bnot a - 1\n    y = x band bnot m\n    when y band b != 0.\n        return not ok\n    when not ok or a < b.\n        return a + b >= m\n    match ok.\n        true => not f a b ok\n        false => false\n"
+
+        ;; Preserve semantically required or clarity-preserving parens, 1-tuples, fun-type tuple params, and symbol/tab handling
+        expectFmtCase
+            "g = fun a: Bool, b: Bool, c: Bool, x: U32, y: U32, z: U32 -> Bool.\n    p = a and (b or c)\n    q = not ((a and b))\n    r = (x band y) bxor z\n    s = bnot (x bor y)\n    v = local (opt U32) null\n    w = local (ArrayList R U8).empty\n    sl = (@arr)[0 ..< 4]\n    sym = 'Foo\n\tsym2 = 'Bar\n    t1 = (x,)\n    t1m = (\n        x,\n    )\n    p or q or r == s\nT1 = fun (I32,) -> I32\nT2 = fun (I32, I32) -> I32\nT3 = fun ((I32, I32)) -> I32\n"
+            "g = fun a: Bool, b: Bool, c: Bool, x: U32, y: U32, z: U32 -> Bool.\n    p = a and (b or c)\n    q = not (a and b)\n    r = (x band y) bxor z\n    s = bnot (x bor y)\n    v = local (opt U32) null\n    w = local (ArrayList R U8).empty\n    sl = (@arr)[0 ..< 4]\n    sym = 'Foo\n    sym2 = 'Bar\n    t1 = (x,)\n    t1m = (\n        x,\n    )\n    p or q or r == s\nT1 = fun (I32,) -> I32\nT2 = fun (I32, I32) -> I32\nT3 = fun (I32, I32) -> I32\n"
+
+test format_shebang = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        ;; Preserve leading `#!`, trim trailing spaces & CRLF, handle quotes in shebang, collapse extra blank lines
+        expectFmtCase
+            "#!/usr/bin/env -S tess run --entry=\"main\"   \r\n\r\n\r\npublic main = fun () -> ().\r\n\t()\r\n"
+            "#!/usr/bin/env -S tess run --entry=\"main\"\n\npublic main = fun () -> ().\n    ()\n"
+
+        ;; Shebang-only file formats cleanly with a single trailing newline
+        expectFmtCase
+            "#!/usr/bin/env -S tess run   \r\n\r\n"
+            "#!/usr/bin/env -S tess run\n"
+
+test format_tight_collections = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        ;; Canonicalize Type { ... } to Type{ ... } and strip newly redundant parens
+        expectFmtCase
+            "a = Foo {}\nb = Foo { .x = 1 }\nc = Foo{.x = 1}\nd = .ok (Foo {})\ne = .ok (cst/UserTag { .a = 1, .b = 2 })\nf = (Foo { .x = 1 }).x\ng = (Foo {}).*\nh = (Foo {})[0]\n"
+            "a = Foo{}\nb = Foo{ .x = 1 }\nc = Foo{ .x = 1 }\nd = .ok Foo{}\ne = .ok cst/UserTag{ .a = 1, .b = 2 }\nf = Foo{ .x = 1 }.x\ng = Foo{}.*\nh = Foo{}[0]\n"
+
+        ;; Multiline struct literals strip outer parens when ( and ) align with inner start/end lines
+        expectFmtCase
+            "run = fun () -> ().\n    xs.append (CstNode {\n        .tag = t\n        .span = s\n    })\n    ys.append (CstNode {\n        .tag = t\n    }) ;; keep comment\n"
+            "run = fun () -> ().\n    xs.append CstNode{\n        .tag = t\n        .span = s\n    }\n    ys.append CstNode{\n        .tag = t\n    } ;; keep comment\n"
+
+        ;; Generic type constructors keep inner type parens while stripping outer parens
+        expectFmtCase
+            "a = local (ArrayList R U8) {}\nb = f ((ArrayList R U8) { .len = 0 })\nc = g ((proj/Manifest R) {\n    .name = \"x\"\n})\n"
+            "a = local (ArrayList R U8){}\nb = f (ArrayList R U8){ .len = 0 }\nc = g (proj/Manifest R){\n    .name = \"x\"\n}\n"
+
+        ;; Tight paren calls preserve spacing and strip redundant outer parens
+        expectFmtCase
+            "a = .ok (f())\nb = f (g(x))\nc = f(a, b)\nd = f(x,)\ne = f((Foo{}))\nf = f ()\n"
+            "a = .ok f()\nb = f g(x)\nc = f(a, b)\nd = f(x,)\ne = f(Foo{})\nf = f ()\n"
+
+        ;; Preserve spacing for multi-arg calls, lowercase callees, struct/union/enum keywords, and comments
+        expectFmtCase
+            "P = struct [/attr/bitpacked] { .x: U4 }\nrun = fun () -> ().\n    self.set i { .x = 1 }\n    self.append { .tag = .ok }\n    x = Foo ;; keep comment\n        {}\n"
+            "P = struct [/attr/bitpacked] { .x: U4 }\nrun = fun () -> ().\n    self.set i { .x = 1 }\n    self.append { .tag = .ok }\n    x = Foo ;; keep comment\n        {}\n"
+
+test format_wadler_leijen_line_breaking = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        ;; Long `when ... and ...` splits into indented multi-condition clauses and unwraps `or` parens
+        long_when = "run = fun () -> ().\n    when cs[i].src_frame_idx == cap.src_frame_idx and cs[i].src_slot == cap.src_slot and cs[i].has_pack_elem == cap.has_pack_elem and (not cap.has_pack_elem or cs[i].pack_elem_idx == cap.pack_elem_idx).\n        return true\n"
+        want_when = "run = fun () -> ().\n    when\n        cs[i].src_frame_idx == cap.src_frame_idx\n        cs[i].src_slot == cap.src_slot\n        cs[i].has_pack_elem == cap.has_pack_elem\n        not cap.has_pack_elem or cs[i].pack_elem_idx == cap.pack_elem_idx\n    .\n        return true\n"
+        expectFmtCase long_when want_when
+
+        ;; Long `with [...]` effect row breaks onto indented lines without trailing commas
+        long_with = "public f = fun a: I32, b: I32 -> I32 with [/mem/Read Ra, /mem/ReadWrite Rb, /mem/Alloc Rb, /fs/FsRead Rb, /fs/FsWrite Rb, /ctrl/Err].\n    a + b\n"
+        want_with = "public f = fun a: I32, b: I32 -> I32 with [\n    /mem/Read Ra\n    /mem/ReadWrite Rb\n    /mem/Alloc Rb\n    /fs/FsRead Rb\n    /fs/FsWrite Rb\n    /ctrl/Err\n].\n    a + b\n"
+        expectFmtCase long_with want_with
+
+        ;; Short lines stay single-line
+        short_fn = "public f = fun a: I32, b: I32 -> I32 with [/mem/Read Ra, /ctrl/Err].\n    when a > 0 and b > 0. return a + b\n    0\n"
+        expectFmtCase short_fn short_fn

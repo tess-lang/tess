@@ -1,0 +1,3095 @@
+;;; Structured MIR -> SPIR-V 1.6 function body emitter
+
+ids = ~/core/ids
+tgt = ~/core/target
+mids = ~/mir/ids
+mty = ~/mir/types
+minst = ~/mir/inst
+mmod = ~/mir/module
+enc = ~/spv/enc
+sty = ~/spv/types
+
+public GlobalInfo = struct {
+    .var_id: U32 = 0
+    .storage_class: enc/StorageClass = .private_sc
+    .pointee_spv_ty: U32 = 0
+    .mir_ty: mids/MirTypeId = mids/MirTypeId.invalid
+    ;;; true when a non-struct global (e.g. bare `buffer F32` or `F32` in `Uniform`/`StorageBuffer`/`PushConstant`)
+    ;;; was wrapped in a 1-field `Block`-decorated `OpTypeStruct` (requiring an extra `0` index in `OpAccessChain`)
+    .wrapped_in_block: Bool = false
+}
+
+public FuncInfo = struct {
+    .func_id: U32 = 0
+    .fn_ty_id: U32 = 0
+    .ret_spv_ty: U32 = 0
+}
+
+public EmitState = fun R: Region -> Type.
+    newtype struct {
+        .mb: enc/ModuleBuilder R = (enc/ModuleBuilder R).init ()
+        .tc: sty/TypeCache R = (sty/TypeCache R).init ()
+        .glsl_ext_id: U32 = 0
+        .globals: /mem/ArrayList R GlobalInfo = (/mem/ArrayList R GlobalInfo).empty
+        .funcs: /mem/ArrayList R FuncInfo = (/mem/ArrayList R FuncInfo).empty
+        .fn_can_unwind: /mem/ArrayList R Bool = (/mem/ArrayList R Bool).empty
+        .entry_uses_eh: /mem/ArrayList R Bool = (/mem/ArrayList R Bool).empty
+        .module_uses_eh: Bool = false
+        .eh_active_var: U32 = 0
+        .eh_tag_var: U32 = 0
+        .eh_payload_vars: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    } with
+        init = fun () -> Self. Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.mb.deinit ()
+            self.tc.deinit ()
+            self.globals.deinit ()
+            self.funcs.deinit ()
+            self.fn_can_unwind.deinit ()
+            self.entry_uses_eh.deinit ()
+            self.eh_payload_vars.deinit ()
+
+private PtrInfo = struct {
+    .spv_id: U32 = 0
+    .storage_class: enc/StorageClass = .function
+    .pointee_mir_ty: mids/MirTypeId = mids/MirTypeId.invalid
+    ;;; true when `spv_id` points to a synthetic 1-member Block wrapper around `pointee_mir_ty`
+    .wrapped_in_block: Bool = false
+    ;;; true when `spv_id` points to a member inside a Block (`.member` layout mode rather than `.block`)
+    .is_member: Bool = false
+    ;;; true when `spv_id` was produced by dynamic indexing into a `UniformConstant` descriptor array
+    .non_uniform: Bool = false
+}
+
+private LabelTarget = struct {
+    .kind: mmod/MirLabelKind = .block
+    ;;; target SPIR-V label for `br`/`br_if` (merge block for `.block`, continue block for `.loop_lbl`)
+    .branch_label: U32 = 0
+    ;;; optional `OpVariable Function` storing the value carried by `br`/`br_if`
+    .result_var: opt U32 = null
+    .payload_ty: mids/MirTypeId = mids/MirTypeId.invalid
+}
+
+private LoopFrame = struct {
+    .merge_lbl: U32 = 0
+    .continue_lbl: U32 = 0
+    .break_lid: opt mids/LabelId = null
+    .continue_lid: opt mids/LabelId = null
+    .is_try_table: Bool = false
+}
+
+private SavedEhPayload = struct {
+    .tag_idx: USize = 0
+    .spv_ty: U32 = 0
+    .save_var: U32 = 0
+}
+
+private FnCtx = fun R: Region -> Type.
+    newtype struct {
+        .entry_vars: enc/WordBuf R = (enc/WordBuf R).empty
+        .code: enc/WordBuf R = (enc/WordBuf R).empty
+
+        .local_vars: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .local_ssa_vals: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .slot_vars: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .inst_vals: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .ptr_infos: /mem/ArrayList R (opt PtrInfo) = (/mem/ArrayList R (opt PtrInfo)).empty
+        .label_targets: /mem/ArrayList R (opt LabelTarget) = (/mem/ArrayList R (opt LabelTarget)).empty
+        .exn_snaps: /mem/ArrayList R SavedEhPayload = (/mem/ArrayList R SavedEhPayload).empty
+        .local_exn_snap_start: /mem/ArrayList R USize = (/mem/ArrayList R USize).empty
+        .local_exn_snap_len: /mem/ArrayList R USize = (/mem/ArrayList R USize).empty
+        .inst_exn_local: /mem/ArrayList R (opt USize) = (/mem/ArrayList R (opt USize)).empty
+        .reachable_tags: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+
+        .ret_spv_ty: U32 = 0
+        .ret_is_void: Bool = true
+        .br_target_var: U32 = 0
+        .loop_stack: /mem/ArrayList R LoopFrame = (/mem/ArrayList R LoopFrame).empty
+        .try_depth: USize = 0
+
+        .block_terminated: Bool = false
+    } with
+        init = fun () -> Self. Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.entry_vars.deinit ()
+            self.code.deinit ()
+            self.local_vars.deinit ()
+            self.local_ssa_vals.deinit ()
+            self.slot_vars.deinit ()
+            self.inst_vals.deinit ()
+            self.ptr_infos.deinit ()
+            self.label_targets.deinit ()
+            self.exn_snaps.deinit ()
+            self.local_exn_snap_start.deinit ()
+            self.local_exn_snap_len.deinit ()
+            self.inst_exn_local.deinit ()
+            self.reachable_tags.deinit ()
+            self.loop_stack.deinit ()
+
+private isBlkStorageClass = fun sc: enc/StorageClass -> Bool.
+    sc == .uniform or sc == .storage_buffer or sc == .push_constant or sc == .physical_storage_buffer
+
+private isZeroSized = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> Bool
+    with [/mem/Read Rm, /mem/Read Rmod].
+        mty/entryIsZeroSized (mod.getType tid)
+
+private isOpaqueHandle = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> Bool
+    with [/mem/Read Rm, /mem/Read Rmod].
+        match (mod.getType tid).kind.
+            .image2d | .sampler => true
+            _ => false
+
+private allocFuncVar = fun
+    R: Region
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    pointee_spv_ty: U32
+-> U32 with [/mem/ReadWrite Rs, /mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    ptr_ty = st.tc.ptrType @st.mb .function pointee_spv_ty
+    var_id = st.mb.freshId ()
+    ctx.entry_vars.emit3 .variable ptr_ty var_id (U32 (enc/StorageClass .function))
+    var_id
+
+private emitLabel = fun R: Region, ctx: ptr $Rc (FnCtx R), label_id: U32 -> ()
+    with [/mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        ctx.code.emit1 .label label_id
+        ctx.block_terminated <- false
+
+private emitBranch = fun R: Region, ctx: ptr $Rc (FnCtx R), target_label: U32 -> ()
+    with [/mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when ctx.block_terminated. return
+        ctx.code.emit1 .branch target_label
+        ctx.block_terminated <- true
+
+private optLblEq = fun a: opt mids/LabelId, b: mids/LabelId -> Bool.
+    match a.
+        val x => x == b
+        null => false
+
+private signedMinI64 = fun bits: U16 -> I64.
+    if bits >= 64. /refl/bitCast I64 (U64 0x8000000000000000)
+    else -(/instr/castWrap I64 ((U64 1) bshl U64 (bits - 1)))
+
+private signedMaxI64 = fun bits: U16 -> I64.
+    if bits >= 64. I64 9223372036854775807
+    else /instr/castWrap I64 (((U64 1) bshl U64 (bits - 1)) - 1)
+
+private unsignedMaxU64 = fun bits: U16 -> U64.
+    if bits >= 64. U64 0xFFFFFFFFFFFFFFFF
+    else ((U64 1) bshl U64 bits) - 1
+
+private fnNeedsBrTarget = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    rid: mids/RegionId
+    inner_brk: opt mids/LabelId
+    inner_cont: opt mids/LabelId
+-> Bool with [/mem/Read Rm, /mem/Read Rb].
+    reg = body.regions[rid.toUSize ()]
+    rinsts = body.getRegionInsts reg
+    i = local USize 0
+    while i < rinsts.len.
+        inst = body.insts[rinsts[i].toUSize ()]
+        match inst.op.
+            .try_table _ => return true
+            .br b => when not (optLblEq inner_brk b.target or optLblEq inner_cont b.target). return true
+            .br_if bi => when not (optLblEq inner_brk bi.target or optLblEq inner_cont bi.target). return true
+            .if_expr ie => do
+                when fnNeedsBrTarget body ie.then_region inner_brk inner_cont. return true
+                when ie.else_region is val er.
+                    when fnNeedsBrTarget body er inner_brk inner_cont. return true
+            .switch_int sw => do
+                cases = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cases.len.
+                    when fnNeedsBrTarget body cases[ci].body inner_brk inner_cont. return true
+                    ci <- ci + 1
+                when fnNeedsBrTarget body sw.default_region inner_brk inner_cont. return true
+            .block blk => do
+                blk_reg = body.regions[blk.body.toUSize ()]
+                blk_rinsts = body.getRegionInsts blk_reg
+                fused_loop : opt minst/BlockData = if blk_rinsts.len == 1.
+                    match body.insts[blk_rinsts[0].toUSize ()].op.
+                        .loop_expr lp => lp
+                        _ => null
+                else null
+                if fused_loop is val lp.
+                    when fnNeedsBrTarget body lp.body blk.label lp.label. return true
+                else
+                    when fnNeedsBrTarget body blk.body blk.label null. return true
+            .loop_expr lp => do
+                when fnNeedsBrTarget body lp.body null lp.label. return true
+            _ => ()
+        i <- i + 1
+    false
+
+private emitUnwindReturn = fun
+    R: Region
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when ctx.block_terminated. return
+    if ctx.ret_is_void.
+        ctx.code.emit0 .return_op
+    else
+        null_id = st.tc.constNull @st.mb ctx.ret_spv_ty
+        ctx.code.emit1 .return_value null_id
+    ctx.block_terminated <- true
+
+private emitUnwindJump = fun
+    R: Region
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when ctx.block_terminated. return
+    when ctx.try_depth == 0.
+        emitUnwindReturn R st ctx
+        return
+    top = ctx.loop_stack[ctx.loop_stack.len () - 1]
+    unless top.is_try_table.
+        when ctx.br_target_var != 0.
+            u_code = st.tc.constU32 @st.mb 0xFFFFFFFF
+            ctx.code.emit2 .store ctx.br_target_var u_code
+    emitBranch R ctx top.merge_lbl
+
+private emitBranchToLabel = fun
+    R: Region
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    target_lid: mids/LabelId
+    val_opt: opt mids/InstId
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when ctx.block_terminated. return
+    lt = ctx.label_targets[target_lid.toUSize ()] orelse /ctrl/fail 'UnsupportedOp "unknown branch target in SPIR-V"
+    when val_opt is val vi, lt.result_var is val rv.
+        vid = ctx.inst_vals[vi.toUSize ()]
+        when vid != 0. ctx.code.emit2 .store rv vid
+    when ctx.loop_stack.len () > 0.
+        top = ctx.loop_stack[ctx.loop_stack.len () - 1]
+        when optLblEq top.break_lid target_lid.
+            emitBranch R ctx top.merge_lbl
+            return
+        when optLblEq top.continue_lid target_lid.
+            emitBranch R ctx top.continue_lbl
+            return
+        code = st.tc.constU32 @st.mb (1 + target_lid.raw ())
+        ctx.code.emit2 .store ctx.br_target_var code
+        emitBranch R ctx top.merge_lbl
+        return
+    emitBranch R ctx lt.branch_label
+
+private emitPostLoopCascade = fun
+    R: Region
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    self_break_lid: opt mids/LabelId
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when ctx.br_target_var == 0 or ctx.block_terminated. return
+    zero_u32 = st.tc.constU32 @st.mb 0
+    when ctx.loop_stack.len () == 0.
+        ctx.code.emit2 .store ctx.br_target_var zero_u32
+        return
+
+    outer = ctx.loop_stack[ctx.loop_stack.len () - 1]
+    u32_ty = st.tc.intType @st.mb 32 false
+    t_id = st.mb.freshId ()
+    ctx.code.emit3 .load u32_ty t_id ctx.br_target_var
+
+    after_lbl = st.mb.freshId ()
+    cascade_lbl = st.mb.freshId ()
+    hit_self_lbl : opt U32 = if self_break_lid != null. st.mb.freshId () else null
+    hit_outer_cont_lbl : opt U32 = if outer.continue_lid != null. st.mb.freshId () else null
+
+    ctx.code.emit2 .selection_merge after_lbl 0
+    sw_ops = local (/mem/ArrayList R U32).empty
+    defer sw_ops.deinit ()
+    sw_ops.append t_id
+    sw_ops.append cascade_lbl
+    sw_ops.append 0
+    sw_ops.append after_lbl
+    when self_break_lid is val slid, hit_self_lbl is val hsl.
+        sw_ops.append (1 + slid.raw ())
+        sw_ops.append hsl
+    when outer.continue_lid is val ocl, hit_outer_cont_lbl is val hocl.
+        sw_ops.append (1 + ocl.raw ())
+        sw_ops.append hocl
+    ctx.code.emit .switch_op (sw_ops.slice ())
+    ctx.block_terminated <- true
+
+    when hit_self_lbl is val hsl.
+        emitLabel R ctx hsl
+        ctx.code.emit2 .store ctx.br_target_var zero_u32
+        emitBranch R ctx after_lbl
+
+    when hit_outer_cont_lbl is val hocl.
+        emitLabel R ctx hocl
+        ctx.code.emit2 .store ctx.br_target_var zero_u32
+        emitBranch R ctx outer.continue_lbl
+
+    emitLabel R ctx cascade_lbl
+    emitBranch R ctx outer.merge_lbl
+
+    emitLabel R ctx after_lbl
+
+private emitThrowTag = fun
+    R: Region
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    tag_id: mids/TagId
+    pay_val_opt: opt U32
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when ctx.block_terminated. return
+    ti = tag_id.toUSize ()
+    when pay_val_opt is val pv, ti < st.eh_payload_vars.len ().
+        pvar = st.eh_payload_vars[ti]
+        when pvar != 0 and pv != 0.
+            ctx.code.emit2 .store pvar pv
+    tag_c = st.tc.constU32 @st.mb (tag_id.raw ())
+    ctx.code.emit2 .store st.eh_tag_var tag_c
+    t_c = st.tc.constBool @st.mb true
+    ctx.code.emit2 .store st.eh_active_var t_c
+    emitUnwindJump R st ctx
+
+private emitRejectIf = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    cond_id: U32
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    reject_lbl = st.mb.freshId ()
+    ok_lbl = st.mb.freshId ()
+    ctx.code.emit2 .selection_merge ok_lbl 0
+    ctx.code.emit3 .branch_conditional cond_id reject_lbl ok_lbl
+    ctx.block_terminated <- true
+
+    emitLabel R ctx reject_lbl
+    emitThrowTag R st ctx mod.reject_tag null
+
+    emitLabel R ctx ok_lbl
+
+private emitCheckCallUnwind = fun
+    R: Region
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    bty = st.tc.boolType @st.mb
+    u_id = st.mb.freshId ()
+    ctx.code.emit3 .load bty u_id st.eh_active_var
+    unwind_lbl = st.mb.freshId ()
+    ok_lbl = st.mb.freshId ()
+    ctx.code.emit2 .selection_merge ok_lbl 0
+    ctx.code.emit3 .branch_conditional u_id unwind_lbl ok_lbl
+    ctx.block_terminated <- true
+
+    emitLabel R ctx unwind_lbl
+    emitUnwindJump R st ctx
+
+    emitLabel R ctx ok_lbl
+
+private unwrapBlockPtr = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    info: PtrInfo
+-> PtrInfo with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless info.wrapped_in_block. return info
+    is_blk_sc = isBlkStorageClass info.storage_class
+    pt_entry = mod.getType info.pointee_mir_ty
+    is_buf = match pt_entry.kind.
+        .buffer_ty _ => true
+        _ => false
+    inner_mode : sty/LayoutMode = if is_buf. .block
+        else if is_blk_sc. .member
+        else .value
+    inner_spv = st.tc.lowerTypeMode mod @st.mb info.pointee_mir_ty inner_mode
+    inner_ptr_ty = st.tc.ptrType @st.mb info.storage_class inner_spv
+    zero = st.tc.constU32 @st.mb 0
+    res_id = st.mb.freshId ()
+    ctx.code.emit4 .access_chain inner_ptr_ty res_id info.spv_id zero
+    PtrInfo{
+        .spv_id = res_id
+        .storage_class = info.storage_class
+        .pointee_mir_ty = info.pointee_mir_ty
+        .wrapped_in_block = false
+        .is_member = true
+    }
+
+private peelZeroOffsetPtr = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    info_in: PtrInfo
+    target_tid: mids/MirTypeId
+-> PtrInfo with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    cur = local info_in
+    guard = local USize 0
+    while cur.pointee_mir_ty != target_tid and guard < 8.
+        pt_entry = mod.getType cur.pointee_mir_ty
+        next_opt : opt mids/MirTypeId = match pt_entry.kind.
+            .array_ty a => a.elem
+            .buffer_ty b => b.elem
+            .vec_ty v => v.elem
+            .struct_ty s => do
+                flds = mod.types.getStructFields s.fields
+                found = local (opt mids/MirTypeId) null
+                fi = local USize 0
+                while fi < flds.len.
+                    unless mty/entryIsZeroSized (mod.getType flds[fi].ty).
+                        when flds[fi].bit_offset == 0. found <- flds[fi].ty
+                        break
+                    fi <- fi + 1
+                found
+            _ => null
+        next_tid = next_opt orelse break
+        is_blk = isBlkStorageClass cur.storage_class
+        next_mode : sty/LayoutMode = if is_blk. .member else .value
+        next_spv = st.tc.lowerTypeMode mod @st.mb next_tid next_mode
+        next_ptr_ty = st.tc.ptrType @st.mb cur.storage_class next_spv
+        zero = st.tc.constU32 @st.mb 0
+        res_id = st.mb.freshId ()
+        ctx.code.emit4 .access_chain next_ptr_ty res_id cur.spv_id zero
+        cur <- PtrInfo{
+            .spv_id = res_id
+            .storage_class = cur.storage_class
+            .pointee_mir_ty = next_tid
+            .wrapped_in_block = false
+            .is_member = is_blk
+        }
+        guard <- guard + 1
+    cur
+
+private coerceLayoutValue = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    val_id: U32
+    tid: mids/MirTypeId
+    from_mode: sty/LayoutMode
+    to_mode: sty/LayoutMode
+-> U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    src_ty = st.tc.lowerTypeMode mod @st.mb tid from_mode
+    dst_ty = st.tc.lowerTypeMode mod @st.mb tid to_mode
+    when src_ty == dst_ty. return val_id
+
+    child_from : sty/LayoutMode = if from_mode == .value. .value else .member
+    child_to : sty/LayoutMode = if to_mode == .value. .value else .member
+    entry = mod.getType tid
+    match entry.kind.
+        .struct_ty s => do
+            flds = mod.types.getStructFields s.fields
+            ops = local (/mem/ArrayList R U32).empty
+            defer ops.deinit ()
+            out_id = st.mb.freshId ()
+            ops.append dst_ty
+            ops.append out_id
+            spv_mi = local U32 0
+            fi = local USize 0
+            while fi < flds.len.
+                unless mty/entryIsZeroSized (mod.getType flds[fi].ty).
+                    f_src_ty = st.tc.lowerTypeMode mod @st.mb flds[fi].ty child_from
+                    ext_id = st.mb.freshId ()
+                    ctx.code.emit4 .composite_extract f_src_ty ext_id val_id spv_mi
+                    coerced = coerceLayoutValue R mod st ctx ext_id flds[fi].ty child_from child_to
+                    ops.append coerced
+                    spv_mi <- spv_mi + 1
+                fi <- fi + 1
+            ctx.code.emit .composite_construct (ops.slice ())
+            out_id
+        .optional_ty o => do
+            if mty/entryIsZeroSized (mod.getType o.payload).
+                val_id
+            else
+                p_src_ty = st.tc.lowerTypeMode mod @st.mb o.payload child_from
+                pay_ext = st.mb.freshId ()
+                ctx.code.emit4 .composite_extract p_src_ty pay_ext val_id 0
+                pay_coerced = coerceLayoutValue R mod st ctx pay_ext o.payload child_from child_to
+                t_src_ty = if from_mode == .value. st.tc.boolType @st.mb else st.tc.intType @st.mb 32 false
+                tag_ext = st.mb.freshId ()
+                ctx.code.emit4 .composite_extract t_src_ty tag_ext val_id 1
+                tag_coerced = if from_mode == .value and to_mode != .value.
+                    u32_ty = st.tc.intType @st.mb 32 false
+                    one = st.tc.constU32 @st.mb 1
+                    zero = st.tc.constU32 @st.mb 0
+                    cid = st.mb.freshId ()
+                    ctx.code.emit5 .select u32_ty cid tag_ext one zero
+                    cid
+                else if from_mode != .value and to_mode == .value.
+                    bty = st.tc.boolType @st.mb
+                    zero = st.tc.constU32 @st.mb 0
+                    cid = st.mb.freshId ()
+                    ctx.code.emit4 .i_not_equal bty cid tag_ext zero
+                    cid
+                else
+                    tag_ext
+                out_id = st.mb.freshId ()
+                ctx.code.emit4 .composite_construct dst_ty out_id pay_coerced tag_coerced
+                out_id
+        .array_ty a => do
+            alen = /instr/castWrap USize a.len
+            ops = local (/mem/ArrayList R U32).empty
+            defer ops.deinit ()
+            out_id = st.mb.freshId ()
+            ops.append dst_ty
+            ops.append out_id
+            e_src_ty = st.tc.lowerTypeMode mod @st.mb a.elem child_from
+            i = local USize 0
+            while i < alen.
+                ext_id = st.mb.freshId ()
+                ctx.code.emit4 .composite_extract e_src_ty ext_id val_id (/instr/castWrap U32 i)
+                coerced = coerceLayoutValue R mod st ctx ext_id a.elem child_from child_to
+                ops.append coerced
+                i <- i + 1
+            ctx.code.emit .composite_construct (ops.slice ())
+            out_id
+        _ => val_id
+
+private resolvePtrInfo = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    ctx: ptr $Rc (FnCtx R)
+    ptr_iid: mids/InstId
+-> PtrInfo with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rb, /mem/Read Rc, /mem/Read R, /ctrl/Err].
+    idx = ptr_iid.toUSize ()
+    when ctx.ptr_infos[idx] is val pi. return pi
+    inst = body.insts[idx]
+    entry = mod.getType inst.ty
+    when tgt/usesPhysicalStorageBuffer mod.target.
+        match entry.kind.
+            .buffer_ty _ => return PtrInfo{
+                .spv_id = ctx.inst_vals[idx]
+                .storage_class = .physical_storage_buffer
+                .pointee_mir_ty = inst.ty
+                .wrapped_in_block = true
+            }
+            .ptr_ty pt => do
+                pt_e = mod.getType pt.pointee
+                is_st = match pt_e.kind.
+                    .struct_ty _ => true
+                    _ => false
+                return PtrInfo{
+                    .spv_id = ctx.inst_vals[idx]
+                    .storage_class = .physical_storage_buffer
+                    .pointee_mir_ty = pt.pointee
+                    .wrapped_in_block = not is_st
+                }
+            _ => ()
+    /ctrl/fail 'UnsupportedOp "could not resolve SPIR-V pointer provenance"
+
+private emitConstValue = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    cid: mids/ConstId
+    tid: mids/MirTypeId
+-> U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    cv = mod.getConst cid
+    match cv.
+        .unit => U32 0
+        .undef => do
+            spv_ty = st.tc.lowerType mod @st.mb tid false
+            st.tc.constNull @st.mb spv_ty
+        .bool_val b => st.tc.constBool @st.mb b
+        .int_val idx => do
+            iv = mod.getConstInt idx
+            st.tc.constIntTyped mod @st.mb tid (/instr/castWrap I64 iv)
+        .float_val idx => do
+            fv = mod.getConstFloat idx
+            entry = mod.getType tid
+            match entry.kind.
+                .float_ty ft => match ft.
+                    .f16 => st.tc.constF16 @st.mb (/refl/convert F32 fv)
+                    .f32 => st.tc.constF32 @st.mb (/refl/convert F32 fv)
+                    .f64 => st.tc.constF64 @st.mb (/refl/convert F64 fv)
+                    .f128 => /ctrl/fail 'UnsupportedType "F128 constants unsupported in SPIR-V"
+                _ => /ctrl/fail 'UnsupportedType "expected float type for float constant"
+        .aggregate rng => do
+            elems = mod.getConstAggregate rng
+            spv_ty = st.tc.lowerType mod @st.mb tid false
+            entry = mod.getType tid
+            ops = local (/mem/ArrayList R U32).empty
+            defer ops.deinit ()
+            id = st.mb.freshId ()
+            ops.append spv_ty
+            ops.append id
+            i = local USize 0
+            while i < elems.len.
+                elem_tid : mids/MirTypeId = match entry.kind.
+                    .struct_ty s => (mod.types.getStructFields s.fields)[i].ty
+                    .array_ty a => a.elem
+                    .vec_ty v => v.elem
+                    _ => /ctrl/fail 'UnsupportedType "unsupported aggregate constant type in SPIR-V"
+                unless entry.kind is .struct_ty _ and mty/entryIsZeroSized (mod.getType elem_tid).
+                    ev = emitConstValue R mod st ctx elems[i] elem_tid
+                    ops.append ev
+                i <- i + 1
+            st.mb.types_consts_globals.emit .constant_composite (ops.slice ())
+            id
+        _ => /ctrl/fail 'UnsupportedOp "unsupported constant value in SPIR-V"
+
+private splatConst = fun
+    R: Region
+    st: ptr $Rs (EmitState R)
+    vec_spv_ty: U32
+    scalar_const: U32
+    vec_len: U32
+-> U32 with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    ops = local (/mem/ArrayList R U32).empty
+    defer ops.deinit ()
+    id = st.mb.freshId ()
+    ops.append vec_spv_ty
+    ops.append id
+    i = local U32 0
+    while i < vec_len.
+        ops.append scalar_const
+        i <- i + 1
+    st.mb.types_consts_globals.emit .constant_composite (ops.slice ())
+    id
+
+private emitNormalizeInt = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    tid: mids/MirTypeId
+    val_id: U32
+-> U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    entry = mod.getType tid
+    vec_len = local U32 0
+    it = match entry.kind.
+        .int_ty i => i
+        .vec_ty v => match (mod.getType v.elem).kind.
+            .int_ty i => do
+                vec_len <- v.len
+                i
+            _ => return val_id
+        _ => return val_id
+    spv_w : U16 = if it.bits <= 32. 32 else 64
+    when it.bits >= spv_w. return val_id
+    spv_ty = st.tc.lowerType mod @st.mb tid false
+    if it.signed.
+        sw_scalar = st.tc.constU32 @st.mb (U32 (spv_w - it.bits))
+        sw_c = if vec_len > 0.
+            u32_ty = st.tc.intType @st.mb 32 false
+            u32_vec_ty = st.tc.vecType @st.mb u32_ty vec_len
+            splatConst R st u32_vec_ty sw_scalar vec_len
+        else
+            sw_scalar
+        t1 = st.mb.freshId ()
+        t2 = st.mb.freshId ()
+        ctx.code.emit4 .shift_left_logical spv_ty t1 val_id sw_c
+        ctx.code.emit4 .shift_right_arithmetic spv_ty t2 t1 sw_c
+        t2
+    else
+        mask_scalar = if spv_w <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 (unsignedMaxU64 it.bits)) else st.tc.constU64 @st.mb (unsignedMaxU64 it.bits)
+        mask_c = if vec_len > 0. splatConst R st spv_ty mask_scalar vec_len else mask_scalar
+        t1 = st.mb.freshId ()
+        ctx.code.emit4 .bitwise_and spv_ty t1 val_id mask_c
+        t1
+
+private emitMaskUnsignedInt = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    tid: mids/MirTypeId
+    val_id: U32
+-> U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    entry = mod.getType tid
+    vec_len = local U32 0
+    it = match entry.kind.
+        .int_ty i => i
+        .vec_ty v => match (mod.getType v.elem).kind.
+            .int_ty i => do
+                vec_len <- v.len
+                i
+            _ => return val_id
+        _ => return val_id
+    spv_w : U16 = if it.bits <= 32. 32 else 64
+    when it.bits >= spv_w. return val_id
+    spv_ty = st.tc.lowerType mod @st.mb tid false
+    mask_scalar = if spv_w <= 32.
+        if it.signed. st.tc.constI32 @st.mb (/refl/bitCast I32 (/instr/castWrap U32 (unsignedMaxU64 it.bits)))
+        else st.tc.constU32 @st.mb (/instr/castWrap U32 (unsignedMaxU64 it.bits))
+    else
+        if it.signed. st.tc.constI64 @st.mb (/refl/bitCast I64 (unsignedMaxU64 it.bits))
+        else st.tc.constU64 @st.mb (unsignedMaxU64 it.bits)
+    mask_c = if vec_len > 0. splatConst R st spv_ty mask_scalar vec_len else mask_scalar
+    t1 = st.mb.freshId ()
+    ctx.code.emit4 .bitwise_and spv_ty t1 val_id mask_c
+    t1
+
+private emitUnary = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    res_tid: mids/MirTypeId
+    kind: minst/UnaryOp
+    operand_iid: mids/InstId
+-> U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    opd_id = ctx.inst_vals[operand_iid.toUSize ()]
+    spv_ty = st.tc.lowerType mod @st.mb res_tid false
+    entry = mod.getType res_tid
+    elem_entry = match entry.kind.
+        .vec_ty v => mod.getType v.elem
+        _ => entry
+    is_float = mty/entryIsFloat elem_entry
+    is_signed = mty/entryIsSignedInt elem_entry
+    when kind == .abs and not is_float and not is_signed.
+        return opd_id
+    res_id = st.mb.freshId ()
+
+    match kind.
+        .neg_trap | .neg_wrap => do
+            ctx.code.emit3 (if is_float. enc/Op .f_negate else enc/Op .s_negate) spv_ty res_id opd_id
+            when not is_float. return emitNormalizeInt R mod st ctx res_tid res_id
+        .neg_checked => do
+            it = match elem_entry.kind.
+                .int_ty i => i
+                _ => /ctrl/fail 'UnsupportedOp "neg_checked requires integer type in SPIR-V"
+            bty = st.tc.boolType @st.mb
+            min_c = st.tc.constIntTyped mod @st.mb res_tid (signedMinI64 it.bits)
+            ovf_id = st.mb.freshId ()
+            ctx.code.emit4 .i_equal bty ovf_id opd_id min_c
+            emitRejectIf R mod st ctx ovf_id
+            ctx.code.emit3 .s_negate spv_ty res_id opd_id
+        .bool_not => ctx.code.emit3 .logical_not spv_ty res_id opd_id
+        .bit_not => do
+            ctx.code.emit3 .not_op spv_ty res_id opd_id
+            return emitNormalizeInt R mod st ctx res_tid res_id
+        .popcnt => do
+            masked_opd = emitMaskUnsignedInt R mod st ctx res_tid opd_id
+            ctx.code.emit3 .bit_count spv_ty res_id masked_opd
+        .clz => do
+            it = match elem_entry.kind.
+                .int_ty i => i
+                _ => /ctrl/fail 'UnsupportedOp "clz requires integer type in SPIR-V"
+            when it.bits > 32 or entry.kind is .vec_ty _.
+                /ctrl/fail 'UnsupportedOp "SPIR-V clz supports <=32-bit scalar integers"
+            masked = emitMaskUnsignedInt R mod st ctx res_tid opd_id
+            bty = st.tc.boolType @st.mb
+            z_c = st.tc.constIntTyped mod @st.mb res_tid 0
+            bits_c = st.tc.constIntTyped mod @st.mb res_tid (I64 it.bits)
+            bm1_c = st.tc.constIntTyped mod @st.mb res_tid (I64 (it.bits - 1))
+            is_z = st.mb.freshId ()
+            msb = st.mb.freshId ()
+            diff = st.mb.freshId ()
+            ctx.code.emit4 .i_equal bty is_z masked z_c
+            ctx.code.emit5 .ext_inst spv_ty msb st.glsl_ext_id (U32 (enc/Glsl450 .find_u_msb)) masked
+            ctx.code.emit4 .i_sub spv_ty diff bm1_c msb
+            ctx.code.emit5 .select spv_ty res_id is_z bits_c diff
+        .ctz => do
+            it = match elem_entry.kind.
+                .int_ty i => i
+                _ => /ctrl/fail 'UnsupportedOp "ctz requires integer type in SPIR-V"
+            when it.bits > 32 or entry.kind is .vec_ty _.
+                /ctrl/fail 'UnsupportedOp "SPIR-V ctz supports <=32-bit scalar integers"
+            masked = emitMaskUnsignedInt R mod st ctx res_tid opd_id
+            bty = st.tc.boolType @st.mb
+            z_c = st.tc.constIntTyped mod @st.mb res_tid 0
+            bits_c = st.tc.constIntTyped mod @st.mb res_tid (I64 it.bits)
+            is_z = st.mb.freshId ()
+            lsb = st.mb.freshId ()
+            ctx.code.emit4 .i_equal bty is_z masked z_c
+            ctx.code.emit5 .ext_inst spv_ty lsb st.glsl_ext_id (U32 (enc/Glsl450 .find_i_lsb)) masked
+            ctx.code.emit5 .select spv_ty res_id is_z bits_c lsb
+        .abs => do
+            glsl : enc/Glsl450 = if is_float. .f_abs else .s_abs
+            ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 glsl) opd_id
+        .floor => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .floor)) opd_id
+        .round => do
+            ;; Ties-away-from-zero: t = trunc(x); select(abs(x - t) >= 0.5, t + sign(x), t)
+            ft = match elem_entry.kind.
+                .float_ty f => f
+                _ => .f32
+            half_s = match ft.
+                .f16 => st.tc.constF16 @st.mb 0.5
+                .f32 => st.tc.constF32 @st.mb 0.5
+                .f64 => st.tc.constF64 @st.mb 0.5
+                _ => st.tc.constF32 @st.mb 0.5
+            vec_len_r : U32 = match entry.kind.
+                .vec_ty v => v.len
+                _ => 0
+            half_c = if vec_len_r > 0. splatConst R st spv_ty half_s vec_len_r else half_s
+            bty = st.tc.boolType @st.mb
+            cond_ty = if vec_len_r > 0. st.tc.vecType @st.mb bty vec_len_r else bty
+            t_id = st.mb.freshId ()
+            diff_id = st.mb.freshId ()
+            adiff_id = st.mb.freshId ()
+            ge_id = st.mb.freshId ()
+            sgn_id = st.mb.freshId ()
+            inc_id = st.mb.freshId ()
+            ctx.code.emit5 .ext_inst spv_ty t_id st.glsl_ext_id (U32 (enc/Glsl450 .trunc)) opd_id
+            ctx.code.emit4 .f_sub spv_ty diff_id opd_id t_id
+            ctx.code.emit5 .ext_inst spv_ty adiff_id st.glsl_ext_id (U32 (enc/Glsl450 .f_abs)) diff_id
+            ctx.code.emit4 .f_ord_greater_than_equal cond_ty ge_id adiff_id half_c
+            ctx.code.emit5 .ext_inst spv_ty sgn_id st.glsl_ext_id (U32 (enc/Glsl450 .f_sign)) opd_id
+            ctx.code.emit4 .f_add spv_ty inc_id t_id sgn_id
+            ctx.code.emit5 .select spv_ty res_id ge_id inc_id t_id
+        .ceil => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .ceil)) opd_id
+        .trunc => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .trunc)) opd_id
+        .sin => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .sin)) opd_id
+        .cos => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .cos)) opd_id
+        .tan => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .tan)) opd_id
+        .sqrt => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .sqrt)) opd_id
+        .rsqrt => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .inverse_sqrt)) opd_id
+        .exp => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .exp)) opd_id
+        .exp2 => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .exp2)) opd_id
+        .log => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .log)) opd_id
+        .log2 => ctx.code.emit5 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .log2)) opd_id
+        _ => /ctrl/fail 'UnsupportedOp "unsupported SPIR-V unary op"
+    res_id
+
+private emitBinary = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    res_tid: mids/MirTypeId
+    kind: minst/BinaryOp
+    lhs_iid: mids/InstId
+    rhs_iid: mids/InstId
+-> U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    lhs_id = ctx.inst_vals[lhs_iid.toUSize ()]
+    rhs_id = ctx.inst_vals[rhs_iid.toUSize ()]
+    spv_ty = st.tc.lowerType mod @st.mb res_tid false
+    lhs_entry = mod.getType body.insts[lhs_iid.toUSize ()].ty
+    elem_entry = match lhs_entry.kind.
+        .vec_ty v => mod.getType v.elem
+        _ => lhs_entry
+    is_float = mty/entryIsFloat elem_entry
+    is_signed = mty/entryIsSignedInt elem_entry
+    is_bool = match elem_entry.kind.
+        .bool_ty => true
+        _ => false
+
+    when minst/binaryIsChecked kind.
+        lhs_tid = body.insts[lhs_iid.toUSize ()].ty
+        rhs_tid = body.insts[rhs_iid.toUSize ()].ty
+        it = match lhs_entry.kind.
+            .int_ty i => i
+            _ => /ctrl/fail 'UnsupportedOp "checked binary op requires integer type in SPIR-V"
+        spv_w : U16 = if it.bits <= 32. 32 else 64
+        bty = st.tc.boolType @st.mb
+        zero_c = st.tc.constIntTyped mod @st.mb lhs_tid 0
+        one_c = st.tc.constIntTyped mod @st.mb lhs_tid 1
+        match kind.
+            .add_checked => do
+                sum_id = st.mb.freshId ()
+                ctx.code.emit4 .i_add spv_ty sum_id lhs_id rhs_id
+                ovf_id = st.mb.freshId ()
+                if it.signed.
+                    if it.bits < spv_w.
+                        min_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMinI64 it.bits)
+                        max_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMaxI64 it.bits)
+                        lo_id = st.mb.freshId ()
+                        hi_id = st.mb.freshId ()
+                        ctx.code.emit4 .s_less_than bty lo_id sum_id min_c
+                        ctx.code.emit4 .s_greater_than bty hi_id sum_id max_c
+                        ctx.code.emit4 .logical_or bty ovf_id lo_id hi_id
+                    else
+                        x1 = st.mb.freshId ()
+                        x2 = st.mb.freshId ()
+                        xa = st.mb.freshId ()
+                        ctx.code.emit4 .bitwise_xor spv_ty x1 sum_id lhs_id
+                        ctx.code.emit4 .bitwise_xor spv_ty x2 sum_id rhs_id
+                        ctx.code.emit4 .bitwise_and spv_ty xa x1 x2
+                        ctx.code.emit4 .s_less_than bty ovf_id xa zero_c
+                else
+                    if it.bits < spv_w.
+                        max_u = if spv_w <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 (unsignedMaxU64 it.bits)) else st.tc.constU64 @st.mb (unsignedMaxU64 it.bits)
+                        ctx.code.emit4 .u_greater_than bty ovf_id sum_id max_u
+                    else
+                        ctx.code.emit4 .u_less_than bty ovf_id sum_id lhs_id
+                emitRejectIf R mod st ctx ovf_id
+                return sum_id
+            .sub_checked => do
+                diff_id = st.mb.freshId ()
+                ctx.code.emit4 .i_sub spv_ty diff_id lhs_id rhs_id
+                ovf_id = st.mb.freshId ()
+                if it.signed.
+                    if it.bits < spv_w.
+                        min_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMinI64 it.bits)
+                        max_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMaxI64 it.bits)
+                        lo_id = st.mb.freshId ()
+                        hi_id = st.mb.freshId ()
+                        ctx.code.emit4 .s_less_than bty lo_id diff_id min_c
+                        ctx.code.emit4 .s_greater_than bty hi_id diff_id max_c
+                        ctx.code.emit4 .logical_or bty ovf_id lo_id hi_id
+                    else
+                        x1 = st.mb.freshId ()
+                        x2 = st.mb.freshId ()
+                        xa = st.mb.freshId ()
+                        ctx.code.emit4 .bitwise_xor spv_ty x1 lhs_id rhs_id
+                        ctx.code.emit4 .bitwise_xor spv_ty x2 lhs_id diff_id
+                        ctx.code.emit4 .bitwise_and spv_ty xa x1 x2
+                        ctx.code.emit4 .s_less_than bty ovf_id xa zero_c
+                else
+                    ctx.code.emit4 .u_less_than bty ovf_id lhs_id rhs_id
+                emitRejectIf R mod st ctx ovf_id
+                return diff_id
+            .mul_checked => do
+                if it.signed.
+                    prod_id = st.mb.freshId ()
+                    ctx.code.emit4 .i_mul spv_ty prod_id lhs_id rhs_id
+                    ovf_id = st.mb.freshId ()
+                    if it.bits < spv_w.
+                        min_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMinI64 it.bits)
+                        max_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMaxI64 it.bits)
+                        lo_id = st.mb.freshId ()
+                        hi_id = st.mb.freshId ()
+                        ctx.code.emit4 .s_less_than bty lo_id prod_id min_c
+                        ctx.code.emit4 .s_greater_than bty hi_id prod_id max_c
+                        ctx.code.emit4 .logical_or bty ovf_id lo_id hi_id
+                    else
+                        min_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMinI64 it.bits)
+                        neg1_c = st.tc.constIntTyped mod @st.mb lhs_tid -1
+                        l_min = st.mb.freshId ()
+                        r_neg1 = st.mb.freshId ()
+                        c1 = st.mb.freshId ()
+                        r_min = st.mb.freshId ()
+                        l_neg1 = st.mb.freshId ()
+                        c2 = st.mb.freshId ()
+                        spec_ovf = st.mb.freshId ()
+                        ctx.code.emit4 .i_equal bty l_min lhs_id min_c
+                        ctx.code.emit4 .i_equal bty r_neg1 rhs_id neg1_c
+                        ctx.code.emit4 .logical_and bty c1 l_min r_neg1
+                        ctx.code.emit4 .i_equal bty r_min rhs_id min_c
+                        ctx.code.emit4 .i_equal bty l_neg1 lhs_id neg1_c
+                        ctx.code.emit4 .logical_and bty c2 r_min l_neg1
+                        ctx.code.emit4 .logical_or bty spec_ovf c1 c2
+                        rhs_z = st.mb.freshId ()
+                        safe_rhs = st.mb.freshId ()
+                        safe_prod = st.mb.freshId ()
+                        quot = st.mb.freshId ()
+                        rhs_nz = st.mb.freshId ()
+                        neq = st.mb.freshId ()
+                        gen_ovf = st.mb.freshId ()
+                        ctx.code.emit4 .i_equal bty rhs_z rhs_id zero_c
+                        ctx.code.emit5 .select spv_ty safe_rhs rhs_z one_c rhs_id
+                        ctx.code.emit5 .select spv_ty safe_prod spec_ovf zero_c prod_id
+                        ctx.code.emit4 .s_div spv_ty quot safe_prod safe_rhs
+                        ctx.code.emit3 .logical_not bty rhs_nz rhs_z
+                        ctx.code.emit4 .i_not_equal bty neq quot lhs_id
+                        ctx.code.emit4 .logical_and bty gen_ovf rhs_nz neq
+                        ctx.code.emit4 .logical_or bty ovf_id spec_ovf gen_ovf
+                    emitRejectIf R mod st ctx ovf_id
+                    return prod_id
+                else
+                    if it.bits < spv_w.
+                        prod_id = st.mb.freshId ()
+                        ctx.code.emit4 .i_mul spv_ty prod_id lhs_id rhs_id
+                        max_u = if spv_w <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 (unsignedMaxU64 it.bits)) else st.tc.constU64 @st.mb (unsignedMaxU64 it.bits)
+                        ovf_id = st.mb.freshId ()
+                        ctx.code.emit4 .u_greater_than bty ovf_id prod_id max_u
+                        emitRejectIf R mod st ctx ovf_id
+                        return prod_id
+                    else
+                        max_u = if it.bits <= 32. st.tc.constU32 @st.mb 0xFFFFFFFF else st.tc.constU64 @st.mb 0xFFFFFFFFFFFFFFFF
+                        rhs_z = st.mb.freshId ()
+                        safe_rhs = st.mb.freshId ()
+                        lim = st.mb.freshId ()
+                        rhs_nz = st.mb.freshId ()
+                        too_big = st.mb.freshId ()
+                        ovf_id = st.mb.freshId ()
+                        ctx.code.emit4 .i_equal bty rhs_z rhs_id zero_c
+                        ctx.code.emit5 .select spv_ty safe_rhs rhs_z one_c rhs_id
+                        ctx.code.emit4 .u_div spv_ty lim max_u safe_rhs
+                        ctx.code.emit3 .logical_not bty rhs_nz rhs_z
+                        ctx.code.emit4 .u_greater_than bty too_big lhs_id lim
+                        ctx.code.emit4 .logical_and bty ovf_id rhs_nz too_big
+                        emitRejectIf R mod st ctx ovf_id
+                        prod_id = st.mb.freshId ()
+                        ctx.code.emit4 .i_mul spv_ty prod_id lhs_id rhs_id
+                        return prod_id
+            .div_checked | .rem_checked => do
+                rhs_z = st.mb.freshId ()
+                ctx.code.emit4 .i_equal bty rhs_z rhs_id zero_c
+                ovf_id = local rhs_z
+                when it.signed.
+                    min_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMinI64 it.bits)
+                    neg1_c = st.tc.constIntTyped mod @st.mb lhs_tid -1
+                    l_min = st.mb.freshId ()
+                    r_neg1 = st.mb.freshId ()
+                    min_ovf = st.mb.freshId ()
+                    comb = st.mb.freshId ()
+                    ctx.code.emit4 .i_equal bty l_min lhs_id min_c
+                    ctx.code.emit4 .i_equal bty r_neg1 rhs_id neg1_c
+                    ctx.code.emit4 .logical_and bty min_ovf l_min r_neg1
+                    ctx.code.emit4 .logical_or bty comb rhs_z min_ovf
+                    ovf_id <- comb
+                emitRejectIf R mod st ctx ovf_id
+                out_id = st.mb.freshId ()
+                op : enc/Op = if kind == .div_checked. (if it.signed. .s_div else .u_div)
+                    else (if it.signed. .s_rem else .u_mod)
+                ctx.code.emit4 op spv_ty out_id lhs_id rhs_id
+                return out_id
+            .shl_checked | .shr_checked => do
+                rhs_entry = mod.getType rhs_tid
+                bits_c = st.tc.constIntTyped mod @st.mb rhs_tid (I64 it.bits)
+                ovf_id = st.mb.freshId ()
+                if mty/entryIsSignedInt rhs_entry.
+                    rz_c = st.tc.constIntTyped mod @st.mb rhs_tid 0
+                    neg_id = st.mb.freshId ()
+                    ge_id = st.mb.freshId ()
+                    ctx.code.emit4 .s_less_than bty neg_id rhs_id rz_c
+                    ctx.code.emit4 .s_greater_than_equal bty ge_id rhs_id bits_c
+                    ctx.code.emit4 .logical_or bty ovf_id neg_id ge_id
+                else
+                    ctx.code.emit4 .u_greater_than_equal bty ovf_id rhs_id bits_c
+                emitRejectIf R mod st ctx ovf_id
+                raw_id = st.mb.freshId ()
+                if kind == .shl_checked.
+                    ctx.code.emit4 .shift_left_logical spv_ty raw_id lhs_id rhs_id
+                    when it.bits < spv_w.
+                        if it.signed.
+                            sw_c = st.tc.constU32 @st.mb (U32 (spv_w - it.bits))
+                            t1 = st.mb.freshId ()
+                            t2 = st.mb.freshId ()
+                            ctx.code.emit4 .shift_left_logical spv_ty t1 raw_id sw_c
+                            ctx.code.emit4 .shift_right_arithmetic spv_ty t2 t1 sw_c
+                            return t2
+                        else
+                            mask_c = if spv_w <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 (unsignedMaxU64 it.bits)) else st.tc.constU64 @st.mb (unsignedMaxU64 it.bits)
+                            t1 = st.mb.freshId ()
+                            ctx.code.emit4 .bitwise_and spv_ty t1 raw_id mask_c
+                            return t1
+                else
+                    ctx.code.emit4 (if it.signed. enc/Op .shift_right_arithmetic else enc/Op .shift_right_logical) spv_ty raw_id lhs_id rhs_id
+                return raw_id
+            _ => /ctrl/fail 'UnsupportedOp "unsupported checked SPIR-V binary op"
+
+    ;; Saturating integer arithmetic in SPIR-V
+    when not is_float and (kind == .add_sat or kind == .sub_sat or kind == .mul_sat).
+        lhs_tid = body.insts[lhs_iid.toUSize ()].ty
+        it = match lhs_entry.kind.
+            .int_ty i => i
+            _ => /ctrl/fail 'UnsupportedOp "saturating binary op requires scalar integer type in SPIR-V"
+        spv_w : U16 = if it.bits <= 32. 32 else 64
+        bty = st.tc.boolType @st.mb
+        zero_c = st.tc.constIntTyped mod @st.mb lhs_tid 0
+        one_c = st.tc.constIntTyped mod @st.mb lhs_tid 1
+        if it.signed.
+            min_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMinI64 it.bits)
+            max_c = st.tc.constIntTyped mod @st.mb lhs_tid (signedMaxI64 it.bits)
+            raw_id = st.mb.freshId ()
+            op : enc/Op = if kind == .add_sat. .i_add else if kind == .sub_sat. .i_sub else .i_mul
+            ctx.code.emit4 op spv_ty raw_id lhs_id rhs_id
+            when it.bits < spv_w and (kind != .mul_sat or it.bits * 2 <= spv_w).
+                lo_c = st.mb.freshId ()
+                hi_c = st.mb.freshId ()
+                t1 = st.mb.freshId ()
+                out_id = st.mb.freshId ()
+                ctx.code.emit4 .s_less_than bty lo_c raw_id min_c
+                ctx.code.emit5 .select spv_ty t1 lo_c min_c raw_id
+                ctx.code.emit4 .s_greater_than bty hi_c t1 max_c
+                ctx.code.emit5 .select spv_ty out_id hi_c max_c t1
+                return out_id
+            ovf_id = st.mb.freshId ()
+            neg_sat = st.mb.freshId ()
+            if kind == .add_sat.
+                x1 = st.mb.freshId ()
+                x2 = st.mb.freshId ()
+                xa = st.mb.freshId ()
+                ctx.code.emit4 .bitwise_xor spv_ty x1 raw_id lhs_id
+                ctx.code.emit4 .bitwise_xor spv_ty x2 raw_id rhs_id
+                ctx.code.emit4 .bitwise_and spv_ty xa x1 x2
+                ctx.code.emit4 .s_less_than bty ovf_id xa zero_c
+                ctx.code.emit4 .s_less_than bty neg_sat lhs_id zero_c
+            else if kind == .sub_sat.
+                x1 = st.mb.freshId ()
+                x2 = st.mb.freshId ()
+                xa = st.mb.freshId ()
+                ctx.code.emit4 .bitwise_xor spv_ty x1 lhs_id rhs_id
+                ctx.code.emit4 .bitwise_xor spv_ty x2 lhs_id raw_id
+                ctx.code.emit4 .bitwise_and spv_ty xa x1 x2
+                ctx.code.emit4 .s_less_than bty ovf_id xa zero_c
+                ctx.code.emit4 .s_less_than bty neg_sat lhs_id zero_c
+            else
+                neg1_c = st.tc.constIntTyped mod @st.mb lhs_tid -1
+                l_min = st.mb.freshId ()
+                r_neg1 = st.mb.freshId ()
+                c1 = st.mb.freshId ()
+                r_min = st.mb.freshId ()
+                l_neg1 = st.mb.freshId ()
+                c2 = st.mb.freshId ()
+                spec_ovf = st.mb.freshId ()
+                ctx.code.emit4 .i_equal bty l_min lhs_id min_c
+                ctx.code.emit4 .i_equal bty r_neg1 rhs_id neg1_c
+                ctx.code.emit4 .logical_and bty c1 l_min r_neg1
+                ctx.code.emit4 .i_equal bty r_min rhs_id min_c
+                ctx.code.emit4 .i_equal bty l_neg1 lhs_id neg1_c
+                ctx.code.emit4 .logical_and bty c2 r_min l_neg1
+                ctx.code.emit4 .logical_or bty spec_ovf c1 c2
+                rhs_z = st.mb.freshId ()
+                safe_rhs = st.mb.freshId ()
+                safe_prod = st.mb.freshId ()
+                quot = st.mb.freshId ()
+                rhs_nz = st.mb.freshId ()
+                neq = st.mb.freshId ()
+                gen_ovf = st.mb.freshId ()
+                ctx.code.emit4 .i_equal bty rhs_z rhs_id zero_c
+                ctx.code.emit5 .select spv_ty safe_rhs rhs_z one_c rhs_id
+                ctx.code.emit5 .select spv_ty safe_prod spec_ovf zero_c raw_id
+                ctx.code.emit4 .s_div spv_ty quot safe_prod safe_rhs
+                ctx.code.emit3 .logical_not bty rhs_nz rhs_z
+                ctx.code.emit4 .i_not_equal bty neq quot lhs_id
+                ctx.code.emit4 .logical_and bty gen_ovf rhs_nz neq
+                ctx.code.emit4 .logical_or bty ovf_id spec_ovf gen_ovf
+                xsign = st.mb.freshId ()
+                ctx.code.emit4 .bitwise_xor spv_ty xsign lhs_id rhs_id
+                ctx.code.emit4 .s_less_than bty neg_sat xsign zero_c
+            sat_v = st.mb.freshId ()
+            out_id = st.mb.freshId ()
+            ctx.code.emit5 .select spv_ty sat_v neg_sat min_c max_c
+            ctx.code.emit5 .select spv_ty out_id ovf_id sat_v raw_id
+            return out_id
+        else
+            max_u = if spv_w <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 (unsignedMaxU64 it.bits)) else st.tc.constU64 @st.mb (unsignedMaxU64 it.bits)
+            if kind == .add_sat.
+                sum_id = st.mb.freshId ()
+                ovf_id = st.mb.freshId ()
+                out_id = st.mb.freshId ()
+                ctx.code.emit4 .i_add spv_ty sum_id lhs_id rhs_id
+                if it.bits < spv_w.
+                    ctx.code.emit4 .u_greater_than bty ovf_id sum_id max_u
+                else
+                    ctx.code.emit4 .u_less_than bty ovf_id sum_id lhs_id
+                ctx.code.emit5 .select spv_ty out_id ovf_id max_u sum_id
+                return out_id
+            else if kind == .sub_sat.
+                under = st.mb.freshId ()
+                diff_id = st.mb.freshId ()
+                out_id = st.mb.freshId ()
+                ctx.code.emit4 .u_less_than bty under lhs_id rhs_id
+                ctx.code.emit4 .i_sub spv_ty diff_id lhs_id rhs_id
+                ctx.code.emit5 .select spv_ty out_id under zero_c diff_id
+                return out_id
+            else
+                prod_id = st.mb.freshId ()
+                ctx.code.emit4 .i_mul spv_ty prod_id lhs_id rhs_id
+                ovf_id = st.mb.freshId ()
+                if it.bits < spv_w and it.bits * 2 <= spv_w.
+                    ctx.code.emit4 .u_greater_than bty ovf_id prod_id max_u
+                else
+                    rhs_z = st.mb.freshId ()
+                    safe_rhs = st.mb.freshId ()
+                    lim = st.mb.freshId ()
+                    rhs_nz = st.mb.freshId ()
+                    too_big = st.mb.freshId ()
+                    ctx.code.emit4 .i_equal bty rhs_z rhs_id zero_c
+                    ctx.code.emit5 .select spv_ty safe_rhs rhs_z one_c rhs_id
+                    ctx.code.emit4 .u_div spv_ty lim max_u safe_rhs
+                    ctx.code.emit3 .logical_not bty rhs_nz rhs_z
+                    ctx.code.emit4 .u_greater_than bty too_big lhs_id lim
+                    ctx.code.emit4 .logical_and bty ovf_id rhs_nz too_big
+                out_id = st.mb.freshId ()
+                ctx.code.emit5 .select spv_ty out_id ovf_id max_u prod_id
+                return out_id
+
+    res_id = st.mb.freshId ()
+
+    match kind.
+        .add_trap | .add_wrap | .add_sat => do
+            ctx.code.emit4 (if is_float. enc/Op .f_add else enc/Op .i_add) spv_ty res_id lhs_id rhs_id
+            when not is_float. return emitNormalizeInt R mod st ctx res_tid res_id
+        .sub_trap | .sub_wrap | .sub_sat => do
+            ctx.code.emit4 (if is_float. enc/Op .f_sub else enc/Op .i_sub) spv_ty res_id lhs_id rhs_id
+            when not is_float. return emitNormalizeInt R mod st ctx res_tid res_id
+        .mul_trap | .mul_wrap | .mul_sat => do
+            ctx.code.emit4 (if is_float. enc/Op .f_mul else enc/Op .i_mul) spv_ty res_id lhs_id rhs_id
+            when not is_float. return emitNormalizeInt R mod st ctx res_tid res_id
+        .div_trap => do
+            op : enc/Op = if is_float. .f_div else if is_signed. .s_div else .u_div
+            ctx.code.emit4 op spv_ty res_id lhs_id rhs_id
+            when not is_float. return emitNormalizeInt R mod st ctx res_tid res_id
+        .rem_trap => do
+            op : enc/Op = if is_float. .f_rem else if is_signed. .s_rem else .u_mod
+            ctx.code.emit4 op spv_ty res_id lhs_id rhs_id
+            when not is_float. return emitNormalizeInt R mod st ctx res_tid res_id
+        .pow => do
+            if is_float.
+                ctx.code.emit6 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .pow)) lhs_id rhs_id
+            else
+                when lhs_entry.kind is .vec_ty _.
+                    /ctrl/fail 'UnsupportedOp "vector integer pow unsupported in SPIR-V"
+                ;; Structured binary-exponentiation loop for scalar integers
+                acc_var = allocFuncVar R st ctx spv_ty
+                base_var = allocFuncVar R st ctx spv_ty
+                exp_var = allocFuncVar R st ctx spv_ty
+                zero_c = st.tc.constIntTyped mod @st.mb res_tid 0
+                one_c = st.tc.constIntTyped mod @st.mb res_tid 1
+                bty = st.tc.boolType @st.mb
+                ctx.code.emit2 .store acc_var one_c
+                ctx.code.emit2 .store base_var lhs_id
+                ctx.code.emit2 .store exp_var rhs_id
+                hdr_l = st.mb.freshId ()
+                body_l = st.mb.freshId ()
+                cont_l = st.mb.freshId ()
+                merge_l = st.mb.freshId ()
+                ctx.code.emit1 .branch hdr_l
+                emitLabel R ctx hdr_l
+                ctx.code.emit3 .loop_merge merge_l cont_l 0
+                e_cur = st.mb.freshId ()
+                ctx.code.emit3 .load spv_ty e_cur exp_var
+                cond = st.mb.freshId ()
+                ctx.code.emit4 (if is_signed. enc/Op .s_greater_than else .u_greater_than) bty cond e_cur zero_c
+                ctx.code.emit3 .branch_conditional cond body_l merge_l
+                emitLabel R ctx body_l
+                bit_id = st.mb.freshId ()
+                ctx.code.emit4 .bitwise_and spv_ty bit_id e_cur one_c
+                is_odd = st.mb.freshId ()
+                ctx.code.emit4 .i_not_equal bty is_odd bit_id zero_c
+                a_cur = st.mb.freshId ()
+                b_cur = st.mb.freshId ()
+                ctx.code.emit3 .load spv_ty a_cur acc_var
+                ctx.code.emit3 .load spv_ty b_cur base_var
+                a_mul = st.mb.freshId ()
+                ctx.code.emit4 .i_mul spv_ty a_mul a_cur b_cur
+                a_norm = emitNormalizeInt R mod st ctx res_tid a_mul
+                a_next = st.mb.freshId ()
+                ctx.code.emit5 .select spv_ty a_next is_odd a_norm a_cur
+                ctx.code.emit2 .store acc_var a_next
+                b_sq = st.mb.freshId ()
+                ctx.code.emit4 .i_mul spv_ty b_sq b_cur b_cur
+                b_norm = emitNormalizeInt R mod st ctx res_tid b_sq
+                ctx.code.emit2 .store base_var b_norm
+                ctx.code.emit1 .branch cont_l
+                emitLabel R ctx cont_l
+                e_next = st.mb.freshId ()
+                ctx.code.emit4 .shift_right_logical spv_ty e_next e_cur one_c
+                ctx.code.emit2 .store exp_var e_next
+                ctx.code.emit1 .branch hdr_l
+                emitLabel R ctx merge_l
+                ctx.code.emit3 .load spv_ty res_id acc_var
+        .min => do
+            glsl : enc/Glsl450 = if is_float. .f_min else if is_signed. .s_min else .u_min
+            ctx.code.emit6 .ext_inst spv_ty res_id st.glsl_ext_id (U32 glsl) lhs_id rhs_id
+        .max => do
+            glsl : enc/Glsl450 = if is_float. .f_max else if is_signed. .s_max else .u_max
+            ctx.code.emit6 .ext_inst spv_ty res_id st.glsl_ext_id (U32 glsl) lhs_id rhs_id
+        .bit_and =>
+            ctx.code.emit4 (if is_bool. enc/Op .logical_and else enc/Op .bitwise_and) spv_ty res_id lhs_id rhs_id
+        .bit_or =>
+            ctx.code.emit4 (if is_bool. enc/Op .logical_or else enc/Op .bitwise_or) spv_ty res_id lhs_id rhs_id
+        .bit_xor =>
+            ctx.code.emit4 (if is_bool. enc/Op .logical_not_equal else enc/Op .bitwise_xor) spv_ty res_id lhs_id rhs_id
+        .shl_trap | .shl_wrap => do
+            ;; Mask shift count modulo `it.bits` so SPIR-V shift >= 32 is never UB and narrow ints wrap mod bits.
+            sh_rhs = local rhs_id
+            when elem_entry.kind is .int_ty it.
+                bits_s = st.tc.constIntTyped mod @st.mb (match lhs_entry.kind. .vec_ty v => v.elem; _ => res_tid) (I64 it.bits)
+                bits_c = match lhs_entry.kind.
+                    .vec_ty v => splatConst R st spv_ty bits_s v.len
+                    _ => bits_s
+                m_id = st.mb.freshId ()
+                ctx.code.emit4 .u_mod spv_ty m_id rhs_id bits_c
+                sh_rhs <- m_id
+            ctx.code.emit4 .shift_left_logical spv_ty res_id lhs_id sh_rhs
+            return emitNormalizeInt R mod st ctx res_tid res_id
+        .shr_trap | .shr_wrap => do
+            sh_rhs = local rhs_id
+            when elem_entry.kind is .int_ty it.
+                bits_s = st.tc.constIntTyped mod @st.mb (match lhs_entry.kind. .vec_ty v => v.elem; _ => res_tid) (I64 it.bits)
+                bits_c = match lhs_entry.kind.
+                    .vec_ty v => splatConst R st spv_ty bits_s v.len
+                    _ => bits_s
+                m_id = st.mb.freshId ()
+                ctx.code.emit4 .u_mod spv_ty m_id rhs_id bits_c
+                sh_rhs <- m_id
+            ctx.code.emit4 (if is_signed. enc/Op .shift_right_arithmetic else enc/Op .shift_right_logical) spv_ty res_id lhs_id sh_rhs
+            return emitNormalizeInt R mod st ctx res_tid res_id
+        .rotl | .rotr => do
+            it = match elem_entry.kind.
+                .int_ty i => i
+                _ => /ctrl/fail 'UnsupportedOp "rotl/rotr requires integer type in SPIR-V"
+            elem_tid = match lhs_entry.kind. .vec_ty v => v.elem; _ => res_tid
+            vlen : U32 = match lhs_entry.kind. .vec_ty v => v.len; _ => 0
+            ux = emitMaskUnsignedInt R mod st ctx res_tid lhs_id
+            bits_s = st.tc.constIntTyped mod @st.mb elem_tid (I64 it.bits)
+            zero_s = st.tc.constIntTyped mod @st.mb elem_tid 0
+            bits_c = if vlen > 0. splatConst R st spv_ty bits_s vlen else bits_s
+            zero_c = if vlen > 0. splatConst R st spv_ty zero_s vlen else zero_s
+            bty = st.tc.boolType @st.mb
+            cond_ty = if vlen > 0. st.tc.vecType @st.mb bty vlen else bty
+            s_id = st.mb.freshId ()
+            rem_id = st.mb.freshId ()
+            is_z = st.mb.freshId ()
+            p1 = st.mb.freshId ()
+            p2 = st.mb.freshId ()
+            comb = st.mb.freshId ()
+            ctx.code.emit4 .u_mod spv_ty s_id rhs_id bits_c
+            ctx.code.emit4 .i_sub spv_ty rem_id bits_c s_id
+            ctx.code.emit4 .i_equal cond_ty is_z s_id zero_c
+            if kind == .rotl.
+                ctx.code.emit4 .shift_left_logical spv_ty p1 ux s_id
+                ctx.code.emit4 .shift_right_logical spv_ty p2 ux rem_id
+            else
+                ctx.code.emit4 .shift_right_logical spv_ty p1 ux s_id
+                ctx.code.emit4 .shift_left_logical spv_ty p2 ux rem_id
+            ctx.code.emit4 .bitwise_or spv_ty comb p1 p2
+            ctx.code.emit5 .select spv_ty res_id is_z ux comb
+            return emitNormalizeInt R mod st ctx res_tid res_id
+        .eq => do
+            op : enc/Op = if is_float. .f_ord_equal else if is_bool. .logical_equal else .i_equal
+            ctx.code.emit4 op spv_ty res_id lhs_id rhs_id
+        .ne => do
+            op : enc/Op = if is_float. .f_unord_not_equal else if is_bool. .logical_not_equal else .i_not_equal
+            ctx.code.emit4 op spv_ty res_id lhs_id rhs_id
+        .lt => do
+            op : enc/Op = if is_float. .f_ord_less_than else if is_signed. .s_less_than else .u_less_than
+            ctx.code.emit4 op spv_ty res_id lhs_id rhs_id
+        .le => do
+            op : enc/Op = if is_float. .f_ord_less_than_equal else if is_signed. .s_less_than_equal else .u_less_than_equal
+            ctx.code.emit4 op spv_ty res_id lhs_id rhs_id
+        .gt => do
+            op : enc/Op = if is_float. .f_ord_greater_than else if is_signed. .s_greater_than else .u_greater_than
+            ctx.code.emit4 op spv_ty res_id lhs_id rhs_id
+        .ge => do
+            op : enc/Op = if is_float. .f_ord_greater_than_equal else if is_signed. .s_greater_than_equal else .u_greater_than_equal
+            ctx.code.emit4 op spv_ty res_id lhs_id rhs_id
+        _ => /ctrl/fail 'UnsupportedOp "unsupported SPIR-V binary op"
+    res_id
+
+private emitTernary = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    res_tid: mids/MirTypeId
+    kind: minst/TernaryOp
+    a_iid: mids/InstId
+    b_iid: mids/InstId
+    c_iid: mids/InstId
+-> U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    a_id = ctx.inst_vals[a_iid.toUSize ()]
+    b_id = ctx.inst_vals[b_iid.toUSize ()]
+    c_id = ctx.inst_vals[c_iid.toUSize ()]
+    spv_ty = st.tc.lowerType mod @st.mb res_tid false
+    res_id = st.mb.freshId ()
+    match kind.
+        .mul_add => do
+            res_entry = mod.getType res_tid
+            elem_e = match res_entry.kind.
+                .vec_ty v => mod.getType v.elem
+                _ => res_entry
+            if mty/entryIsFloat elem_e.
+                ctx.code.emit7 .ext_inst spv_ty res_id st.glsl_ext_id (U32 (enc/Glsl450 .fma)) a_id b_id c_id
+            else
+                prod = st.mb.freshId ()
+                ctx.code.emit4 .i_mul spv_ty prod a_id b_id
+                ctx.code.emit4 .i_add spv_ty res_id prod c_id
+                return emitNormalizeInt R mod st ctx res_tid res_id
+        .select => ctx.code.emit5 .select spv_ty res_id a_id b_id c_id
+    res_id
+
+private emitCast = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    dst_tid: mids/MirTypeId
+    kind: minst/CastOp
+    src_iid: mids/InstId
+-> U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    src_id = ctx.inst_vals[src_iid.toUSize ()]
+    src_tid = body.insts[src_iid.toUSize ()].ty
+    src_entry = mod.getType src_tid
+    dst_entry = mod.getType dst_tid
+    src_spv = st.tc.lowerType mod @st.mb src_tid false
+    dst_spv = st.tc.lowerType mod @st.mb dst_tid false
+
+    when kind == .int_cast_checked.
+        src_it = match src_entry.kind.
+            .int_ty i => i
+            _ => /ctrl/fail 'UnsupportedOp "int_cast_checked requires int source in SPIR-V"
+        dst_it = match dst_entry.kind.
+            .int_ty i => i
+            _ => /ctrl/fail 'UnsupportedOp "int_cast_checked requires int destination in SPIR-V"
+        src_spv_w : U16 = if src_it.bits <= 32. 32 else 64
+        dst_spv_w : U16 = if dst_it.bits <= 32. 32 else 64
+        bty = st.tc.boolType @st.mb
+        ovf_opt = local (opt U32) null
+        if src_it.signed and dst_it.signed.
+            when dst_it.bits < src_it.bits.
+                min_c = st.tc.constIntTyped mod @st.mb src_tid (signedMinI64 dst_it.bits)
+                max_c = st.tc.constIntTyped mod @st.mb src_tid (signedMaxI64 dst_it.bits)
+                lo_id = st.mb.freshId ()
+                hi_id = st.mb.freshId ()
+                comb = st.mb.freshId ()
+                ctx.code.emit4 .s_less_than bty lo_id src_id min_c
+                ctx.code.emit4 .s_greater_than bty hi_id src_id max_c
+                ctx.code.emit4 .logical_or bty comb lo_id hi_id
+                ovf_opt <- comb
+        else if src_it.signed and not dst_it.signed.
+            zero_c = st.tc.constIntTyped mod @st.mb src_tid 0
+            neg_id = st.mb.freshId ()
+            ctx.code.emit4 .s_less_than bty neg_id src_id zero_c
+            if dst_it.bits < src_spv_w.
+                max_c = st.tc.constIntTyped mod @st.mb src_tid (/refl/bitCast I64 (unsignedMaxU64 dst_it.bits))
+                hi_id = st.mb.freshId ()
+                comb = st.mb.freshId ()
+                ctx.code.emit4 .s_greater_than bty hi_id src_id max_c
+                ctx.code.emit4 .logical_or bty comb neg_id hi_id
+                ovf_opt <- comb
+            else
+                ovf_opt <- neg_id
+        else if not src_it.signed and dst_it.signed.
+            when dst_it.bits <= src_it.bits.
+                max_u = /instr/castWrap U64 (signedMaxI64 dst_it.bits)
+                max_c = if src_spv_w <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 max_u) else st.tc.constU64 @st.mb max_u
+                hi_id = st.mb.freshId ()
+                ctx.code.emit4 .u_greater_than bty hi_id src_id max_c
+                ovf_opt <- hi_id
+        else
+            when dst_it.bits < src_it.bits.
+                max_u = unsignedMaxU64 dst_it.bits
+                max_c = if src_spv_w <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 max_u) else st.tc.constU64 @st.mb max_u
+                hi_id = st.mb.freshId ()
+                ctx.code.emit4 .u_greater_than bty hi_id src_id max_c
+                ovf_opt <- hi_id
+        when ovf_opt is val ovf_id.
+            emitRejectIf R mod st ctx ovf_id
+        when src_spv == dst_spv. return src_id
+        out_id = st.mb.freshId ()
+        if src_spv_w == dst_spv_w.
+            ctx.code.emit3 .bitcast dst_spv out_id src_id
+        else
+            op : enc/Op = if src_it.signed. .s_convert else .u_convert
+            ctx.code.emit3 op dst_spv out_id src_id
+        return out_id
+
+    when kind == .float_to_int_checked.
+        src_ft = match src_entry.kind.
+            .float_ty ft => ft
+            _ => /ctrl/fail 'UnsupportedOp "float_to_int_checked requires float source in SPIR-V"
+        dst_it = match dst_entry.kind.
+            .int_ty i => i
+            _ => /ctrl/fail 'UnsupportedOp "float_to_int_checked requires int destination in SPIR-V"
+        bty = st.tc.boolType @st.mb
+        ;; Promote F16 to F32 for range comparisons
+        cmp_val = local src_id
+        cmp_is_f64 = src_ft == .f64
+        when src_ft == .f16.
+            f32_ty = st.tc.floatType @st.mb 32
+            p_id = st.mb.freshId ()
+            ctx.code.emit3 .f_convert f32_ty p_id src_id
+            cmp_val <- p_id
+        hi_excl_f : F64 = if dst_it.signed.
+            if dst_it.bits >= 64. F64 9223372036854775808.0
+            else /refl/convert F64 ((U64 1) bshl U64 (dst_it.bits - 1))
+        else
+            if dst_it.bits >= 64. F64 18446744073709551616.0
+            else /refl/convert F64 ((U64 1) bshl U64 dst_it.bits)
+        lo_f : F64 = if dst_it.signed. -hi_excl_f else F64 0.0
+        lo_c = if cmp_is_f64. st.tc.constF64 @st.mb lo_f else st.tc.constF32 @st.mb (/refl/convert F32 lo_f)
+        hi_c = if cmp_is_f64. st.tc.constF64 @st.mb hi_excl_f else st.tc.constF32 @st.mb (/refl/convert F32 hi_excl_f)
+        ord_id = st.mb.freshId ()
+        nan_id = st.mb.freshId ()
+        lo_bad = st.mb.freshId ()
+        hi_bad = st.mb.freshId ()
+        oob_id = st.mb.freshId ()
+        ovf_id = st.mb.freshId ()
+        ctx.code.emit4 .f_ord_equal bty ord_id cmp_val cmp_val
+        ctx.code.emit3 .logical_not bty nan_id ord_id
+        ctx.code.emit4 .f_ord_less_than bty lo_bad cmp_val lo_c
+        ctx.code.emit4 .f_ord_greater_than_equal bty hi_bad cmp_val hi_c
+        ctx.code.emit4 .logical_or bty oob_id lo_bad hi_bad
+        ctx.code.emit4 .logical_or bty ovf_id nan_id oob_id
+        emitRejectIf R mod st ctx ovf_id
+        out_id = st.mb.freshId ()
+        op : enc/Op = if dst_it.signed. .convert_f_to_s else .convert_f_to_u
+        ctx.code.emit3 op dst_spv out_id src_id
+        return out_id
+
+    when kind == .int_cast_sat.
+        src_it = match src_entry.kind.
+            .int_ty i => i
+            _ => /ctrl/fail 'UnsupportedOp "int_cast_sat requires int source in SPIR-V"
+        dst_it = match dst_entry.kind.
+            .int_ty i => i
+            _ => /ctrl/fail 'UnsupportedOp "int_cast_sat requires int destination in SPIR-V"
+        src_spv_w : U16 = if src_it.bits <= 32. 32 else 64
+        dst_spv_w : U16 = if dst_it.bits <= 32. 32 else 64
+        bty = st.tc.boolType @st.mb
+        clamped = local src_id
+        if src_it.signed and dst_it.signed.
+            when dst_it.bits < src_it.bits.
+                min_c = st.tc.constIntTyped mod @st.mb src_tid (signedMinI64 dst_it.bits)
+                max_c = st.tc.constIntTyped mod @st.mb src_tid (signedMaxI64 dst_it.bits)
+                lo = st.mb.freshId ()
+                hi = st.mb.freshId ()
+                t1 = st.mb.freshId ()
+                t2 = st.mb.freshId ()
+                ctx.code.emit4 .s_less_than bty lo clamped min_c
+                ctx.code.emit5 .select src_spv t1 lo min_c clamped
+                ctx.code.emit4 .s_greater_than bty hi t1 max_c
+                ctx.code.emit5 .select src_spv t2 hi max_c t1
+                clamped <- t2
+        else if src_it.signed and not dst_it.signed.
+            zero_c = st.tc.constIntTyped mod @st.mb src_tid 0
+            neg = st.mb.freshId ()
+            t1 = st.mb.freshId ()
+            ctx.code.emit4 .s_less_than bty neg clamped zero_c
+            ctx.code.emit5 .select src_spv t1 neg zero_c clamped
+            clamped <- t1
+            when dst_it.bits < src_spv_w.
+                max_c = st.tc.constIntTyped mod @st.mb src_tid (/refl/bitCast I64 (unsignedMaxU64 dst_it.bits))
+                hi = st.mb.freshId ()
+                t2 = st.mb.freshId ()
+                ctx.code.emit4 .s_greater_than bty hi clamped max_c
+                ctx.code.emit5 .select src_spv t2 hi max_c clamped
+                clamped <- t2
+        else if not src_it.signed and dst_it.signed.
+            when dst_it.bits <= src_it.bits.
+                max_u = /instr/castWrap U64 (signedMaxI64 dst_it.bits)
+                max_c = if src_spv_w <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 max_u) else st.tc.constU64 @st.mb max_u
+                hi = st.mb.freshId ()
+                t1 = st.mb.freshId ()
+                ctx.code.emit4 .u_greater_than bty hi clamped max_c
+                ctx.code.emit5 .select src_spv t1 hi max_c clamped
+                clamped <- t1
+        else
+            when dst_it.bits < src_it.bits.
+                max_u = unsignedMaxU64 dst_it.bits
+                max_c = if src_spv_w <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 max_u) else st.tc.constU64 @st.mb max_u
+                hi = st.mb.freshId ()
+                t1 = st.mb.freshId ()
+                ctx.code.emit4 .u_greater_than bty hi clamped max_c
+                ctx.code.emit5 .select src_spv t1 hi max_c clamped
+                clamped <- t1
+        when src_spv == dst_spv. return clamped
+        out_id = st.mb.freshId ()
+        if src_spv_w == dst_spv_w.
+            ctx.code.emit3 .bitcast dst_spv out_id clamped
+        else
+            op : enc/Op = if src_it.signed. .s_convert else .u_convert
+            ctx.code.emit3 op dst_spv out_id clamped
+        return out_id
+
+    when kind == .float_to_int_sat.
+        src_ft = match src_entry.kind.
+            .float_ty ft => ft
+            _ => /ctrl/fail 'UnsupportedOp "float_to_int_sat requires float source in SPIR-V"
+        dst_it = match dst_entry.kind.
+            .int_ty i => i
+            _ => /ctrl/fail 'UnsupportedOp "float_to_int_sat requires int destination in SPIR-V"
+        bty = st.tc.boolType @st.mb
+        cmp_val = local src_id
+        cmp_is_f64 = src_ft == .f64
+        when src_ft == .f16.
+            f32_ty = st.tc.floatType @st.mb 32
+            p_id = st.mb.freshId ()
+            ctx.code.emit3 .f_convert f32_ty p_id src_id
+            cmp_val <- p_id
+        hi_excl_f : F64 = if dst_it.signed.
+            if dst_it.bits >= 64. F64 9223372036854775808.0
+            else /refl/convert F64 ((U64 1) bshl U64 (dst_it.bits - 1))
+        else
+            if dst_it.bits >= 64. F64 18446744073709551616.0
+            else /refl/convert F64 ((U64 1) bshl U64 dst_it.bits)
+        lo_f : F64 = if dst_it.signed. -hi_excl_f else F64 0.0
+        lo_c = if cmp_is_f64. st.tc.constF64 @st.mb lo_f else st.tc.constF32 @st.mb (/refl/convert F32 lo_f)
+        hi_c = if cmp_is_f64. st.tc.constF64 @st.mb hi_excl_f else st.tc.constF32 @st.mb (/refl/convert F32 hi_excl_f)
+        zero_f = if cmp_is_f64. st.tc.constF64 @st.mb 0.0 else st.tc.constF32 @st.mb 0.0
+        cmp_ty = if cmp_is_f64. st.tc.floatType @st.mb 64 else st.tc.floatType @st.mb 32
+        ord_id = st.mb.freshId ()
+        nan_id = st.mb.freshId ()
+        lo_bad = st.mb.freshId ()
+        hi_bad = st.mb.freshId ()
+        in_range = st.mb.freshId ()
+        safe_f = st.mb.freshId ()
+        conv_id = st.mb.freshId ()
+        t1 = st.mb.freshId ()
+        t2 = st.mb.freshId ()
+        out_id = st.mb.freshId ()
+        ctx.code.emit4 .f_ord_equal bty ord_id cmp_val cmp_val
+        ctx.code.emit3 .logical_not bty nan_id ord_id
+        ctx.code.emit4 .f_ord_less_than bty lo_bad cmp_val lo_c
+        ctx.code.emit4 .f_ord_greater_than_equal bty hi_bad cmp_val hi_c
+        oob = st.mb.freshId ()
+        ctx.code.emit4 .logical_or bty oob lo_bad hi_bad
+        ctx.code.emit4 .logical_or bty in_range nan_id oob
+        ctx.code.emit5 .select cmp_ty safe_f in_range zero_f cmp_val
+        op : enc/Op = if dst_it.signed. .convert_f_to_s else .convert_f_to_u
+        ctx.code.emit3 op dst_spv conv_id safe_f
+        dst_min = if dst_it.signed. st.tc.constIntTyped mod @st.mb dst_tid (signedMinI64 dst_it.bits) else st.tc.constIntTyped mod @st.mb dst_tid 0
+        dst_max = if dst_it.signed. st.tc.constIntTyped mod @st.mb dst_tid (signedMaxI64 dst_it.bits)
+            else if dst_it.bits <= 32. st.tc.constU32 @st.mb (/instr/castWrap U32 (unsignedMaxU64 dst_it.bits))
+            else st.tc.constU64 @st.mb (unsignedMaxU64 dst_it.bits)
+        dst_zero = st.tc.constIntTyped mod @st.mb dst_tid 0
+        ctx.code.emit5 .select dst_spv t1 lo_bad dst_min conv_id
+        ctx.code.emit5 .select dst_spv t2 hi_bad dst_max t1
+        ctx.code.emit5 .select dst_spv out_id nan_id dst_zero t2
+        return out_id
+
+    when src_tid == dst_tid or src_spv == dst_spv.
+        when kind == .int_trunc or kind == .int_cast_trap or kind == .bitcast.
+            return emitNormalizeInt R mod st ctx dst_tid src_id
+        when kind == .int_cast_sat.
+            when src_entry.kind is .int_ty sit, dst_entry.kind is .int_ty dit.
+                bty = st.tc.boolType @st.mb
+                clamped = local src_id
+                if dit.signed.
+                    when sit.signed and dit.bits < sit.bits.
+                        min_c = st.tc.constIntTyped mod @st.mb src_tid (signedMinI64 dit.bits)
+                        max_c = st.tc.constIntTyped mod @st.mb src_tid (signedMaxI64 dit.bits)
+                        lo_k = st.mb.freshId ()
+                        hi_k = st.mb.freshId ()
+                        t_lo = st.mb.freshId ()
+                        t_hi = st.mb.freshId ()
+                        ctx.code.emit4 .s_less_than bty lo_k src_id min_c
+                        ctx.code.emit5 .select src_spv t_lo lo_k min_c src_id
+                        ctx.code.emit4 .s_greater_than bty hi_k t_lo max_c
+                        ctx.code.emit5 .select src_spv t_hi hi_k max_c t_lo
+                        clamped <- t_hi
+                else
+                    when not sit.signed and dit.bits < sit.bits.
+                        max_c = st.tc.constIntTyped mod @st.mb src_tid (/refl/bitCast I64 (unsignedMaxU64 dit.bits))
+                        hi_k = st.mb.freshId ()
+                        t_hi = st.mb.freshId ()
+                        ctx.code.emit4 .u_greater_than bty hi_k src_id max_c
+                        ctx.code.emit5 .select src_spv t_hi hi_k max_c src_id
+                        clamped <- t_hi
+                return emitNormalizeInt R mod st ctx dst_tid clamped
+        return src_id
+    res_id = st.mb.freshId ()
+
+    match kind.
+        .int_extend | .int_trunc | .int_cast_trap | .int_cast_sat => do
+            src_w : U16 = match src_entry.kind.
+                .int_ty it => if it.bits <= 32. 32 else 64
+                _ => 32
+            dst_w : U16 = match dst_entry.kind.
+                .int_ty it => if it.bits <= 32. 32 else 64
+                _ => 32
+            if src_w == dst_w.
+                ctx.code.emit3 .bitcast dst_spv res_id src_id
+            else
+                op : enc/Op = if mty/entryIsSignedInt src_entry. .s_convert else .u_convert
+                ctx.code.emit3 op dst_spv res_id src_id
+            when kind == .int_trunc or kind == .int_cast_trap or kind == .int_cast_sat.
+                return emitNormalizeInt R mod st ctx dst_tid res_id
+        .int_to_float => do
+            op : enc/Op = if mty/entryIsSignedInt src_entry. .convert_s_to_f else .convert_u_to_f
+            ctx.code.emit3 op dst_spv res_id src_id
+        .float_to_int | .float_to_int_sat => do
+            op : enc/Op = if mty/entryIsSignedInt dst_entry. .convert_f_to_s else .convert_f_to_u
+            ctx.code.emit3 op dst_spv res_id src_id
+            return emitNormalizeInt R mod st ctx dst_tid res_id
+        .float_extend | .float_trunc =>
+            ctx.code.emit3 .f_convert dst_spv res_id src_id
+        .bitcast => do
+            use_psb = tgt/usesPhysicalStorageBuffer mod.target
+            src_is_int = mty/entryIsInt src_entry
+            dst_is_int = mty/entryIsInt dst_entry
+            src_is_ptr = mty/entryIsPtrLike src_entry
+            dst_is_ptr = mty/entryIsPtrLike dst_entry
+            if use_psb and src_is_int and dst_is_ptr.
+                ctx.code.emit3 .convert_u_to_ptr dst_spv res_id src_id
+            else if use_psb and src_is_ptr and dst_is_int.
+                ctx.code.emit3 .convert_ptr_to_u dst_spv res_id src_id
+            else
+                ctx.code.emit3 .bitcast dst_spv res_id src_id
+                return emitNormalizeInt R mod st ctx dst_tid res_id
+        .struct_repack => do
+            ;; Repack fields from src struct into dst struct via OpCompositeExtract + OpCompositeConstruct
+            if src_entry.kind is .struct_ty ss, dst_entry.kind is .struct_ty ds.
+                sflds = mod.types.getStructFields ss.fields
+                dflds = mod.types.getStructFields ds.fields
+                ops = local (/mem/ArrayList R U32).empty
+                defer ops.deinit ()
+                ops.append dst_spv
+                ops.append res_id
+                smi = local U32 0
+                fi = local USize 0
+                while fi < sflds.len and fi < dflds.len.
+                    unless mty/entryIsZeroSized (mod.getType sflds[fi].ty).
+                        f_spv = st.tc.lowerType mod @st.mb sflds[fi].ty false
+                        ext_id = st.mb.freshId ()
+                        ctx.code.emit4 .composite_extract f_spv ext_id src_id smi
+                        ops.append ext_id
+                        smi <- smi + 1
+                    fi <- fi + 1
+                ctx.code.emit .composite_construct (ops.slice ())
+            else
+                ctx.code.emit3 .bitcast dst_spv res_id src_id
+        _ => /ctrl/fail 'UnsupportedOp "unsupported SPIR-V cast op"
+    res_id
+
+private emitCatchTransferSpv = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    clause: minst/CatchClause
+    cur_tag_id: U32
+    false_c: U32
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    target_lid : mids/LabelId = match clause.
+        .catch_tag c | .catch_tag_ref c => c.target
+        .catch_all t | .catch_all_ref t => t
+    lbl = body.labels[target_lid.toUSize ()]
+    lt_opt = ctx.label_targets[target_lid.toUSize ()]
+    match clause.
+        .catch_tag c | .catch_tag_ref c => do
+            pty = (mod.getTag c.tag).payload_ty
+            unless isZeroSized mod pty.
+                ti = c.tag.toUSize ()
+                when ti < st.eh_payload_vars.len (), st.eh_payload_vars[ti] != 0.
+                    p_spv = st.tc.lowerType mod @st.mb pty false
+                    pval = st.mb.freshId ()
+                    ctx.code.emit3 .load p_spv pval st.eh_payload_vars[ti]
+                    when lbl.catch_payload_local is val ploc.
+                        lvar = ctx.local_vars[ploc.toUSize ()]
+                        when lvar != 0. ctx.code.emit2 .store lvar pval
+                    when
+                        lt_opt is val lt
+                        lt.result_var is val rv
+                        lbl.kind != .loop_lbl
+                        lbl.payload_ty == pty
+                    .
+                        ctx.code.emit2 .store rv pval
+        _ => ()
+    cap_ref = match clause.
+        .catch_tag_ref _ | .catch_all_ref _ => true
+        _ => false
+    when cap_ref.
+        when lbl.catch_exn_local is val eloc.
+            el_idx = eloc.toUSize ()
+            evar = ctx.local_vars[el_idx]
+            when evar != 0. ctx.code.emit2 .store evar cur_tag_id
+            ;; Snapshot Private eh_payload_vars into Function-scope locals so nested throws before `throw_ref` cannot clobber payloads
+            snap_start = ctx.exn_snaps.len ()
+            match clause.
+                .catch_tag_ref c => do
+                    ti = c.tag.toUSize ()
+                    pty = (mod.getTag c.tag).payload_ty
+                    when
+                        not isZeroSized mod pty
+                        ti < st.eh_payload_vars.len ()
+                        st.eh_payload_vars[ti] != 0
+                    .
+                        p_spv = st.tc.lowerType mod @st.mb pty false
+                        svar = allocFuncVar R st ctx p_spv
+                        pval = st.mb.freshId ()
+                        ctx.code.emit3 .load p_spv pval st.eh_payload_vars[ti]
+                        ctx.code.emit2 .store svar pval
+                        ctx.exn_snaps.append SavedEhPayload{ .tag_idx = ti, .spv_ty = p_spv, .save_var = svar }
+                .catch_all_ref _ => do
+                    ti = local USize 0
+                    while ti < st.eh_payload_vars.len ().
+                        is_reachable = ti < ctx.reachable_tags.len () and ctx.reachable_tags[ti] != 0
+                        when is_reachable and st.eh_payload_vars[ti] != 0.
+                            pty = (mod.getTag (mids/TagId.fromUSize ti)).payload_ty
+                            unless isZeroSized mod pty.
+                                p_spv = st.tc.lowerType mod @st.mb pty false
+                                svar = allocFuncVar R st ctx p_spv
+                                pval = st.mb.freshId ()
+                                ctx.code.emit3 .load p_spv pval st.eh_payload_vars[ti]
+                                ctx.code.emit2 .store svar pval
+                                ctx.exn_snaps.append SavedEhPayload{ .tag_idx = ti, .spv_ty = p_spv, .save_var = svar }
+                        ti <- ti + 1
+                _ => ()
+            ctx.local_exn_snap_start[el_idx] <- snap_start
+            ctx.local_exn_snap_len[el_idx] <- ctx.exn_snaps.len () - snap_start
+        when lt_opt is val lt, lt.result_var is val rv, lbl.kind != .loop_lbl.
+            when (mod.getType lbl.payload_ty).kind is .exn_ref.
+                ctx.code.emit2 .store rv cur_tag_id
+    ctx.code.emit2 .store st.eh_active_var false_c
+    emitBranchToLabel R st ctx target_lid null
+
+private emitRegion = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    rid: mids/RegionId
+-> opt U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    reg = body.regions[rid.toUSize ()]
+    rinsts = body.getRegionInsts reg
+    i = local USize 0
+    while i < rinsts.len.
+        when ctx.block_terminated. break
+        emitInst R mod body st ctx rinsts[i]
+        i <- i + 1
+    when ctx.block_terminated. return null
+    when reg.result is val res_iid.
+        val_id = ctx.inst_vals[res_iid.toUSize ()]
+        when val_id != 0. return val_id
+    null
+
+private emitInst = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    st: ptr $Rs (EmitState R)
+    ctx: ptr $Rc (FnCtx R)
+    iid: mids/InstId
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    idx = iid.toUSize ()
+    inst = body.insts[idx]
+    ty_entry = mod.getType inst.ty
+
+    match inst.op.
+        .const_unit => do
+            ctx.inst_vals[idx] <- 0
+        .const_undef => do
+            if mty/entryIsZeroSized ty_entry.
+                ctx.inst_vals[idx] <- 0
+            else
+                spv_ty = st.tc.lowerType mod @st.mb inst.ty false
+                ctx.inst_vals[idx] <- st.tc.constNull @st.mb spv_ty
+        .const_bool b => do
+            ctx.inst_vals[idx] <- st.tc.constBool @st.mb b
+        .const_i64 v => do
+            ctx.inst_vals[idx] <- st.tc.constIntTyped mod @st.mb inst.ty v
+        .const_f64 v => do
+            match ty_entry.kind.
+                .float_ty ft => match ft.
+                    .f16 => ctx.inst_vals[idx] <- st.tc.constF16 @st.mb (/refl/convert F32 v)
+                    .f32 => ctx.inst_vals[idx] <- st.tc.constF32 @st.mb (/refl/convert F32 v)
+                    .f64 => ctx.inst_vals[idx] <- st.tc.constF64 @st.mb v
+                    .f128 => /ctrl/fail 'UnsupportedType "F128 unsupported in SPIR-V"
+                _ => /ctrl/fail 'UnsupportedType "expected float type for const_f64"
+        .const_ref cid => do
+            ctx.inst_vals[idx] <- emitConstValue R mod st ctx cid inst.ty
+        .local_get lid => do
+            if mty/entryIsZeroSized ty_entry.
+                ctx.inst_vals[idx] <- 0
+            else if isOpaqueHandle mod inst.ty.
+                ctx.inst_vals[idx] <- ctx.local_ssa_vals[lid.toUSize ()]
+            else
+                spv_ty = st.tc.lowerType mod @st.mb inst.ty false
+                res_id = st.mb.freshId ()
+                ctx.code.emit3 .load spv_ty res_id ctx.local_vars[lid.toUSize ()]
+                ctx.inst_vals[idx] <- res_id
+                when (mod.getType inst.ty).kind is .exn_ref.
+                    ctx.inst_exn_local[idx] <- lid.toUSize ()
+        .local_set ls => do
+            val_id = ctx.inst_vals[ls.val.toUSize ()]
+            lidx = ls.local_id.toUSize ()
+            when val_id != 0.
+                if isOpaqueHandle mod body.locals[lidx].ty.
+                    ctx.local_ssa_vals[lidx] <- val_id
+                else when ctx.local_vars[lidx] != 0.
+                    ctx.code.emit2 .store ctx.local_vars[lidx] val_id
+            ctx.inst_vals[idx] <- 0
+        .global_get gid => do
+            gi = st.globals[gid.toUSize ()]
+            is_buf = match ty_entry.kind.
+                .buffer_ty _ => true
+                _ => false
+            if mty/entryIsZeroSized ty_entry.
+                ctx.inst_vals[idx] <- 0
+            else if is_buf and (gi.storage_class == .uniform_constant or gi.storage_class == .storage_buffer).
+                ctx.inst_vals[idx] <- gi.var_id
+                ctx.ptr_infos[idx] <- PtrInfo{
+                    .spv_id = gi.var_id
+                    .storage_class = gi.storage_class
+                    .pointee_mir_ty = gi.mir_ty
+                    .wrapped_in_block = gi.wrapped_in_block
+                }
+            else
+                base_ptr = unwrapBlockPtr R mod st ctx PtrInfo{
+                    .spv_id = gi.var_id
+                    .storage_class = gi.storage_class
+                    .pointee_mir_ty = gi.mir_ty
+                    .wrapped_in_block = gi.wrapped_in_block
+                }
+                spv_ty = st.tc.lowerType mod @st.mb inst.ty false
+                res_id = st.mb.freshId ()
+                ctx.code.emit3 .load spv_ty res_id base_ptr.spv_id
+                ctx.inst_vals[idx] <- res_id
+        .global_set gs => do
+            gi = st.globals[gs.global.toUSize ()]
+            val_id = ctx.inst_vals[gs.val.toUSize ()]
+            when val_id != 0.
+                base_ptr = unwrapBlockPtr R mod st ctx PtrInfo{
+                    .spv_id = gi.var_id
+                    .storage_class = gi.storage_class
+                    .pointee_mir_ty = gi.mir_ty
+                    .wrapped_in_block = gi.wrapped_in_block
+                }
+                ctx.code.emit2 .store base_ptr.spv_id val_id
+            ctx.inst_vals[idx] <- 0
+        .global_addr gid => do
+            gi = st.globals[gid.toUSize ()]
+            ctx.inst_vals[idx] <- gi.var_id
+            ctx.ptr_infos[idx] <- PtrInfo{
+                .spv_id = gi.var_id
+                .storage_class = gi.storage_class
+                .pointee_mir_ty = gi.mir_ty
+                .wrapped_in_block = gi.wrapped_in_block
+            }
+        .slot_addr sid => do
+            sidx = sid.toUSize ()
+            slot = body.stack_slots[sidx]
+            var_id = ctx.slot_vars[sidx]
+            ctx.inst_vals[idx] <- var_id
+            ctx.ptr_infos[idx] <- PtrInfo{
+                .spv_id = var_id
+                .storage_class = .function
+                .pointee_mir_ty = slot.ty
+                .wrapped_in_block = false
+            }
+        .ptr_offset po => do
+            base_info = resolvePtrInfo R mod body ctx po.base
+            unwrapped = unwrapBlockPtr R mod st ctx base_info
+            target_pointee_opt : opt mids/MirTypeId = match (mod.getType inst.ty).kind.
+                .ptr_ty p => p.pointee
+                .buffer_ty b => b.elem
+                _ => null
+            chain = local (/mem/ArrayList R U32).empty
+            defer chain.deinit ()
+            final_ty = local unwrapped.pointee_mir_ty
+            found = findNestedOffsetPath R mod unwrapped.pointee_mir_ty target_pointee_opt (U64 po.byte_offset) @chain @final_ty
+            if found and chain.len () > 0.
+                is_blk = isBlkStorageClass unwrapped.storage_class
+                fmode : sty/LayoutMode = if is_blk. .member else .value
+                field_spv = st.tc.lowerTypeMode mod @st.mb final_ty fmode
+                res_ptr_ty = st.tc.ptrType @st.mb unwrapped.storage_class field_spv
+                res_id = st.mb.freshId ()
+                ac_ops = local (/mem/ArrayList R U32).empty
+                defer ac_ops.deinit ()
+                ac_ops.append res_ptr_ty
+                ac_ops.append res_id
+                ac_ops.append unwrapped.spv_id
+                ci_ac = local USize 0
+                while ci_ac < chain.len ().
+                    ac_ops.append (st.tc.constU32 @st.mb chain[ci_ac])
+                    ci_ac <- ci_ac + 1
+                ctx.code.emit .access_chain (ac_ops.slice ())
+                ctx.inst_vals[idx] <- res_id
+                ctx.ptr_infos[idx] <- PtrInfo{
+                    .spv_id = res_id
+                    .storage_class = unwrapped.storage_class
+                    .pointee_mir_ty = final_ty
+                    .wrapped_in_block = false
+                    .is_member = is_blk
+                }
+            else if po.byte_offset == 0.
+                ctx.inst_vals[idx] <- unwrapped.spv_id
+                ctx.ptr_infos[idx] <- unwrapped
+            else
+                /ctrl/fail 'UnsupportedOp "struct/array field offset not found for SPIR-V ptr_offset"
+        .ptr_index pi => do
+            base_info = resolvePtrInfo R mod body ctx pi.base
+            unwrapped = unwrapBlockPtr R mod st ctx base_info
+            idx_id = ctx.inst_vals[pi.index.toUSize ()]
+            pt_entry = mod.getType unwrapped.pointee_mir_ty
+            elem_mir_ty : mids/MirTypeId = match pt_entry.kind.
+                .array_ty a => a.elem
+                .buffer_ty b => b.elem
+                .vec_ty v => v.elem
+                _ => unwrapped.pointee_mir_ty
+            is_blk = isBlkStorageClass unwrapped.storage_class
+            emode : sty/LayoutMode = if is_blk. .member else .value
+            elem_spv = st.tc.lowerTypeMode mod @st.mb elem_mir_ty emode
+            res_ptr_ty = st.tc.ptrType @st.mb unwrapped.storage_class elem_spv
+            res_id = st.mb.freshId ()
+            is_agg_pt = match pt_entry.kind.
+                .array_ty _ | .buffer_ty _ | .vec_ty _ => true
+                _ => false
+            if is_agg_pt.
+                ctx.code.emit4 .access_chain res_ptr_ty res_id unwrapped.spv_id idx_id
+            else
+                ctx.code.emit4 .ptr_access_chain res_ptr_ty res_id unwrapped.spv_id idx_id
+            idx_is_const = match body.insts[pi.index.toUSize ()].op.
+                .const_i64 _ => true
+                _ => false
+            is_non_uniform = unwrapped.storage_class == .uniform_constant and not idx_is_const
+            when is_non_uniform.
+                st.mb.addCapability .shader_non_uniform
+                st.mb.addCapability .sampled_image_array_non_uniform_indexing
+                st.mb.addDecorate0 res_id .non_uniform
+            ctx.inst_vals[idx] <- res_id
+            ctx.ptr_infos[idx] <- PtrInfo{
+                .spv_id = res_id
+                .storage_class = unwrapped.storage_class
+                .pointee_mir_ty = elem_mir_ty
+                .wrapped_in_block = false
+                .is_member = is_blk
+                .non_uniform = is_non_uniform
+            }
+        .load ld => do
+            when mty/entryIsZeroSized ty_entry.
+                ctx.inst_vals[idx] <- 0
+                return
+            resolved = resolvePtrInfo R mod body ctx ld.ptr_val
+            unwrapped = unwrapBlockPtr R mod st ctx resolved
+            ptr_info = peelZeroOffsetPtr R mod st ctx unwrapped inst.ty
+            is_buf = match ty_entry.kind.
+                .buffer_ty _ => true
+                _ => false
+            when
+                is_buf
+                ptr_info.storage_class == .uniform_constant or ptr_info.storage_class == .storage_buffer
+            .
+                ctx.inst_vals[idx] <- ptr_info.spv_id
+                ctx.ptr_infos[idx] <- ptr_info
+                return
+            is_blk_sc = isBlkStorageClass ptr_info.storage_class
+            load_mode : sty/LayoutMode = if not is_blk_sc. .value
+                else if ptr_info.is_member. .member
+                else .block
+            spv_ty = st.tc.lowerTypeMode mod @st.mb inst.ty load_mode
+            res_id = st.mb.freshId ()
+            if ptr_info.storage_class == .physical_storage_buffer.
+                ctx.code.emit5 .load spv_ty res_id ptr_info.spv_id enc/mem_access_aligned (/instr/castWrap U32 (ld.alignment.toByteUnits ()))
+            else
+                ctx.code.emit3 .load spv_ty res_id ptr_info.spv_id
+            canonical_id = if load_mode != .value.
+                coerceLayoutValue R mod st ctx res_id inst.ty load_mode .value
+            else
+                res_id
+            when ptr_info.non_uniform.
+                st.mb.addDecorate0 canonical_id .non_uniform
+            ctx.inst_vals[idx] <- canonical_id
+            when tgt/usesPhysicalStorageBuffer mod.target.
+                match ty_entry.kind.
+                    .buffer_ty _ => do
+                        ctx.ptr_infos[idx] <- PtrInfo{
+                            .spv_id = canonical_id
+                            .storage_class = .physical_storage_buffer
+                            .pointee_mir_ty = inst.ty
+                            .wrapped_in_block = true
+                        }
+                    .ptr_ty pt => do
+                        pt_e = mod.getType pt.pointee
+                        is_st = match pt_e.kind.
+                            .struct_ty _ => true
+                            _ => false
+                        ctx.ptr_infos[idx] <- PtrInfo{
+                            .spv_id = canonical_id
+                            .storage_class = .physical_storage_buffer
+                            .pointee_mir_ty = pt.pointee
+                            .wrapped_in_block = not is_st
+                        }
+                    _ => ()
+        .store st_op => do
+            raw_val_id = ctx.inst_vals[st_op.val.toUSize ()]
+            when raw_val_id != 0.
+                val_tid = body.insts[st_op.val.toUSize ()].ty
+                resolved = resolvePtrInfo R mod body ctx st_op.ptr_val
+                unwrapped = unwrapBlockPtr R mod st ctx resolved
+                ptr_info = peelZeroOffsetPtr R mod st ctx unwrapped val_tid
+                is_blk_sc = isBlkStorageClass ptr_info.storage_class
+                store_mode : sty/LayoutMode = if not is_blk_sc. .value
+                    else if ptr_info.is_member. .member
+                    else .block
+                val_id = if store_mode != .value.
+                    coerceLayoutValue R mod st ctx raw_val_id val_tid .value store_mode
+                else
+                    raw_val_id
+                if ptr_info.storage_class == .physical_storage_buffer.
+                    ctx.code.emit4 .store ptr_info.spv_id val_id enc/mem_access_aligned (/instr/castWrap U32 (st_op.alignment.toByteUnits ()))
+                else
+                    ctx.code.emit2 .store ptr_info.spv_id val_id
+            ctx.inst_vals[idx] <- 0
+        .unary u => do
+            ctx.inst_vals[idx] <- emitUnary R mod st ctx inst.ty u.kind u.operand
+        .binary b => do
+            ctx.inst_vals[idx] <- emitBinary R mod body st ctx inst.ty b.kind b.lhs b.rhs
+        .ternary t => do
+            ctx.inst_vals[idx] <- emitTernary R mod st ctx inst.ty t.kind t.a t.b t.c
+        .cast c => do
+            ctx.inst_vals[idx] <- emitCast R mod body st ctx inst.ty c.kind c.val
+        .make_vec rng | .make_struct rng | .make_array rng => do
+            if mty/entryIsZeroSized ty_entry.
+                ctx.inst_vals[idx] <- 0
+            else
+                elems = body.getInstArgs rng
+                spv_ty = st.tc.lowerType mod @st.mb inst.ty false
+                res_id = st.mb.freshId ()
+                ops = local (/mem/ArrayList R U32).empty
+                defer ops.deinit ()
+                ops.append spv_ty
+                ops.append res_id
+                ei = local USize 0
+                while ei < elems.len.
+                    elem_zst = ty_entry.kind is .struct_ty _ and mty/entryIsZeroSized (mod.getType body.insts[elems[ei].toUSize ()].ty)
+                    unless elem_zst.
+                        ops.append ctx.inst_vals[elems[ei].toUSize ()]
+                    ei <- ei + 1
+                ctx.code.emit .composite_construct (ops.slice ())
+                ctx.inst_vals[idx] <- res_id
+        .extract_field ef => do
+            if mty/entryIsZeroSized ty_entry.
+                ctx.inst_vals[idx] <- 0
+            else
+                agg_id = ctx.inst_vals[ef.agg.toUSize ()]
+                spv_ty = st.tc.lowerType mod @st.mb inst.ty false
+                res_id = st.mb.freshId ()
+                spv_fidx = local ef.field_idx
+                when (mod.getType body.insts[ef.agg.toUSize ()].ty).kind is .struct_ty s.
+                    flds = mod.types.getStructFields s.fields
+                    mi = local U32 0
+                    fi = local USize 0
+                    while fi < USize ef.field_idx and fi < flds.len.
+                        unless mty/entryIsZeroSized (mod.getType flds[fi].ty).
+                            mi <- mi + 1
+                        fi <- fi + 1
+                    spv_fidx <- mi
+                ctx.code.emit4 .composite_extract spv_ty res_id agg_id spv_fidx
+                ctx.inst_vals[idx] <- res_id
+                when tgt/usesPhysicalStorageBuffer mod.target.
+                    match ty_entry.kind.
+                        .buffer_ty _ => do
+                            ctx.ptr_infos[idx] <- PtrInfo{
+                                .spv_id = res_id
+                                .storage_class = .physical_storage_buffer
+                                .pointee_mir_ty = inst.ty
+                                .wrapped_in_block = true
+                            }
+                        .ptr_ty pt => do
+                            pt_e = mod.getType pt.pointee
+                            is_st = match pt_e.kind.
+                                .struct_ty _ => true
+                                _ => false
+                            ctx.ptr_infos[idx] <- PtrInfo{
+                                .spv_id = res_id
+                                .storage_class = .physical_storage_buffer
+                                .pointee_mir_ty = pt.pointee
+                                .wrapped_in_block = not is_st
+                            }
+                        _ => ()
+        .extract_elem ee => do
+            if mty/entryIsZeroSized ty_entry.
+                ctx.inst_vals[idx] <- 0
+            else
+                agg_inst = body.insts[ee.agg.toUSize ()]
+                agg_id = ctx.inst_vals[ee.agg.toUSize ()]
+                spv_ty = st.tc.lowerType mod @st.mb inst.ty false
+                res_id = st.mb.freshId ()
+
+                idx_inst = body.insts[ee.index.toUSize ()]
+                agg_is_vec = match (mod.getType agg_inst.ty).kind.
+                    .vec_ty _ => true
+                    _ => false
+                match idx_inst.op.
+                    .const_i64 cv =>
+                        ctx.code.emit4 .composite_extract spv_ty res_id agg_id (/instr/castWrap U32 cv)
+                    _ => if agg_is_vec.
+                        idx_id = ctx.inst_vals[ee.index.toUSize ()]
+                        ctx.code.emit4 .vector_extract_dynamic spv_ty res_id agg_id idx_id
+                    else
+                        agg_spv_ty = st.tc.lowerType mod @st.mb agg_inst.ty false
+                        tmp_var = allocFuncVar R st ctx agg_spv_ty
+                        ctx.code.emit2 .store tmp_var agg_id
+                        elem_ptr_ty = st.tc.ptrType @st.mb .function spv_ty
+                        ptr_id = st.mb.freshId ()
+                        ctx.code.emit4 .access_chain elem_ptr_ty ptr_id tmp_var ctx.inst_vals[ee.index.toUSize ()]
+                        ctx.code.emit3 .load spv_ty res_id ptr_id
+                ctx.inst_vals[idx] <- res_id
+        .call_direct cd => do
+            callee_info = st.funcs[cd.func.toUSize ()]
+            res_id = st.mb.freshId ()
+            args = body.getInstArgs cd.args
+            ops = local (/mem/ArrayList R U32).empty
+            defer ops.deinit ()
+            ops.append callee_info.ret_spv_ty
+            ops.append res_id
+            ops.append callee_info.func_id
+            ai = local USize 0
+            while ai < args.len.
+                unless isZeroSized mod body.insts[args[ai].toUSize ()].ty.
+                    ops.append ctx.inst_vals[args[ai].toUSize ()]
+                ai <- ai + 1
+            ctx.code.emit .function_call (ops.slice ())
+            when
+                cd.func.toUSize () < st.fn_can_unwind.len ()
+                st.fn_can_unwind[cd.func.toUSize ()]
+            .
+                emitCheckCallUnwind R st ctx
+            ctx.inst_vals[idx] <- if mty/entryIsZeroSized ty_entry. U32 0 else res_id
+        .if_expr ife => do
+            cond_id = ctx.inst_vals[ife.cond.toUSize ()]
+            then_lbl = st.mb.freshId ()
+            merge_lbl = st.mb.freshId ()
+            else_lbl = if ife.else_region != null. st.mb.freshId () else merge_lbl
+
+            has_val = not mty/entryIsZeroSized ty_entry
+            res_var : opt U32 = if has_val. allocFuncVar R st ctx (st.tc.lowerType mod @st.mb inst.ty false) else null
+
+            ctx.code.emit2 .selection_merge merge_lbl 0
+            ctx.code.emit3 .branch_conditional cond_id then_lbl else_lbl
+            ctx.block_terminated <- true
+
+            ;; then block
+            emitLabel R ctx then_lbl
+            then_val = emitRegion R mod body st ctx ife.then_region
+            unless ctx.block_terminated.
+                when res_var is val rv, then_val is val tv.
+                    ctx.code.emit2 .store rv tv
+                emitBranch R ctx merge_lbl
+
+            ;; else block
+            when ife.else_region is val er.
+                emitLabel R ctx else_lbl
+                else_val = emitRegion R mod body st ctx er
+                unless ctx.block_terminated.
+                    when res_var is val rv, else_val is val ev.
+                        ctx.code.emit2 .store rv ev
+                    emitBranch R ctx merge_lbl
+
+            ;; merge block
+            emitLabel R ctx merge_lbl
+            if res_var is val rv.
+                spv_ty = st.tc.lowerType mod @st.mb inst.ty false
+                load_id = st.mb.freshId ()
+                ctx.code.emit3 .load spv_ty load_id rv
+                ctx.inst_vals[idx] <- load_id
+            else
+                ctx.inst_vals[idx] <- 0
+        .block blk => do
+            lbl_info = body.labels[blk.label.toUSize ()]
+            blk_reg = body.regions[blk.body.toUSize ()]
+            blk_rinsts = body.getRegionInsts blk_reg
+            has_val = not isZeroSized mod lbl_info.payload_ty
+            res_var : opt U32 = if has_val. allocFuncVar R st ctx (st.tc.lowerType mod @st.mb lbl_info.payload_ty false) else null
+
+            ;; Canonical Wasm/MIR `while`/`loop` pattern: `block $break { loop $cont { ... } }`
+            fused_loop : opt minst/BlockData = if blk_rinsts.len == 1.
+                match body.insts[blk_rinsts[0].toUSize ()].op.
+                    .loop_expr lp => lp
+                    _ => null
+            else null
+
+            if fused_loop is val lp.
+                header_lbl = st.mb.freshId ()
+                body_lbl = st.mb.freshId ()
+                continue_lbl = st.mb.freshId ()
+                merge_lbl = st.mb.freshId ()
+
+                ctx.label_targets[blk.label.toUSize ()] <- LabelTarget{
+                    .kind = .block
+                    .branch_label = merge_lbl
+                    .result_var = res_var
+                    .payload_ty = lbl_info.payload_ty
+                }
+                ctx.label_targets[lp.label.toUSize ()] <- LabelTarget{
+                    .kind = .loop_lbl
+                    .branch_label = continue_lbl
+                    .result_var = null
+                    .payload_ty = body.labels[lp.label.toUSize ()].payload_ty
+                }
+
+                emitBranch R ctx header_lbl
+                emitLabel R ctx header_lbl
+                ctx.code.emit3 .loop_merge merge_lbl continue_lbl 0
+                emitBranch R ctx body_lbl
+
+                ctx.loop_stack.append LoopFrame{
+                    .merge_lbl = merge_lbl
+                    .continue_lbl = continue_lbl
+                    .break_lid = blk.label
+                    .continue_lid = lp.label
+                    .is_try_table = false
+                }
+                emitLabel R ctx body_lbl
+                body_val = emitRegion R mod body st ctx lp.body
+                unless ctx.block_terminated.
+                    when res_var is val rv, body_val is val bv.
+                        ctx.code.emit2 .store rv bv
+                    emitBranch R ctx merge_lbl
+
+                emitLabel R ctx continue_lbl
+                emitBranch R ctx header_lbl
+                _ = ctx.loop_stack.pop ()
+
+                emitLabel R ctx merge_lbl
+                emitPostLoopCascade R st ctx blk.label
+                if res_var is val rv.
+                    spv_ty = st.tc.lowerType mod @st.mb lbl_info.payload_ty false
+                    load_id = st.mb.freshId ()
+                    ctx.code.emit3 .load spv_ty load_id rv
+                    ctx.inst_vals[idx] <- load_id
+                else
+                    ctx.inst_vals[idx] <- 0
+            else
+                ;; Lower standalone `block` as a single-iteration `OpLoopMerge` (`do { ... } while (false)`)
+                ;; so `br $block` from inside nested `if`/`switch` selection constructs is a valid SPIR-V
+                ;; structured loop exit (§2.11.1).
+                header_lbl = st.mb.freshId ()
+                body_lbl = st.mb.freshId ()
+                continue_lbl = st.mb.freshId ()
+                merge_lbl = st.mb.freshId ()
+
+                ctx.label_targets[blk.label.toUSize ()] <- LabelTarget{
+                    .kind = .block
+                    .branch_label = merge_lbl
+                    .result_var = res_var
+                    .payload_ty = lbl_info.payload_ty
+                }
+
+                emitBranch R ctx header_lbl
+                emitLabel R ctx header_lbl
+                ctx.code.emit3 .loop_merge merge_lbl continue_lbl 0
+                emitBranch R ctx body_lbl
+
+                ctx.loop_stack.append LoopFrame{
+                    .merge_lbl = merge_lbl
+                    .continue_lbl = continue_lbl
+                    .break_lid = blk.label
+                    .continue_lid = null
+                    .is_try_table = false
+                }
+                emitLabel R ctx body_lbl
+                body_val = emitRegion R mod body st ctx blk.body
+                unless ctx.block_terminated.
+                    when res_var is val rv, body_val is val bv.
+                        ctx.code.emit2 .store rv bv
+                    emitBranch R ctx continue_lbl
+
+                false_id = st.tc.constBool @st.mb false
+                emitLabel R ctx continue_lbl
+                ctx.code.emit3 .branch_conditional false_id header_lbl merge_lbl
+                ctx.block_terminated <- true
+                _ = ctx.loop_stack.pop ()
+
+                emitLabel R ctx merge_lbl
+                emitPostLoopCascade R st ctx blk.label
+                if res_var is val rv.
+                    spv_ty = st.tc.lowerType mod @st.mb lbl_info.payload_ty false
+                    load_id = st.mb.freshId ()
+                    ctx.code.emit3 .load spv_ty load_id rv
+                    ctx.inst_vals[idx] <- load_id
+                else
+                    ctx.inst_vals[idx] <- 0
+        .loop_expr lp => do
+            header_lbl = st.mb.freshId ()
+            body_lbl = st.mb.freshId ()
+            continue_lbl = st.mb.freshId ()
+            merge_lbl = st.mb.freshId ()
+
+            ctx.label_targets[lp.label.toUSize ()] <- LabelTarget{
+                .kind = .loop_lbl
+                .branch_label = continue_lbl
+                .result_var = null
+                .payload_ty = body.labels[lp.label.toUSize ()].payload_ty
+            }
+
+            emitBranch R ctx header_lbl
+            emitLabel R ctx header_lbl
+            ctx.code.emit3 .loop_merge merge_lbl continue_lbl 0
+            emitBranch R ctx body_lbl
+
+            ctx.loop_stack.append LoopFrame{
+                .merge_lbl = merge_lbl
+                .continue_lbl = continue_lbl
+                .break_lid = null
+                .continue_lid = lp.label
+                .is_try_table = false
+            }
+            emitLabel R ctx body_lbl
+            emitRegion R mod body st ctx lp.body
+            unless ctx.block_terminated.
+                emitBranch R ctx merge_lbl
+
+            emitLabel R ctx continue_lbl
+            emitBranch R ctx header_lbl
+            _ = ctx.loop_stack.pop ()
+
+            emitLabel R ctx merge_lbl
+            emitPostLoopCascade R st ctx null
+            ctx.inst_vals[idx] <- 0
+        .switch_int sw => do
+            scrut_id = ctx.inst_vals[sw.scrutinee.toUSize ()]
+            merge_lbl = st.mb.freshId ()
+            default_lbl = st.mb.freshId ()
+            cases = body.getSwitchCases sw.cases
+            case_lbls = local (/mem/ArrayList R U32).empty
+            defer case_lbls.deinit ()
+            ci0 = local USize 0
+            while ci0 < cases.len.
+                case_lbls.append (st.mb.freshId ())
+                ci0 <- ci0 + 1
+
+            has_val = not mty/entryIsZeroSized ty_entry
+            res_var : opt U32 = if has_val. allocFuncVar R st ctx (st.tc.lowerType mod @st.mb inst.ty false) else null
+
+            ctx.code.emit2 .selection_merge merge_lbl 0
+            sw_ops = local (/mem/ArrayList R U32).empty
+            defer sw_ops.deinit ()
+            sw_ops.append scrut_id
+            sw_ops.append default_lbl
+            scrut_bits : U16 = match (mod.getType body.insts[sw.scrutinee.toUSize ()].ty).kind.
+                .int_ty ii => ii.bits
+                _ => 32
+            is_64_sw = scrut_bits > 32
+            ci1 = local USize 0
+            while ci1 < cases.len.
+                uv = /refl/bitCast U64 cases[ci1].value
+                sw_ops.append (/instr/castWrap U32 uv)
+                when is_64_sw.
+                    sw_ops.append (/instr/castWrap U32 (uv bshr 32))
+                sw_ops.append case_lbls[ci1]
+                ci1 <- ci1 + 1
+            ctx.code.emit .switch_op (sw_ops.slice ())
+            ctx.block_terminated <- true
+
+            ci2 = local USize 0
+            while ci2 < cases.len.
+                emitLabel R ctx case_lbls[ci2]
+                cv = emitRegion R mod body st ctx cases[ci2].body
+                unless ctx.block_terminated.
+                    when res_var is val rv, cv is val v.
+                        ctx.code.emit2 .store rv v
+                    emitBranch R ctx merge_lbl
+                ci2 <- ci2 + 1
+
+            emitLabel R ctx default_lbl
+            dv = emitRegion R mod body st ctx sw.default_region
+            unless ctx.block_terminated.
+                when res_var is val rv, dv is val v.
+                    ctx.code.emit2 .store rv v
+                emitBranch R ctx merge_lbl
+
+            emitLabel R ctx merge_lbl
+            if res_var is val rv.
+                spv_ty = st.tc.lowerType mod @st.mb inst.ty false
+                load_id = st.mb.freshId ()
+                ctx.code.emit3 .load spv_ty load_id rv
+                ctx.inst_vals[idx] <- load_id
+            else
+                ctx.inst_vals[idx] <- 0
+        .br b => do
+            emitBranchToLabel R st ctx b.target b.val
+            ctx.inst_vals[idx] <- 0
+        .br_if bi => do
+            lt = ctx.label_targets[bi.target.toUSize ()] orelse /ctrl/fail 'UnsupportedOp "unknown br_if target in SPIR-V"
+            cond_id = ctx.inst_vals[bi.cond.toUSize ()]
+            fall_lbl = st.mb.freshId ()
+            is_direct = if ctx.loop_stack.len () == 0. true
+                else do
+                    top = ctx.loop_stack[ctx.loop_stack.len () - 1]
+                    optLblEq top.break_lid bi.target or optLblEq top.continue_lid bi.target
+            needs_store = match bi.val.
+                val _ => lt.result_var != null
+                null => false
+
+            if is_direct and not needs_store.
+                ctx.code.emit2 .selection_merge fall_lbl 0
+                ctx.code.emit3 .branch_conditional cond_id lt.branch_label fall_lbl
+                ctx.block_terminated <- true
+            else
+                taken_lbl = st.mb.freshId ()
+                ctx.code.emit2 .selection_merge fall_lbl 0
+                ctx.code.emit3 .branch_conditional cond_id taken_lbl fall_lbl
+                ctx.block_terminated <- true
+
+                emitLabel R ctx taken_lbl
+                emitBranchToLabel R st ctx bi.target bi.val
+            emitLabel R ctx fall_lbl
+            ctx.inst_vals[idx] <- 0
+        .opt_none => do
+            match ty_entry.kind.
+                .optional_ty o => do
+                    if isZeroSized mod o.payload.
+                        ctx.inst_vals[idx] <- st.tc.constBool @st.mb false
+                    else
+                        opt_spv = st.tc.lowerType mod @st.mb inst.ty false
+                        pay_spv = st.tc.lowerType mod @st.mb o.payload false
+                        pay_null = st.tc.constNull @st.mb pay_spv
+                        false_c = st.tc.constBool @st.mb false
+                        res_id = st.mb.freshId ()
+                        ctx.code.emit4 .composite_construct opt_spv res_id pay_null false_c
+                        ctx.inst_vals[idx] <- res_id
+                _ => /ctrl/fail 'UnsupportedOp "opt_none on non-optional type in SPIR-V"
+        .opt_some v_iid => do
+            match ty_entry.kind.
+                .optional_ty o => do
+                    if isZeroSized mod o.payload.
+                        ctx.inst_vals[idx] <- st.tc.constBool @st.mb true
+                    else
+                        opt_spv = st.tc.lowerType mod @st.mb inst.ty false
+                        vid = ctx.inst_vals[v_iid.toUSize ()]
+                        true_c = st.tc.constBool @st.mb true
+                        res_id = st.mb.freshId ()
+                        ctx.code.emit4 .composite_construct opt_spv res_id vid true_c
+                        ctx.inst_vals[idx] <- res_id
+                _ => /ctrl/fail 'UnsupportedOp "opt_some on non-optional type in SPIR-V"
+        .opt_is_some o_iid => do
+            o_entry = mod.getType body.insts[o_iid.toUSize ()].ty
+            oid = ctx.inst_vals[o_iid.toUSize ()]
+            match o_entry.kind.
+                .optional_ty o => do
+                    if isZeroSized mod o.payload.
+                        ctx.inst_vals[idx] <- oid
+                    else
+                        bty = st.tc.boolType @st.mb
+                        res_id = st.mb.freshId ()
+                        ctx.code.emit4 .composite_extract bty res_id oid 1
+                        ctx.inst_vals[idx] <- res_id
+                _ => /ctrl/fail 'UnsupportedOp "opt_is_some on non-optional type in SPIR-V"
+        .opt_unwrap_unchecked o_iid => do
+            o_entry = mod.getType body.insts[o_iid.toUSize ()].ty
+            oid = ctx.inst_vals[o_iid.toUSize ()]
+            match o_entry.kind.
+                .optional_ty o => do
+                    if isZeroSized mod o.payload.
+                        ctx.inst_vals[idx] <- 0
+                    else
+                        pay_spv = st.tc.lowerType mod @st.mb o.payload false
+                        res_id = st.mb.freshId ()
+                        ctx.code.emit4 .composite_extract pay_spv res_id oid 0
+                        ctx.inst_vals[idx] <- res_id
+                _ => /ctrl/fail 'UnsupportedOp "opt_unwrap_unchecked on non-optional type in SPIR-V"
+        .throw th => do
+            pv : opt U32 = match th.payload.
+                val pid => ctx.inst_vals[pid.toUSize ()]
+                null => null
+            emitThrowTag R st ctx th.tag pv
+            ctx.inst_vals[idx] <- 0
+        .throw_ref exn_iid => do
+            when ctx.inst_exn_local[exn_iid.toUSize ()] is val el_idx.
+                s_start = ctx.local_exn_snap_start[el_idx]
+                s_len = ctx.local_exn_snap_len[el_idx]
+                si = local USize 0
+                while si < s_len.
+                    snap = ctx.exn_snaps[s_start + si]
+                    pval = st.mb.freshId ()
+                    ctx.code.emit3 .load snap.spv_ty pval snap.save_var
+                    ctx.code.emit2 .store st.eh_payload_vars[snap.tag_idx] pval
+                    si <- si + 1
+            tag_val = ctx.inst_vals[exn_iid.toUSize ()]
+            ctx.code.emit2 .store st.eh_tag_var tag_val
+            t_c = st.tc.constBool @st.mb true
+            ctx.code.emit2 .store st.eh_active_var t_c
+            emitUnwindJump R st ctx
+            ctx.inst_vals[idx] <- 0
+        .try_table tt => do
+            has_val = not mty/entryIsZeroSized ty_entry
+            res_var : opt U32 = if has_val. allocFuncVar R st ctx (st.tc.lowerType mod @st.mb inst.ty false) else null
+
+            header_lbl = st.mb.freshId ()
+            body_lbl = st.mb.freshId ()
+            cont_lbl = st.mb.freshId ()
+            dispatch_lbl = st.mb.freshId ()
+
+            emitBranch R ctx header_lbl
+            emitLabel R ctx header_lbl
+            ctx.code.emit3 .loop_merge dispatch_lbl cont_lbl 0
+            emitBranch R ctx body_lbl
+
+            ctx.loop_stack.append LoopFrame{
+                .merge_lbl = dispatch_lbl
+                .continue_lbl = cont_lbl
+                .break_lid = null
+                .continue_lid = null
+                .is_try_table = true
+            }
+            ctx.try_depth <- ctx.try_depth + 1
+            emitLabel R ctx body_lbl
+            body_val = emitRegion R mod body st ctx tt.body
+            unless ctx.block_terminated.
+                when res_var is val rv, body_val is val bv.
+                    ctx.code.emit2 .store rv bv
+                emitBranch R ctx cont_lbl
+
+            false_c = st.tc.constBool @st.mb false
+            emitLabel R ctx cont_lbl
+            ctx.code.emit3 .branch_conditional false_c header_lbl dispatch_lbl
+            ctx.block_terminated <- true
+            ctx.try_depth <- ctx.try_depth - 1
+            _ = ctx.loop_stack.pop ()
+
+            ;; Dispatch block outside try_table's OpLoopMerge
+            emitLabel R ctx dispatch_lbl
+            bty = st.tc.boolType @st.mb
+            eh_act = st.mb.freshId ()
+            ctx.code.emit3 .load bty eh_act st.eh_active_var
+            eh_handle_lbl = st.mb.freshId ()
+            after_eh_lbl = st.mb.freshId ()
+            ctx.code.emit2 .selection_merge after_eh_lbl 0
+            ctx.code.emit3 .branch_conditional eh_act eh_handle_lbl after_eh_lbl
+            ctx.block_terminated <- true
+
+            emitLabel R ctx eh_handle_lbl
+            when ctx.br_target_var != 0.
+                z_u32 = st.tc.constU32 @st.mb 0
+                ctx.code.emit2 .store ctx.br_target_var z_u32
+
+            clauses = body.getCatchClauses tt.catches
+            ;; Deduplicate tag clauses in order and find first catch_all/catch_all_ref
+            tag_clause_idxs = local (/mem/ArrayList R USize).empty
+            defer tag_clause_idxs.deinit ()
+            catch_all_idx = local (opt USize) null
+            ci0 = local USize 0
+            while ci0 < clauses.len.
+                match clauses[ci0].
+                    .catch_tag c | .catch_tag_ref c => do
+                        dup = local false
+                        di = local USize 0
+                        while di < tag_clause_idxs.len ().
+                            prev_tag = match clauses[tag_clause_idxs[di]].
+                                .catch_tag pc | .catch_tag_ref pc => pc.tag
+                                _ => mids/TagId.invalid
+                            when prev_tag == c.tag.
+                                dup <- true
+                                break
+                            di <- di + 1
+                        unless dup. tag_clause_idxs.append ci0
+                    .catch_all _ | .catch_all_ref _ => do
+                        catch_all_idx <- ci0
+                        break
+                ci0 <- ci0 + 1
+
+            u32_ty = st.tc.intType @st.mb 32 false
+            if tag_clause_idxs.len () == 0.
+                if catch_all_idx is val cai.
+                    cur_tag_id = local U32 0
+                    when clauses[cai] is .catch_all_ref _.
+                        tid_val = st.mb.freshId ()
+                        ctx.code.emit3 .load u32_ty tid_val st.eh_tag_var
+                        cur_tag_id <- tid_val
+                    emitCatchTransferSpv R mod body st ctx clauses[cai] cur_tag_id false_c
+                else
+                    emitUnwindJump R st ctx
+            else
+                cur_tag_id = st.mb.freshId ()
+                ctx.code.emit3 .load u32_ty cur_tag_id st.eh_tag_var
+                sw_merge = st.mb.freshId ()
+                default_lbl = st.mb.freshId ()
+                arm_lbls = local (/mem/ArrayList R U32).empty
+                defer arm_lbls.deinit ()
+                ai0 = local USize 0
+                while ai0 < tag_clause_idxs.len ().
+                    arm_lbls.append (st.mb.freshId ())
+                    ai0 <- ai0 + 1
+
+                ctx.code.emit2 .selection_merge sw_merge 0
+                sw_ops = local (/mem/ArrayList R U32).empty
+                defer sw_ops.deinit ()
+                sw_ops.append cur_tag_id
+                sw_ops.append default_lbl
+                ai1 = local USize 0
+                while ai1 < tag_clause_idxs.len ().
+                    t_raw : U32 = match clauses[tag_clause_idxs[ai1]].
+                        .catch_tag c | .catch_tag_ref c => c.tag.raw ()
+                        _ => 0
+                    sw_ops.append t_raw
+                    sw_ops.append arm_lbls[ai1]
+                    ai1 <- ai1 + 1
+                ctx.code.emit .switch_op (sw_ops.slice ())
+                ctx.block_terminated <- true
+
+                ai2 = local USize 0
+                while ai2 < tag_clause_idxs.len ().
+                    emitLabel R ctx arm_lbls[ai2]
+                    emitCatchTransferSpv R mod body st ctx clauses[tag_clause_idxs[ai2]] cur_tag_id false_c
+                    ai2 <- ai2 + 1
+
+                emitLabel R ctx default_lbl
+                if catch_all_idx is val cai.
+                    emitCatchTransferSpv R mod body st ctx clauses[cai] cur_tag_id false_c
+                else
+                    emitUnwindJump R st ctx
+
+                emitLabel R ctx sw_merge
+                emitBranch R ctx after_eh_lbl
+
+            emitLabel R ctx after_eh_lbl
+            emitPostLoopCascade R st ctx null
+            if res_var is val rv.
+                spv_ty = st.tc.lowerType mod @st.mb inst.ty false
+                load_id = st.mb.freshId ()
+                ctx.code.emit3 .load spv_ty load_id rv
+                ctx.inst_vals[idx] <- load_id
+            else
+                ctx.inst_vals[idx] <- 0
+        .ret rv => do
+            if rv is val vi.
+                vid = ctx.inst_vals[vi.toUSize ()]
+                if vid != 0.
+                    ctx.code.emit1 .return_value vid
+                else
+                    ctx.code.emit0 .return_op
+            else
+                ctx.code.emit0 .return_op
+            ctx.block_terminated <- true
+            ctx.inst_vals[idx] <- 0
+        .trap | .unreachable_hint => do
+            ctx.code.emit0 .unreachable_op
+            ctx.block_terminated <- true
+            ctx.inst_vals[idx] <- 0
+        .gpu_barrier bk => do
+            wg_scope = st.tc.constU32 @st.mb (U32 (enc/Scope .workgroup))
+            match bk.
+                .workgroup => do
+                    sem = st.tc.constU32 @st.mb (enc/mem_sem_acquire_release bor enc/mem_sem_workgroup_memory)
+                    ctx.code.emit3 .control_barrier wg_scope wg_scope sem
+                .storage => do
+                    dev_scope = st.tc.constU32 @st.mb (U32 (enc/Scope .device))
+                    sem = st.tc.constU32 @st.mb (enc/mem_sem_acquire_release bor enc/mem_sem_uniform_memory)
+                    ctx.code.emit2 .memory_barrier dev_scope sem
+            ctx.inst_vals[idx] <- 0
+        .gpu_sample gs => do
+            img_id = ctx.inst_vals[gs.image.toUSize ()]
+            samp_id = ctx.inst_vals[gs.sampler.toUSize ()]
+            coord_id = ctx.inst_vals[gs.coord.toUSize ()]
+            sampled_ty = st.tc.sampledImage2dType @st.mb
+            combined_id = st.mb.freshId ()
+            ctx.code.emit4 .sampled_image sampled_ty combined_id img_id samp_id
+            when st.mb.hasCapability .shader_non_uniform.
+                st.mb.addDecorate0 combined_id .non_uniform
+            res_ty = st.tc.lowerType mod @st.mb inst.ty false
+            res_id = st.mb.freshId ()
+            ctx.code.emit4 .image_sample_implicit_lod res_ty res_id combined_id coord_id
+            ctx.inst_vals[idx] <- res_id
+        _ => /ctrl/fail 'UnsupportedOp "unsupported MIR instruction in SPIR-V backend"
+
+private findNestedOffsetPath = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    cur_ty: mids/MirTypeId
+    target_ty_opt: opt mids/MirTypeId
+    rem_off: U64
+    chain: ptr $Rc (/mem/ArrayList R U32)
+    out_ty: ptr $Ro mids/MirTypeId
+-> Bool with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when rem_off == 0 and chain.len () > 0.
+        match target_ty_opt.
+            val tty => when cur_ty == tty.
+                out_ty.* <- cur_ty
+                return true
+            null => do
+                out_ty.* <- cur_ty
+                return true
+    cur_e = mod.getType cur_ty
+    match cur_e.kind.
+        .struct_ty s => do
+            flds = mod.types.getStructFields s.fields
+            spv_mi = local U32 0
+            fi = local USize 0
+            while fi < flds.len.
+                fe_ty = flds[fi].ty
+                fe = mod.getType fe_ty
+                unless mty/entryIsZeroSized fe.
+                    f_off = flds[fi].bit_offset / 8
+                    f_sz = mty/entryByteSize fe
+                    when f_off == rem_off.
+                        want_exact = match target_ty_opt.
+                            val tty => fe_ty == tty
+                            null => true
+                        when want_exact.
+                            chain.append spv_mi
+                            out_ty.* <- fe_ty
+                            return true
+                    when f_off <= rem_off and rem_off < f_off + f_sz.
+                        saved = chain.len ()
+                        chain.append spv_mi
+                        when findNestedOffsetPath R mod fe_ty target_ty_opt (rem_off - f_off) chain out_ty.
+                            return true
+                        while chain.len () > saved. _ = chain.pop ()
+                    spv_mi <- spv_mi + 1
+                fi <- fi + 1
+            false
+        .array_ty a => do
+            when a.stride_bytes > 0 and rem_off / a.stride_bytes < a.len.
+                eidx = /instr/castWrap U32 (rem_off / a.stride_bytes)
+                sub = rem_off % a.stride_bytes
+                saved = chain.len ()
+                chain.append eidx
+                when findNestedOffsetPath R mod a.elem target_ty_opt sub chain out_ty.
+                    return true
+                while chain.len () > saved. _ = chain.pop ()
+            false
+        .vec_ty v => do
+            esz = mty/entryByteSize (mod.getType v.elem)
+            when esz > 0 and rem_off / esz < U64 v.len.
+                eidx = /instr/castWrap U32 (rem_off / esz)
+                sub = rem_off % esz
+                saved = chain.len ()
+                chain.append eidx
+                when findNestedOffsetPath R mod v.elem target_ty_opt sub chain out_ty.
+                    return true
+                while chain.len () > saved. _ = chain.pop ()
+            false
+        _ => false
+
+public emitFunction = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (EmitState R)
+    fi: USize
+    func: ptr $Rf (mmod/MirFunction Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    reachable_tags: ptr $Rt slice U8
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rf
+    /mem/Read Rb
+    /mem/Read Rt
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    f_info = st.funcs[fi]
+
+    ;; OpFunction %ret_ty %func_id None %fn_ty
+    st.mb.functions.emit4 .function f_info.ret_spv_ty f_info.func_id 0 f_info.fn_ty_id
+
+    ;; OpFunctionParameter for each non-zero-sized parameter (SPIR-V forbids OpTypeVoid parameters)
+    params = mod.types.getTypeList func.sig.params
+    param_ids = local (/mem/ArrayList R U32).empty
+    defer param_ids.deinit ()
+    pi = local USize 0
+    while pi < params.len.
+        if isZeroSized mod params[pi].
+            param_ids.append 0
+        else
+            p_spv_ty = st.tc.lowerType mod @st.mb params[pi] false
+            pid = st.mb.freshId ()
+            st.mb.functions.emit2 .function_parameter p_spv_ty pid
+            param_ids.append pid
+        pi <- pi + 1
+
+    ctx = local (FnCtx R).init ()
+    defer ctx.deinit ()
+    ctx.ret_spv_ty <- f_info.ret_spv_ty
+    ctx.ret_is_void <- isZeroSized mod func.sig.result
+    rt_i = local USize 0
+    while rt_i < reachable_tags.len.
+        ctx.reachable_tags.append reachable_tags[rt_i]
+        rt_i <- rt_i + 1
+
+    n_locs = body.locals.len ()
+    n_slots = body.stack_slots.len ()
+    n_insts = body.insts.len ()
+    n_lbls = body.labels.len ()
+
+    i0 = local USize 0
+    while i0 < n_locs.
+        ctx.local_vars.append 0
+        ctx.local_ssa_vals.append 0
+        ctx.local_exn_snap_start.append 0
+        ctx.local_exn_snap_len.append 0
+        i0 <- i0 + 1
+    i1 = local USize 0
+    while i1 < n_slots.
+        ctx.slot_vars.append 0
+        i1 <- i1 + 1
+    i2 = local USize 0
+    while i2 < n_insts.
+        ctx.inst_vals.append 0
+        ctx.ptr_infos.append null
+        ctx.inst_exn_local.append null
+        i2 <- i2 + 1
+    i3 = local USize 0
+    while i3 < n_lbls.
+        ctx.label_targets.append null
+        i3 <- i3 + 1
+
+    ;; Allocate Function-scope OpVariables for all non-zero-sized, non-opaque locals and stack slots
+    locs = body.locals.slice ()
+    li = local USize 0
+    while li < locs.len.
+        when not isZeroSized mod locs[li].ty and not isOpaqueHandle mod locs[li].ty.
+            spv_ty = st.tc.lowerType mod @st.mb locs[li].ty false
+            ctx.local_vars[li] <- allocFuncVar R st @ctx spv_ty
+        li <- li + 1
+
+    slots = body.stack_slots.slice ()
+    si = local USize 0
+    while si < slots.len.
+        when not isZeroSized mod slots[si].ty and not isOpaqueHandle mod slots[si].ty.
+            spv_ty = st.tc.lowerType mod @st.mb slots[si].ty false
+            ctx.slot_vars[si] <- allocFuncVar R st @ctx spv_ty
+        si <- si + 1
+
+    ;; Store incoming parameters into their local variables (or SSA table for opaque handles)
+    pj = local USize 0
+    while pj < param_ids.len ().
+        pid = param_ids[pj]
+        when pid != 0.
+            if isOpaqueHandle mod locs[pj].ty.
+                ctx.local_ssa_vals[pj] <- pid
+            else when ctx.local_vars[pj] != 0.
+                ctx.code.emit2 .store ctx.local_vars[pj] pid
+        pj <- pj + 1
+
+    ;; Initialize Private EH active flag at entry points that use EH
+    when
+        func.gpu != null
+        st.module_uses_eh
+        fi < st.entry_uses_eh.len ()
+        st.entry_uses_eh[fi]
+    .
+        false_c = st.tc.constBool @st.mb false
+        ctx.code.emit2 .store st.eh_active_var false_c
+
+    ;; Allocate and zero-init Function-scope branch-cascade target if needed
+    when fnNeedsBrTarget body body.entry null null.
+        u32_ty = st.tc.intType @st.mb 32 false
+        ctx.br_target_var <- allocFuncVar R st @ctx u32_ty
+        z_u32 = st.tc.constU32 @st.mb 0
+        ctx.code.emit2 .store ctx.br_target_var z_u32
+
+    ;; Emit entry region body
+    entry_val = emitRegion R mod body st @ctx body.entry
+    unless ctx.block_terminated.
+        if not isZeroSized mod func.sig.result.
+            if entry_val is val ev.
+                ctx.code.emit1 .return_value ev
+            else
+                zero = st.tc.constNull @st.mb f_info.ret_spv_ty
+                ctx.code.emit1 .return_value zero
+        else
+            ctx.code.emit0 .return_op
+
+    ;; Assemble function: OpLabel %entry, all OpVariable Function, then body instructions, OpFunctionEnd
+    entry_lbl = st.mb.freshId ()
+    st.mb.functions.emit1 .label entry_lbl
+    when ctx.entry_vars.words.len () > 0.
+        st.mb.functions.words.appendSlice (ctx.entry_vars.words.slice ())
+    when ctx.code.words.len () > 0.
+        st.mb.functions.words.appendSlice (ctx.code.words.slice ())
+    st.mb.functions.emit0 .function_end

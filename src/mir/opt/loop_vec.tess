@@ -1,0 +1,1324 @@
+;;; MIR Auto-Vectorization Pass
+;;;
+;;; Automatically vectorizes counted scalar loops over statically disjoint Tess regions
+;;; into 128-bit Wasm SIMD128 (`vec 4 f32` / `vec 4 i32` / `vec 4 u32`) loops (VF = 4)
+;;; with a scalar tail epilogue for `trip_count % 4`.
+
+ids = ~/core/ids
+sp = ~/core/span
+iop = ~/ir/op
+mids = ../ids
+mty = ../types
+minst = ../inst
+mmod = ../module
+private vf : U32 = 4
+
+private HomogElem = struct {
+    .scalar_ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .fields_per_elem: U32 = 0
+    .byte_stride: U32 = 0
+}
+
+private classifyHomogElem = fun m: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> opt HomogElem
+    with [/mem/Read Rmod, /mem/Read Rm].
+        entry = m.getType tid
+        match entry.kind.
+            .float_ty ft => when ft == .f32.
+                return HomogElem{ .scalar_ty = tid, .fields_per_elem = 1, .byte_stride = 4 }
+            .int_ty ii => when ii.bits == 32.
+                return HomogElem{ .scalar_ty = tid, .fields_per_elem = 1, .byte_stride = 4 }
+            .struct_ty st => do
+                when st.kind != .standard. return null
+                fields = m.types.getStructFields st.fields
+                when fields.len != 1 and fields.len != 2 and fields.len != 4. return null
+                f0_ty = fields[0].ty
+                f0_e = m.getType f0_ty
+                ok_scalar = match f0_e.kind.
+                    .float_ty ft => ft == .f32
+                    .int_ty ii => ii.bits == 32
+                    _ => false
+                unless ok_scalar. return null
+                fi = local USize 0
+                while fi < fields.len.
+                    fld = fields[fi]
+                    when fld.ty != f0_ty. return null
+                    when fld.bit_offset != U64 fi * 32. return null
+                    fi <- fi + 1
+                k = /instr/castWrap U32 fields.len
+                when mty/entryByteSize entry != U64 k * 4. return null
+                return HomogElem{ .scalar_ty = f0_ty, .fields_per_elem = k, .byte_stride = k * 4 }
+            _ => ()
+        null
+
+private BaseRef = union [/attr/tagged] {
+    .slice_local: mids/LocalId
+    .buf_local: mids/LocalId
+}
+
+private baseRefEql = fun a: BaseRef, b: BaseRef -> Bool.
+    match a.
+        .slice_local x => match b. .slice_local y => x == y; _ => false
+        .buf_local x => match b. .buf_local y => x == y; _ => false
+
+private IndexedAccess = struct {
+    .memory: mids/MemoryId = mids/MemoryId.fromUSize 0
+    .base: BaseRef = .buf_local mids/LocalId.invalid
+    .elem_ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .homog: HomogElem = HomogElem{}
+    .alignment: iop/Alignment = iop/Alignment.one
+}
+
+private VecConstF64 = struct {
+    .ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .val: F64 = 0.0
+}
+
+private VecConstI64 = struct {
+    .ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .val: I64 = 0
+}
+
+private VecInvLocal = struct {
+    .ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .local_id: mids/LocalId = mids/LocalId.invalid
+}
+
+private VecUnary = struct {
+    .ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .kind: minst/UnaryOp = .neg_trap
+    .operand: U32 = 0
+}
+
+private VecBinary = struct {
+    .ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .kind: minst/BinaryOp = .add_trap
+    .lhs: U32 = 0
+    .rhs: U32 = 0
+}
+
+private VecExpr = union [/attr/tagged] {
+    .load: IndexedAccess
+    .const_f64: VecConstF64
+    .const_i64: VecConstI64
+    .invariant_local: VecInvLocal
+    .unary: VecUnary
+    .binary: VecBinary
+}
+
+private VecStore = struct {
+    .dst: IndexedAccess = IndexedAccess{}
+    .val: U32 = 0
+}
+
+private VecPredStore = struct {
+    .dst: IndexedAccess = IndexedAccess{}
+    .cmp_kind: minst/BinaryOp = .eq
+    .cmp_lhs: U32 = 0
+    .cmp_rhs: U32 = 0
+    .new_val: U32 = 0
+}
+
+private VecInvIf = struct {
+    .cond_insts: ids/IdRange = ids/empty_range
+    .cond_id: mids/InstId = mids/InstId.invalid
+    .then_stmts: ids/IdRange = ids/empty_range
+}
+
+private VecStmt = union [/attr/tagged] {
+    .store: VecStore
+    .predicated_store: VecPredStore
+    .inv_if: VecInvIf
+}
+
+private VecArena = fun Re: Region -> Type.
+    newtype struct {
+        .exprs: /mem/ArrayList Re VecExpr = (/mem/ArrayList Re VecExpr).empty
+        .stmts: ids/StableSlicePool Re VecStmt = (ids/StableSlicePool Re VecStmt).empty
+        .cond_insts: ids/StableSlicePool Re mids/InstId = (ids/StableSlicePool Re mids/InstId).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $Ra Self -> () with [
+            /mem/ReadWrite Ra
+            /mem/ReadWrite Re
+            /mem/Alloc Re
+        ].
+            self.exprs.deinit ()
+            self.stmts.deinit ()
+            self.cond_insts.deinit ()
+
+        addExpr = fun self: ptr $Ra Self, e: VecExpr -> U32
+            with [/mem/ReadWrite Ra, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+                idx = /instr/castWrap U32 (self.exprs.len ())
+                self.exprs.append e
+                idx
+
+private TripSrc = union [/attr/tagged] {
+    .slice_local: mids/LocalId
+    .local_var: mids/LocalId
+    .const_val: I64
+}
+
+private LoopInfo = struct {
+    .block_iid: mids/InstId = mids/InstId.invalid
+    .break_label: mids/LabelId = mids/LabelId.invalid
+    .cont_label: mids/LabelId = mids/LabelId.invalid
+    .loop_region: mids/RegionId = mids/RegionId.invalid
+    .iv_local: mids/LocalId = mids/LocalId.invalid
+    .iv_ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .trip_src: TripSrc = .const_val 0
+    .body_start: USize = 0
+    .body_end: USize = 0
+}
+
+private LocalDefs = fun Re: Region -> Type.
+    struct {
+        .def: ptr Re slice (opt mids/InstId)
+        .write_count: ptr Re slice U32
+        .iv_local: mids/LocalId
+        .loop_region: mids/RegionId
+    }
+
+private countLocalReadsInRegion = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    rid: mids/RegionId
+    target: mids/LocalId
+-> USize with [/mem/Read Rb, /mem/Read Rm].
+    cnt = local USize 0
+    rxs = body.getRegionInsts body.regions[rid.toUSize ()]
+    i = local USize 0
+    while i < rxs.len.
+        match body.insts[rxs[i].toUSize ()].op.
+            .local_get lid => when lid == target. cnt <- cnt + 1
+            .block b => cnt <- cnt + countLocalReadsInRegion body b.body target
+            .loop_expr l => cnt <- cnt + countLocalReadsInRegion body l.body target
+            .if_expr ie => do
+                cnt <- cnt + countLocalReadsInRegion body ie.then_region target
+                when ie.else_region is val er. cnt <- cnt + countLocalReadsInRegion body er target
+            .switch_int sw => do
+                cs = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cs.len.
+                    cnt <- cnt + countLocalReadsInRegion body cs[ci].body target
+                    ci <- ci + 1
+                cnt <- cnt + countLocalReadsInRegion body sw.default_region target
+            .try_table tt => cnt <- cnt + countLocalReadsInRegion body tt.body target
+            _ => ()
+        i <- i + 1
+    cnt
+
+private isLocalUsedOutsideLoop = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    defs: LocalDefs $Re
+    target: mids/LocalId
+-> Bool with [/mem/Read Rb, /mem/Read Rm, /mem/Read Re].
+    total = local USize 0
+    insts = body.insts.slice ()
+    i = local USize 0
+    while i < insts.len.
+        when insts[i].op is .local_get lid.
+            when lid == target. total <- total + 1
+        i <- i + 1
+    inside = countLocalReadsInRegion body defs.loop_region target
+    total > inside
+
+private countLocalWritesInRegion = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    rid: mids/RegionId
+    writes: ptr $Rw slice U32
+    defs: ptr $Rd slice (opt mids/InstId)
+-> () with [/mem/Read Rb, /mem/Read Rm, /mem/ReadWrite Rw, /mem/ReadWrite Rd].
+    reg = body.regions[rid.toUSize ()]
+    rxs = body.getRegionInsts reg
+    i = local USize 0
+    while i < rxs.len.
+        iid = rxs[i]
+        match body.insts[iid.toUSize ()].op.
+            .local_set ls => do
+                idx = ls.local_id.toUSize ()
+                writes[idx] <- writes[idx] + 1
+                defs[idx] <- ls.val
+            .block b => countLocalWritesInRegion body b.body writes defs
+            .loop_expr l => countLocalWritesInRegion body l.body writes defs
+            .if_expr ie => do
+                countLocalWritesInRegion body ie.then_region writes defs
+                when ie.else_region is val er.
+                    countLocalWritesInRegion body er writes defs
+            .switch_int sw => do
+                cases = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cases.len.
+                    countLocalWritesInRegion body cases[ci].body writes defs
+                    ci <- ci + 1
+                countLocalWritesInRegion body sw.default_region writes defs
+            .try_table tt => countLocalWritesInRegion body tt.body writes defs
+            _ => ()
+        i <- i + 1
+
+private isLoopInvariantLocal = fun writes: ptr $Rw slice U32, lid: mids/LocalId -> Bool
+    with [/mem/Read Rw].
+        writes[lid.toUSize ()] == 0
+
+private resolveInst = fun
+    insts: ptr $Ri slice minst/MirInst
+    defs: LocalDefs $Re
+    id: mids/InstId
+-> mids/InstId with [/mem/Read Ri, /mem/Read Re].
+    cur = local id
+    guard = local USize 0
+    while guard < 16.
+        guard <- guard + 1
+        when insts[cur.toUSize ()].op is .local_get lid.
+            when lid != defs.iv_local and defs.write_count[lid.toUSize ()] == 1.
+                when defs.def[lid.toUSize ()] is val d.
+                    cur <- d
+                    continue
+        break
+    cur
+
+private isUnitOrNullResult = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    res: opt mids/InstId
+-> Bool with [/mem/Read Rmod, /mem/Read Rb, /mem/Read Rm].
+    rid = res orelse return true
+    body.insts[rid.toUSize ()].ty == m.unit_ty
+
+private matchCountedLoop = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    block_iid: mids/InstId
+    writes: ptr $Rw slice U32
+    defs: ptr $Rd slice (opt mids/InstId)
+-> opt LoopInfo with [
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/ReadWrite Rw
+    /mem/ReadWrite Rd
+].
+    blk = match body.insts[block_iid.toUSize ()].op.
+        .block b => b
+        _ => return null
+    blk_reg = body.regions[blk.body.toUSize ()]
+    blk_insts = body.getRegionInsts blk_reg
+    when not isUnitOrNullResult m body blk_reg.result or blk_insts.len != 1. return null
+
+    lp = match body.insts[blk_insts[0].toUSize ()].op.
+        .loop_expr l => l
+        _ => return null
+    lp_reg = body.regions[lp.body.toUSize ()]
+    lp_insts = body.getRegionInsts lp_reg
+    when not isUnitOrNullResult m body lp_reg.result or lp_insts.len < 6. return null
+
+    ;; Find exit guard: `if (bool_not (lt (local_get iv), trip)) { br break_label }`
+    exit_pos = local (opt USize) null
+    iv_local = local mids/LocalId.invalid
+    trip_src_init : TripSrc = .const_val 0
+    trip_src = local trip_src_init
+    scan_limit = if lp_insts.len < 10. lp_insts.len else USize 10
+    pos = local USize 0
+    while pos < scan_limit.
+        cur_pos : USize = pos
+        pos <- pos + 1
+        inst = body.insts[lp_insts[cur_pos].toUSize ()]
+        ie = match inst.op.
+            .if_expr x => x
+            _ => continue
+        when ie.else_region != null. continue
+        then_r = body.regions[ie.then_region.toUSize ()]
+        then_insts = body.getRegionInsts then_r
+        when then_insts.len != 1. continue
+        br_ok = match body.insts[then_insts[0].toUSize ()].op.
+            .br b => b.target == blk.label and b.val == null
+            _ => false
+        unless br_ok. continue
+
+        ;; cond must be `bool_not(lt(local_get iv, trip))`
+        not_op = match body.insts[ie.cond.toUSize ()].op.
+            .unary u => if u.kind == .bool_not. u.operand else continue
+            _ => continue
+        lt_b = match body.insts[not_op.toUSize ()].op.
+            .binary b => if b.kind == .lt. b else continue
+            _ => continue
+
+        cand_iv = match body.insts[lt_b.lhs.toUSize ()].op.
+            .local_get lid => lid
+            _ => continue
+        iv_ty = body.locals[cand_iv.toUSize ()].ty
+        iv_entry = m.getType iv_ty
+        iv_ok = match iv_entry.kind.
+            .int_ty ii => ii.bits == 32
+            _ => false
+        unless iv_ok. continue
+
+        cand_trip : TripSrc = match body.insts[lt_b.rhs.toUSize ()].op.
+            .slice_len sl_id => match body.insts[sl_id.toUSize ()].op.
+                .local_get sl_lid => .slice_local sl_lid
+                _ => continue
+            .local_get lid => .local_var lid
+            .const_i64 cv => .const_val cv
+            _ => continue
+
+        exit_pos <- cur_pos
+        iv_local <- cand_iv
+        trip_src <- cand_trip
+        break
+
+    ep = exit_pos orelse return null
+    ;; verify every pre-guard instruction in `lp_insts[0 ..< ep]` is a pure
+    ;; exit-guard operand so the vectorized loop never drops side-effecting pre-guard ops.
+    pg = local USize 0
+    while pg < ep.
+        pg_ok = match body.insts[lp_insts[pg].toUSize ()].op.
+            .const_unit | .const_bool _ | .const_i64 _ | .const_f64 _ | .const_ref _ | .local_get _ | .slice_len _ => true
+            .unary u => u.kind == .bool_not
+            .binary b => b.kind == .lt
+            _ => false
+        unless pg_ok. return null
+        pg <- pg + 1
+
+    ;; Match trailing induction step: `local_get iv`, `const 1`, `add`, `local_set iv`, `br cont_label`
+    n_li = lp_insts.len
+    last_ok = match body.insts[lp_insts[n_li - 1].toUSize ()].op.
+        .br b => b.target == lp.label and b.val == null
+        _ => false
+    unless last_ok. return null
+
+    when n_li < ep + 5. return null
+    add_id = match body.insts[lp_insts[n_li - 2].toUSize ()].op.
+        .local_set ls => if ls.local_id == iv_local. ls.val else return null
+        _ => return null
+    add_b = match body.insts[add_id.toUSize ()].op.
+        .binary b => b
+        _ => return null
+    when add_b.kind != .add_trap and add_b.kind != .add_wrap. return null
+
+    lhs_ok = match body.insts[add_b.lhs.toUSize ()].op.
+        .local_get lid => lid == iv_local
+        _ => false
+    unless lhs_ok. return null
+    rhs_ok = match body.insts[add_b.rhs.toUSize ()].op.
+        .const_i64 cv => cv == 1
+        _ => false
+    unless rhs_ok. return null
+
+    ;; Find start of induction step instructions (ignore trailing const_unit before step)
+    step_start = local n_li - 2
+    while step_start > ep + 1.
+        prev = lp_insts[step_start - 1]
+        is_unit = match body.insts[prev.toUSize ()].op.
+            .const_unit => true
+            _ => false
+        if prev == add_id or prev == add_b.lhs or prev == add_b.rhs or is_unit.
+            step_start <- step_start - 1
+        else
+            break
+
+    ;; Count local writes across the whole loop body
+    wi = local USize 0
+    while wi < writes.len.
+        writes[wi] <- 0
+        defs[wi] <- null
+        wi <- wi + 1
+    countLocalWritesInRegion body lp.body writes defs
+
+    ;; iv_local must ONLY be written by the trailing step (write_count == 1)
+    when writes[iv_local.toUSize ()] != 1. return null
+    ;; trip_src local must be loop-invariant
+    match trip_src.
+        .slice_local lid => when not isLoopInvariantLocal writes lid. return null
+        .local_var lid => when not isLoopInvariantLocal writes lid. return null
+        .const_val _ => ()
+
+    LoopInfo{
+        .block_iid = block_iid
+        .break_label = blk.label
+        .cont_label = lp.label
+        .loop_region = lp.body
+        .iv_local = iv_local
+        .iv_ty = body.locals[iv_local.toUSize ()].ty
+        .trip_src = trip_src
+        .body_start = ep + 1
+        .body_end = step_start
+    }
+
+private matchIndexedPtr = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    defs: LocalDefs $Re
+    iv_local: mids/LocalId
+    ptr_id: mids/InstId
+    expected_mem: mids/MemoryId
+    expected_elem_ty: mids/MirTypeId
+    alignment: iop/Alignment
+-> opt IndexedAccess with [/mem/Read Rmod, /mem/Read Rb, /mem/Read Rm, /mem/Read Re].
+    insts = body.insts.slice ()
+    p_inst = insts[(resolveInst insts defs ptr_id).toUSize ()]
+    pi = match p_inst.op.
+        .ptr_index x => x
+        _ => return null
+    when pi.memory != expected_mem. return null
+    when pi.memory == m.default_memory. return null
+
+    ;; index must be `local_get iv_local`
+    idx_inst = insts[(resolveInst insts defs pi.index).toUSize ()]
+    idx_ok = match idx_inst.op.
+        .local_get lid => lid == iv_local
+        _ => false
+    unless idx_ok. return null
+
+    ;; base must be `slice_ptr(local_get L)` or `local_get L` where L is loop-invariant
+    base_inst = insts[(resolveInst insts defs pi.base).toUSize ()]
+    base_ref : BaseRef = match base_inst.op.
+        .slice_ptr sp_id => do
+            s_inst = insts[(resolveInst insts defs sp_id).toUSize ()]
+            sl_lid = match s_inst.op.
+                .local_get lid => lid
+                _ => return null
+            unless isLoopInvariantLocal defs.write_count sl_lid. return null
+            .slice_local sl_lid
+        .local_get lid => do
+            unless isLoopInvariantLocal defs.write_count lid. return null
+            .buf_local lid
+        _ => return null
+
+    homog = classifyHomogElem m expected_elem_ty orelse return null
+    when pi.elem_stride_bytes != homog.byte_stride. return null
+
+    IndexedAccess{
+        .memory = pi.memory
+        .base = base_ref
+        .elem_ty = expected_elem_ty
+        .homog = homog
+        .alignment = alignment
+    }
+
+private isVectorizableUnary = fun kind: minst/UnaryOp -> Bool.
+    match kind.
+        .neg_trap | .neg_checked | .neg_wrap | .abs | .sqrt | .bit_not => true
+        _ => false
+
+private isVectorizableBinary = fun kind: minst/BinaryOp -> Bool.
+    match kind.
+        .add_trap | .add_wrap | .sub_trap | .sub_wrap | .mul_trap | .mul_wrap | .div_trap | .min | .max | .bit_and | .bit_or | .bit_xor => true
+        _ => false
+
+private isVectorizableCmp = fun kind: minst/BinaryOp -> Bool.
+    match kind.
+        .eq | .ne | .lt | .le | .gt | .ge => true
+        _ => false
+
+;;; Parses a scalar expression for field index `expected_field` (`null` for bare scalar) into a `VecExpr` id.
+private isPureVectorizableUnary = fun kind: minst/UnaryOp -> Bool.
+    match kind.
+        .neg_wrap | .abs | .sqrt | .bit_not => true
+        _ => false
+
+private isPureVectorizableBinary = fun kind: minst/BinaryOp -> Bool.
+    match kind.
+        .add_wrap | .sub_wrap | .mul_wrap | .min | .max | .bit_and | .bit_or | .bit_xor => true
+        _ => false
+
+private vecExprHasTrappingOp = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    exprs: ptr $Re slice VecExpr
+    eid: U32
+-> Bool with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Re].
+    match exprs[USize eid].
+        .unary u => do
+            is_int = mty/entryIsInt (m.getType u.ty)
+            when is_int and not isPureVectorizableUnary u.kind. return true
+            vecExprHasTrappingOp m exprs u.operand
+        .binary b => do
+            is_int = mty/entryIsInt (m.getType b.ty)
+            when (is_int and not isPureVectorizableBinary b.kind) or (not is_int and b.kind == .div_trap).
+                when is_int. return true
+            vecExprHasTrappingOp m exprs b.lhs or vecExprHasTrappingOp m exprs b.rhs
+        _ => false
+
+private parseVecExpr = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    va: ptr $Ra (VecArena $Re)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    defs: LocalDefs Re
+    iv_local: mids/LocalId
+    id: mids/InstId
+    expected_field: opt U32
+    expected_fields_per_elem: U32
+    expected_scalar_ty: mids/MirTypeId
+-> opt U32 with [
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    insts = body.insts.slice ()
+    rid = resolveInst insts defs id
+    inst = insts[rid.toUSize ()]
+    when inst.ty != expected_scalar_ty. return null
+
+    match inst.op.
+        .const_f64 v => va.addExpr (.const_f64 VecConstF64{ .ty = inst.ty, .val = v })
+        .const_i64 v => va.addExpr (.const_i64 VecConstI64{ .ty = inst.ty, .val = v })
+        .local_get lid => do
+            unless isLoopInvariantLocal defs.write_count lid. return null
+            va.addExpr (.invariant_local VecInvLocal{ .ty = inst.ty, .local_id = lid })
+        .load ld => do
+            when expected_field != null. return null
+            acc = matchIndexedPtr m body defs iv_local ld.ptr_val ld.memory inst.ty ld.alignment orelse return null
+            when acc.homog.fields_per_elem != expected_fields_per_elem. return null
+            va.addExpr (.load acc)
+        .extract_field ef => do
+            when expected_field is val exp_f.
+                when ef.field_idx != exp_f. return null
+            agg_id = resolveInst insts defs ef.agg
+            agg_inst = insts[agg_id.toUSize ()]
+            ld = match agg_inst.op.
+                .load x => x
+                _ => return null
+            acc = matchIndexedPtr m body defs iv_local ld.ptr_val ld.memory agg_inst.ty ld.alignment orelse return null
+            when acc.homog.scalar_ty != expected_scalar_ty or acc.homog.fields_per_elem != expected_fields_per_elem. return null
+            va.addExpr (.load acc)
+        .unary u => do
+            unless isVectorizableUnary u.kind. return null
+            op_e = parseVecExpr m va body defs iv_local u.operand expected_field expected_fields_per_elem expected_scalar_ty orelse return null
+            va.addExpr (.unary VecUnary{ .ty = inst.ty, .kind = u.kind, .operand = op_e })
+        .binary b => do
+            unless isVectorizableBinary b.kind. return null
+            lhs_e = parseVecExpr m va body defs iv_local b.lhs expected_field expected_fields_per_elem expected_scalar_ty orelse return null
+            rhs_e = parseVecExpr m va body defs iv_local b.rhs expected_field expected_fields_per_elem expected_scalar_ty orelse return null
+            va.addExpr (.binary VecBinary{ .ty = inst.ty, .kind = b.kind, .lhs = lhs_e, .rhs = rhs_e })
+        _ => null
+
+private vecExprEql = fun exprs: ptr $Re slice VecExpr, a: U32, b: U32 -> Bool
+    with [/mem/Read Re].
+        ea = exprs[USize a]
+        eb = exprs[USize b]
+        match ea.
+            .load la => match eb.
+                .load lb => la.memory == lb.memory and baseRefEql la.base lb.base and la.elem_ty == lb.elem_ty
+                _ => false
+            .const_f64 ca => match eb.
+                .const_f64 cb => ca.ty == cb.ty and /refl/bitCast U64 ca.val == /refl/bitCast U64 cb.val
+                _ => false
+            .const_i64 ca => match eb.
+                .const_i64 cb => ca.ty == cb.ty and ca.val == cb.val
+                _ => false
+            .invariant_local ia => match eb.
+                .invariant_local ib => ia.ty == ib.ty and ia.local_id == ib.local_id
+                _ => false
+            .unary ua => match eb.
+                .unary ub => ua.kind == ub.kind and vecExprEql exprs ua.operand ub.operand
+                _ => false
+            .binary ba => match eb.
+                .binary bb => ba.kind == bb.kind and vecExprEql exprs ba.lhs bb.lhs and vecExprEql exprs ba.rhs bb.rhs
+                _ => false
+
+private parseStoreVal = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    va: ptr $Ra (VecArena $Re)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    defs: LocalDefs Re
+    iv_local: mids/LocalId
+    dst: IndexedAccess
+    val_id: mids/InstId
+-> opt U32 with [
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    insts = body.insts.slice ()
+    vid = resolveInst insts defs val_id
+    v_inst = insts[vid.toUSize ()]
+    when v_inst.ty != dst.elem_ty. return null
+
+    is_struct = match (m.getType dst.elem_ty).kind.
+        .struct_ty _ => true
+        _ => false
+    if is_struct.
+        ms_rng = match v_inst.op.
+            .make_struct rng => rng
+            _ => return null
+        fields = body.getInstArgs ms_rng
+        when fields.len != USize dst.homog.fields_per_elem. return null
+        e0 = parseVecExpr m va body defs iv_local fields[0] (U32 0) dst.homog.fields_per_elem dst.homog.scalar_ty orelse return null
+        ;; all fields of the homogeneous struct must undergo the exact same lane-uniform expression
+        fi = local USize 1
+        while fi < fields.len.
+            ef = parseVecExpr m va body defs iv_local fields[fi] (/instr/castWrap U32 fi) dst.homog.fields_per_elem dst.homog.scalar_ty orelse return null
+            unless vecExprEql (va.exprs.slice ()) e0 ef. return null
+            fi <- fi + 1
+        e0
+    else
+        parseVecExpr m va body defs iv_local vid null dst.homog.fields_per_elem dst.homog.scalar_ty
+
+private isInvariantExpr = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    defs: LocalDefs $Re
+    id: mids/InstId
+    depth: USize
+-> Bool with [/mem/Read Rb, /mem/Read Rm, /mem/Read Re].
+    when depth > 8. return false
+    inst = body.insts[id.toUSize ()]
+    match inst.op.
+        .const_unit | .const_bool _ | .const_i64 _ | .const_f64 _ | .const_ref _ => true
+        .local_get lid => isLoopInvariantLocal defs.write_count lid
+        .slice_len s | .slice_ptr s => isInvariantExpr body defs s (depth + 1)
+        .unary u => isInvariantExpr body defs u.operand (depth + 1)
+        .binary b => isInvariantExpr body defs b.lhs (depth + 1) and isInvariantExpr body defs b.rhs (depth + 1)
+        _ => false
+
+private collectExprInsts = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    id: mids/InstId
+    out: ptr $Ro (/mem/ArrayList $Re mids/InstId)
+-> () with [
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    inst = body.insts[id.toUSize ()]
+    match inst.op.
+        .slice_len s | .slice_ptr s => collectExprInsts body s out
+        .unary u => collectExprInsts body u.operand out
+        .binary b => do
+            collectExprInsts body b.lhs out
+            collectExprInsts body b.rhs out
+        _ => ()
+    out.append id
+
+private parseRegionStmts = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    va: ptr $Ra (VecArena $Re)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    defs: LocalDefs Re
+    iv_local: mids/LocalId
+    inst_slice: ptr $Rs slice mids/InstId
+-> opt ids/IdRange with [
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/Read Rs
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    stmts = local (/mem/ArrayList Re VecStmt).empty
+    defer stmts.deinit ()
+    i = local USize 0
+    while i < inst_slice.len.
+        iid = inst_slice[i]
+        i <- i + 1
+        inst = body.insts[iid.toUSize ()]
+        match inst.op.
+            ;; Pure value / SSA instructions are consumed on demand by stores / ifs (Crit #2:
+            ;; reject live-out/loop-carried `local_set`s and unaccounted trapping/checked ops)
+            .const_unit | .const_bool _ | .const_i64 _ | .const_f64 _ | .const_ref _ | .local_get _ | .slice_ptr _ | .slice_len _ | .ptr_index _ | .ptr_offset _ | .load _ | .extract_field _ | .make_struct _ => ()
+            .local_set ls => do
+                ;; Only permit single-def loop-local scratch temps (write_count == 1 and not `iv_local`)
+                ;; that are NOT live outside the loop (checked conservatively: must be pure single-def
+                ;; and not read before write; reject any multi-write or reduction local).
+                lid = ls.local_id.toUSize ()
+                when ls.local_id == iv_local or defs.write_count[lid] != 1. return null
+                ;; Also reject if this local is read anywhere outside the loop body (live-out)
+                when isLocalUsedOutsideLoop body defs ls.local_id. return null
+            .unary u => do
+                when u.kind == .neg_checked or (mty/entryIsInt (m.getType inst.ty) and u.kind == .neg_trap).
+                    return null
+            .binary b => do
+                when minst/binaryIsChecked b.kind.
+                    return null
+                when
+                    mty/entryIsInt (m.getType inst.ty)
+                    b.kind == .add_trap or b.kind == .sub_trap or b.kind == .mul_trap or b.kind == .div_trap or b.kind == .rem_trap or b.kind == .shl_trap or b.kind == .shr_trap
+                .
+                    return null
+            .store st => do
+                val_ty = body.insts[st.val.toUSize ()].ty
+                acc = matchIndexedPtr m body defs iv_local st.ptr_val st.memory val_ty st.alignment orelse return null
+                ve = parseStoreVal m va body defs iv_local acc st.val orelse return null
+                stmts.append (.store VecStore{ .dst = acc, .val = ve })
+            .if_expr ie => do
+                ;; Only handle `if cond { ... }` with no else (or empty else)
+                when ie.else_region is val er.
+                    er_reg = body.regions[er.toUSize ()]
+                    er_insts = body.getRegionInsts er_reg
+                    empty = local true
+                    ei = local USize 0
+                    while ei < er_insts.len.
+                        is_cu = match body.insts[er_insts[ei].toUSize ()].op.
+                            .const_unit => true
+                            _ => false
+                        unless is_cu.
+                            empty <- false
+                            break
+                        ei <- ei + 1
+                    when not empty or not isUnitOrNullResult m body er_reg.result. return null
+                then_reg = body.regions[ie.then_region.toUSize ()]
+                unless isUnitOrNullResult m body then_reg.result. return null
+                then_insts = body.getRegionInsts then_reg
+
+                ;; Case A: Loop-invariant guard (e.g. `if with_hp != 0`)
+                if isInvariantExpr body defs ie.cond 0.
+                    inner = parseRegionStmts m va body defs iv_local then_insts orelse return null
+                    when inner.len > 0.
+                        cond_list = local (/mem/ArrayList Re mids/InstId).empty
+                        defer cond_list.deinit ()
+                        collectExprInsts body ie.cond @cond_list
+                        crng = va.cond_insts.appendSlice (cond_list.slice ())
+                        stmts.append (.inv_if VecInvIf{
+                            .cond_insts = crng
+                            .cond_id = ie.cond
+                            .then_stmts = inner
+                        })
+                else
+                    ;; do not speculate unconditional 4-lane loads/stores for
+                    ;; conditionally guarded memory writes/reads (may fault or race on masked lanes).
+                    return null
+            _ => return null
+    va.stmts.appendSlice (stmts.slice ())
+
+private collectExprReads = fun
+    va: ptr $Ra (VecArena $Re)
+    eid: U32
+    reads: ptr $Rr (/mem/ArrayList Re IndexedAccess)
+-> () with [/mem/Read Ra, /mem/ReadWrite Rr, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+    match va.exprs[USize eid].
+        .load acc => reads.append acc
+        .unary u => collectExprReads va u.operand reads
+        .binary b => do
+            collectExprReads va b.lhs reads
+            collectExprReads va b.rhs reads
+        _ => ()
+
+private collectAccesses = fun
+    va: ptr $Ra (VecArena $Re)
+    stmts_rng: ids/IdRange
+    reads: ptr $Rr (/mem/ArrayList Re IndexedAccess)
+    writes: ptr $Rw (/mem/ArrayList Re IndexedAccess)
+-> () with [
+    /mem/Read Ra
+    /mem/ReadWrite Rr
+    /mem/ReadWrite Rw
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    stmts = va.stmts.getSlice stmts_rng
+    i = local USize 0
+    while i < stmts.len.
+        match stmts[i].
+            .store st => do
+                writes.append st.dst
+                collectExprReads va st.val reads
+            .predicated_store ps => do
+                writes.append ps.dst
+                reads.append ps.dst
+                collectExprReads va ps.cmp_lhs reads
+                collectExprReads va ps.cmp_rhs reads
+                collectExprReads va ps.new_val reads
+            .inv_if ii => collectAccesses va ii.then_stmts reads writes
+        i <- i + 1
+
+;;; Verifies static disjointness: no written memory may alias any other base accessed in the loop.
+private checkNoAliasing = fun
+    reads: ptr $Rr slice IndexedAccess
+    writes: ptr $Rw slice IndexedAccess
+-> Bool with [/mem/Read Rr, /mem/Read Rw].
+    when writes.len == 0. return false
+    wi = local USize 0
+    while wi < writes.len.
+        w = writes[wi]
+        ri = local USize 0
+        while ri < reads.len.
+            r = reads[ri]
+            when r.memory == w.memory and not baseRefEql r.base w.base. return false
+            ri <- ri + 1
+        w2i = local USize 0
+        while w2i < writes.len.
+            when wi != w2i.
+                w2 = writes[w2i]
+                when w.memory == w2.memory and not baseRefEql w.base w2.base. return false
+            w2i <- w2i + 1
+        wi <- wi + 1
+    true
+
+;;; Structural type interner facade backed by `MirModule.types`
+private TypeInterner = fun Rm: Region, Rmod: Region -> Type.
+    newtype struct {
+        .m: ptr Rmod (mmod/MirModule Rm)
+    } with
+        internVec4 = fun self: Self, elem_ty: mids/MirTypeId -> mids/MirTypeId
+            with [/mem/ReadWrite Rmod, /mem/ReadWrite Rm, /mem/Alloc Rm, /ctrl/Err].
+                self.m.types.internVec elem_ty 4
+
+        internI32 = fun self: Self -> mids/MirTypeId
+            with [/mem/ReadWrite Rmod, /mem/ReadWrite Rm, /mem/Alloc Rm, /ctrl/Err].
+                self.m.types.internInt true 32
+
+        internPtr = fun self: Self, memory: mids/MemoryId, pointee: mids/MirTypeId -> mids/MirTypeId
+            with [/mem/ReadWrite Rmod, /mem/ReadWrite Rm, /mem/Alloc Rm, /ctrl/Err].
+                self.m.types.internPtr mty/PtrType{ .memory = memory, .pointee = pointee }
+
+        internBuf = fun self: Self, memory: mids/MemoryId, elem: mids/MirTypeId -> mids/MirTypeId
+            with [/mem/ReadWrite Rmod, /mem/ReadWrite Rm, /mem/Alloc Rm, /ctrl/Err].
+                self.m.types.internBuffer mty/BufferType{ .memory = memory, .elem = elem }
+
+private CachedLoad = struct {
+    .acc: IndexedAccess = IndexedAccess{}
+    .val: mids/InstId = mids/InstId.invalid
+}
+
+private pushInst = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    reg_insts: ptr $Rl (/mem/ArrayList $Re mids/InstId)
+    ty: mids/MirTypeId
+    op: minst/MirOp
+-> mids/InstId with [
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Rl
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    id = mids/InstId.fromUSize (body.insts.len ())
+    body.insts.append minst/MirInst{ .ty = ty, .span = sp/span_sentinel, .op = op }
+    reg_insts.append id
+    id
+
+private emitVecPtr = fun
+    ti: TypeInterner $Rm $Rmod
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    reg_insts: ptr $Rl (/mem/ArrayList $Re mids/InstId)
+    acc: IndexedAccess
+    iv_id: mids/InstId
+    chunk: U32
+-> mids/InstId with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Rl
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    vec_ty = ti.internVec4 acc.homog.scalar_ty
+    vec_ptr_ty = ti.internPtr acc.memory vec_ty
+    elem_ptr_ty = ti.internPtr acc.memory acc.elem_ty
+
+    base_buf = match acc.base.
+        .slice_local lid => do
+            sl_ty = body.locals[lid.toUSize ()].ty
+            sl_get = pushInst body reg_insts sl_ty (.local_get lid)
+            buf_ty = ti.internBuf acc.memory acc.elem_ty
+            pushInst body reg_insts buf_ty (.slice_ptr sl_get)
+        .buf_local lid =>
+            pushInst body reg_insts body.locals[lid.toUSize ()].ty (.local_get lid)
+
+    elem_ptr = local (pushInst body reg_insts elem_ptr_ty (.ptr_index minst/PtrIndexData{
+        .memory = acc.memory
+        .base = base_buf
+        .index = iv_id
+        .elem_stride_bytes = acc.homog.byte_stride
+    }))
+    when chunk > 0.
+        elem_ptr <- pushInst body reg_insts elem_ptr_ty (.ptr_offset minst/PtrOffsetData{
+            .memory = acc.memory
+            .base = elem_ptr
+            .byte_offset = chunk * 16
+        })
+    pushInst body reg_insts vec_ptr_ty (.cast minst/CastData{
+        .kind = .bitcast
+        .val = elem_ptr
+    })
+
+private emitVecExpr = fun
+    ti: TypeInterner $Rm $Rmod
+    va: ptr $Ra (VecArena $Re)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    reg_insts: ptr $Rl (/mem/ArrayList Re mids/InstId)
+    eid: U32
+    iv_id: mids/InstId
+    chunk: U32
+    cached: opt CachedLoad
+-> mids/InstId with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/Read Ra
+    /mem/ReadWrite Rl
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    match va.exprs[USize eid].
+        .load acc => do
+            when cached is val c.
+                when
+                    c.acc.memory == acc.memory
+                    baseRefEql c.acc.base acc.base
+                    c.acc.elem_ty == acc.elem_ty
+                .
+                    return c.val
+            vptr = emitVecPtr ti body reg_insts acc iv_id chunk
+            vec_ty = ti.internVec4 acc.homog.scalar_ty
+            pushInst body reg_insts vec_ty (.load minst/LoadData{
+                .memory = acc.memory
+                .ptr_val = vptr
+                .alignment = acc.alignment
+            })
+        .const_f64 cf => do
+            sc = pushInst body reg_insts cf.ty (.const_f64 cf.val)
+            vec_ty = ti.internVec4 cf.ty
+            elems = local (array 4 mids/InstId) [sc, sc, sc, sc]
+            erng = body.inst_args.appendSlice elems[0 ..< 4]
+            pushInst body reg_insts vec_ty (.make_vec erng)
+        .const_i64 ci => do
+            sc = pushInst body reg_insts ci.ty (.const_i64 ci.val)
+            vec_ty = ti.internVec4 ci.ty
+            elems = local (array 4 mids/InstId) [sc, sc, sc, sc]
+            erng = body.inst_args.appendSlice elems[0 ..< 4]
+            pushInst body reg_insts vec_ty (.make_vec erng)
+        .invariant_local il => do
+            sc = pushInst body reg_insts il.ty (.local_get il.local_id)
+            vec_ty = ti.internVec4 il.ty
+            elems = local (array 4 mids/InstId) [sc, sc, sc, sc]
+            erng = body.inst_args.appendSlice elems[0 ..< 4]
+            pushInst body reg_insts vec_ty (.make_vec erng)
+        .unary u => do
+            op_v = emitVecExpr ti va body reg_insts u.operand iv_id chunk cached
+            vec_ty = ti.internVec4 u.ty
+            pushInst body reg_insts vec_ty (.unary minst/UnaryData{ .kind = u.kind, .operand = op_v })
+        .binary b => do
+            lv = emitVecExpr ti va body reg_insts b.lhs iv_id chunk cached
+            rv = emitVecExpr ti va body reg_insts b.rhs iv_id chunk cached
+            vec_ty = ti.internVec4 b.ty
+            pushInst body reg_insts vec_ty (.binary minst/BinaryData{ .kind = b.kind, .lhs = lv, .rhs = rv })
+
+private emitVecStmts = fun
+    ti: TypeInterner $Rm $Rmod
+    va: ptr $Ra (VecArena $Re)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    reg_insts: ptr $Rl (/mem/ArrayList Re mids/InstId)
+    stmts_rng: ids/IdRange
+    iv_id: mids/InstId
+-> () with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/Read Ra
+    /mem/ReadWrite Rl
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    stmts = va.stmts.getSlice stmts_rng
+    si = local USize 0
+    while si < stmts.len.
+        match stmts[si].
+            .store st => do
+                chunk = local U32 0
+                while chunk < st.dst.homog.fields_per_elem.
+                    vptr = emitVecPtr ti body reg_insts st.dst iv_id chunk
+                    vval = emitVecExpr ti va body reg_insts st.val iv_id chunk null
+                    _ = pushInst body reg_insts ti.m.unit_ty (.store minst/StoreData{
+                        .memory = st.dst.memory
+                        .ptr_val = vptr
+                        .val = vval
+                        .alignment = st.dst.alignment
+                    })
+                    chunk <- chunk + 1
+            .predicated_store ps => do
+                vptr = emitVecPtr ti body reg_insts ps.dst iv_id 0
+                vec_ty = ti.internVec4 ps.dst.homog.scalar_ty
+                mask_ty = ti.internVec4 ti.m.bool_ty
+
+                v_old = pushInst body reg_insts vec_ty (.load minst/LoadData{
+                    .memory = ps.dst.memory
+                    .ptr_val = vptr
+                    .alignment = ps.dst.alignment
+                })
+                cached = CachedLoad{ .acc = ps.dst, .val = v_old }
+                v_lhs = emitVecExpr ti va body reg_insts ps.cmp_lhs iv_id 0 cached
+                v_rhs = emitVecExpr ti va body reg_insts ps.cmp_rhs iv_id 0 cached
+                v_mask = pushInst body reg_insts mask_ty (.binary minst/BinaryData{
+                    .kind = ps.cmp_kind
+                    .lhs = v_lhs
+                    .rhs = v_rhs
+                })
+                v_new = emitVecExpr ti va body reg_insts ps.new_val iv_id 0 cached
+                v_sel = pushInst body reg_insts vec_ty (.ternary minst/TernaryData{
+                    .kind = .select
+                    .a = v_mask
+                    .b = v_new
+                    .c = v_old
+                })
+                _ = pushInst body reg_insts ti.m.unit_ty (.store minst/StoreData{
+                    .memory = ps.dst.memory
+                    .ptr_val = vptr
+                    .val = v_sel
+                    .alignment = ps.dst.alignment
+                })
+            .inv_if ii => do
+                ;; Clone invariant condition instructions
+                id_map = local (/mem/HashMap Re mids/InstId mids/InstId).empty
+                defer id_map.deinit ()
+                cinsts = va.cond_insts.getSlice ii.cond_insts
+                ci = local USize 0
+                while ci < cinsts.len.
+                    orig_id = cinsts[ci]
+                    ci <- ci + 1
+                    when id_map.get orig_id is val _. continue
+                    orig = body.insts[orig_id.toUSize ()]
+                    remapped_op : minst/MirOp = match orig.op.
+                        .slice_len s_id => .slice_len (id_map.get s_id orelse s_id)
+                        .slice_ptr s_id => .slice_ptr (id_map.get s_id orelse s_id)
+                        .unary u => .unary minst/UnaryData{
+                            .kind = u.kind
+                            .operand = id_map.get u.operand orelse u.operand
+                        }
+                        .binary b => .binary minst/BinaryData{
+                            .kind = b.kind
+                            .lhs = id_map.get b.lhs orelse b.lhs
+                            .rhs = id_map.get b.rhs orelse b.rhs
+                        }
+                        _ => orig.op
+                    new_id = pushInst body reg_insts orig.ty remapped_op
+                    id_map.put orig_id new_id
+                cond_id = id_map.get ii.cond_id orelse unreachable
+
+                then_list = local (/mem/ArrayList Re mids/InstId).empty
+                defer then_list.deinit ()
+                emitVecStmts ti va body @then_list ii.then_stmts iv_id
+                then_rng = body.region_insts.appendSlice (then_list.slice ())
+                then_rid = mids/RegionId.fromUSize (body.regions.len ())
+                body.regions.append mmod/MirRegion{ .insts = then_rng, .result = null }
+                _ = pushInst body reg_insts ti.m.unit_ty (.if_expr minst/IfExprData{
+                    .cond = cond_id
+                    .then_region = then_rid
+                    .else_region = null
+                    .hint = .none
+                })
+        si <- si + 1
+
+public runFn = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ;; Wasm32 SIMD128 auto-vectorization only
+    when m.target.arch != .wasm32. return false
+    n_insts = body.insts.len ()
+    n_locals = body.locals.len ()
+    when n_insts == 0 or n_locals == 0. return false
+
+    writes_buf = local (/mem/ArrayList Re U32).empty
+    defer writes_buf.deinit ()
+    defs_buf = local (/mem/ArrayList Re (opt mids/InstId)).empty
+    defer defs_buf.deinit ()
+    li = local USize 0
+    while li < n_locals.
+        writes_buf.append 0
+        defs_buf.append null
+        li <- li + 1
+
+    va = local (VecArena Re).empty
+    defer va.deinit ()
+
+    ti = (TypeInterner Rm Rmod){ .m = m }
+    changed = local false
+
+    rebuilt = local (/mem/ArrayList Re mids/InstId).empty
+    defer rebuilt.deinit ()
+    reads_acc = local (/mem/ArrayList Re IndexedAccess).empty
+    defer reads_acc.deinit ()
+    writes_acc = local (/mem/ArrayList Re IndexedAccess).empty
+    defer writes_acc.deinit ()
+    vloop_insts = local (/mem/ArrayList Re mids/InstId).empty
+    defer vloop_insts.deinit ()
+    br_list = local (/mem/ArrayList Re mids/InstId).empty
+    defer br_list.deinit ()
+    vblk_insts = local (/mem/ArrayList Re mids/InstId).empty
+    defer vblk_insts.deinit ()
+
+    orig_reg_count = body.regions.len ()
+    ri = local USize 0
+    while ri < orig_reg_count.
+        reg = body.regions[ri]
+        orig_rxs = body.getRegionInsts reg
+        rebuilt.clear ()
+        reg_changed = local false
+
+        ki = local USize 0
+        while ki < orig_rxs.len.
+            iid = orig_rxs[ki]
+            ki <- ki + 1
+
+            loop_info = matchCountedLoop m body iid (writes_buf.slice ()) (defs_buf.slice ()) orelse do
+                rebuilt.append iid
+                continue
+
+            defs = (LocalDefs Re){
+                .def = defs_buf.slice ()
+                .write_count = writes_buf.slice ()
+                .iv_local = loop_info.iv_local
+                .loop_region = loop_info.loop_region
+            }
+            lp_insts = body.getRegionInsts body.regions[loop_info.loop_region.toUSize ()]
+            body_slice = lp_insts[loop_info.body_start ..< loop_info.body_end]
+
+            vec_stmts = parseRegionStmts m @va body defs loop_info.iv_local body_slice orelse do
+                rebuilt.append iid
+                continue
+            when vec_stmts.len == 0.
+                rebuilt.append iid
+                continue
+
+            reads_acc.clear ()
+            writes_acc.clear ()
+            collectAccesses @va vec_stmts @reads_acc @writes_acc
+            unless checkNoAliasing (reads_acc.slice ()) (writes_acc.slice ()).
+                rebuilt.append iid
+                continue
+
+            ;; emit vectorized VF=4 loop right before the original scalar tail loop (Crit #3:
+            ;; guard against non-zero `iv_init` and signed negative `iv`/`trip` using
+            ;; overflow-safe `iv >= 0 && trip >= vf && iv <= trip - vf`)
+            trip_id = match loop_info.trip_src.
+                .slice_local lid => do
+                    sl_get = pushInst body @rebuilt body.locals[lid.toUSize ()].ty (.local_get lid)
+                    pushInst body @rebuilt loop_info.iv_ty (.slice_len sl_get)
+                .local_var lid =>
+                    pushInst body @rebuilt loop_info.iv_ty (.local_get lid)
+                .const_val cv =>
+                    pushInst body @rebuilt loop_info.iv_ty (.const_i64 cv)
+            c_vf_lim = pushInst body @rebuilt loop_info.iv_ty (.const_i64 (I64 vf))
+            c_zero_lim = pushInst body @rebuilt loop_info.iv_ty (.const_i64 0)
+            trip_ge_vf = pushInst body @rebuilt m.bool_ty (.binary minst/BinaryData{
+                .kind = .ge
+                .lhs = trip_id
+                .rhs = c_vf_lim
+            })
+            trip_sub_vf = pushInst body @rebuilt loop_info.iv_ty (.binary minst/BinaryData{
+                .kind = .sub_wrap
+                .lhs = trip_id
+                .rhs = c_vf_lim
+            })
+
+            vec_break_lbl = mids/LabelId.fromUSize (body.labels.len ())
+            body.labels.append mmod/MirLabel{ .kind = .block, .payload_ty = m.unit_ty }
+            vec_cont_lbl = mids/LabelId.fromUSize (body.labels.len ())
+            body.labels.append mmod/MirLabel{ .kind = .loop_lbl, .payload_ty = m.unit_ty }
+
+            vloop_insts.clear ()
+
+            ;; Exit guard: `if (not (trip >= vf && iv >= 0 && iv <= trip - vf)) { br vec_break_lbl }`
+            iv_cur = pushInst body @vloop_insts loop_info.iv_ty (.local_get loop_info.iv_local)
+            iv_ge_0 = pushInst body @vloop_insts m.bool_ty (.binary minst/BinaryData{
+                .kind = .ge
+                .lhs = iv_cur
+                .rhs = c_zero_lim
+            })
+            iv_le_lim = pushInst body @vloop_insts m.bool_ty (.binary minst/BinaryData{
+                .kind = .le
+                .lhs = iv_cur
+                .rhs = trip_sub_vf
+            })
+            ok0 = pushInst body @vloop_insts m.bool_ty (.binary minst/BinaryData{
+                .kind = .bit_and
+                .lhs = trip_ge_vf
+                .rhs = iv_ge_0
+            })
+            ok_all = pushInst body @vloop_insts m.bool_ty (.binary minst/BinaryData{
+                .kind = .bit_and
+                .lhs = ok0
+                .rhs = iv_le_lim
+            })
+            cond_done = pushInst body @vloop_insts m.bool_ty (.unary minst/UnaryData{
+                .kind = .bool_not
+                .operand = ok_all
+            })
+            br_list.clear ()
+            pushInst body @br_list m.never_ty (.br minst/BrData{ .target = vec_break_lbl, .val = null })
+            br_rng = body.region_insts.appendSlice (br_list.slice ())
+            br_rid = mids/RegionId.fromUSize (body.regions.len ())
+            body.regions.append mmod/MirRegion{ .insts = br_rng, .result = null }
+            _ = pushInst body @vloop_insts m.unit_ty (.if_expr minst/IfExprData{
+                .cond = cond_done
+                .then_region = br_rid
+                .else_region = null
+                .hint = .none
+            })
+
+            ;; Vectorized body (VF = 4)
+            emitVecStmts ti @va body @vloop_insts vec_stmts iv_cur
+
+            ;; Step: `iv = iv + 4; br vec_cont_lbl`
+            c4 = pushInst body @vloop_insts loop_info.iv_ty (.const_i64 (I64 vf))
+            iv_next = pushInst body @vloop_insts loop_info.iv_ty (.binary minst/BinaryData{
+                .kind = .add_wrap
+                .lhs = iv_cur
+                .rhs = c4
+            })
+            _ = pushInst body @vloop_insts m.unit_ty (.local_set minst/LocalSetData{
+                .local_id = loop_info.iv_local
+                .val = iv_next
+            })
+            pushInst body @vloop_insts m.never_ty (.br minst/BrData{ .target = vec_cont_lbl, .val = null })
+
+            vloop_rng = body.region_insts.appendSlice (vloop_insts.slice ())
+            vloop_rid = mids/RegionId.fromUSize (body.regions.len ())
+            body.regions.append mmod/MirRegion{ .insts = vloop_rng, .result = null }
+
+            vblk_insts.clear ()
+            _ = pushInst body @vblk_insts m.unit_ty (.loop_expr minst/BlockData{
+                .label = vec_cont_lbl
+                .body = vloop_rid
+            })
+            vblk_rng = body.region_insts.appendSlice (vblk_insts.slice ())
+            vblk_rid = mids/RegionId.fromUSize (body.regions.len ())
+            body.regions.append mmod/MirRegion{ .insts = vblk_rng, .result = null }
+
+            _ = pushInst body @rebuilt m.unit_ty (.block minst/BlockData{
+                .label = vec_break_lbl
+                .body = vblk_rid
+            })
+            ;; keep original scalar loop immediately after as the tail epilogue for `N % 4`
+            rebuilt.append iid
+
+            reg_changed <- true
+            changed <- true
+
+        when reg_changed.
+            nrng = body.region_insts.appendSlice (rebuilt.slice ())
+            rs = body.regions.slice ()
+            rs[ri].insts <- nrng
+
+        ri <- ri + 1
+
+    changed

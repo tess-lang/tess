@@ -1,0 +1,457 @@
+;;; Shared 4-tier scope name map & doc comment extraction for LSP hover, inlay hints, completion, and signatureHelp
+
+ids = ~/core/ids
+sp = ~/core/span
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+pr = ~/ir/pretty
+pre = ~/sema/prelude
+sidx = ~/sema/semantic_index
+
+public lspPrettyConfig : pr/PrettyConfig = pr/PrettyConfig{
+    .max_depth = 32
+    .expand_newtypes = false
+    .clean_frame_regions = true
+}
+
+private isImportedStructuralAliasTerm = fun pool: ptr $Rp (tir/TermPool $Rd), term: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless term.isValid (). return false
+        ba = pool.asBuiltinApp term orelse return false
+        ba.builtin == .struct_ty or ba.builtin == .enum_ty or ba.builtin == .union_ty
+
+private isAliasableDefType = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty.isValid (). return false
+        match pool.getNode ty.
+            .builtin b => match b.
+                .ty | .effect_kind | .row | .constraint | .interface_kind | .region => true
+                _ => false
+            _ => false
+
+private isTrivialAliasTerm = fun pool: ptr $Rp (tir/TermPool $Rd), term: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless term.isValid (). return true
+        match pool.getNode term.
+            .builtin _ => return true
+            .row rd => do
+                elems_empty = match pool.getNode rd.elements.
+                    .set er => er.len == 0
+                    _ => false
+                tails_empty = match pool.getNode rd.tails.
+                    .set tr => tr.len == 0
+                    _ => false
+                when elems_empty and tails_empty. return true
+            _ => ()
+        when pool.asBuiltinApp term is val ba.
+            match ba.builtin.
+                .bit_int | .bit_float | .range_int | .range_float => return true
+                _ => ()
+        false
+
+private isVarTerm = fun pool: ptr $Rp (tir/TermPool $Rd), term: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless term.isValid (). return false
+        match pool.getNode term.
+            .variable _ => true
+            _ => false
+
+private populatePreludeNames = fun
+    prl: ptr $Rpr (pre/Prelude $Rd)
+    map: ptr $Rmp (pr/NameMap $Rm)
+-> () with [
+    /mem/Read Rpr
+    /mem/Read Rd
+    /mem/ReadWrite Rmp
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /ctrl/Err
+].
+    prl.populateNameMap map
+
+private LocalRank = struct {
+    .scope_len: U32 = 0xFFFFFFFF
+    .decl_pos: U32 = 0
+}
+
+;;; Precomputed file-level scope name map + filtered list of current-file local aliases/params/regions
+;;; so multi-binding requests like `inlayHint` avoid rebuilding the imported-struct name map per binding.
+public ScopeNameCache = fun R: Region -> Type.
+    newtype struct {
+        .base_map: pr/NameMap R = (pr/NameMap R).empty
+        .local_defs: /mem/ArrayList R sidx/Def = (/mem/ArrayList R sidx/Def).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.base_map.deinit ()
+            self.local_defs.deinit ()
+
+        build = fun
+            pool: ptr $Rp (tir/TermPool $Rd)
+            interner: ptr $Ri (/mem/StringInterner Rd)
+            prelude_opt: opt ptr $Rpr (pre/Prelude Rd)
+            sid: ids/SourceId
+            si: ptr $Rsi (sidx/SemanticIndex Rd)
+        -> Self with [
+            /mem/Read Rp
+            /mem/Read Ri
+            /mem/Read Rpr
+            /mem/Read Rsi
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            out = local Self{}
+            unwind defer out.deinit ()
+
+            defs = si.defs.slice ()
+            ;; Imported module-level structural type aliases + collect current-file local defs
+            i = local USize 0
+            while i < defs.len.
+                def = defs[i]
+                when
+                    not def.is_builtin
+                    def.term.isValid ()
+                    def.selection_origin.source.isValid ()
+                .
+                    if def.selection_origin.source == sid.
+                        when def.visibility == null, not /str/eql (interner.get def.name) "_".
+                            is_scoped_var = (def.kind == .parameter or def.kind == .region_label) and isVarTerm pool def.term
+                            when is_scoped_var or (isAliasableDefType pool def.ty and not isTrivialAliasTerm pool def.term).
+                                out.local_defs.append def
+                    else when def.visibility != null.
+                        when
+                            isAliasableDefType pool def.ty
+                            isImportedStructuralAliasTerm pool def.term or not isTrivialAliasTerm pool def.term
+                        .
+                            unless out.base_map.contains def.term.
+                                out.base_map.put def.term def.name
+                i <- i + 1
+
+            ;; Canonical builtin names (override imported structural aliases)
+            when prelude_opt is val prl.
+                populatePreludeNames prl @out.base_map
+
+            ;; Current-file top-level aliases (visible everywhere in the file)
+            j = local USize 0
+            while j < defs.len.
+                def = defs[j]
+                when
+                    not def.is_builtin
+                    def.visibility != null
+                    def.term.isValid ()
+                    def.selection_origin.source == sid
+                .
+                    unless /str/eql (interner.get def.name) "_".
+                        when isAliasableDefType pool def.ty, not isTrivialAliasTerm pool def.term.
+                            out.base_map.put def.term def.name
+                j <- j + 1
+
+            out
+
+        ;;; Builds a per-position local override `NameMap R` referencing only bindings visible at `offset`.
+        buildLocalMapAt = fun
+            self: ptr $R2 Self
+            pool: ptr $Rp (tir/TermPool $Rd)
+            offset: U32
+        -> pr/NameMap R with [
+            /mem/Read R2
+            /mem/Read Rp
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            local_map = local (pr/NameMap R).empty
+            unwind defer local_map.deinit ()
+            best_local = local (/mem/HashMap R U32 LocalRank).empty
+            defer best_local.deinit ()
+
+            lds = self.local_defs.slice ()
+            i = local USize 0
+            while i < lds.len.
+                def = lds[i]
+                is_scoped_var = (def.kind == .parameter or def.kind == .region_label) and isVarTerm pool def.term
+                r = def.origin.span
+                has_r = not sp/isSentinelSpan r
+                visible = local true
+                scope_len = local U32 0xFFFFFFFF
+                if not sp/isSentinelSpan def.scope_range.
+                    if offset < def.scope_range.start or offset > def.scope_range.end.
+                        visible <- false
+                    else
+                        scope_len <- def.scope_range.end - def.scope_range.start
+                        when not is_scoped_var, has_r, r.start > offset.
+                            visible <- false
+                else
+                    when not has_r or r.end > offset.
+                        visible <- false
+
+                when visible.
+                    decl_pos: U32 = if has_r. r.start else 0
+                    key = def.term.raw ()
+                    take = local true
+                    when best_local.get key is val prev.
+                        when scope_len > prev.scope_len. take <- false
+                        when scope_len == prev.scope_len and decl_pos < prev.decl_pos. take <- false
+                    when take.
+                        best_local.put key LocalRank{ .scope_len = scope_len, .decl_pos = decl_pos }
+                        local_map.put def.term def.name
+                i <- i + 1
+
+            local_map
+
+;;; Builds a single merged pretty-printer `NameMap R` from well-known prelude/builtin values and
+;;; type/effect/row aliases in scope in `sid` at `offset_opt`.
+public buildScopeNameMap = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    prelude_opt: opt ptr $Rpr (pre/Prelude Rd)
+    sid: ids/SourceId
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    offset_opt: opt U32
+-> pr/NameMap R with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rpr
+    /mem/Read Rsi
+    /mem/Read Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    map = local (pr/NameMap R).empty
+    unwind defer map.deinit ()
+
+    defs = si.defs.slice ()
+    ;; Imported module-level structural type aliases
+    i = local USize 0
+    while i < defs.len.
+        def = defs[i]
+        when
+            not def.is_builtin
+            def.visibility != null
+            def.term.isValid ()
+            def.selection_origin.source.isValid ()
+        .
+            unless def.selection_origin.source == sid.
+                when
+                    isAliasableDefType pool def.ty
+                    isImportedStructuralAliasTerm pool def.term or not isTrivialAliasTerm pool def.term
+                .
+                    unless map.contains def.term.
+                        map.put def.term def.name
+        i <- i + 1
+
+    ;; Canonical builtin names
+    when prelude_opt is val prl.
+        populatePreludeNames prl @map
+
+    ;; Current-file top-level aliases
+    j = local USize 0
+    while j < defs.len.
+        def = defs[j]
+        when
+            not def.is_builtin
+            def.visibility != null
+            def.term.isValid ()
+            def.selection_origin.source == sid
+        .
+            unless /str/eql (interner.get def.name) "_".
+                when isAliasableDefType pool def.ty, not isTrivialAliasTerm pool def.term.
+                    map.put def.term def.name
+        j <- j + 1
+
+    ;; Current-file in-scope local aliases, parameters, and scoped region labels
+    when offset_opt is val off.
+        best_local = local (/mem/HashMap R U32 LocalRank).empty
+        defer best_local.deinit ()
+        k = local USize 0
+        while k < defs.len.
+            def = defs[k]
+            when
+                not def.is_builtin
+                def.visibility == null
+                def.term.isValid ()
+                def.selection_origin.source == sid
+            .
+                unless /str/eql (interner.get def.name) "_".
+                    is_scoped_var = (def.kind == .parameter or def.kind == .region_label) and isVarTerm pool def.term
+                    ok_kind = is_scoped_var or (isAliasableDefType pool def.ty and not isTrivialAliasTerm pool def.term)
+                    when ok_kind.
+                        r = def.origin.span
+                        has_r = not sp/isSentinelSpan r
+                        visible = local true
+                        scope_len = local U32 0xFFFFFFFF
+                        if not sp/isSentinelSpan def.scope_range.
+                            if off < def.scope_range.start or off > def.scope_range.end.
+                                visible <- false
+                            else
+                                scope_len <- def.scope_range.end - def.scope_range.start
+                                when not is_scoped_var, has_r, r.start > off.
+                                    visible <- false
+                        else
+                            when not has_r or r.end > off.
+                                visible <- false
+
+                        when visible.
+                            decl_pos: U32 = if has_r. r.start else 0
+                            key = def.term.raw ()
+                            take = local true
+                            when best_local.get key is val prev.
+                                when scope_len > prev.scope_len. take <- false
+                                when
+                                    scope_len == prev.scope_len
+                                    decl_pos < prev.decl_pos
+                                .
+                                    take <- false
+                            when take.
+                                best_local.put key LocalRank{ .scope_len = scope_len, .decl_pos = decl_pos }
+                                map.put def.term def.name
+            k <- k + 1
+
+    map
+
+;;; Adds enclosing parameter & region-label names from `def`'s own declaring file into `map`
+;;; (without overriding names already bound in the current file) so hovering or showing signatureHelp
+;;; for generic type methods displays `T` instead of `#1.0`.
+public addDeclScopeParamsToNameMap = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    def: sidx/Def
+    map: ptr $Rmp (pr/NameMap $Rm)
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rsi
+    /mem/Read Rd
+    /mem/ReadWrite Rmp
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /ctrl/Err
+].
+    def_sid = if def.selection_origin.source.isValid (). def.selection_origin.source else def.origin.source
+    unless def_sid.isValid (). return
+    def_r = def.selection_origin.span
+    when sp/isSentinelSpan def_r. return
+    def_off = def_r.start
+
+    defs = si.defs.slice ()
+    i = local USize 0
+    while i < defs.len.
+        cand = defs[i]
+        when not cand.is_builtin, cand.visibility == null, isVarTerm pool cand.term.
+            when cand.kind == .parameter or cand.kind == .region_label or cand.kind == .variable.
+                unless /str/eql (interner.get cand.name) "_".
+                    when cand.selection_origin.source == def_sid.
+                        unless sp/isSentinelSpan cand.scope_range.
+                            when
+                                def_off >= cand.scope_range.start
+                                def_off <= cand.scope_range.end
+                            .
+                                unless map.contains cand.term.
+                                    map.put cand.term cand.name
+        i <- i + 1
+
+;;; Formats a term single-line into `out` using `lspPrettyConfig` + `name_map` (+ optional `local_map`).
+public formatValueInline = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    local_map: opt ptr $Rl (pr/NameMap $Rlm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rnm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    pr/formatTermWithNames pool interner term lspPrettyConfig name_map local_map out
+
+;;; Formats a term single-line into `out` using `lspPrettyConfig` + `name_map` (+ optional `local_map` and `Pi` `debug_names`).
+public formatValueInlineWithDebug = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    debug_names: opt ids/TermId
+    name_map: ptr $Rn (pr/NameMap $Rnm)
+    local_map: opt ptr $Rl (pr/NameMap $Rlm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rnm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    pr/formatTermWithNamesAndDebug pool interner term debug_names lspPrettyConfig name_map local_map out
+
+;;; Extracts contiguous `;;;` doc comment lines immediately preceding `def_span` in `sf`.
+;;; Developer comments (`;;`) are ignored per the Tess doc comment convention.
+;;; Returns `true` and appends extracted doc text to `out` if found.
+public extractDocComment = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    def_span: sp/Span
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> Bool with [
+    /mem/Read Rsf
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    when sp/isSentinelSpan def_span or sf.lineCount () == 0. return false
+    def_line = USize (sf.lookupPos def_span.start).line
+    when def_line == 0. return false
+
+    start_line = local def_line
+    while start_line > 0.
+        raw = sf.lineSlice (start_line - 1)
+        trimmed = trimSpaceCrLf raw
+        if /str/startsWith trimmed ";;;".
+            start_line <- start_line - 1
+        else
+            break
+
+    when start_line == def_line. return false
+
+    ln = local start_line
+    while ln < def_line.
+        when ln > start_line. out.append (U8 '\n')
+        raw = sf.lineSlice ln
+        t = trimSpaceCrLf raw
+        s = local USize 0
+        while s < t.len and t[s] == U8 ';'.
+            s <- s + 1
+        when s < t.len and t[s] == U8 ' '.
+            s <- s + 1
+        out.appendSlice t[s ..< t.len]
+        ln <- ln + 1
+    true
+
+private trimSpaceCrLf = fun s: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    a = local USize 0
+    b = local s.len
+    while a < b and (s[a] == U8 ' ' or s[a] == U8 '\r' or s[a] == U8 '\n').
+        a <- a + 1
+    while b > a and (s[b - 1] == U8 ' ' or s[b - 1] == U8 '\r' or s[b - 1] == U8 '\n').
+        b <- b - 1
+    s[a ..< b]

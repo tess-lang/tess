@@ -1,0 +1,517 @@
+;;; High-level embeddable Tess compiler & Wasmtime guest runtime API.
+;;; Hosts written in Tess can import `/tess/embed` directly, while C/C++/Rust hosts
+;;; link `libtess.a` (`src/lib_c.tess` + `include/tess.h`).
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+proj = ~/core/project
+tm = ~/ir/term
+irmod = ~/ir/module
+elab = ~/sema/elab/elab
+fmt = ~/text/format
+mmod = ~/mir/module
+mver = ~/mir/verify
+vgpu = ~/mir/verify_gpu
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+mopt = ~/mir/opt/pipeline
+wem = ~/wasm/emitter
+wabim = ~/wasm/abi_manifest
+spvem = ~/spv/emitter
+spvman = ~/spv/manifest
+wrt = ~/driver/wasm_rt
+
+public compiler_version : ptr 'Constant slice U8 = "0.1.0"
+
+public BuildMode = tgt/BuildMode
+public WasmVal = wrt/WasmVal
+public valI32 = wrt/valI32
+public valU32 = wrt/valU32
+public valI64 = wrt/valI64
+public valU64 = wrt/valU64
+public valF32 = wrt/valF32
+public valF64 = wrt/valF64
+public asI32 = wrt/asI32
+public asU32 = wrt/asU32
+public asI64 = wrt/asI64
+public asU64 = wrt/asU64
+public asF32 = wrt/asF32
+public asF64 = wrt/asF64
+public MemSlice = wrt/MemSlice
+public CallStatus = wrt/CallStatus
+public CallOutcome = wrt/CallOutcome
+public WasmRuntime = wrt/WasmRuntime
+public callerMemory = wrt/callerMemory
+public callerEnsureMemory = wrt/callerEnsureMemory
+public callerGlobalGet = wrt/callerGlobalGet
+public validateWasm = wrt/validateWasm
+public printWat = wrt/printWat
+
+private VirtualEntry = fun R: Region -> Type.
+    newtype struct {
+        .path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .source: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.path.deinit ()
+            self.source.deinit ()
+
+;;; Result of an in-process compile, check, or format operation.
+public CompileArtifact = fun R: Region -> Type.
+    newtype struct {
+        ;;; True when compilation/check/format succeeded without errors.
+        .ok: Bool = false
+        ;;; Emitted binary payload (`.wasm`, `.spv`, or formatted UTF-8 source for `formatSource`).
+        .binary: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Emitted JSON reflection manifest (`.tess-abi.json` for Wasm, `.tess-spv.json` for SPIR-V).
+        .manifest: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Rendered human-readable diagnostics (errors and warnings).
+        .diagnostics: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Total number of error diagnostics reported.
+        .error_count: U32 = 0
+        ;;; Total number of warning diagnostics reported.
+        .warn_count: U32 = 0
+    } with
+        ;;; Release all owned byte buffers in this artifact.
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.binary.deinit ()
+            self.manifest.deinit ()
+            self.diagnostics.deinit ()
+
+private appendDiagBuf = fun
+    cdb: ptr $Rc (db/CompilerDb $R)
+    dlist: ptr $Rd (dg/DiagList R)
+    stage: ptr 'Constant slice U8
+    out_diag: ptr $Ro (/mem/ArrayList R U8)
+-> () with [/mem/Read Rc, /mem/Read Rd, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R].
+    ds = dlist.items ()
+    ropts = dg/RenderOptions{ .use_color = false }
+    do
+        i = local USize 0
+        while i < ds.len.
+            dp = dlist.items_buf.getPtr i catch unreachable
+            maybe_sf : opt ptr R (sp/SourceFile R) = if dp.loc.source.isValid ().
+                cdb.sourcePtr dp.loc.source
+            else null
+            dg/renderDiagnosticWithOptsOut R dp stage maybe_sf ropts
+            i <- i + 1
+    where
+        (/io/Out 'Diag).writeChunk ch => do
+            out_diag.appendSlice ch.data[0 ..< USize ch.len] catch ()
+
+private appendPlainDiag = fun
+    stage: ptr 'Constant slice U8
+    msg: ptr $Rm slice U8
+    out_diag: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [/mem/Read Rm, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out_diag.appendSlice "error["
+    out_diag.appendSlice stage
+    out_diag.appendSlice "]: "
+    out_diag.appendSlice msg
+    out_diag.append (U8 '\n')
+
+private runHybridLoader = fun
+    R: Region
+    vfiles: ptr $Rv (/mem/ArrayList R (VirtualEntry R))
+    body: fun () -> $O with [db/SourceLoader R, ...$Rest]
+-> O with [/mem/Read Rv, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, ...Rest].
+    body () where
+        (db/SourceLoader R).readFile path => do
+            vs = vfiles.slice ()
+            i = local USize 0
+            found : opt (ptr R slice U8) = local null
+            while i < vs.len.
+                when /str/eql (vs[i].path.slice ()) path.
+                    s = vs[i].source.slice ()
+                    copy_buf = /mem/alloc R U8 s.len catch null
+                    when copy_buf is val cb.
+                        /mem/copy cb s
+                        found <- cb
+                    break
+                i <- i + 1
+            if found is val fb.
+                fb
+            else
+                (/fs/readFile R path) catch null
+        (db/SourceLoader R).fileExists path => do
+            vs = vfiles.slice ()
+            i = local USize 0
+            hit = local false
+            while i < vs.len.
+                when /str/eql (vs[i].path.slice ()) path.
+                    hit <- true
+                    break
+                i <- i + 1
+            if hit. true else (/fs/exists R path)
+
+private CompileTargetKind = enum {
+    .wasm
+    .spv
+    .check_only
+}
+
+;;; Stateful in-process Tess compiler configuration for embedding in native hosts.
+public Compiler = fun R: Region -> Type.
+    newtype struct {
+        .stdlib_root: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_stdlib_root: Bool = false
+        .manifest_path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_manifest_path: Bool = false
+        .mode: tgt/BuildMode = .debug
+        .emit_manifest: Bool = true
+        .export_tags: Bool = false
+        .stack_size_bytes: U32 = 65536
+        .extra_heap_pages: U32 = 1
+        .virtual_files: /mem/ArrayList R (VirtualEntry R) = (/mem/ArrayList R (VirtualEntry R)).empty
+    } with
+        ;;; Create a new in-process compiler handle with default debug settings.
+        init = fun () -> Self.
+            Self{}
+
+        ;;; Release all memory owned by this compiler handle.
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.stdlib_root.deinit ()
+            self.manifest_path.deinit ()
+            self.clearVirtualFiles ()
+            self.virtual_files.deinit ()
+
+        ;;; Configure the path to the Tess standard library (`std/`) directory.
+        setStdlibRoot = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> ()
+            with [/mem/Read Rp, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.stdlib_root.clear ()
+                self.stdlib_root.appendSlice path
+                self.has_stdlib_root <- path.len > 0
+
+        ;;; Configure a `package.tess` manifest path for resolving `~/` and `/<dep>/...` imports.
+        setManifestPath = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> ()
+            with [/mem/Read Rp, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.manifest_path.clear ()
+                self.manifest_path.appendSlice path
+                self.has_manifest_path <- path.len > 0
+
+        ;;; Set the compilation build mode (`.debug`, `.release_safe`, or `.release_fast`).
+        setMode = fun self: ptr $R2 Self, mode: tgt/BuildMode -> () with [/mem/ReadWrite R2].
+            self.mode <- mode
+
+        ;;; Toggle emission of `.tess-abi.json` / `.tess-spv.json` manifests alongside binaries.
+        setEmitManifest = fun self: ptr $R2 Self, enabled: Bool -> () with [/mem/ReadWrite R2].
+            self.emit_manifest <- enabled
+
+        ;;; Register or update an in-memory virtual source file or virtual module (e.g. `"/foo"` or `"mod.tess"`).
+        addVirtualFile = fun self: ptr $R2 Self, path: ptr $Rp slice U8, source: ptr $Rs slice U8 -> ()
+            with [
+                /mem/Read Rp
+                /mem/Read Rs
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                vs = self.virtual_files.slice ()
+                i = local USize 0
+                while i < vs.len.
+                    when /str/eql (vs[i].path.slice ()) path.
+                        vs[i].source.clear ()
+                        vs[i].source.appendSlice source
+                        return
+                    i <- i + 1
+                ent = local (VirtualEntry R){}
+                unwind defer ent.deinit ()
+                ent.path.appendSlice path
+                ent.source.appendSlice source
+                self.virtual_files.append ent
+
+        ;;; Remove all registered virtual files.
+        clearVirtualFiles = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            vs = self.virtual_files.slice ()
+            i = local USize 0
+            while i < vs.len.
+                vs[i].deinit ()
+                i <- i + 1
+            self.virtual_files.clear ()
+
+        private compileInternal = fun
+            self: ptr $R2 Self
+            kind: CompileTargetKind
+            source_name: ptr $Rn slice U8
+            inline_source: opt ptr $Rs slice U8
+        -> CompileArtifact R with [
+            /mem/Read R2
+            /mem/Read Rn
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /ctrl/Err
+        ].
+            art = local (CompileArtifact R){}
+            unwind defer art.deinit ()
+
+            target = match kind.
+                .wasm => tgt/target_wasm32
+                .spv => tgt/target_spirv32
+                .check_only => tgt/target_wasm32
+            safety = tgt/modeDefaultSafety self.mode
+            mir_opt = tgt/modeDefaultMirOpt self.mode
+
+            cdb = local (db/CompilerDb R).init target
+            defer cdb.deinit ()
+            when self.has_stdlib_root.
+                cdb.setStdlibRoot (self.stdlib_root.slice ())
+
+            dlist = local (dg/DiagList R).empty
+            defer dlist.deinit ()
+
+            ;; Register virtual modules beginning with `/` directly in CompilerDb
+            vs = self.virtual_files.slice ()
+            vi = local USize 0
+            while vi < vs.len.
+                vp = vs[vi].path.slice ()
+                when /str/startsWith vp "/".
+                    _ = cdb.registerVirtualModule vp (vs[vi].source.slice ())
+                vi <- vi + 1
+
+            ok_all = dg/collectDiags R @dlist. fun ().
+                runHybridLoader R @self.virtual_files. fun ().
+                    ;; Optional project manifest
+                    when self.has_manifest_path.
+                        man_opt = (proj/load R (self.manifest_path.slice ())) catch null
+                        when man_opt is val mv.
+                            man = local mv
+                            defer man.deinit ()
+                            man.applyToDb @cdb
+                        when dlist.hasErrors (). return false
+
+                    ;; Load root source (either inline buffer or from virtual/host filesystem)
+                    load_res = if inline_source is val src_bytes.
+                        cdb.loadSourceBytesResult source_name src_bytes
+                    else
+                        cdb.loadSourceResult source_name
+                    sid = match load_res.
+                        .ok s => s
+                        .err le => do
+                            msg = local (/mem/ArrayList R U8).empty
+                            defer msg.deinit ()
+                            dg/formatSourceLoadError "source file" source_name le true @msg
+                            dg/emitErrorBuf R sp/SourceSpan{ .source = ids/SourceId.invalid, .span = sp/span_none } (msg.slice ())
+                            return false
+
+                    when not cdb.has_package_root.
+                        if proj/dirName source_name is val sdir.
+                            cdb.setPackageRoot sdir
+                        else
+                            cdb.setPackageRoot "."
+
+                    pkg_root_opt : opt ptr R slice U8 = if cdb.has_package_root. cdb.packageRootSlice () else null
+                    std_root_opt : opt ptr R slice U8 = if cdb.has_stdlib_root. cdb.stdlibRootSlice () else null
+                    mod_name = local tm/invalid_name
+                    when proj/deriveModulePath R source_name pkg_root_opt std_root_opt is val mp_buf.
+                        mp = local mp_buf
+                        defer mp.deinit ()
+                        mod_name <- cdb.intern (mp.slice ())
+                    pkg_name = if cdb.package_name != tm/invalid_name. cdb.package_name else cdb.intern "main"
+
+                    mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid mod_name pkg_name true) catch null
+                    ir_m = local mod_opt orelse return false
+                    defer ir_m.deinit ()
+                    when dlist.hasErrors (). return false
+
+                    lopts = lctx/LowerOptions{
+                        .target = target
+                        .safety = safety
+                        .include_tests = false
+                        .source_id = sid
+                    }
+                    mir_opt_res : opt (mmod/MirModule R) = (mlow/lowerModule R R @cdb @ir_m lopts) catch null
+                    mir_m = local mir_opt_res orelse return false
+                    defer mir_m.deinit ()
+                    when dlist.hasErrors (). return false
+
+                    rep = mver/verifyModule R @mir_m
+                    unless mver/isOk rep.
+                        msg = if rep.detail.len > 0. rep.detail else "MIR verification failed"
+                        appendPlainDiag "verify" msg @art.diagnostics
+                        art.error_count <- art.error_count + 1
+                        return false
+
+                    when kind == .check_only.
+                        return true
+
+                    if kind == .wasm.
+                        when mir_opt != .none.
+                            opt_ok = local true
+                            (mopt/optimizeModule R @mir_m mopt/OptOptions{
+                                .level = mir_opt
+                                .verify_each_pass = false
+                            }) catch do
+                                opt_ok <- false
+                            unless opt_ok.
+                                appendPlainDiag "mir-opt" "MIR optimization failed" @art.diagnostics
+                                art.error_count <- art.error_count + 1
+                                return false
+                        wasm_opt_buf : opt (/mem/ArrayList R U8) = (wem/emit R @mir_m @cdb.interner wem/EmitOptions{
+                            .stack_size_bytes = self.stack_size_bytes
+                            .extra_heap_pages = self.extra_heap_pages
+                            .export_tags = self.export_tags
+                            .optimize = self.mode != .debug
+                        }) catch null
+                        wasm_buf = wasm_opt_buf orelse do
+                            appendPlainDiag "codegen" "Wasm32 code generation failed" @art.diagnostics
+                            art.error_count <- art.error_count + 1
+                            return false
+                        art.binary.deinit ()
+                        art.binary <- wasm_buf
+                        when self.emit_manifest.
+                            abi_json = wabim/emitJson R @mir_m @cdb.interner wabim/ManifestOptions{
+                                .export_tags = self.export_tags
+                                .pretty = true
+                            }
+                            art.manifest.deinit ()
+                            art.manifest <- abi_json
+                        true
+                    else
+                        gopt_ok = local true
+                        (mopt/optimizeForGpu R @mir_m mir_opt false) catch do
+                            gopt_ok <- false
+                        unless gopt_ok.
+                            appendPlainDiag "mir-opt" "GPU MIR optimization failed" @art.diagnostics
+                            art.error_count <- art.error_count + 1
+                            return false
+                        vrep = vgpu/check R @mir_m
+                        unless vrep.ok.
+                            vmsg = if vrep.message.len > 0. vrep.message else "module violates GPU shader legality rules"
+                            appendPlainDiag "gpu-verify" vmsg @art.diagnostics
+                            art.error_count <- art.error_count + 1
+                            return false
+                        spv_opt_buf : opt (/mem/ArrayList R U8) = (spvem/emitModule R @mir_m @cdb.interner spvem/EmitOptions{
+                            .emit_debug_names = self.mode != .release_fast
+                        }) catch null
+                        spv_buf = spv_opt_buf orelse do
+                            appendPlainDiag "codegen" "SPIR-V code generation failed" @art.diagnostics
+                            art.error_count <- art.error_count + 1
+                            return false
+                        art.binary.deinit ()
+                        art.binary <- spv_buf
+                        when self.emit_manifest.
+                            spv_json = spvman/emitJson R @mir_m @cdb.interner spvman/ManifestOptions{ .pretty = true }
+                            art.manifest.deinit ()
+                            art.manifest <- spv_json
+                        true
+
+            when dlist.len () > 0.
+                appendDiagBuf @cdb @dlist "compile" @art.diagnostics
+            art.error_count <- art.error_count + /instr/castWrap U32 dlist.error_count
+            art.warn_count <- /instr/castWrap U32 dlist.warn_count
+            art.ok <- ok_all and art.error_count == 0
+            art
+
+        ;;; Compile a `.tess` source file on disk (or in virtual files) to `wasm32` + `.tess-abi.json`.
+        compileWasmFile = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> CompileArtifact R
+            with [
+                /mem/Read R2
+                /mem/Read Rp
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                no_src : opt ptr Rp slice U8 = null
+                self.compileInternal .wasm path no_src
+
+        ;;; Compile an in-memory Tess source string to `wasm32` + `.tess-abi.json`.
+        compileWasmSource = fun self: ptr $R2 Self, name: ptr $Rn slice U8, source: ptr $Rs slice U8 -> CompileArtifact R
+            with [
+                /mem/Read R2
+                /mem/Read Rn
+                /mem/Read Rs
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                self.compileInternal .wasm name source
+
+        ;;; Compile a `.tess` shader file to SPIR-V 1.6 + `.tess-spv.json`.
+        compileSpvFile = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> CompileArtifact R
+            with [
+                /mem/Read R2
+                /mem/Read Rp
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                no_src : opt ptr Rp slice U8 = null
+                self.compileInternal .spv path no_src
+
+        ;;; Compile an in-memory Tess shader source string to SPIR-V 1.6 + `.tess-spv.json`.
+        compileSpvSource = fun self: ptr $R2 Self, name: ptr $Rn slice U8, source: ptr $Rs slice U8 -> CompileArtifact R
+            with [
+                /mem/Read R2
+                /mem/Read Rn
+                /mem/Read Rs
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                self.compileInternal .spv name source
+
+        ;;; Typecheck and lower an in-memory Tess source string without emitting backend binaries.
+        checkSource = fun self: ptr $R2 Self, name: ptr $Rn slice U8, source: ptr $Rs slice U8 -> CompileArtifact R
+            with [
+                /mem/Read R2
+                /mem/Read Rn
+                /mem/Read Rs
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                self.compileInternal .check_only name source
+
+        ;;; Format an in-memory Tess source string into canonical style (`artifact.binary` holds formatted UTF-8).
+        formatSource = fun self: ptr $R2 Self, source: ptr $Rs slice U8 -> CompileArtifact R
+            with [/mem/Read R2, /mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                _ = self
+                art = local (CompileArtifact R){}
+                unwind defer art.deinit ()
+                dlist = local (dg/DiagList R).empty
+                defer dlist.deinit ()
+                res_opt : opt (/mem/ArrayList R U8) = dg/collectDiags R @dlist. fun ().
+                    (fmt/formatSource R "<source>" source) catch null
+                if res_opt is val formatted, not dlist.hasErrors ().
+                    art.binary.deinit ()
+                    art.binary <- formatted
+                    art.ok <- true
+                else
+                    when res_opt is val f2.
+                        fl = local f2
+                        fl.deinit ()
+                    cdb = local (db/CompilerDb R).init tgt/target_wasm32
+                    defer cdb.deinit ()
+                    when dlist.len () > 0.
+                        appendDiagBuf @cdb @dlist "fmt" @art.diagnostics
+                    art.error_count <- /instr/castWrap U32 dlist.error_count
+                    art.warn_count <- /instr/castWrap U32 dlist.warn_count
+                    art.ok <- false
+                art

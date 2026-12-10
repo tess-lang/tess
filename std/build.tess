@@ -1,0 +1,791 @@
+;;; Tess build system API (`/build/*`) for native cached DAG `build.tess` scripts and sandboxed Wasmtime builds.
+;;;
+;;; Supports:
+;;; - Native cached DAG `build.tess` scripts (`Builder`, `BuildCtx`, `StepId`, `NativeBuildEffects`)
+;;;   executed directly by core zero-dependency `tess build [step] [-Dkey=val] [-- <args>]`.
+;;; - Legacy Tier 2 sandboxed Wasmtime `build.tess` scripts (`Build`, `BuildEffects`,
+;;;   `log`, `outDir`, `step`, `writeArtifact`, `readInput`, `compileWasm`) via `--sandbox`.
+;;;
+;;; ```tess
+;;; public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
+;;;     s_app = b.addNamedTask "app" "Build main binary" buildApp
+;;;     _ = b.aliasStep "default" "Default build step" s_app
+;;; ```
+;;;
+;;; See the **[Build System Guide](../build-guide.md)** for a walkthrough of `package.tess` manifests,
+;;; native cached DAG `build.tess` scripts, recipes, and `--sandbox` Wasmtime builds.
+
+;; legacy tier 2 sandboxed build api
+
+;;; Capability effect token representing controlled Tier 2 build actions.
+public Build = /host/Interop
+
+;;; Convenience effect row covering sandboxed build actions, host interop, and build errors.
+public BuildEffects : Row = [Build, /ctrl/Err]
+
+private ReadInputResult = struct {
+    .status: I32
+    .data: ptr 'Constant slice U8
+}
+
+private host_build_log =
+    external "tess_build"/"log"
+        fun msg: ptr $R slice U8 -> ()
+        with [/mem/Read R, Build]
+
+private host_build_out_dir =
+    external "tess_build"/"out_dir"
+        fun () -> ptr 'Constant slice U8
+        with [Build]
+
+private host_build_step =
+    external "tess_build"/"step"
+        fun () -> ptr 'Constant slice U8
+        with [Build]
+
+private host_build_write_artifact =
+    external "tess_build"/"write_artifact"
+        fun rel_path: ptr $R1 slice U8, data: ptr $R2 slice U8 -> I32
+        with [/mem/Read R1, /mem/Read R2, Build]
+
+private host_build_read_input =
+    external "tess_build"/"read_input"
+        fun rel_path: ptr $R slice U8 -> ReadInputResult
+        with [/mem/Read R, Build]
+
+private host_build_compile_wasm =
+    external "tess_build"/"compile_wasm"
+        fun entry_rel: ptr $R1 slice U8, out_rel: ptr $R2 slice U8 -> I32
+        with [/mem/Read R1, /mem/Read R2, Build]
+
+;;; Print a build log message to stderr in sandboxed mode.
+public log = fun msg: ptr $R slice U8 -> () with [/mem/Read R, Build].
+    host_build_log msg
+
+;;; Return the project's configured artifact output directory (`out_dir`) in sandboxed mode.
+public outDir = fun () -> ptr 'Constant slice U8 with [Build].
+    host_build_out_dir ()
+
+;;; Return the requested build step name (`"default"` unless `tess build <step>` was invoked) in sandboxed mode.
+public step = fun () -> ptr 'Constant slice U8 with [Build].
+    host_build_step ()
+
+;;; Write a generated artifact file relative to `out_dir` in sandboxed mode.
+public writeArtifact = fun rel_path: ptr $R1 slice U8, data: ptr $R2 slice U8 -> () with [
+    /mem/Read R1
+    /mem/Read R2
+    Build
+    /ctrl/Err
+].
+    status = host_build_write_artifact rel_path data
+    if status == 0. ()
+    else if status == 2. /ctrl/fail 'PermissionDenied "build artifact path escapes out_dir"
+    else /ctrl/fail 'IoError "failed to write build artifact"
+
+;;; Read a project input file relative to the `package.tess` root directory in sandboxed mode.
+public readInput = fun rel_path: ptr $R slice U8 -> ptr 'Constant slice U8 with [
+    /mem/Read R
+    Build
+    /ctrl/Err
+].
+    res = host_build_read_input rel_path
+    if res.status == 0. res.data
+    else if res.status == 2. /ctrl/fail 'PermissionDenied "build input path escapes project root"
+    else /ctrl/fail 'IoError "failed to read build input"
+
+;;; Compile a Tess source file relative to the project root into a `.wasm` artifact in sandboxed mode.
+public compileWasm = fun entry_rel: ptr $R1 slice U8, out_rel: ptr $R2 slice U8 -> () with [
+    /mem/Read R1
+    /mem/Read R2
+    Build
+    /ctrl/Err
+].
+    status = host_build_compile_wasm entry_rel out_rel
+    if status == 0. ()
+    else if status == 2. /ctrl/fail 'PermissionDenied "build compile path escapes project root or out_dir"
+    else /ctrl/fail 'BuildError "failed to compile wasm artifact in build script"
+
+;; native cached dag build api
+
+;;; Standard effect row for native `build.tess` scripts and step callbacks.
+public NativeBuildEffects = fun R: Region -> Row.
+    [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ]
+
+;;; Opaque identifier referencing a build DAG step registered on `Builder`.
+public StepId = newtype USize with
+    instance /ops/Eq Self.
+        eq = fun a, b. USize a == USize b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. USize a < USize b
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private DefineEntry = fun R: Region -> Type.
+    newtype struct {
+        .key: OwnedStr R = (OwnedStr R).empty
+        .val_str: OwnedStr R = (OwnedStr R).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.key.deinit ()
+            self.val_str.deinit ()
+
+private envOrEmpty = fun key: ptr 'Constant slice U8 -> ptr 'Constant slice U8 with [/host/Interop].
+    (/host/envGet key) catch ""
+
+private envOrDefault = fun key: ptr 'Constant slice U8, fallback: ptr 'Constant slice U8 -> ptr 'Constant slice U8 with [/host/Interop].
+    v = (/host/envGet key) catch ""
+    if v.len > 0. v else fallback
+
+private appendOwned = fun out: ptr $Ro (OwnedStr $R), s: ptr $Rs slice U8 -> ()
+    with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.appendSlice s
+
+private makeOwned = fun R: Region, s: ptr $Rs slice U8 -> OwnedStr R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        out.appendSlice s
+        out
+
+private joinOwned = fun R: Region, base: ptr $Ra slice U8, rel: ptr $Rb slice U8 -> OwnedStr R
+    with [/mem/Read Ra, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        joined = /fs/pathJoin R base rel
+        defer when joined.len > 0. /mem/free joined
+        makeOwned R joined
+
+private deinitOwnedList = fun list: ptr $Rl (/mem/ArrayList $R (OwnedStr R)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        sl = list.slice ()
+        i = local USize 0
+        while i < sl.len.
+            sl[i].deinit ()
+            i <- i + 1
+        list.deinit ()
+
+private parseUSizeSimple = fun s: ptr $R slice U8 -> opt USize with [/mem/Read R].
+    when s.len == 0. return null
+    acc = local USize 0
+    i = local USize 0
+    while i < s.len.
+        ch = s[i]
+        when ch < '0' or ch > '9'. return null
+        next_mul = (/instr/mulChecked USize acc 10) catch return null
+        next_acc = (/instr/addChecked USize next_mul (USize (ch - '0'))) catch return null
+        acc <- next_acc
+        i <- i + 1
+    acc
+
+;;; Runtime context passed to every step callback (`TaskFn R`) and accessible from `Builder R`.
+public BuildCtx = fun R: Region -> Type.
+    newtype struct {
+        ;;; Project root directory containing `package.tess`.
+        .root_dir: OwnedStr R = (OwnedStr R).empty
+        ;;; Configured artifact output directory.
+        .out_dir: OwnedStr R = (OwnedStr R).empty
+        ;;; Build cache directory path.
+        .cache_dir: OwnedStr R = (OwnedStr R).empty
+        ;;; Path to the invoking `tess` compiler executable.
+        .compiler_path: OwnedStr R = (OwnedStr R).empty
+        ;;; Optional `--stdlib-root` override path.
+        .stdlib_root: OwnedStr R = (OwnedStr R).empty
+        ;;; Requested CLI build step name.
+        .step_name: OwnedStr R = (OwnedStr R).empty
+        ;;; Default build mode inherited from `--mode`.
+        .build_mode: OwnedStr R = (OwnedStr R).empty
+        ;;; Whether `--list-steps` was passed on the command line.
+        .list_steps: Bool = false
+        ;;; Whether verbose logging (`-v` / `--verbose`) is enabled.
+        .verbose: Bool = false
+        ;;; Parsed `-Dkey=value` build option entries.
+        .defines: /mem/ArrayList R (DefineEntry R) = (/mem/ArrayList R (DefineEntry R)).empty
+        ;;; Raw CLI arguments forwarded after `--`.
+        .passthrough: /mem/ArrayList R (OwnedStr R) = (/mem/ArrayList R (OwnedStr R)).empty
+    } with
+        ;;; Initialize a `BuildCtx R` from the `TESS_BUILD_*` environment variables and CLI args.
+        initFromEnv = fun () -> Self with (NativeBuildEffects R).
+            ctx = local Self{}
+            unwind defer ctx.deinit ()
+
+            ctx.root_dir.appendSlice (envOrDefault "TESS_BUILD_ROOT" ".")
+            ctx.out_dir.appendSlice (envOrDefault "TESS_BUILD_OUT" "tess-out")
+            ctx.cache_dir.appendSlice (envOrDefault "TESS_BUILD_CACHE" ".tess-cache")
+            ctx.compiler_path.appendSlice (envOrDefault "TESS_BUILD_COMPILER" "tess")
+            ctx.stdlib_root.appendSlice (envOrEmpty "TESS_BUILD_STDLIB")
+            ctx.step_name.appendSlice (envOrDefault "TESS_BUILD_STEP" "default")
+            ctx.build_mode.appendSlice (envOrDefault "TESS_BUILD_MODE" "release-safe")
+            ctx.list_steps <- /str/eql (envOrEmpty "TESS_BUILD_LIST_STEPS") "1"
+            ctx.verbose <- /str/eql (envOrEmpty "TESS_BUILD_VERBOSE") "1"
+
+            ;; parse TESS_BUILD_DEF_COUNT + TESS_BUILD_DEF_<i>
+            cnt_s = envOrEmpty "TESS_BUILD_DEF_COUNT"
+            when parseUSizeSimple cnt_s is val n_defs.
+                di = local USize 0
+                while di < n_defs.
+                    kbuf = local (OwnedStr R).empty
+                    defer kbuf.deinit ()
+                    kbuf.appendSlice "TESS_BUILD_DEF_"
+                    num_tmp = local [U8 0] ** 32
+                    num_sl = (/str/formatUInt num_tmp[0 ..< 32] di) catch unreachable
+                    kbuf.appendSlice num_sl
+                    raw = (/host/envGet (kbuf.slice ())) catch ""
+                    when raw.len > 0.
+                        ent = local (DefineEntry R){}
+                        if /str/indexOfByte raw '=' is val eq_pos.
+                            ent.key.appendSlice raw[0 ..< eq_pos]
+                            ent.val_str.appendSlice raw[(eq_pos + 1) ..< raw.len]
+                        else
+                            ent.key.appendSlice raw
+                            ent.val_str.appendSlice "true"
+                        ctx.defines.append ent
+                    di <- di + 1
+
+            ;; passthrough CLI arguments forwarded after `--`
+            argc = /host/argsCount ()
+            ai = local USize 0
+            while ai < argc.
+                ctx.passthrough.append (makeOwned R (/host/arg ai))
+                ai <- ai + 1
+
+            ctx
+
+        ;;; Free all owned strings, options, and passthrough arguments held by this context.
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.root_dir.deinit ()
+            self.out_dir.deinit ()
+            self.cache_dir.deinit ()
+            self.compiler_path.deinit ()
+            self.stdlib_root.deinit ()
+            self.step_name.deinit ()
+            self.build_mode.deinit ()
+            ds = self.defines.slice ()
+            di = local USize 0
+            while di < ds.len.
+                ds[di].deinit ()
+                di <- di + 1
+            self.defines.deinit ()
+            deinitOwnedList @self.passthrough
+
+        ;;; Return the project root directory slice.
+        rootDir = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2].
+            self.root_dir.slice ()
+
+        ;;; Return the configured artifact output directory slice.
+        outDir = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2].
+            self.out_dir.slice ()
+
+        ;;; Return the build cache directory slice.
+        cacheDir = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2].
+            self.cache_dir.slice ()
+
+        ;;; Return the path to the active `tess` compiler executable.
+        compiler = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2].
+            self.compiler_path.slice ()
+
+        ;;; Return the active `--stdlib-root` override (or empty slice when unset).
+        stdlibRoot = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2].
+            self.stdlib_root.slice ()
+
+        ;;; Return the requested CLI step name (defaults to `"default"`).
+        stepName = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2].
+            self.step_name.slice ()
+
+        ;;; Return the active build mode (`-Dmode=...` overrides `--mode`).
+        mode = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2, /mem/Read R].
+            when self.option "mode" is val m.
+                when m.len > 0. return m
+            self.build_mode.slice ()
+
+        ;;; Return `true` when verbose output was requested.
+        isVerbose = fun self: ptr $R2 Self -> Bool with [/mem/Read R2].
+            self.verbose
+
+        ;;; Return the host operating system.
+        hostOs = fun self: ptr $R2 Self -> /host/HostOs with [/mem/Read R2, /host/Interop].
+            /host/os ()
+
+        ;;; Return the host CPU architecture.
+        hostArch = fun self: ptr $R2 Self -> /host/HostArch with [/mem/Read R2, /host/Interop].
+            /host/arch ()
+
+        ;;; Return the platform C++ standard library link name (`"c++"` on macOS, `"stdc++"` elsewhere).
+        cppStdLib = fun self: ptr $R2 Self -> ptr 'Constant slice U8 with [
+            /mem/Read R2
+            /host/Interop
+        ].
+            if /host/os () == .macos. "c++" else "stdc++"
+
+        ;;; Resolve the C compiler executable from `$CC` (defaults to `"cc"`).
+        resolveCc = fun self: ptr $R2 Self -> ptr 'Constant slice U8 with [
+            /mem/Read R2
+            /host/Interop
+        ].
+            envOrDefault "CC" "cc"
+
+        ;;; Resolve the C++ compiler executable from `$CXX` (defaults to `"c++"`).
+        resolveCxx = fun self: ptr $R2 Self -> ptr 'Constant slice U8 with [
+            /mem/Read R2
+            /host/Interop
+        ].
+            envOrDefault "CXX" "c++"
+
+        ;;; Resolve the static archiver executable from `$AR` (defaults to `"ar"`).
+        resolveAr = fun self: ptr $R2 Self -> ptr 'Constant slice U8 with [
+            /mem/Read R2
+            /host/Interop
+        ].
+            envOrDefault "AR" "ar"
+
+        ;;; Query a `-Dkey=value` build option, returning the last matching value if repeated.
+        option = fun self: ptr $R2 Self, key: ptr $Rk slice U8 -> opt ptr R slice U8
+            with [/mem/Read R2, /mem/Read R, /mem/Read Rk].
+                ds = self.defines.slice ()
+                found = local (opt ptr R slice U8) null
+                i = local USize 0
+                while i < ds.len.
+                    when /str/eql (ds[i].key.slice ()) key.
+                        found <- ds[i].val_str.slice ()
+                    i <- i + 1
+                found
+
+        ;;; Query a `-Dkey=value` build option as an owned string, falling back to `fallback`.
+        optionOr = fun self: ptr $R2 Self, key: ptr $Rk slice U8, fallback: ptr $Rf slice U8 -> OwnedStr R
+            with [
+                /mem/Read R2
+                /mem/Read Rk
+                /mem/Read Rf
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                match self.option key.
+                    val v => makeOwned R v
+                    null => makeOwned R fallback
+
+        ;;; Query a boolean `-Dkey[=true|false|1|0]` build option.
+        optionBool = fun self: ptr $R2 Self, key: ptr $Rk slice U8, default_val: Bool -> Bool
+            with [/mem/Read R2, /mem/Read R, /mem/Read Rk].
+                match self.option key.
+                    null => default_val
+                    val v => not (/str/eql v "false" or /str/eql v "0" or /str/eql v "no")
+
+        ;;; Return the number of passthrough CLI arguments forwarded after `--`.
+        passthroughCount = fun self: ptr $R2 Self -> USize with [/mem/Read R2].
+            self.passthrough.len ()
+
+        ;;; Return the `idx`-th passthrough CLI argument forwarded after `--`.
+        passthroughArg = fun self: ptr $R2 Self, idx: USize -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.passthrough[idx].slice ()
+
+        ;;; Resolve a path relative to the project root directory.
+        path = fun self: ptr $R2 Self, rel: ptr $Rp slice U8 -> OwnedStr R
+            with [/mem/Read R2, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                joinOwned R (self.root_dir.slice ()) rel
+
+        ;;; Resolve a path relative to the configured `out_dir`.
+        outPath = fun self: ptr $R2 Self, rel: ptr $Rp slice U8 -> OwnedStr R
+            with [/mem/Read R2, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                joinOwned R (self.out_dir.slice ()) rel
+
+        ;;; Print a formatted build progress line (`==> <msg>`) to stdout.
+        log = fun self: ptr $R2 Self, msg: ptr $Rm slice U8 -> ()
+            with [/mem/Read R2, /mem/Read Rm, /host/Interop].
+                /io/stdout.writeAll "==> "
+                /io/stdout.writeAll msg
+                /io/stdout.writeAll "\n"
+
+        ;;; Return `true` if `out_path` does not exist or any path in `inputs` is newer than `out_path`.
+        isStaleOne = fun self: ptr $R2 Self, out_path: ptr $Ro slice U8, inputs: ptr $Ri slice (ptr $Rs slice U8) -> Bool
+            with [/mem/Read R2, /mem/Read Ro, /mem/Read Ri, /mem/Read Rs, /fs/FsRead R].
+                out_st_opt : opt /fs/FileStat = (/fs/stat R out_path) catch null
+                out_st = out_st_opt orelse return true
+                i = local USize 0
+                while i < inputs.len.
+                    in_st_opt : opt /fs/FileStat = (/fs/stat R inputs[i]) catch null
+                    when in_st_opt is val in_st.
+                        when in_st.mtime_ns > out_st.mtime_ns. return true
+                    i <- i + 1
+                false
+
+        ;;; Write `data` to `path` only if missing or changed, returning `true` when written.
+        writeFileIfChanged = fun self: ptr $R2 Self, path: ptr $Rp slice U8, data: ptr $Rd slice U8 -> Bool
+            with [
+                /mem/Read R2
+                /mem/Read Rp
+                /mem/Read Rd
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /fs/FsWrite R
+                /ctrl/Err
+            ].
+                old_opt : opt ptr R slice U8 = (/fs/readFile R path) catch null
+                when old_opt is val old.
+                    defer when old.len > 0. /mem/free old
+                    when /str/eql old data. return false
+                parent = /fs/pathDirname path
+                when parent.len > 0 and not /str/eql parent ".".
+                    (/fs/mkdir R parent) catch ()
+                /fs/writeBytes R path data
+                true
+
+        ;;; Return `true` if `prog` is available on `PATH` (`where.exe` on Windows, `which` on Unix).
+        hasTool = fun self: ptr $R2 Self, prog: ptr $Rp slice U8 -> Bool
+            with [
+                /mem/Read R2
+                /mem/Read Rp
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /host/Interop
+                /ctrl/Err
+            ].
+                os_env = (/host/envGet "OS") catch ""
+                is_win = /str/eql os_env "Windows_NT"
+                probe = if is_win. "where.exe" else "which"
+                cmd = local (/process/Command R).init probe
+                defer cmd.deinit ()
+                cmd.arg prog
+                cap_opt : opt (/process/CapturedOutput R) = (cmd.runCaptureExtSized 4096) catch null
+                match cap_opt.
+                    null => false
+                    val c0 => do
+                        c = local c0
+                        defer c.deinit ()
+                        c.exit_code == 0
+
+        ;;; Create a `/process/Command R` initialized to the active `tess` compiler binary.
+        tessCmd = fun self: ptr $R2 Self -> /process/Command R
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                (/process/Command R).init (self.compiler_path.slice ())
+
+        ;;; Append `--stdlib-root <path>` to a `tess` command when `stdlib_root` is set.
+        addStdlibFlag = fun self: ptr $R2 Self, cmd: ptr $Rc (/process/Command R) -> ()
+            with [/mem/Read R2, /mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                sr = self.stdlib_root.slice ()
+                when sr.len > 0.
+                    cmd.arg "--stdlib-root"
+                    cmd.arg sr
+
+        ;;; Run a command inheriting stdio and unwind `'BuildStepFailed` on non-zero exit.
+        runChecked = fun self: ptr $R2 Self, cmd: ptr $Rc (/process/Command R), label: ptr 'Constant slice U8 -> ()
+            with [/mem/Read R2, /mem/Read Rc, /mem/Read R, /host/Interop, /ctrl/Err].
+                rc = cmd.runExt ()
+                when rc != 0.
+                    /io/stderr.writeAll "error[build]: "
+                    /io/stderr.writeAll label
+                    /io/stderr.writeAll " (exit "
+                    /io/stderr.writeInt (I64 rc)
+                    /io/stderr.writeAll ")\n"
+                    /ctrl/fail 'BuildStepFailed label
+
+        ;;; Build a Rust staticlib or Wasm artifact via `cargo build --release` when stale.
+        buildCargoRelease = fun
+            self: ptr $R2 Self
+            manifest_path: ptr $Rm slice U8
+            target_dir: ptr $Rt slice U8
+            out_artifact: ptr $Ro slice U8
+            rust_target: opt ptr $Rtg slice U8
+            watch_inputs: ptr $Ri slice (ptr $Rs slice U8)
+        -> () with [
+            /mem/Read R2
+            /mem/Read Rm
+            /mem/Read Rt
+            /mem/Read Ro
+            /mem/Read Rtg
+            /mem/Read Ri
+            /mem/Read Rs
+            ...(NativeBuildEffects R)
+        ].
+            unless self.isStaleOne out_artifact watch_inputs. return
+            self.log "Building Cargo dependency..."
+            cmd = local (/process/Command R).init "cargo"
+            defer cmd.deinit ()
+            cmd.arg "build"
+            cmd.arg "--release"
+            when rust_target is val rt.
+                cmd.arg "--target"
+                cmd.arg rt
+            cmd.arg "--manifest-path"
+            cmd.arg manifest_path
+            when target_dir.len > 0.
+                cmd.arg "--target-dir"
+                cmd.arg target_dir
+            self.runChecked @cmd "cargo build failed"
+
+        ;;; Recursively collect files matching suffix `ext` inside `dir` in sorted lexicographical order.
+        collectFilesWithExt = fun
+            self: ptr $R2 Self
+            dir: ptr $Rd slice U8
+            ext: ptr $Re slice U8
+            out: ptr $Ro (/mem/ArrayList R (OwnedStr R))
+        -> () with [
+            /mem/Read R2
+            /mem/Read Rd
+            /mem/Read Re
+            /mem/ReadWrite Ro
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /ctrl/Err
+        ].
+            st_opt : opt /fs/FileStat = (/fs/stat R dir) catch null
+            st = st_opt orelse return
+            if st.kind == .file.
+                when ext.len == 0 or /str/endsWith dir ext.
+                    out.append (makeOwned R dir)
+            else when st.kind == .directory.
+                packed_opt : opt ptr R slice U8 = (/fs/readDirPacked R dir) catch null
+                when packed_opt is val packed.
+                    defer when packed.len > 0. /mem/free packed
+                    names = local (/mem/ArrayList R (OwnedStr R)).empty
+                    defer deinitOwnedList @names
+                    it = local /fs/dirIter packed
+                    while true.
+                        nm = it.next () orelse break
+                        when nm.len > 0 and not /str/eql nm "." and not /str/eql nm "..".
+                            names.append (makeOwned R nm)
+                    ;; sort directory entries lexicographically
+                    n_cnt = names.len ()
+                    ord = local (/mem/ArrayList R USize).empty
+                    defer ord.deinit ()
+                    oi = local USize 0
+                    while oi < n_cnt.
+                        ord.append oi
+                        oi <- oi + 1
+                    /mem/sort (ord.slice ()). fun a: USize, b: USize -> Bool.
+                        /str/cmp (names[a].slice ()) (names[b].slice ()) < 0
+                    i = local USize 0
+                    while i < n_cnt.
+                        child = local joinOwned R dir (names[ord[i]].slice ())
+                        defer child.deinit ()
+                        self.collectFilesWithExt (child.slice ()) ext out
+                        i <- i + 1
+
+;;; Function type for native `build.tess` step callbacks (`fun ctx: ptr R (BuildCtx R) -> () with (NativeBuildEffects R)`).
+public TaskFn = fun R: Region -> Type.
+    fun ctx: ptr R (BuildCtx R) -> () with (NativeBuildEffects R)
+
+private RawTaskFn = fun R: Region -> Type.
+    ptr 'Constant (fun ctx: ptr R (BuildCtx R) -> () with [
+        /mem/ReadWrite R
+        /host/Interop
+        /ctrl/Err
+    ])
+
+private wrapTask = fun R: Region, erase fn_cb: TaskFn R -> RawTaskFn R.
+    fun ctx: ptr R (BuildCtx R) -> () with [/mem/ReadWrite R, /host/Interop, /ctrl/Err].
+        (/c/cAllocator R).run. fun ().
+            (/fs/hostFsRead R).run. fun ().
+                (/fs/hostFsWrite R).run. fun ().
+                    (/process/hostProcess R).run. fun ().
+                        fn_cb ctx
+
+private StepNode = fun R: Region -> Type.
+    newtype struct {
+        .name: OwnedStr R = (OwnedStr R).empty
+        .desc: OwnedStr R = (OwnedStr R).empty
+        .is_named: Bool = false
+        .task: opt (RawTaskFn R) = null
+        .deps: /mem/ArrayList R StepId = (/mem/ArrayList R StepId).empty
+        .state: U8 = 0
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.name.deinit ()
+            self.desc.deinit ()
+            self.deps.deinit ()
+
+;;; DAG build orchestrator passed to `public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R)`.
+public Builder = fun R: Region -> Type.
+    newtype struct {
+        ;;; Embedded runtime build context.
+        .ctx_val: BuildCtx R = {}
+        ;;; Registered DAG step nodes indexed by `StepId`.
+        .steps: /mem/ArrayList R (StepNode R) = (/mem/ArrayList R (StepNode R)).empty
+    } with
+        ;;; Initialize a `Builder R` from the `TESS_BUILD_*` environment variables.
+        initFromEnv = fun () -> Self with (NativeBuildEffects R).
+            { .ctx_val = (BuildCtx R).initFromEnv () }
+
+        ;;; Release all build steps and owned context buffers.
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.ctx_val.deinit ()
+            sl = self.steps.slice ()
+            i = local USize 0
+            while i < sl.len.
+                sl[i].deinit ()
+                i <- i + 1
+            self.steps.deinit ()
+
+        ;;; Return a pointer to the underlying `BuildCtx R`.
+        ctx = fun self: ptr $R2 Self -> ptr R2 (BuildCtx R).
+            @self.ctx_val
+
+        ;;; Declare or look up a top-level CLI step shown by `tess build --list-steps`.
+        step = fun self: ptr $R2 Self, name: ptr $Rn slice U8, desc: ptr $Rd slice U8 -> StepId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rn
+                /mem/Read Rd
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                sl = self.steps.slice ()
+                i = local USize 0
+                while i < sl.len.
+                    when /str/eql (sl[i].name.slice ()) name.
+                        sl[i].is_named <- true
+                        when desc.len > 0.
+                            sl[i].desc.clear ()
+                            sl[i].desc.appendSlice desc
+                        return StepId i
+                    i <- i + 1
+                id = self.steps.len ()
+                self.steps.append {
+                    .name = makeOwned R name
+                    .desc = makeOwned R desc
+                    .is_named = true
+                }
+                StepId id
+
+        ;;; Register an internal task step hidden from `--list-steps`.
+        addTask = fun self: ptr $R2 Self, name: ptr $Rn slice U8, erase fn_cb: TaskFn R -> StepId
+            with [/mem/ReadWrite R2, /mem/Read Rn, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                id = self.steps.len ()
+                self.steps.append {
+                    .name = makeOwned R name
+                    .is_named = false
+                    .task = wrapTask R fn_cb
+                }
+                StepId id
+
+        ;;; Register a top-level named CLI step backed directly by a `TaskFn R`.
+        addNamedTask = fun self: ptr $R2 Self, name: ptr $Rn slice U8, desc: ptr $Rd slice U8, erase fn_cb: TaskFn R -> StepId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rn
+                /mem/Read Rd
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                sid = self.step name desc
+                sp = self.steps.getPtr (USize sid) catch unreachable
+                sp.task <- wrapTask R fn_cb
+                sid
+
+        ;;; Declare that `parent` depends on `child` so `child` runs before `parent`.
+        dependOn = fun self: ptr $R2 Self, parent: StepId, child: StepId -> ()
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                sp = self.steps.getPtr (USize parent) catch unreachable
+                ds = sp.deps.slice ()
+                i = local USize 0
+                while i < ds.len.
+                    when ds[i] == child. return
+                    i <- i + 1
+                sp.deps.append child
+
+        ;;; Declare a named CLI alias step that depends on `target`.
+        aliasStep = fun self: ptr $R2 Self, name: ptr $Rn slice U8, desc: ptr $Rd slice U8, target: StepId -> StepId
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rn
+                /mem/Read Rd
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                sid = self.step name desc
+                self.dependOn sid target
+                sid
+
+        ;;; Execute step `sid` and all of its transitive dependencies once, detecting cycles.
+        runNode = fun self: ptr R Self, sid: StepId -> () with (NativeBuildEffects R).
+            idx = USize sid
+            sp = self.steps.getPtr idx catch unreachable
+            when sp.state == 2. return
+            when sp.state == 1.
+                /ctrl/fail 'BuildCycle "cyclic step dependency detected in build.tess"
+            sp.state <- 1
+
+            ;; copy dep count/ids since recursive calls only read/write existing nodes
+            dep_count = sp.deps.len ()
+            di = local USize 0
+            while di < dep_count.
+                cur_sp = self.steps.getPtr idx catch unreachable
+                dep_id = cur_sp.deps[di]
+                self.runNode dep_id
+                di <- di + 1
+
+            cur_sp2 = self.steps.getPtr idx catch unreachable
+            when cur_sp2.task is val fn_cb.
+                fn_cb.* @self.ctx_val
+            cur_sp3 = self.steps.getPtr idx catch unreachable
+            cur_sp3.state <- 2
+
+        ;;; Print all named top-level steps and descriptions (used by `tess build --list-steps`).
+        printSteps = fun self: ptr $R2 Self -> () with [/mem/Read R2, /mem/Read R, /host/Interop].
+            /io/stdout.writeAll "Available build steps:\n"
+            sl = self.steps.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].is_named.
+                    nm = sl[i].name.slice ()
+                    ds = sl[i].desc.slice ()
+                    /io/stdout.writeAll "  "
+                    /io/stdout.writeAll nm
+                    pad = if nm.len < 20. 20 - nm.len else USize 2
+                    pi = local USize 0
+                    while pi < pad.
+                        /io/stdout.writeAll " "
+                        pi <- pi + 1
+                    /io/stdout.writeAll ds
+                    /io/stdout.writeAll "\n"
+                i <- i + 1
+
+        ;;; Execute the requested CLI step (or list steps when `--list-steps` was passed).
+        execute = fun self: ptr R Self -> () with (NativeBuildEffects R).
+            when self.ctx_val.list_steps.
+                self.printSteps ()
+                return
+
+            want = self.ctx_val.step_name.slice ()
+            sl = self.steps.slice ()
+            found = local (opt StepId) null
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].is_named and /str/eql (sl[i].name.slice ()) want.
+                    found <- StepId i
+                    break
+                i <- i + 1
+
+            match found.
+                val sid => self.runNode sid
+                null => do
+                    /io/stderr.writeAll "error[build]: unknown build step '"
+                    /io/stderr.writeAll want
+                    /io/stderr.writeAll "'\n\n"
+                    self.printSteps ()
+                    /ctrl/fail 'UnknownBuildStep "unknown build step"

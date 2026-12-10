@@ -1,0 +1,2362 @@
+;;; Main Tess LSP 3.17 JSON-RPC server loop, lifecycle state machine, all 23 method/notification
+;;; handlers, patched-line completion fallback, and stdio entry point (`~/lsp/server`).
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+db = ~/core/db
+proj = ~/core/project
+ast = ~/text/ast
+fmt = ~/text/format
+tm = ~/ir/term
+irmod = ~/ir/module
+pre = ~/sema/prelude
+sidx = ~/sema/semantic_index
+tcmod = ~/sema/tc/tc
+elab = ~/sema/elab/elab
+pos = ~/lsp/position
+rpc = ~/lsp/jsonrpc
+proto = ~/lsp/protocol
+ds = ~/lsp/doc_store
+sess = ~/lsp/session
+syn = ~/lsp/syntax_features
+semf = ~/lsp/semantic_features
+comp = ~/lsp/completion_features
+
+private isAllocError = fun e: /ctrl/Error -> Bool.
+    /str/startsWith e.msg "allocat" or /str/contains e.msg "out of memory"
+
+private trimEndSep = fun s: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read Rs].
+    n = local s.len
+    while n > 0, s[n - 1] == U8 '/' or s[n - 1] == U8 '\\'.
+        n <- n - 1
+    s[0 ..< n]
+
+private deinitDocSymbols = fun
+    xs: ptr $Rl (/mem/ArrayList $R (proto/DocumentSymbol R))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    sl = xs.slice ()
+    i = local USize 0
+    while i < sl.len.
+        sl[i].deinit ()
+        i <- i + 1
+    xs.deinit ()
+
+private deinitFoldingRanges = fun
+    xs: ptr $Rl (/mem/ArrayList $R (proto/FoldingRange R))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    sl = xs.slice ()
+    i = local USize 0
+    while i < sl.len.
+        sl[i].deinit ()
+        i <- i + 1
+    xs.deinit ()
+
+private deinitSelectionRanges = fun
+    xs: ptr $Rl (/mem/ArrayList $R (proto/SelectionRange R))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    sl = xs.slice ()
+    i = local USize 0
+    while i < sl.len.
+        sl[i].deinit ()
+        i <- i + 1
+    xs.deinit ()
+
+private deinitInlayHints = fun
+    xs: ptr $Rl (/mem/ArrayList $R (proto/InlayHint R))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    sl = xs.slice ()
+    i = local USize 0
+    while i < sl.len.
+        sl[i].deinit ()
+        i <- i + 1
+    xs.deinit ()
+
+private getCachedAst = fun
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+-> opt ptr Rd (ast/AstTree Rd) with [/mem/Read Rdb, /mem/Read Rd].
+    aidx = cdb.ast_by_source.get (sid.raw ()) orelse return null
+    when USize aidx >= cdb.asts.len (). return null
+    cdb.asts[USize aidx]
+
+private computeDocCanonicalPath = fun
+    R: Region
+    doc: ptr $RDp (ds/Document $RD)
+    resolved: ptr $Rp (sess/ResolvedProject R)
+-> opt (/mem/ArrayList R U8)
+    with [/mem/Read RDp, /mem/Read RD, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when resolved.has_stdlib_root.
+            when ds/canonicalStdlibModulePath R doc (resolved.stdlibRootSlice ()) is val cur_std.
+                return cur_std
+        when ds/canonicalModulePath R doc (resolved.pkgRootSlice ()) is val cur_mod.
+            return cur_mod
+        when resolved.manifest is val pm.
+            deps = pm.deps.slice ()
+            di = local USize 0
+            while di < deps.len.
+                when ds/canonicalDepModulePath R doc (deps[di].name.slice ()) (deps[di].src_dir.slice ()) is val cur_dep.
+                    return cur_dep
+                di <- di + 1
+        null
+
+;;; Extracts an optional `stdlibRoot` / `stdlib_root` setting from nested JSON objects
+;;; (`{ stdlibRoot }`, `{ stdlib_root }`, `{ tess: { lsp: { ... } } }`, `{ tess: { ... } }`, `{ lsp: { ... } }`).
+private extractStdlibRootFromJson = fun
+    jdoc: ptr $RDocPtr (/json/Document $RDoc)
+    node_id: /json/NodeId
+-> opt ptr RDoc slice U8 with [/mem/Read RDocPtr, /mem/Read RDoc].
+    when (jdoc.kind node_id catch .null) != .object. return null
+    when (jdoc.getField node_id "stdlibRoot" catch null) is val v.
+        when (jdoc.asStr v catch null) is val s. return s
+    when (jdoc.getField node_id "stdlib_root" catch null) is val v.
+        when (jdoc.asStr v catch null) is val s. return s
+    when (jdoc.getField node_id "tess" catch null) is val tess_obj.
+        when (jdoc.kind tess_obj catch .null) == .object.
+            when (jdoc.getField tess_obj "lsp" catch null) is val lsp_obj.
+                when extractStdlibRootFromJson jdoc lsp_obj is val s. return s
+            when extractStdlibRootFromJson jdoc tess_obj is val s. return s
+    when (jdoc.getField node_id "lsp" catch null) is val lsp_obj.
+        when extractStdlibRootFromJson jdoc lsp_obj is val s. return s
+    null
+
+private extractFrontendOnlyFromJson = fun
+    jdoc: ptr $RDocPtr (/json/Document $RDoc)
+    node_id: /json/NodeId
+-> opt Bool with [/mem/Read RDocPtr, /mem/Read RDoc].
+    when (jdoc.kind node_id catch .null) != .object. return null
+    when (jdoc.getField node_id "frontendOnly" catch null) is val v.
+        when (jdoc.asBool v catch null) is val b. return b
+    when (jdoc.getField node_id "frontend_only" catch null) is val v.
+        when (jdoc.asBool v catch null) is val b. return b
+    when (jdoc.getField node_id "tess" catch null) is val tess_obj.
+        when (jdoc.kind tess_obj catch .null) == .object.
+            when (jdoc.getField tess_obj "lsp" catch null) is val lsp_obj.
+                when extractFrontendOnlyFromJson jdoc lsp_obj is val b. return b
+            when extractFrontendOnlyFromJson jdoc tess_obj is val b. return b
+    when (jdoc.getField node_id "lsp" catch null) is val lsp_obj.
+        when extractFrontendOnlyFromJson jdoc lsp_obj is val b. return b
+    null
+
+;;; Atomic single-write JSON-RPC framing helpers (guarantees 1 `writeAll` per message).
+private sendResponseRaw = fun
+    id: ptr $RIdPtr (rpc/RequestId $RId)
+    result_json: ptr $RRes slice U8
+-> () with [
+    /mem/Read RIdPtr
+    /mem/Read RId
+    /mem/Read RRes
+    /io/Out 'Lsp
+].
+    rpc/writeResponseRaw id result_json
+
+private sendNullResponse = fun
+    id: ptr $RIdPtr (rpc/RequestId $RId)
+-> () with [
+    /mem/Read RIdPtr
+    /mem/Read RId
+    /io/Out 'Lsp
+].
+    rpc/writeNullResponse id
+
+private sendErrorResponse = fun
+    id: ptr $RIdPtr (rpc/RequestId $RId)
+    code: I32
+    message: ptr $RMsg slice U8
+-> () with [
+    /mem/Read RIdPtr
+    /mem/Read RId
+    /mem/Read RMsg
+    /io/Out 'Lsp
+].
+    rpc/writeErrorResponse id code message
+
+private sendNotificationRaw = fun
+    method: ptr $RM slice U8
+    params_json: ptr $RP slice U8
+-> () with [
+    /mem/Read RM
+    /mem/Read RP
+    /io/Out 'Lsp
+].
+    rpc/writeNotificationRaw method params_json
+
+;;; Remaps every occurrence of `from_sid` to `to_sid` inside `si` (used for patched-line
+;;; completion fallback and stale-snapshot completion fallback).
+private remapSidxSourceId = fun
+    si: ptr $Rsi (sidx/SemanticIndex $R)
+    from_sid: ids/SourceId
+    to_sid: ids/SourceId
+-> () with [/mem/ReadWrite Rsi, /mem/ReadWrite R].
+    when from_sid == to_sid. return
+    ds_sl = si.defs.slice ()
+    di = local USize 0
+    while di < ds_sl.len.
+        when ds_sl[di].origin.source == from_sid.
+            ds_sl[di].origin.source <- to_sid
+        when ds_sl[di].selection_origin.source == from_sid.
+            ds_sl[di].selection_origin.source <- to_sid
+        di <- di + 1
+    rs_sl = si.refs.slice ()
+    ri = local USize 0
+    while ri < rs_sl.len.
+        when rs_sl[ri].origin.source == from_sid.
+            rs_sl[ri].origin.source <- to_sid
+        ri <- ri + 1
+    es_sl = si.exprs.slice ()
+    ei = local USize 0
+    while ei < es_sl.len.
+        when es_sl[ei].origin.source == from_sid.
+            es_sl[ei].origin.source <- to_sid
+        ei <- ei + 1
+
+;;; On-demand module loader for uncached `/` and `~/` completion targets.
+;;; Loads & elaborates `canonical_path` into `session.db` (consulting open documents first).
+private loadModuleOnDemand = fun
+    R: Region
+    session: ptr R (sess/ProjectSession R)
+    docs: ptr $RDocsPtr (ds/DocumentStore $RDocs)
+    resolved: ptr $Rp (sess/ResolvedProject R)
+    canonical_path: ptr R slice U8
+-> opt ptr R (irmod/IrModule R)
+    with [
+        /mem/Read RDocsPtr
+        /mem/Read RDocs
+        /mem/Read Rp
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /ctrl/Err
+    ].
+        when canonical_path.len == 0. return null
+        when session.db.interner.lookup canonical_path is val existing_pid.
+            when session.db.getLoadedModule existing_pid is val loaded.
+                return loaded
+
+        canon_id = session.db.intern canonical_path
+        when session.db.loading_modules.get canon_id is val is_l.
+            when is_l. return null
+
+        mod_sid_opt = local (opt ids/SourceId) null
+        dep_root_override = local (opt ptr R slice U8) null
+        child_pkg_id = local (if resolved.has_pkg_name. session.db.intern (resolved.pkgNameSlice ()) else session.db.package_name)
+
+        when session.db.virtual_modules.get canon_id is val vsid.
+            mod_sid_opt <- vsid
+
+        if /str/startsWith canonical_path "~/".
+            when mod_sid_opt == null.
+                pbuf = local (/mem/ArrayList R U8).empty
+                defer pbuf.deinit ()
+                pbuf.appendSlice (trimEndSep (resolved.pkgRootSlice ()))
+                pbuf.append (U8 '/')
+                pbuf.appendSlice canonical_path[2 ..< canonical_path.len]
+                pbuf.appendSlice ".tess"
+                fp = pbuf.slice ()
+                if session.db.sourceByPath fp is val existing_sid.
+                    mod_sid_opt <- existing_sid
+                else
+                    bytes_opt = ds/runOverlayLoader R docs. fun ().
+                        (db/SourceLoader R).readFile fp
+                    when bytes_opt is val bytes.
+                        defer /mem/free bytes
+                        sid_opt: opt ids/SourceId = do
+                            session.db.addSource fp bytes
+                        where
+                            /ctrl/Unwind e => do
+                                when isAllocError e. unwind e
+                                null
+                        mod_sid_opt <- sid_opt
+        else when /str/startsWith canonical_path "/".
+            rest = canonical_path[1 ..< canonical_path.len]
+            when rest.len > 0.
+                fslash = /str/indexOfByte rest (U8 '/')
+                first_seg = match fslash.
+                    val idx => rest[0 ..< idx]
+                    null => rest
+                is_dep = local false
+                when first_seg.len > 0.
+                    fs_id = session.db.intern first_seg
+                    when session.db.findDepPackage fs_id is val dep.
+                        is_dep <- true
+                        child_pkg_id <- dep.package_name
+                        dep_src = dep.src_dir.slice ()
+                        dep_root = if dep_src.len > 0. dep_src else dep.root_dir.slice ()
+                        dep_root_override <- dep_root
+                        when mod_sid_opt == null.
+                            pbuf = local (/mem/ArrayList R U8).empty
+                            defer pbuf.deinit ()
+                            match fslash.
+                                val idx => do
+                                    sub_rel = rest[(idx + 1) ..< rest.len]
+                                    when sub_rel.len > 0.
+                                        pbuf.appendSlice (trimEndSep dep_root)
+                                        pbuf.append (U8 '/')
+                                        pbuf.appendSlice sub_rel
+                                        pbuf.appendSlice ".tess"
+                                null => do
+                                    pbuf.appendSlice (trimEndSep dep_root)
+                                    pbuf.appendSlice "/lib.tess"
+                            when pbuf.len () > 0.
+                                fp = pbuf.slice ()
+                                if session.db.sourceByPath fp is val existing_sid.
+                                    mod_sid_opt <- existing_sid
+                                else
+                                    bytes_opt = ds/runOverlayLoader R docs. fun ().
+                                        (db/SourceLoader R).readFile fp
+                                    when bytes_opt is val bytes.
+                                        defer /mem/free bytes
+                                        sid_opt: opt ids/SourceId = do
+                                            session.db.addSource fp bytes
+                                        where
+                                            /ctrl/Unwind e => do
+                                                when isAllocError e. unwind e
+                                                null
+                                        mod_sid_opt <- sid_opt
+                unless is_dep.
+                    child_pkg_id <- match fslash.
+                        val idx => if idx > 0. session.db.intern rest[0 ..< idx] else session.db.intern "std"
+                        null => session.db.intern "std"
+                    when mod_sid_opt == null and session.db.has_stdlib_root.
+                        pbuf = local (/mem/ArrayList R U8).empty
+                        defer pbuf.deinit ()
+                        pbuf.appendSlice (trimEndSep (session.db.stdlibRootSlice ()))
+                        pbuf.append (U8 '/')
+                        pbuf.appendSlice rest
+                        pbuf.appendSlice ".tess"
+                        fp = pbuf.slice ()
+                        if session.db.sourceByPath fp is val existing_sid.
+                            mod_sid_opt <- existing_sid
+                        else
+                            bytes_opt = ds/runOverlayLoader R docs. fun ().
+                                (db/SourceLoader R).readFile fp
+                            when bytes_opt is val bytes.
+                                defer /mem/free bytes
+                                sid_opt: opt ids/SourceId = do
+                                    session.db.addSource fp bytes
+                                where
+                                    /ctrl/Unwind e => do
+                                        when isAllocError e. unwind e
+                                        null
+                                mod_sid_opt <- sid_opt
+
+        mod_sid = mod_sid_opt orelse return null
+
+        session.db.loading_modules.put canon_id true
+        defer (session.db.loading_modules.put canon_id false catch ())
+
+        saved_pkg_root = local (/mem/ArrayList R U8).empty
+        defer saved_pkg_root.deinit ()
+        saved_has_pkg_root = session.db.has_package_root
+        when dep_root_override is val dro.
+            when saved_has_pkg_root. saved_pkg_root.appendSlice (session.db.packageRootSlice ())
+            session.db.setPackageRoot dro
+        defer when dep_root_override != null.
+            if saved_has_pkg_root.
+                session.db.setPackageRoot (saved_pkg_root.slice ()) catch ()
+            else
+                session.db.has_package_root <- false
+
+        child_deps = local (/mem/ArrayList R ids/NameId).empty
+        defer child_deps.deinit ()
+        child_sidx_ptr = /mem/create R (sidx/SemanticIndex R)
+        child_sidx_ptr.* <- (sidx/SemanticIndex R).empty
+        sidx_owned = local true
+        defer when sidx_owned.
+            child_sidx_ptr.deinit ()
+            /mem/destroy child_sidx_ptr
+
+        mod_opt: opt (irmod/IrModule R) = ds/runOverlayLoader R docs. fun ().
+            dg/suppressDiags R. fun ().
+                do
+                    elab/elaborateSourceIndexed R @session.db mod_sid canon_id child_pkg_id true child_sidx_ptr true @child_deps
+                where
+                    /ctrl/Unwind e => do
+                        when isAllocError e. unwind e
+                        null
+
+        mod_val = mod_opt orelse return null
+        child_sidx_ptr.stripRefsAndExprs ()
+        res_ptr = session.db.storeLoadedModuleWithMeta canon_id mod_val child_sidx_ptr (child_deps.slice ())
+        sidx_owned <- false
+        return res_ptr
+
+private collectCandidateClosedFiles = fun
+    R: Region
+    docs: ptr $RDocs (ds/DocumentStore R)
+    dir_path: ptr $Rd slice U8
+    needle: ptr $Rn slice U8
+    depth: USize
+    out: ptr $Ro (/mem/ArrayList R (/mem/ArrayList R U8))
+-> () with [
+    /mem/Read RDocs
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    when dir_path.len == 0 or depth > 12. return
+    packed_opt: opt ptr R slice U8 = (/fs/readDirPacked R dir_path) catch null
+    packed = packed_opt orelse return
+    defer /mem/free packed
+
+    trimmed = trimEndSep dir_path
+    ep = local (/mem/ArrayList R U8).empty
+    defer ep.deinit ()
+
+    it = local /fs/dirIter packed
+    while it.next () is val name.
+        when name.len == 0 or name[0] == '.'. continue
+        when /str/eql name "tess-out" or /str/eql name "deps" or /str/eql name "node_modules" or /str/eql name "target". continue
+
+        ep.clear ()
+        ep.appendSlice trimmed
+        ep.append '/'
+        ep.appendSlice name
+        ep_sl = ep.slice ()
+
+        if /str/endsWith name ".tess".
+            when /str/eql name proj/manifest_filename or /str/endsWith name ".bindgen.tess". continue
+            when docs.getByPath ep_sl != null. continue
+            bytes_opt: opt ptr R slice U8 = (/fs/readFile R ep_sl) catch null
+            when bytes_opt is val bytes.
+                defer /mem/free bytes
+                when needle.len == 0 or /str/contains bytes needle.
+                    copy = local (/mem/ArrayList R U8).empty
+                    ok = local false
+                    unwind defer when not ok. copy.deinit ()
+                    copy.appendSlice ep_sl
+                    out.append copy
+                    ok <- true
+        else
+            is_dir = do
+                st = /fs/stat R ep_sl
+                st.kind == .directory
+            where
+                /ctrl/Unwind _ => false
+            when is_dir.
+                collectCandidateClosedFiles R docs ep_sl needle (depth + 1) out
+
+public Server = fun R: Region -> Type.
+    newtype struct {
+        .config: sess/Config R = (sess/Config R).empty
+        .encoding: pos/Encoding = .utf16
+        .initialize_received: Bool = false
+        .initialized: Bool = false
+        .shutdown_requested: Bool = false
+        .exit_received: Bool = false
+        .docs: ds/DocumentStore R = (ds/DocumentStore R).empty
+        .sessions: sess/SessionManager R = (sess/SessionManager R).empty
+    } with
+        init = fun config: sess/Config R -> Self.
+            Self{
+                .config = config
+                .encoding = .utf16
+                .initialized = false
+                .shutdown_requested = false
+                .exit_received = false
+                .docs = (ds/DocumentStore R).empty
+                .sessions = (sess/SessionManager R).empty
+            }
+
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                self.sessions.deinit ()
+                self.docs.deinit ()
+                self.config.deinit ()
+
+        ;;; Runs the LSP 3.17 JSON-RPC message loop over `reader` and `/io/Out 'Lsp` until `exit` or EOF.
+        ;;; Returns exit code `0` after clean `shutdown` + `exit`, or `1` otherwise.
+        run = fun
+            self: ptr $R2 Self
+            reader: ptr $RReader (/io/BufReader $RBuf 'Lsp)
+        -> U8
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/ReadWrite RReader
+                /mem/ReadWrite RBuf
+                /ctrl/Err
+                /io/In 'Lsp
+                /io/Out 'Lsp
+            ].
+                msg_buf = local (/mem/ArrayList R U8).empty
+                defer msg_buf.deinit ()
+                null_id = local (rpc/RequestId R).nullId
+                defer null_id.deinit ()
+
+                while not self.exit_received.
+                    status = rpc/readMessage reader @msg_buf
+                    match status.
+                        .eof | .unexpected_eof => break
+                        .invalid_header => do
+                            sendErrorResponse @null_id rpc/err_parse_error "InvalidHeader"
+                            break
+                        .missing_content_length => do
+                            sendErrorResponse @null_id rpc/err_parse_error "MissingContentLength"
+                            break
+                        .message_too_large => do
+                            sendErrorResponse @null_id rpc/err_parse_error "MessageTooLarge"
+                            break
+                        .ok => do
+                            do
+                                self.handleRawMessage (msg_buf.slice ())
+                            where
+                                /ctrl/Unwind _ => ()
+
+                if self.shutdown_requested. U8 0 else U8 1
+
+        ;;; Parses and dispatches a single raw JSON-RPC 2.0 message payload.
+        handleRawMessage = fun
+            self: ptr $R2 Self
+            raw: ptr $RP slice U8
+        -> ()
+            with [
+                /mem/Read RP
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                null_id = local (rpc/RequestId R).nullId
+                defer null_id.deinit ()
+
+                parsed_opt: opt (/json/Document R) = do
+                    /json/parse R raw
+                where
+                    /ctrl/Unwind e => do
+                        when isAllocError e. unwind e
+                        null
+
+                jdoc_val = parsed_opt orelse do
+                    sendErrorResponse @null_id rpc/err_parse_error "Invalid JSON payload"
+                    return
+                jdoc = local jdoc_val
+                defer jdoc.deinit ()
+
+                root = jdoc.root ()
+                when (jdoc.kind root catch .null) != .object.
+                    sendErrorResponse @null_id rpc/err_invalid_request "Expected JSON object"
+                    return
+
+                req_id = local (rpc/RequestId R).nullId
+                defer req_id.deinit ()
+                has_id = local false
+                when (jdoc.getField root "id" catch null) is val id_node.
+                    when (rpc/RequestId R).fromJsonNode @jdoc id_node is val parsed_id.
+                        req_id <- parsed_id
+                        has_id <- true
+                id_opt = if has_id. @req_id else null
+
+                method_node = (jdoc.getField root "method" catch null) orelse do
+                    when id_opt is val id_ptr.
+                        sendErrorResponse id_ptr rpc/err_invalid_request "Missing method field"
+                    return
+                when (jdoc.kind method_node catch .null) != .string.
+                    when id_opt is val id_ptr.
+                        sendErrorResponse id_ptr rpc/err_invalid_request "Method must be a string"
+                    return
+                method = jdoc.asStr method_node catch return
+
+                params_opt: opt /json/NodeId = jdoc.getField root "params" catch null
+
+                do
+                    when /str/eql method "exit".
+                        self.exit_received <- true
+                        return
+
+                    when self.shutdown_requested.
+                        when id_opt is val id_ptr.
+                            sendErrorResponse id_ptr rpc/err_invalid_request "Server is shutting down"
+                        return
+
+                    when /str/eql method "initialize".
+                        when self.initialize_received.
+                            when id_opt is val id_ptr.
+                                sendErrorResponse id_ptr rpc/err_invalid_request "Server already initialized"
+                            return
+                        self.initialize_received <- true
+                        self.handleInitialize id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "initialized".
+                        when self.initialize_received.
+                            self.initialized <- true
+                        return
+
+                    when /str/eql method "shutdown".
+                        unless self.initialize_received.
+                            when id_opt is val id_ptr.
+                                sendErrorResponse id_ptr rpc/err_server_not_initialized "Server not initialized"
+                            return
+                        self.shutdown_requested <- true
+                        when id_opt is val id_ptr.
+                            sendNullResponse id_ptr
+                        return
+
+                    when /str/eql method "$/cancelRequest" or /str/eql method "$/setTrace".
+                        return
+
+                    unless self.initialized.
+                        when id_opt is val id_ptr.
+                            sendErrorResponse id_ptr rpc/err_server_not_initialized "Server not initialized"
+                        return
+
+                    when /str/eql method "textDocument/didOpen".
+                        self.handleDidOpen @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/didChange".
+                        self.handleDidChange @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/didSave".
+                        self.handleDidSave @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/didClose".
+                        self.handleDidClose @jdoc params_opt
+                        return
+
+                    when /str/eql method "workspace/didChangeConfiguration".
+                        self.handleDidChangeConfiguration @jdoc params_opt
+                        return
+
+                    when /str/eql method "workspace/didChangeWatchedFiles".
+                        self.handleDidChangeWatchedFiles @jdoc params_opt
+                        return
+
+                    when /str/eql method "workspace/didChangeWorkspaceFolders".
+                        self.handleDidChangeWorkspaceFolders @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/documentSymbol".
+                        self.handleDocumentSymbol id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/semanticTokens/full".
+                        self.handleSemanticTokensFull id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/foldingRange".
+                        self.handleFoldingRange id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/selectionRange".
+                        self.handleSelectionRange id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/formatting".
+                        self.handleFormatting id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/hover".
+                        self.handleHover id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/definition".
+                        self.handleDefinition id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/references".
+                        self.handleReferences id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/documentHighlight".
+                        self.handleDocumentHighlight id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/prepareRename".
+                        self.handlePrepareRename id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/rename".
+                        self.handleRename id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/completion".
+                        self.handleCompletion id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/signatureHelp".
+                        self.handleSignatureHelp id_opt @jdoc params_opt
+                        return
+
+                    when /str/eql method "textDocument/inlayHint".
+                        self.handleInlayHint id_opt @jdoc params_opt
+                        return
+
+                    when id_opt is val id_ptr.
+                        sendErrorResponse id_ptr rpc/err_method_not_found "Method not found"
+                where
+                    /ctrl/Unwind e => do
+                        when id_opt is val id_ptr.
+                            sendErrorResponse id_ptr rpc/err_internal_error e.msg catch ()
+
+        handleInitialize = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                self.encoding <- .utf16
+
+                when params_opt is val pv, (jdoc.kind pv catch .null) == .object.
+                    ;; Negotiate positionEncoding: prefer utf-8 if client advertises it
+                    when
+                        (jdoc.getField pv "capabilities" catch null) is val caps
+                        (jdoc.kind caps catch .null) == .object
+                    .
+                        when
+                            (jdoc.getField caps "general" catch null) is val gen
+                            (jdoc.kind gen catch .null) == .object
+                        .
+                            when
+                                (jdoc.getField gen "positionEncodings" catch null) is val encs
+                                (jdoc.kind encs catch .null) == .array
+                            .
+                                n_encs = jdoc.arrayLen encs catch USize 0
+                                ei = local USize 0
+                                while ei < n_encs.
+                                    when (jdoc.arrayGet encs ei catch null) is val item_id.
+                                        when
+                                            (jdoc.asStr item_id catch null) is val enc_s
+                                            /str/eql enc_s "utf-8"
+                                        .
+                                            self.encoding <- .utf8
+                                            break
+                                    ei <- ei + 1
+
+                    ;; Determine workspace roots: workspaceFolders[*] -> rootUri -> rootPath
+                    when
+                        (jdoc.getField pv "workspaceFolders" catch null) is val wf
+                        (jdoc.kind wf catch .null) == .array
+                    .
+                        n_wf = jdoc.arrayLen wf catch USize 0
+                        wi = local USize 0
+                        while wi < n_wf.
+                            when
+                                (jdoc.arrayGet wf wi catch null) is val wfi
+                                (jdoc.kind wfi catch .null) == .object
+                            .
+                                when (jdoc.getField wfi "uri" catch null) is val u_node.
+                                    when (jdoc.asStr u_node catch null) is val u_str.
+                                        when pos/uriToPath R u_str is val p_val.
+                                            pl = local p_val
+                                            defer pl.deinit ()
+                                            self.sessions.addWorkspaceRoot (pl.slice ())
+                            wi <- wi + 1
+
+                    unless self.sessions.has_workspace_root.
+                        when (jdoc.getField pv "rootUri" catch null) is val ru_node.
+                            when (jdoc.asStr ru_node catch null) is val ru_str.
+                                when pos/uriToPath R ru_str is val p_val.
+                                    pl = local p_val
+                                    defer pl.deinit ()
+                                    self.sessions.setWorkspaceRoot (pl.slice ())
+
+                    unless self.sessions.has_workspace_root.
+                        when (jdoc.getField pv "rootPath" catch null) is val rp_node.
+                            when (jdoc.asStr rp_node catch null) is val rp_str, rp_str.len > 0.
+                                self.sessions.setWorkspaceRoot rp_str
+
+                    ;; Optional stdlibRoot / frontendOnly in initializationOptions
+                    when (jdoc.getField pv "initializationOptions" catch null) is val init_opts.
+                        when extractStdlibRootFromJson jdoc init_opts is val sr.
+                            self.sessions.setOwnedStdlibRoot sr
+                        when extractFrontendOnlyFromJson jdoc init_opts is val fo.
+                            self.config.frontend_only <- fo
+
+                when id_opt is val id_ptr.
+                    out = local (/mem/ArrayList R U8).empty
+                    defer out.deinit ()
+                    proto/writeInitializeResultJson @out self.encoding self.config.version
+                    sendResponseRaw id_ptr (out.slice ())
+
+        flushPendingLogs = fun
+            self: ptr $R2 Self
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                when self.sessions.pending_logs.len () == 0. return
+                logs = self.sessions.pending_logs.slice ()
+                json_buf = local (/mem/ArrayList R U8).empty
+                defer json_buf.deinit ()
+                i = local USize 0
+                while i < logs.len.
+                    json_buf.clear ()
+                    proto/writeLogMessageJson @json_buf proto/msg_warning (logs[i].slice ())
+                    sendNotificationRaw "window/logMessage" (json_buf.slice ())
+                    logs[i].deinit ()
+                    i <- i + 1
+                self.sessions.pending_logs.clear ()
+
+        analyzeAndPublishWithMir = fun
+            self: ptr $R2 Self
+            target_uri: ptr $RU slice U8
+            run_mir: Bool
+        -> ()
+            with [
+                /mem/Read RU
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                doc = self.docs.get target_uri orelse return
+                pdp = local (proto/PublishDiagnosticsParams R){
+                    .version = doc.version
+                }
+                defer pdp.deinit ()
+                pdp.uri.appendSlice (doc.uriSlice ())
+
+                self.sessions.analyzeDocumentWithMir @self.config @self.docs doc self.encoding run_mir @pdp.diagnostics
+
+                json_buf = local (/mem/ArrayList R U8).empty
+                defer json_buf.deinit ()
+                proto/writePublishDiagnosticsJson @json_buf @pdp
+                sendNotificationRaw "textDocument/publishDiagnostics" (json_buf.slice ())
+                self.flushPendingLogs ()
+        analyzeAndPublish = fun
+            self: ptr $R2 Self
+            target_uri: ptr $RU slice U8
+        -> ()
+            with [
+                /mem/Read RU
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                self.analyzeAndPublishWithMir target_uri self.config.mir_on_open
+
+        reanalyzeAllOpenDocs = fun
+            self: ptr $R2 Self
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                uris = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer sess/deinitStringList @uris
+                open_docs = self.docs.docsSlice ()
+                i = local USize 0
+                while i < open_docs.len.
+                    u = local (/mem/ArrayList R U8).empty
+                    u_ok = local false
+                    unwind defer when not u_ok. u.deinit ()
+                    u.appendSlice (open_docs[i].uriSlice ())
+                    uris.append u
+                    u_ok <- true
+                    i <- i + 1
+
+                us = uris.slice ()
+                ui = local USize 0
+                while ui < us.len.
+                    self.analyzeAndPublish (us[ui].slice ())
+                    ui <- ui + 1
+
+        handleDidOpen = fun
+            self: ptr $R2 Self
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                pv = params_opt orelse return
+                dop = proto/parseDidOpenParams jdoc pv orelse return
+                doc = self.docs.open dop.uri dop.version dop.text
+                unless sess/docBytesMatchDisk R doc.
+                    no_out: opt ptr R (/mem/ArrayList R (/mem/ArrayList R U8)) = null
+                    self.sessions.invalidateDocInSessions @self.config @self.docs doc no_out
+                self.analyzeAndPublish (doc.uriSlice ())
+
+        handleDidChange = fun
+            self: ptr $R2 Self
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                pv = params_opt orelse return
+                hdr = proto/parseDidChangeHeader jdoc pv orelse return
+
+                n_changes = jdoc.arrayLen hdr.changes_node catch return
+                changes = local (/mem/ArrayList R (ds/ContentChange RDoc)).empty
+                defer changes.deinit ()
+                ci = local USize 0
+                while ci < n_changes.
+                    elem_id = jdoc.arrayGet hdr.changes_node ci catch return
+                    cc = proto/parseContentChange jdoc elem_id orelse return
+                    changes.append cc
+                    ci <- ci + 1
+
+                doc = self.docs.change hdr.uri hdr.version (changes.slice ()) self.encoding orelse return
+
+                when sess/isManifestDoc doc.
+                    ;; Validate manifest live as a comptime expression without resetting the whole workspace on keystrokes;
+                    ;; workspace-wide manifest reload happens on `didSave` or watched-file change.
+                    self.analyzeAndPublishWithMir (doc.uriSlice ()) false
+                    return
+
+                affected_uris = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer sess/deinitStringList @affected_uris
+                self.sessions.invalidateDocInSessions @self.config @self.docs doc @affected_uris
+
+                self.analyzeAndPublishWithMir (doc.uriSlice ()) false
+
+                aus = affected_uris.slice ()
+                ai = local USize 0
+                while ai < aus.len.
+                    self.analyzeAndPublishWithMir (aus[ai].slice ()) false
+                    ai <- ai + 1
+
+        handleDidSave = fun
+            self: ptr $R2 Self
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                pv = params_opt orelse return
+                uri = proto/parseTextDocumentUri jdoc pv orelse return
+
+                text_updated = local false
+                when proto/parseDidSaveText jdoc pv is val new_text.
+                    when self.docs.getMut uri is val d.
+                        unless /str/eql (d.textSlice ()) new_text.
+                            d.text.clear ()
+                            d.text.appendSlice new_text
+                            text_updated <- true
+
+                doc = self.docs.get uri orelse return
+
+                when sess/isManifestDoc doc.
+                    self.sessions.clearAll ()
+                    self.reanalyzeAllOpenDocs ()
+                    return
+
+                want_mir = self.config.mir_on_save and not self.config.frontend_only
+                need_mir_check = match self.sessions.getFreshSnapshot doc.
+                    null => true
+                    val snap => want_mir and snap.mir_checked_version != doc.version
+
+                unless text_updated or need_mir_check.
+                    return
+
+                affected_uris = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer sess/deinitStringList @affected_uris
+                when text_updated.
+                    self.sessions.invalidateDocInSessions @self.config @self.docs doc @affected_uris
+
+                self.analyzeAndPublishWithMir (doc.uriSlice ()) want_mir
+
+                aus = affected_uris.slice ()
+                ai = local USize 0
+                while ai < aus.len.
+                    self.analyzeAndPublishWithMir (aus[ai].slice ()) false
+                    ai <- ai + 1
+
+        handleDidClose = fun
+            self: ptr $R2 Self
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                pv = params_opt orelse return
+                uri = proto/parseTextDocumentUri jdoc pv orelse return
+
+                affected_uris = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer sess/deinitStringList @affected_uris
+
+                when self.docs.get uri is val doc.
+                    unless sess/docBytesMatchDisk R doc.
+                        self.sessions.invalidateDocInSessions @self.config @self.docs doc @affected_uris
+
+                self.sessions.dropSnapshot uri
+                self.docs.close uri
+
+                pdp = local (proto/PublishDiagnosticsParams R){}
+                defer pdp.deinit ()
+                pdp.uri.appendSlice uri
+                json_buf = local (/mem/ArrayList R U8).empty
+                defer json_buf.deinit ()
+                proto/writePublishDiagnosticsJson @json_buf @pdp
+                sendNotificationRaw "textDocument/publishDiagnostics" (json_buf.slice ())
+
+                aus = affected_uris.slice ()
+                ai = local USize 0
+                while ai < aus.len.
+                    self.analyzeAndPublishWithMir (aus[ai].slice ()) false
+                    ai <- ai + 1
+
+        handleDidChangeConfiguration = fun
+            self: ptr $R2 Self
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                pv = params_opt orelse return
+                when (jdoc.kind pv catch .null) != .object. return
+                settings = (jdoc.getField pv "settings" catch null) orelse return
+
+                prev_eff_opt = self.sessions.effectiveStdlibRoot @self.config
+                prev_eff = local (/mem/ArrayList R U8).empty
+                defer prev_eff.deinit ()
+                has_prev_eff = local false
+                when prev_eff_opt is val pev.
+                    pe = local pev
+                    defer pe.deinit ()
+                    prev_eff.appendSlice (pe.slice ())
+                    has_prev_eff <- true
+
+                prev_fe = self.config.frontend_only
+                when extractStdlibRootFromJson jdoc settings is val sr.
+                    self.sessions.setOwnedStdlibRoot sr
+                when extractFrontendOnlyFromJson jdoc settings is val fo.
+                    self.config.frontend_only <- fo
+
+                next_eff_opt = self.sessions.effectiveStdlibRoot @self.config
+                next_eff = local (/mem/ArrayList R U8).empty
+                defer next_eff.deinit ()
+                has_next_eff = local false
+                when next_eff_opt is val nev.
+                    ne = local nev
+                    defer ne.deinit ()
+                    next_eff.appendSlice (ne.slice ())
+                    has_next_eff <- true
+
+                stdlib_changed = has_prev_eff != has_next_eff or (has_prev_eff and not /str/eql (prev_eff.slice ()) (next_eff.slice ()))
+                fe_changed = prev_fe != self.config.frontend_only
+                when stdlib_changed or fe_changed.
+                    self.sessions.clearAll ()
+                    self.reanalyzeAllOpenDocs ()
+        handleDidChangeWatchedFiles = fun
+            self: ptr $R2 Self
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                pv = params_opt orelse return
+                when (jdoc.kind pv catch .null) != .object. return
+                changes_node = (jdoc.getField pv "changes" catch null) orelse return
+                when (jdoc.kind changes_node catch .null) != .array. return
+
+                n_ch = jdoc.arrayLen changes_node catch USize 0
+                manifest_changed = local false
+                affected_uris = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer sess/deinitStringList @affected_uris
+
+                ci = local USize 0
+                while ci < n_ch.
+                    when
+                        (jdoc.arrayGet changes_node ci catch null) is val ev
+                        (jdoc.kind ev catch .null) == .object
+                    .
+                        when
+                            (jdoc.getField ev "uri" catch null) is val u_node
+                            (jdoc.asStr u_node catch null) is val u_str
+                        .
+                            when pos/uriToPath R u_str is val p_val.
+                                pl = local p_val
+                                defer pl.deinit ()
+                                fpath = pl.slice ()
+                                if /str/eql (proj/baseName fpath) proj/manifest_filename.
+                                    manifest_changed <- true
+                                else when self.docs.get u_str == null.
+                                    self.sessions.invalidateDiskPathInSessions @self.docs fpath @affected_uris
+                    ci <- ci + 1
+
+                when manifest_changed.
+                    self.sessions.clearAll ()
+                    self.reanalyzeAllOpenDocs ()
+                    return
+
+                aus = affected_uris.slice ()
+                ai = local USize 0
+                while ai < aus.len.
+                    self.analyzeAndPublishWithMir (aus[ai].slice ()) false
+                    ai <- ai + 1
+
+        handleDidChangeWorkspaceFolders = fun
+            self: ptr $R2 Self
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                pv = params_opt orelse return
+                when (jdoc.kind pv catch .null) != .object. return
+                ev = (jdoc.getField pv "event" catch null) orelse return
+                when (jdoc.kind ev catch .null) != .object. return
+
+                changed = local false
+                when
+                    (jdoc.getField ev "removed" catch null) is val rem
+                    (jdoc.kind rem catch .null) == .array
+                .
+                    n_r = jdoc.arrayLen rem catch USize 0
+                    ri = local USize 0
+                    while ri < n_r.
+                        when
+                            (jdoc.arrayGet rem ri catch null) is val wf
+                            (jdoc.kind wf catch .null) == .object
+                        .
+                            when
+                                (jdoc.getField wf "uri" catch null) is val u_node
+                                (jdoc.asStr u_node catch null) is val u_str
+                            .
+                                when pos/uriToPath R u_str is val p_val.
+                                    pl = local p_val
+                                    defer pl.deinit ()
+                                    self.sessions.removeWorkspaceRoot (pl.slice ())
+                                    changed <- true
+                        ri <- ri + 1
+
+                when
+                    (jdoc.getField ev "added" catch null) is val add
+                    (jdoc.kind add catch .null) == .array
+                .
+                    n_a = jdoc.arrayLen add catch USize 0
+                    ai = local USize 0
+                    while ai < n_a.
+                        when
+                            (jdoc.arrayGet add ai catch null) is val wf
+                            (jdoc.kind wf catch .null) == .object
+                        .
+                            when
+                                (jdoc.getField wf "uri" catch null) is val u_node
+                                (jdoc.asStr u_node catch null) is val u_str
+                            .
+                                when pos/uriToPath R u_str is val p_val.
+                                    pl = local p_val
+                                    defer pl.deinit ()
+                                    self.sessions.addWorkspaceRoot (pl.slice ())
+                                    changed <- true
+                        ai <- ai + 1
+
+                when changed.
+                    self.sessions.clearAll ()
+                    self.reanalyzeAllOpenDocs ()
+        handleDocumentSymbol = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendResponseRaw id "[]"
+                    return
+                uri = proto/parseTextDocumentUri jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid documentSymbol params"
+                    return
+                doc = self.docs.get uri orelse do
+                    sendResponseRaw id "[]"
+                    return
+
+                when self.sessions.getFreshSnapshot doc is val snap.
+                    when self.sessions.findSessionById snap.session_id is val s.
+                        when getCachedAst @s.db snap.source_id is val ast_ptr.
+                            sf = s.db.sourcePtr snap.source_id
+                            syms = local syn/computeDocumentSymbolsFromAst R sf ast_ptr self.encoding
+                            defer deinitDocSymbols @syms
+                            out = local (/mem/ArrayList R U8).empty
+                            defer out.deinit ()
+                            proto/writeDocumentSymbolsJson @out (syms.slice ())
+                            sendResponseRaw id (out.slice ())
+                            return
+
+                sf_opt: opt (sp/SourceFile R) = do
+                    (sp/SourceFile R).init (doc.pathSlice () orelse doc.uriSlice ()) (doc.textSlice ())
+                where
+                    /ctrl/Unwind e => do
+                        when isAllocError e. unwind e
+                        null
+                sf_val = sf_opt orelse do
+                    when self.sessions.getAnySnapshot doc is val stale_snap.
+                        when self.sessions.findSessionById stale_snap.session_id is val s.
+                            when getCachedAst @s.db stale_snap.source_id is val ast_ptr.
+                                sf = s.db.sourcePtr stale_snap.source_id
+                                syms = local syn/computeDocumentSymbolsFromAst R sf ast_ptr self.encoding
+                                defer deinitDocSymbols @syms
+                                out = local (/mem/ArrayList R U8).empty
+                                defer out.deinit ()
+                                proto/writeDocumentSymbolsJson @out (syms.slice ())
+                                sendResponseRaw id (out.slice ())
+                                return
+                    sendResponseRaw id "[]"
+                    return
+                sf = local sf_val
+                defer sf.deinit ()
+
+                syms = local syn/computeDocumentSymbols R @sf (ids/SourceId.fromUSize 0) self.encoding
+                defer deinitDocSymbols @syms
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                proto/writeDocumentSymbolsJson @out (syms.slice ())
+                sendResponseRaw id (out.slice ())
+
+        handleSemanticTokensFull = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendResponseRaw id "{\"data\":[]}"
+                    return
+                uri = proto/parseTextDocumentUri jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid semanticTokens params"
+                    return
+                doc = self.docs.get uri orelse do
+                    sendResponseRaw id "{\"data\":[]}"
+                    return
+
+                when self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding is val snap.
+                    when self.sessions.findSessionById snap.session_id is val s.
+                        sf = s.db.sourcePtr snap.source_id
+                        sidx_opt: opt ptr R (sidx/SemanticIndex R) = @snap.sidx
+                        data = local syn/computeSemanticTokens R sf snap.source_id sidx_opt @s.db.interner @s.db.pool self.encoding
+                        defer data.deinit ()
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        proto/writeSemanticTokensJson @out (data.slice ())
+                        sendResponseRaw id (out.slice ())
+                        return
+
+                sf_opt: opt (sp/SourceFile R) = do
+                    (sp/SourceFile R).init (doc.pathSlice () orelse doc.uriSlice ()) (doc.textSlice ())
+                where
+                    /ctrl/Unwind e => do
+                        when isAllocError e. unwind e
+                        null
+                sf_val = sf_opt orelse do
+                    sendResponseRaw id "{\"data\":[]}"
+                    return
+                sf = local sf_val
+                defer sf.deinit ()
+
+                data = local syn/computeSemanticTokensSyntax R @sf (ids/SourceId.fromUSize 0) self.encoding
+                defer data.deinit ()
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                proto/writeSemanticTokensJson @out (data.slice ())
+                sendResponseRaw id (out.slice ())
+
+        handleFoldingRange = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendResponseRaw id "[]"
+                    return
+                uri = proto/parseTextDocumentUri jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid foldingRange params"
+                    return
+                doc = self.docs.get uri orelse do
+                    sendResponseRaw id "[]"
+                    return
+
+                when self.sessions.getFreshSnapshot doc is val snap.
+                    when self.sessions.findSessionById snap.session_id is val s.
+                        when getCachedAst @s.db snap.source_id is val ast_ptr.
+                            sf = s.db.sourcePtr snap.source_id
+                            folds = local syn/computeFoldingRangesFromAst R sf snap.source_id ast_ptr
+                            defer deinitFoldingRanges @folds
+                            out = local (/mem/ArrayList R U8).empty
+                            defer out.deinit ()
+                            proto/writeFoldingRangesJson @out (folds.slice ())
+                            sendResponseRaw id (out.slice ())
+                            return
+
+                sf_opt: opt (sp/SourceFile R) = do
+                    (sp/SourceFile R).init (doc.pathSlice () orelse doc.uriSlice ()) (doc.textSlice ())
+                where
+                    /ctrl/Unwind e => do
+                        when isAllocError e. unwind e
+                        null
+                sf_val = sf_opt orelse do
+                    when self.sessions.getAnySnapshot doc is val stale_snap.
+                        when self.sessions.findSessionById stale_snap.session_id is val s.
+                            when getCachedAst @s.db stale_snap.source_id is val ast_ptr.
+                                sf = s.db.sourcePtr stale_snap.source_id
+                                folds = local syn/computeFoldingRangesFromAst R sf stale_snap.source_id ast_ptr
+                                defer deinitFoldingRanges @folds
+                                out = local (/mem/ArrayList R U8).empty
+                                defer out.deinit ()
+                                proto/writeFoldingRangesJson @out (folds.slice ())
+                                sendResponseRaw id (out.slice ())
+                                return
+                    sendResponseRaw id "[]"
+                    return
+                sf = local sf_val
+                defer sf.deinit ()
+
+                folds = local syn/computeFoldingRanges R @sf (ids/SourceId.fromUSize 0)
+                defer deinitFoldingRanges @folds
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                proto/writeFoldingRangesJson @out (folds.slice ())
+                sendResponseRaw id (out.slice ())
+
+        handleSelectionRange = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendNullResponse id
+                    return
+                uri = proto/parseTextDocumentUri jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid selectionRange params"
+                    return
+                pos_node = (jdoc.getField pv "positions" catch null) orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid selectionRange params"
+                    return
+                positions_val = proto/parsePositionsArray R jdoc pos_node orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid selectionRange params"
+                    return
+                positions = local positions_val
+                defer positions.deinit ()
+
+                doc = self.docs.get uri orelse do
+                    sendNullResponse id
+                    return
+
+                when self.sessions.getFreshSnapshot doc is val snap.
+                    when self.sessions.findSessionById snap.session_id is val s.
+                        when getCachedAst @s.db snap.source_id is val ast_ptr.
+                            sf = s.db.sourcePtr snap.source_id
+                            ranges = local syn/computeSelectionRangesFromAst R sf ast_ptr (positions.slice ()) self.encoding
+                            defer deinitSelectionRanges @ranges
+                            out = local (/mem/ArrayList R U8).empty
+                            defer out.deinit ()
+                            proto/writeSelectionRangesJson @out (ranges.slice ())
+                            sendResponseRaw id (out.slice ())
+                            return
+
+                sf_opt: opt (sp/SourceFile R) = do
+                    (sp/SourceFile R).init (doc.pathSlice () orelse doc.uriSlice ()) (doc.textSlice ())
+                where
+                    /ctrl/Unwind e => do
+                        when isAllocError e. unwind e
+                        null
+                sf_val = sf_opt orelse do
+                    when self.sessions.getAnySnapshot doc is val stale_snap.
+                        when self.sessions.findSessionById stale_snap.session_id is val s.
+                            when getCachedAst @s.db stale_snap.source_id is val ast_ptr.
+                                sf = s.db.sourcePtr stale_snap.source_id
+                                ranges = local syn/computeSelectionRangesFromAst R sf ast_ptr (positions.slice ()) self.encoding
+                                defer deinitSelectionRanges @ranges
+                                out = local (/mem/ArrayList R U8).empty
+                                defer out.deinit ()
+                                proto/writeSelectionRangesJson @out (ranges.slice ())
+                                sendResponseRaw id (out.slice ())
+                                return
+                    sendNullResponse id
+                    return
+                sf = local sf_val
+                defer sf.deinit ()
+
+                ranges = local syn/computeSelectionRanges R @sf (ids/SourceId.fromUSize 0) (positions.slice ()) self.encoding
+                defer deinitSelectionRanges @ranges
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                proto/writeSelectionRangesJson @out (ranges.slice ())
+                sendResponseRaw id (out.slice ())
+
+        handleFormatting = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendResponseRaw id "[]"
+                    return
+                uri = proto/parseTextDocumentUri jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid formatting params"
+                    return
+                doc = self.docs.get uri orelse do
+                    sendResponseRaw id "[]"
+                    return
+
+                orig = doc.textSlice ()
+                label = doc.pathSlice () orelse doc.uriSlice ()
+
+                fmt_opt: opt (/mem/ArrayList R U8) = dg/suppressDiags R. fun ().
+                    do
+                        fmt/formatSource R label orig
+                    where
+                        /ctrl/Reject => null
+
+                formatted_val = fmt_opt orelse do
+                    sendResponseRaw id "[]"
+                    return
+                formatted = local formatted_val
+                defer formatted.deinit ()
+
+                when /str/eql (formatted.slice ()) orig.
+                    sendResponseRaw id "[]"
+                    return
+
+                end_pos = pos/rawByteOffsetToPosition orig orig.len self.encoding
+                edit = local (proto/TextEdit R){
+                    .range = pos/Range{
+                        .start = pos/Position{ .line = 0, .character = 0 }
+                        .end = end_pos
+                    }
+                }
+                defer edit.deinit ()
+                edit.new_text.appendSlice (formatted.slice ())
+
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                out.append (U8 '[')
+                proto/writeTextEditJson @out @edit
+                out.append (U8 ']')
+                sendResponseRaw id (out.slice ())
+
+        handleHover = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendNullResponse id
+                    return
+                tdp = proto/parseTextDocumentPosition jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid hover params"
+                    return
+                doc = self.docs.get tdp.uri orelse do
+                    sendNullResponse id
+                    return
+                snap = self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding orelse do
+                    sendNullResponse id
+                    return
+                s = self.sessions.findSessionById snap.session_id orelse do
+                    sendNullResponse id
+                    return
+
+                sf = s.db.sourcePtr snap.source_id
+                offset = /instr/castWrap U32 (pos/positionToByteOffset (sf.contentSlice ()) tdp.position self.encoding)
+                match semf/computeHover R @s.db snap.source_id @snap.sidx offset self.encoding.
+                    val hv_val => do
+                        hv = local hv_val
+                        defer hv.deinit ()
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        proto/writeHoverJson @out @hv
+                        sendResponseRaw id (out.slice ())
+                    null => sendNullResponse id
+
+        handleDefinition = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendNullResponse id
+                    return
+                tdp = proto/parseTextDocumentPosition jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid definition params"
+                    return
+                doc = self.docs.get tdp.uri orelse do
+                    sendNullResponse id
+                    return
+                snap = self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding orelse do
+                    sendNullResponse id
+                    return
+                s = self.sessions.findSessionById snap.session_id orelse do
+                    sendNullResponse id
+                    return
+
+                resolved = local self.sessions.resolveProjectForDoc @self.config doc
+                defer resolved.deinit ()
+                sf = s.db.sourcePtr snap.source_id
+                offset = /instr/castWrap U32 (pos/positionToByteOffset (sf.contentSlice ()) tdp.position self.encoding)
+
+                loc_opt = do
+                    semf/computeDefinition R @s.db snap.source_id @snap.sidx offset self.encoding
+                where
+                    (semf/UriResolver R).resolveUri target_sid =>
+                        self.sessions.sourceIdToUri s @self.config @self.docs (doc.uriSlice ()) @resolved target_sid
+
+                match loc_opt.
+                    val loc_val => do
+                        loc = local loc_val
+                        defer loc.deinit ()
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        proto/writeLocationJson @out @loc
+                        sendResponseRaw id (out.slice ())
+                    null => sendNullResponse id
+
+        ;;; Collects all references across the current snapshot, all other open documents in the session,
+        ;;; AND lazily indexed closed workspace `.tess` files for complete workspace coverage.
+        collectWorkspaceReferences = fun
+            self: ptr $R2 Self
+            s: ptr R (sess/ProjectSession R)
+            doc_uri: ptr $RU slice U8
+            resolved: ptr $Rp (sess/ResolvedProject R)
+            snap: ptr R (sess/CachedSnapshot R)
+            target: semf/SymbolIdentity
+            include_decl: Bool
+            out: ptr $Ro (/mem/ArrayList R (proto/Location R))
+        -> () with [
+            /mem/ReadWrite R2
+            /mem/Read RU
+            /mem/Read Rp
+            /mem/ReadWrite Ro
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /ctrl/Err
+        ].
+            target_uri_buf = local (/mem/ArrayList R U8).empty
+            defer target_uri_buf.deinit ()
+            has_target_uri = local false
+            when not target.is_builtin, target.def_source.isValid ().
+                when self.sessions.sourceIdToUri s @self.config @self.docs doc_uri resolved target.def_source is val tu.
+                    tul = local tu
+                    defer tul.deinit ()
+                    target_uri_buf.appendSlice (tul.slice ())
+                    has_target_uri <- true
+            target_uri_opt: opt ptr R slice U8 = if has_target_uri. target_uri_buf.slice () else null
+
+            ;; Current document snapshot
+            do
+                semf/collectRefsForIdentity R @s.db @snap.sidx target target_uri_opt include_decl self.encoding out
+            where
+                (semf/UriResolver R).resolveUri tsid =>
+                    self.sessions.sourceIdToUri s @self.config @self.docs doc_uri resolved tsid
+
+            when target.is_local_only. return
+
+            ;; All other open documents belonging to the same session
+            other_uris = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+            defer sess/deinitStringList @other_uris
+            ods = self.docs.docsSlice ()
+            oi = local USize 0
+            while oi < ods.len.
+                ou = ods[oi].uriSlice ()
+                unless /str/eql ou doc_uri.
+                    u_copy = local (/mem/ArrayList R U8).empty
+                    ok = local false
+                    unwind defer when not ok. u_copy.deinit ()
+                    u_copy.appendSlice ou
+                    other_uris.append u_copy
+                    ok <- true
+                oi <- oi + 1
+
+            ous = other_uris.slice ()
+            oui = local USize 0
+            while oui < ous.len.
+                when self.docs.get (ous[oui].slice ()) is val odoc.
+                    when self.sessions.getOrBuildSnapshot @self.config @self.docs odoc self.encoding is val osnap.
+                        when osnap.session_id == s.id.
+                            do
+                                semf/collectRefsForIdentity R @s.db @osnap.sidx target target_uri_opt include_decl self.encoding out
+                            where
+                                (semf/UriResolver R).resolveUri tsid =>
+                                    self.sessions.sourceIdToUri s @self.config @self.docs (odoc.uriSlice ()) resolved tsid
+                oui <- oui + 1
+
+            ;; Lazily index closed workspace `.tess` files containing the symbol name (complete coverage)
+            needle_buf = local (/mem/ArrayList R U8).empty
+            defer needle_buf.deinit ()
+            when target.def_name != tm/invalid_name.
+                needle_buf.appendSlice (s.db.nameSlice target.def_name)
+            needle = needle_buf.slice ()
+            closed_files = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+            defer sess/deinitStringList @closed_files
+
+            pkg_root = resolved.pkgRootSlice ()
+            trimmed_root = trimEndSep pkg_root
+            when pkg_root.len > 0.
+                collectCandidateClosedFiles R @self.docs pkg_root needle 0 @closed_files
+            when resolved.manifest is val pm.
+                test_dir = local (/mem/ArrayList R U8).empty
+                defer test_dir.deinit ()
+                test_dir.appendSlice (trimEndSep (pm.root_dir.slice ()))
+                test_dir.appendSlice "/test"
+                td_sl = test_dir.slice ()
+                already_covered = trimmed_root.len > 0 and (/str/eql trimmed_root td_sl or (/str/startsWith td_sl trimmed_root and td_sl.len > trimmed_root.len and (td_sl[trimmed_root.len] == '/' or td_sl[trimmed_root.len] == '\\')))
+                when not already_covered and /fs/exists R td_sl.
+                    collectCandidateClosedFiles R @self.docs td_sl needle 0 @closed_files
+
+            cfs = closed_files.slice ()
+            when cfs.len == 0. return
+
+            no_excl: opt ptr R slice U8 = null
+            self.sessions.syncVirtualModules s @self.docs resolved no_excl
+            pkg_name_id = if resolved.has_pkg_name. s.db.intern (resolved.pkgNameSlice ()) else s.db.package_name
+
+            ci = local USize 0
+            while ci < cfs.len.
+                fpath = cfs[ci].slice ()
+                bytes_opt: opt ptr R slice U8 = (/fs/readFile R fpath) catch null
+                when bytes_opt is val bytes.
+                    defer /mem/free bytes
+                    fsid_opt: opt ids/SourceId = do
+                        s.db.updateSource fpath bytes
+                    where
+                        /ctrl/Unwind e => do
+                            when isAllocError e. unwind e
+                            null
+                    when fsid_opt is val fsid.
+                        parse_ok = local true
+                        dg/suppressDiags R. fun ().
+                            do
+                                _ = s.db.getOrParseAst fsid
+                            where
+                                /ctrl/Unwind e => do
+                                    when isAllocError e. unwind e
+                                    parse_ok <- false
+                        when parse_ok.
+                            ;; Compute canonical `~/...` path if under `pkg_root`
+                            mod_path_id = local tm/invalid_name
+                            when
+                                trimmed_root.len > 0
+                                /str/startsWith fpath trimmed_root
+                                fpath.len > trimmed_root.len + 6
+                            .
+                                sep = fpath[trimmed_root.len]
+                                when sep == '/' or sep == '\\'.
+                                    cbuf = local (/mem/ArrayList R U8).empty
+                                    defer cbuf.deinit ()
+                                    cbuf.appendSlice "~/"
+                                    cbuf.appendSlice fpath[(trimmed_root.len + 1) ..< (fpath.len - 5)]
+                                    mod_path_id <- s.db.intern (cbuf.slice ())
+
+                            temp_si = /mem/create R (sidx/SemanticIndex R)
+                            temp_si.* <- (sidx/SemanticIndex R).empty
+                            defer do
+                                temp_si.deinit ()
+                                /mem/destroy temp_si
+                            no_deps: opt ptr R (/mem/ArrayList R ids/NameId) = null
+                            ir_opt: opt (irmod/IrModule R) = ds/runOverlayLoader R (@self.docs). fun ().
+                                dg/suppressDiags R. fun ().
+                                    do
+                                        elab/elaborateSourceIndexed R @s.db fsid mod_path_id pkg_name_id true temp_si true no_deps
+                                    where
+                                        /ctrl/Unwind e => do
+                                            when isAllocError e. unwind e
+                                            null
+                            when ir_opt is val im.
+                                iml = local im
+                                iml.deinit ()
+                            do
+                                semf/collectRefsForIdentity R @s.db temp_si target target_uri_opt include_decl self.encoding out
+                            where
+                                (semf/UriResolver R).resolveUri tsid =>
+                                    self.sessions.sourceIdToUri s @self.config @self.docs doc_uri resolved tsid
+                ci <- ci + 1
+
+        handleReferences = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendResponseRaw id "[]"
+                    return
+                tdp = proto/parseTextDocumentPosition jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid references params"
+                    return
+                include_decl = proto/parseReferenceIncludeDecl jdoc pv
+                doc = self.docs.get tdp.uri orelse do
+                    sendResponseRaw id "[]"
+                    return
+                snap = self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding orelse do
+                    sendResponseRaw id "[]"
+                    return
+                s = self.sessions.findSessionById snap.session_id orelse do
+                    sendResponseRaw id "[]"
+                    return
+
+                resolved = local self.sessions.resolveProjectForDoc @self.config doc
+                defer resolved.deinit ()
+                sf = s.db.sourcePtr snap.source_id
+                offset = /instr/castWrap U32 (pos/positionToByteOffset (sf.contentSlice ()) tdp.position self.encoding)
+
+                locs = local (/mem/ArrayList R (proto/Location R)).empty
+                defer semf/deinitLocations @locs
+                when semf/resolveSymbolIdentity @snap.sidx snap.source_id offset is val target.
+                    self.collectWorkspaceReferences s (doc.uriSlice ()) @resolved snap target include_decl @locs
+
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                proto/writeLocationsJson @out (locs.slice ())
+                sendResponseRaw id (out.slice ())
+
+        handleDocumentHighlight = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendResponseRaw id "[]"
+                    return
+                tdp = proto/parseTextDocumentPosition jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid documentHighlight params"
+                    return
+                doc = self.docs.get tdp.uri orelse do
+                    sendResponseRaw id "[]"
+                    return
+                snap = self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding orelse do
+                    sendResponseRaw id "[]"
+                    return
+                s = self.sessions.findSessionById snap.session_id orelse do
+                    sendResponseRaw id "[]"
+                    return
+
+                sf = s.db.sourcePtr snap.source_id
+                offset = /instr/castWrap U32 (pos/positionToByteOffset (sf.contentSlice ()) tdp.position self.encoding)
+                hls = local semf/computeDocumentHighlight R @s.db snap.source_id @snap.sidx offset self.encoding
+                defer hls.deinit ()
+
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                proto/writeDocumentHighlightsJson @out (hls.slice ())
+                sendResponseRaw id (out.slice ())
+
+        handlePrepareRename = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendNullResponse id
+                    return
+                tdp = proto/parseTextDocumentPosition jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid prepareRename params"
+                    return
+                doc = self.docs.get tdp.uri orelse do
+                    sendNullResponse id
+                    return
+                snap = self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding orelse do
+                    sendNullResponse id
+                    return
+                s = self.sessions.findSessionById snap.session_id orelse do
+                    sendNullResponse id
+                    return
+
+                sf = s.db.sourcePtr snap.source_id
+                offset = /instr/castWrap U32 (pos/positionToByteOffset (sf.contentSlice ()) tdp.position self.encoding)
+                match semf/computePrepareRename R @s.db snap.source_id @snap.sidx offset self.encoding.
+                    val pr_val => do
+                        pr = local pr_val
+                        defer pr.deinit ()
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        proto/writePrepareRenameJson @out @pr
+                        sendResponseRaw id (out.slice ())
+                    null => sendNullResponse id
+
+        handleRename = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendNullResponse id
+                    return
+                tdp = proto/parseTextDocumentPosition jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid rename params"
+                    return
+                new_name = proto/parseRenameNewName jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid rename params"
+                    return
+                doc = self.docs.get tdp.uri orelse do
+                    sendNullResponse id
+                    return
+                snap = self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding orelse do
+                    sendNullResponse id
+                    return
+                s = self.sessions.findSessionById snap.session_id orelse do
+                    sendNullResponse id
+                    return
+
+                resolved = local self.sessions.resolveProjectForDoc @self.config doc
+                defer resolved.deinit ()
+                sf = s.db.sourcePtr snap.source_id
+                offset = /instr/castWrap U32 (pos/positionToByteOffset (sf.contentSlice ()) tdp.position self.encoding)
+
+                target = semf/resolveSymbolIdentity @snap.sidx snap.source_id offset orelse do
+                    sendNullResponse id
+                    return
+                when target.is_builtin or not target.def_source.isValid () or semf/isReadOnlySource @s.db target.def_source.
+                    sendNullResponse id
+                    return
+
+                locs = local (/mem/ArrayList R (proto/Location R)).empty
+                defer semf/deinitLocations @locs
+                self.collectWorkspaceReferences s (doc.uriSlice ()) @resolved snap target true @locs
+
+                we_opt = semf/buildWorkspaceEditFromLocations R (locs.slice ()) target.def_kind new_name
+
+                match we_opt.
+                    val we_val => do
+                        we = local we_val
+                        defer we.deinit ()
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        proto/writeWorkspaceEditJson @out @we
+                        sendResponseRaw id (out.slice ())
+                    null => sendNullResponse id
+
+        handleCompletion = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendResponseRaw id "{\"isIncomplete\":false,\"items\":[]}"
+                    return
+                tdp = proto/parseTextDocumentPosition jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid completion params"
+                    return
+                doc = self.docs.get tdp.uri orelse do
+                    sendResponseRaw id "{\"isIncomplete\":false,\"items\":[]}"
+                    return
+
+                resolved = local self.sessions.resolveProjectForDoc @self.config doc
+                defer resolved.deinit ()
+                s = self.sessions.getOrCreateSessionForResolved @resolved
+                prl = s.db.ensurePrelude ()
+
+                :'CompFrame do
+                    tc_hooks = local (tcmod/TcHooks R R R 'CompFrame){
+                        .eval_refl_op = fun t, e, d, o, a0, a1. tcmod/evalReflOpHook t e d o a0 a1
+                        .resolve_inst = fun t, e, d, tgt_t. tcmod/resolveInstance t e d tgt_t
+                        .filter_active_insts = fun t, e, d, if_t. tcmod/filterActiveInstancesForIface t e d if_t
+                    }
+                    tc_val = local (tcmod/Tc R R R 'CompFrame){
+                        .pool = @s.db.pool
+                        .interner = @s.db.interner
+                        .prelude = prl
+                        .target = s.db.target
+                        .ops = prl.ops
+                        .read_iface = prl.read_iface
+                        .write_iface = prl.write_iface
+                        .hooks = @tc_hooks
+                    }
+                    defer tc_val.deinit ()
+                    tc_val.bindPreludeOps ()
+
+                    ;; fast path: reuse the document's fresh cached snapshot (zero parsing, zero elaboration)
+                    when self.sessions.getFreshSnapshot doc is val snap, snap.session_id == s.id.
+                        no_excl: opt ptr R slice U8 = null
+                        self.sessions.syncVirtualModules s @self.docs @resolved no_excl
+                        sf = s.db.sourcePtr snap.source_id
+                        offset = pos/positionToByteOffset (sf.contentSlice ()) tdp.position self.encoding
+                        sidx_ptr: opt ptr R (sidx/SemanticIndex R) = @snap.sidx
+                        list = local comp/computeCompletionWithLoader R @s.db @tc_val snap.source_id sidx_ptr @self.docs offset (fun cp. loadModuleOnDemand R s @self.docs @resolved cp)
+                        defer list.deinit ()
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        proto/writeCompletionListJson @out @list
+                        sendResponseRaw id (out.slice ())
+                        return
+
+                    ;; Incomplete-line / dirty fallback: parse & elaborate current doc against cached deps
+                    cur_mod_buf = local (/mem/ArrayList R U8).empty
+                    defer cur_mod_buf.deinit ()
+                    has_cur_mod = local false
+                    when computeDocCanonicalPath R doc @resolved is val cm.
+                        cur_mod_buf <- cm
+                        has_cur_mod <- cur_mod_buf.len () > 0
+                    excl_opt: opt ptr R slice U8 = if has_cur_mod. cur_mod_buf.slice () else null
+                    self.sessions.syncVirtualModules s @self.docs @resolved excl_opt
+
+                    src_label = doc.pathSlice () orelse doc.uriSlice ()
+                    doc_text = doc.textSlice ()
+                    sid_opt: opt ids/SourceId = do
+                        s.db.updateSource src_label doc_text
+                    where
+                        /ctrl/Unwind e => do
+                            when isAllocError e. unwind e
+                            null
+                    sid = sid_opt orelse do
+                        sendResponseRaw id "{\"isIncomplete\":false,\"items\":[]}"
+                        return
+
+                    sf = s.db.sourcePtr sid
+                    offset = pos/positionToByteOffset (sf.contentSlice ()) tdp.position self.encoding
+
+                    parse_sid = local (opt ids/SourceId) null
+                    used_patched = local false
+                    dg/suppressDiags R. fun ().
+                        do
+                            s.db.getOrParseAst sid
+                            parse_sid <- sid
+                        where
+                            /ctrl/Unwind e => do
+                                when isAllocError e. unwind e
+                                ()
+
+                    ;; If current doc fails to parse, blank out cursor line with spaces so preceding defs still index
+                    when parse_sid == null.
+                        patched = local (/mem/ArrayList R U8).empty
+                        defer patched.deinit ()
+                        patched.appendSlice doc_text
+                        psl = patched.slice ()
+                        ls = local /math/min offset psl.len
+                        while ls > 0, psl[ls - 1] != U8 '\n'.
+                            ls <- ls - 1
+                        le = local /math/min offset psl.len
+                        while le < psl.len, psl[le] != U8 '\n'.
+                            le <- le + 1
+                        pi = local ls
+                        while pi < le.
+                            psl[pi] <- U8 ' '
+                            pi <- pi + 1
+                        p_sid_opt: opt ids/SourceId = do
+                            s.db.updateSource "<completion_patched>" psl
+                        where
+                            /ctrl/Unwind e => do
+                                when isAllocError e. unwind e
+                                null
+                        when p_sid_opt is val psid.
+                            dg/suppressDiags R. fun ().
+                                do
+                                    s.db.getOrParseAst psid
+                                    parse_sid <- psid
+                                    used_patched <- true
+                                where
+                                    /ctrl/Unwind e => do
+                                        when isAllocError e. unwind e
+                                        ()
+
+                    temp_sidx_ptr = /mem/create R (sidx/SemanticIndex R)
+                    temp_sidx_ptr.* <- (sidx/SemanticIndex R).empty
+                    defer do
+                        temp_sidx_ptr.deinit ()
+                        /mem/destroy temp_sidx_ptr
+
+                    active_sidx = local (opt ptr R (sidx/SemanticIndex R)) null
+                    if parse_sid is val psid.
+                        mod_path_id = if has_cur_mod. s.db.intern (cur_mod_buf.slice ()) else tm/invalid_name
+                        pkg_name_id = if resolved.has_pkg_name.
+                            s.db.intern (resolved.pkgNameSlice ())
+                        else
+                            s.db.package_name
+                        no_deps: opt ptr R (/mem/ArrayList R ids/NameId) = null
+                        ir_opt: opt (irmod/IrModule R) = ds/runOverlayLoader R (@self.docs). fun ().
+                            dg/suppressDiags R. fun ().
+                                do
+                                    elab/elaborateSourceIndexed R @s.db psid mod_path_id pkg_name_id true temp_sidx_ptr true no_deps
+                                where
+                                    /ctrl/Unwind e => do
+                                        when isAllocError e. unwind e
+                                        null
+                        when ir_opt is val im.
+                            iml = local im
+                            iml.deinit ()
+                        when used_patched.
+                            remapSidxSourceId temp_sidx_ptr psid sid
+                        active_sidx <- temp_sidx_ptr
+                    else when self.sessions.getAnySnapshot doc is val stale_snap, stale_snap.session_id == s.id.
+                        ;; Copy defs from stale snapshot and remap its SourceId so `completion_features` matches `sid`
+                        temp_sidx_ptr.importDefsFrom @stale_snap.sidx
+                        remapSidxSourceId temp_sidx_ptr stale_snap.source_id sid
+                        active_sidx <- temp_sidx_ptr
+
+                    list = local comp/computeCompletionWithLoader R @s.db @tc_val sid active_sidx @self.docs offset (fun cp. loadModuleOnDemand R s @self.docs @resolved cp)
+                    defer list.deinit ()
+                    out = local (/mem/ArrayList R U8).empty
+                    defer out.deinit ()
+                    proto/writeCompletionListJson @out @list
+                    sendResponseRaw id (out.slice ())
+
+        handleSignatureHelp = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendNullResponse id
+                    return
+                tdp = proto/parseTextDocumentPosition jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid signatureHelp params"
+                    return
+                doc = self.docs.get tdp.uri orelse do
+                    sendNullResponse id
+                    return
+                snap = self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding orelse do
+                    sendNullResponse id
+                    return
+                s = self.sessions.findSessionById snap.session_id orelse do
+                    sendNullResponse id
+                    return
+
+                prl = s.db.ensurePrelude ()
+                prl_opt: opt ptr R (pre/Prelude R) = prl
+                ;; If the live buffer differs from the healthy snapshot (e.g. mid-edit incomplete call line),
+                ;; pass a temporary SourceFile of the live buffer so signatureHelp still triggers while typing.
+                snap_sf = s.db.sourcePtr snap.source_id
+                live_text = doc.textSlice ()
+                sh_opt = if /str/eql (snap_sf.contentSlice ()) live_text. do
+                    offset = pos/positionToByteOffset live_text tdp.position self.encoding
+                    comp/computeSignatureHelp R @s.db.pool @s.db.interner prl_opt snap.source_id snap_sf @snap.sidx offset
+                else do
+                    live_sf_opt: opt (sp/SourceFile R) = do
+                        (sp/SourceFile R).init (doc.pathSlice () orelse doc.uriSlice ()) live_text
+                    where
+                        /ctrl/Unwind e => do
+                            when isAllocError e. unwind e
+                            null
+                    match live_sf_opt.
+                        val lsf_val => do
+                            lsf = local lsf_val
+                            defer lsf.deinit ()
+                            offset = pos/positionToByteOffset live_text tdp.position self.encoding
+                            comp/computeSignatureHelp R @s.db.pool @s.db.interner prl_opt snap.source_id @lsf @snap.sidx offset
+                        null => null
+                match sh_opt.
+                    val sh_val => do
+                        sh = local sh_val
+                        defer sh.deinit ()
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        proto/writeSignatureHelpJson @out @sh
+                        sendResponseRaw id (out.slice ())
+                    null => sendNullResponse id
+
+        handleInlayHint = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendResponseRaw id "[]"
+                    return
+                tdr = proto/parseTextDocumentRange jdoc pv orelse do
+                    sendErrorResponse id rpc/err_invalid_params "Invalid inlayHint params"
+                    return
+                doc = self.docs.get tdr.uri orelse do
+                    sendResponseRaw id "[]"
+                    return
+                snap = self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding orelse do
+                    sendResponseRaw id "[]"
+                    return
+                s = self.sessions.findSessionById snap.session_id orelse do
+                    sendResponseRaw id "[]"
+                    return
+
+                ast_opt: opt ptr R (ast/AstTree R) = match getCachedAst @s.db snap.source_id.
+                    val existing => existing
+                    null => dg/suppressDiags R. fun ().
+                        do
+                            s.db.getOrParseAst snap.source_id
+                        where
+                            /ctrl/Unwind e => do
+                                when isAllocError e. unwind e
+                                null
+
+                ast_ptr = ast_opt orelse do
+                    sendResponseRaw id "[]"
+                    return
+
+                prl = s.db.ensurePrelude ()
+                prl_opt: opt ptr R (pre/Prelude R) = prl
+                sf = s.db.sourcePtr snap.source_id
+                hints = local comp/computeInlayHints R @s.db.pool @s.db.interner prl_opt snap.source_id sf ast_ptr @snap.sidx tdr.range self.encoding
+                defer deinitInlayHints @hints
+
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                proto/writeInlayHintsJson @out (hints.slice ())
+                sendResponseRaw id (out.slice ())
+
+;;; Runs the Tess LSP server over buffered stdin and atomic stdout framing.
+public runStdio = fun config: sess/Config $R -> U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err].
+        srv = local (Server R).init config
+        defer srv.deinit ()
+        rbuf = local [U8 0] ** 8192
+        br = local /io/bufReader 'Lsp rbuf[0 ..< 8192]
+        /io/withStdin 'Lsp. fun ().
+            /io/withStdout 'Lsp. fun ().
+                srv.run @br

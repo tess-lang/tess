@@ -1,0 +1,394 @@
+;;; 3-stage self-hosting fixed-point bootstrap verification
+;;; Stage 0 -> Stage 1 -> Stage 2 -> Stage 3, proving Stage 2 == Stage 3
+;;; byte-for-byte identity for `.ssa`, `_rt.c`, and `.text`, with native `wait4` peak RSS.
+
+qbe = ~/qbe
+cli_t = ~/cli_tests
+dist = ~/dist
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private sha256FileHex = fun R: Region, path: ptr $Rp slice U8 -> OwnedStr R
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        bytes = /fs/readFile R path
+        defer when bytes.len > 0. /mem/free bytes
+        hex_arr = local /hash/sha256Hex bytes
+        out = local (OwnedStr R).empty
+        out.appendSlice hex_arr[0 ..< 64]
+        out
+
+private fileSizeBytes = fun R: Region, path: ptr $Rp slice U8 -> U64
+    with [/mem/Read Rp, /fs/FsRead R, /ctrl/Err].
+        (/fs/stat R path).size
+
+private writeSec2 = fun ns: U64 -> () with [/host/Interop].
+    ms = ns / 1_000_000
+    s = ms / 1000
+    frac = (ms % 1000) / 10
+    /io/stdout.writeUInt s
+    /io/stdout.writeAll "."
+    when frac < 10. /io/stdout.writeAll "0"
+    /io/stdout.writeUInt frac
+    /io/stdout.writeAll "s"
+
+private writeRssMiB = fun rss_kb: U64 -> () with [/host/Interop].
+    when rss_kb == 0.
+        /io/stdout.writeAll "n/a"
+        return
+    tenths = (rss_kb * 10) / 1024
+    whole = tenths / 10
+    frac = tenths % 10
+    /io/stdout.writeUInt whole
+    /io/stdout.writeAll "."
+    /io/stdout.writeUInt frac
+    /io/stdout.writeAll " MiB"
+
+private runBootstrapImpl = fun ctx: ptr $R (/build/BuildCtx R), force_all: Bool -> () with (/build/NativeBuildEffects R).
+    ;; Ensure vendored QBE 1.3 is built
+    qbe/buildQbe ctx
+
+    mode = ctx.mode ()
+    fixed_point_only = ctx.optionBool "fixed-point-only" false
+    run_all = force_all or ctx.optionBool "all" false
+    run_cli = run_all or ctx.optionBool "cli" false
+    run_dist = run_all or ctx.optionBool "dist" false
+    install_stage2 = not ctx.optionBool "no-install" false
+
+    qbe_lib = local ctx.outPath "lib/libtess_qbe.a"
+    defer qbe_lib.deinit ()
+
+    ;; Resolve Stage 0 binary
+    stage0 = local (OwnedStr R).empty
+    defer stage0.deinit ()
+    if ctx.option "stage0" is val s0_opt, s0_opt.len > 0.
+        stage0.appendSlice s0_opt
+    else
+        env_s0 = (/host/envGet "STAGE0") catch ""
+        if env_s0.len > 0.
+            stage0.appendSlice env_s0
+        else
+            is_win_s0 = ctx.hostOs () == .windows
+            c1 = local ctx.outPath (if is_win_s0. "bin/tess-min.exe" else "bin/tess-min")
+            defer c1.deinit ()
+            c2 = local ctx.outPath (if is_win_s0. "bin/tess.exe" else "bin/tess")
+            defer c2.deinit ()
+            c3 = local ctx.outPath (if is_win_s0. "bin/tess-stage0.exe" else "bin/tess-stage0")
+            defer c3.deinit ()
+            if /fs/exists R (c1.slice ()). stage0.appendSlice (c1.slice ())
+            else if /fs/exists R (c2.slice ()). stage0.appendSlice (c2.slice ())
+            else if /fs/exists R (c3.slice ()). stage0.appendSlice (c3.slice ())
+            else stage0.appendSlice (ctx.compiler ())
+
+    default_out = local ctx.outPath "bootstrap"
+    defer default_out.deinit ()
+    out_dir = local ctx.optionOr "out-dir" (default_out.slice ())
+    defer out_dir.deinit ()
+    /fs/mkdir R (out_dir.slice ())
+
+    s1_dir = /fs/pathJoin R (out_dir.slice ()) "stage1"
+    defer when s1_dir.len > 0. /mem/free s1_dir
+    s2_dir = /fs/pathJoin R (out_dir.slice ()) "stage2"
+    defer when s2_dir.len > 0. /mem/free s2_dir
+    s3_dir = /fs/pathJoin R (out_dir.slice ()) "stage3"
+    defer when s3_dir.len > 0. /mem/free s3_dir
+
+    /fs/removeTree R s1_dir catch false
+    /fs/removeTree R s2_dir catch false
+    /fs/removeTree R s3_dir catch false
+    /fs/mkdir R s1_dir
+    /fs/mkdir R s2_dir
+    /fs/mkdir R s3_dir
+
+    is_win = ctx.hostOs () == .windows
+    bin_leaf : ptr 'Constant slice U8 = if is_win. "tess-min.exe" else "tess-min"
+    s1_bin = /fs/pathJoin R s1_dir bin_leaf
+    defer when s1_bin.len > 0. /mem/free s1_bin
+    s2_bin = /fs/pathJoin R s2_dir bin_leaf
+    defer when s2_bin.len > 0. /mem/free s2_bin
+    s3_bin = /fs/pathJoin R s3_dir bin_leaf
+    defer when s3_bin.len > 0. /mem/free s3_bin
+
+    man_path = local ctx.path "package.tess"
+    defer man_path.deinit ()
+    std_path = local ctx.path "std"
+    defer std_path.deinit ()
+
+    /io/stdout.println "============================================================"
+    /io/stdout.println "Tess 3-Stage Self-Hosting Bootstrap"
+    /io/stdout.writeAll "  mode:    "
+    /io/stdout.println mode
+    /io/stdout.writeAll "  stage0:  "
+    /io/stdout.println. stage0.slice ()
+    /io/stdout.writeAll "  qbe:     "
+    /io/stdout.println. qbe_lib.slice ()
+    /io/stdout.println "============================================================"
+
+    ;; Check if Stage 0 has embedded QBE (Stage 0 C11 seed does not, so it falls back to `--backend=c`)
+    s0_has_qbe = local false
+    do
+        qchk = local (/process/Command R).init (stage0.slice ())
+        defer qchk.deinit ()
+        qchk.arg "--internal-qbe"
+        qchk.arg "-h"
+        qcap_opt : opt (/process/CapturedOutput R) = (qchk.runCaptureSized 256) catch null
+        when qcap_opt is val qc0.
+            qc = local qc0
+            s0_has_qbe <- qc.exit_code == 0
+            qc.deinit ()
+
+    ;; [1/3] Stage 0 -> Stage 1
+    ctx.log "[1/3] Stage 0 -> Stage 1 (tess-min)"
+    c1 = local (/process/Command R).init (stage0.slice ())
+    defer c1.deinit ()
+    c1.setCwd s1_dir
+    c1.arg "build"
+    c1.arg "--no-build-script"
+    c1.arg "--target-name=min"
+    unless s0_has_qbe.
+        c1.arg "--backend=c"
+    c1.arg "--mode"
+    c1.arg mode
+    c1.arg "--manifest"
+    c1.arg (man_path.slice ())
+    c1.arg "--stdlib-root"
+    c1.arg (std_path.slice ())
+    c1.arg "-o"
+    c1.arg bin_leaf
+    r1 = c1.runTimed ()
+    when r1.exit_code != 0. /ctrl/fail 'BootstrapFailed "Stage 0 -> Stage 1 build failed"
+    /io/stdout.writeAll "    completed in "
+    writeSec2 r1.wall_ns
+    /io/stdout.writeAll " (peak RSS: "
+    writeRssMiB r1.max_rss_kb
+    /io/stdout.println ")"
+
+    ;; [2/3] Stage 1 -> Stage 2
+    ctx.log "[2/3] Stage 1 (tess-min) -> Stage 2 (tess-min)"
+    c2 = local (/process/Command R).init s1_bin
+    defer c2.deinit ()
+    c2.setCwd s2_dir
+    c2.arg "build"
+    c2.arg "--no-build-script"
+    c2.arg "--target-name=min"
+    c2.arg "--mode"
+    c2.arg mode
+    c2.arg "--emit-qbe=tess.ssa"
+    c2.arg "--emit-rt-c=tess_rt.c"
+    c2.arg "--manifest"
+    c2.arg (man_path.slice ())
+    c2.arg "--stdlib-root"
+    c2.arg (std_path.slice ())
+    c2.arg "-o"
+    c2.arg bin_leaf
+    r2 = c2.runTimed ()
+    when r2.exit_code != 0. /ctrl/fail 'BootstrapFailed "Stage 1 -> Stage 2 build failed"
+    /io/stdout.writeAll "    completed in "
+    writeSec2 r2.wall_ns
+    /io/stdout.writeAll " (peak RSS: "
+    writeRssMiB r2.max_rss_kb
+    /io/stdout.println ")"
+
+    ;; [3/3] Stage 2 -> Stage 3
+    ctx.log "[3/3] Stage 2 (tess-min) -> Stage 3 (tess-min)"
+    c3 = local (/process/Command R).init s2_bin
+    defer c3.deinit ()
+    c3.setCwd s3_dir
+    c3.arg "build"
+    c3.arg "--no-build-script"
+    c3.arg "--target-name=min"
+    c3.arg "--mode"
+    c3.arg mode
+    c3.arg "--emit-qbe=tess.ssa"
+    c3.arg "--emit-rt-c=tess_rt.c"
+    c3.arg "--manifest"
+    c3.arg (man_path.slice ())
+    c3.arg "--stdlib-root"
+    c3.arg (std_path.slice ())
+    c3.arg "-o"
+    c3.arg bin_leaf
+    r3 = c3.runTimed ()
+    when r3.exit_code != 0. /ctrl/fail 'BootstrapFailed "Stage 2 -> Stage 3 build failed"
+    /io/stdout.writeAll "    completed in "
+    writeSec2 r3.wall_ns
+    /io/stdout.writeAll " (peak RSS: "
+    writeRssMiB r3.max_rss_kb
+    /io/stdout.println ")"
+
+    ;; Verify Stage 2 == Stage 3 fixed point via pure-Tess SHA-256
+    ctx.log "Verifying Stage 2 == Stage 3 Fixed Point"
+    ssa2 = /fs/pathJoin R s2_dir "tess.ssa"
+    defer when ssa2.len > 0. /mem/free ssa2
+    ssa3 = /fs/pathJoin R s3_dir "tess.ssa"
+    defer when ssa3.len > 0. /mem/free ssa3
+    rtc2 = /fs/pathJoin R s2_dir "tess_rt.c"
+    defer when rtc2.len > 0. /mem/free rtc2
+    rtc3 = /fs/pathJoin R s3_dir "tess_rt.c"
+    defer when rtc3.len > 0. /mem/free rtc3
+
+    ssa2_h = local sha256FileHex R ssa2
+    defer ssa2_h.deinit ()
+    ssa3_h = local sha256FileHex R ssa3
+    defer ssa3_h.deinit ()
+    rtc2_h = local sha256FileHex R rtc2
+    defer rtc2_h.deinit ()
+    rtc3_h = local sha256FileHex R rtc3
+    defer rtc3_h.deinit ()
+    b2_h = local sha256FileHex R s2_bin
+    defer b2_h.deinit ()
+    b3_h = local sha256FileHex R s3_bin
+    defer b3_h.deinit ()
+
+    unless /str/eql (ssa2_h.slice ()) (ssa3_h.slice ()).
+        /ctrl/fail 'FixedPointMismatch "Stage 2 and Stage 3 QBE IL (.ssa) differ!"
+    /io/stdout.writeAll "PASS: QBE IL (.ssa) byte-for-byte identical (sha256="
+    /io/stdout.writeAll (ssa2_h.slice ())
+    /io/stdout.println ")"
+
+    unless /str/eql (rtc2_h.slice ()) (rtc3_h.slice ()).
+        /ctrl/fail 'FixedPointMismatch "Stage 2 and Stage 3 runtime C (_rt.c) differ!"
+    /io/stdout.writeAll "PASS: Runtime C (_rt.c) byte-for-byte identical (sha256="
+    /io/stdout.writeAll (rtc2_h.slice ())
+    /io/stdout.println ")"
+
+    when /str/eql (b2_h.slice ()) (b3_h.slice ()).
+        /io/stdout.writeAll "PASS: ELF binary byte-for-byte identical (sha256="
+        /io/stdout.writeAll (b2_h.slice ())
+        /io/stdout.println ")"
+
+    ;; Verify `.text` machine code identity when `objcopy` is installed
+    when ctx.hasTool "objcopy".
+        t2 = /fs/pathJoin R s2_dir "tess.text"
+        defer when t2.len > 0. /mem/free t2
+        t3 = /fs/pathJoin R s3_dir "tess.text"
+        defer when t3.len > 0. /mem/free t3
+
+        oc2_arg = local (OwnedStr R).empty
+        defer oc2_arg.deinit ()
+        oc2_arg.appendSlice ".text="
+        oc2_arg.appendSlice t2
+        oc3_arg = local (OwnedStr R).empty
+        defer oc3_arg.deinit ()
+        oc3_arg.appendSlice ".text="
+        oc3_arg.appendSlice t3
+
+        oc2 = local (/process/Command R).init "objcopy"
+        defer oc2.deinit ()
+        oc2.arg "--dump-section"
+        oc2.arg (oc2_arg.slice ())
+        oc2.arg s2_bin
+        oc2_rc = (oc2.runExt ()) catch I32 1
+
+        oc3 = local (/process/Command R).init "objcopy"
+        defer oc3.deinit ()
+        oc3.arg "--dump-section"
+        oc3.arg (oc3_arg.slice ())
+        oc3.arg s3_bin
+        oc3_rc = (oc3.runExt ()) catch I32 1
+
+        when oc2_rc == 0 and oc3_rc == 0.
+            t2_h = local sha256FileHex R t2
+            defer t2_h.deinit ()
+            t3_h = local sha256FileHex R t3
+            defer t3_h.deinit ()
+            unless /str/eql (t2_h.slice ()) (t3_h.slice ()).
+                /ctrl/fail 'FixedPointMismatch "Stage 2 and Stage 3 .text machine code differs!"
+            /io/stdout.writeAll "PASS: .text machine code byte-for-byte identical (sha256="
+            /io/stdout.writeAll (t2_h.slice ())
+            /io/stdout.println ")"
+
+    ;; Install verified Stage 2 -> tess-out/bin/tess-min
+    when install_stage2.
+        bin_dir = local ctx.outPath "bin"
+        defer bin_dir.deinit ()
+        /fs/mkdir R (bin_dir.slice ())
+        dst_tess = /fs/pathJoin R (bin_dir.slice ()) (if is_win. "tess-min.exe" else "tess-min")
+        defer when dst_tess.len > 0. /mem/free dst_tess
+        dst_tmp = /fs/pathJoin R (bin_dir.slice ()) "tess-min.stage2.tmp"
+        defer when dst_tmp.len > 0. /mem/free dst_tmp
+        /fs/copyFile R s2_bin dst_tmp
+        /fs/setExecutable dst_tmp
+        /fs/rename R dst_tmp dst_tess
+        old_lsp = /fs/pathJoin R (bin_dir.slice ()) "tess-lsp"
+        defer when old_lsp.len > 0. /mem/free old_lsp
+        (/fs/remove R old_lsp) catch ()
+        ctx.log "Installed verified Stage 2 minimal compiler -> tess-out/bin/tess-min"
+
+    unless fixed_point_only.
+        ctx.log "Running test/ unit suite with Stage 2"
+        cu = local (/process/Command R).init s2_bin
+        defer cu.deinit ()
+        cu.arg "test"
+        cu.arg "--target=native"
+        cu.arg "--manifest"
+        cu.arg (man_path.slice ())
+        cu.arg "--stdlib-root"
+        cu.arg (std_path.slice ())
+        ctx.runChecked @cu "Stage 2 unit test suite failed"
+
+        if run_cli.
+            ;; Build Stage 2 production `tess` if Cargo/libtess_wasmtime is available
+            s2_full = local (OwnedStr R).empty
+            defer s2_full.deinit ()
+            wt_lib = local ctx.path "deps/wasmtime/target/release/libtess_wasmtime.a"
+            defer wt_lib.deinit ()
+            when /fs/exists R (wt_lib.slice ()) or ctx.hasTool "cargo".
+                cf = local (/process/Command R).init s2_bin
+                defer cf.deinit ()
+                cf.arg "build"
+                cf.arg "tess"
+                cf.arg "--mode"
+                cf.arg mode
+                ctx.runChecked @cf "Stage 2 production tess build failed"
+                df = local ctx.outPath (if is_win. "bin/tess.exe" else "bin/tess")
+                defer df.deinit ()
+                s2_full.appendSlice (df.slice ())
+            cli_t/runCliTestsWithBins ctx s2_bin (s2_full.slice ()) "all"
+        else
+            cli_t/runCliTestsWithBins ctx s2_bin "" "check"
+            cli_t/runCliTestsWithBins ctx s2_bin "" "run"
+
+    when run_dist.
+        ctx.log "Packaging & verifying standalone distribution with Stage 2"
+        cdist = local (/process/Command R).init s2_bin
+        defer cdist.deinit ()
+        cdist.arg "build"
+        cdist.arg "dist"
+        cdist.arg "-Dverify=true"
+        ctx.runChecked @cdist "Stage 2 dist verification failed"
+
+    b1_sz = fileSizeBytes R s1_bin
+    b2_sz = fileSizeBytes R s2_bin
+    b3_sz = fileSizeBytes R s3_bin
+    /io/stdout.println ""
+    /io/stdout.println "============================================================"
+    /io/stdout.writeAll "Bootstrap Verification PASSED (mode="
+    /io/stdout.writeAll mode
+    /io/stdout.println ")"
+    /io/stdout.writeAll "  Stage 0 -> Stage 1: "
+    writeSec2 r1.wall_ns
+    /io/stdout.writeAll "  ("
+    writeRssMiB r1.max_rss_kb
+    /io/stdout.writeAll ", "
+    /io/stdout.writeUInt b1_sz
+    /io/stdout.println " B)"
+    /io/stdout.writeAll "  Stage 1 -> Stage 2: "
+    writeSec2 r2.wall_ns
+    /io/stdout.writeAll "  ("
+    writeRssMiB r2.max_rss_kb
+    /io/stdout.writeAll ", "
+    /io/stdout.writeUInt b2_sz
+    /io/stdout.println " B)"
+    /io/stdout.writeAll "  Stage 2 -> Stage 3: "
+    writeSec2 r3.wall_ns
+    /io/stdout.writeAll "  ("
+    writeRssMiB r3.max_rss_kb
+    /io/stdout.writeAll ", "
+    /io/stdout.writeUInt b3_sz
+    /io/stdout.println " B)"
+    /io/stdout.println "============================================================"
+
+public runBootstrap = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    runBootstrapImpl ctx false
+
+public runBootstrapAll = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    runBootstrapImpl ctx true

@@ -1,0 +1,414 @@
+;;; JSON-RPC 2.0 framing (`Content-Length`) and message helpers over `/io/In 'Lsp` and `/io/Out 'Lsp`.
+
+public max_message_bytes : USize = 64 * 1024 * 1024
+
+public err_parse_error : I32 = I32 -32700
+public err_invalid_request : I32 = I32 -32600
+public err_method_not_found : I32 = I32 -32601
+public err_invalid_params : I32 = I32 -32602
+public err_internal_error : I32 = I32 -32603
+public err_server_not_initialized : I32 = I32 -32002
+public err_request_cancelled : I32 = I32 -32800
+public err_content_modified : I32 = I32 -32801
+
+public RequestIdKind = enum {
+    .null_id
+    .integer
+    .string
+}
+
+public RequestId = fun R: Region -> Type.
+    newtype struct {
+        .kind: RequestIdKind = .null_id
+        .int_val: I64 = 0
+        .str_val: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        nullId = Self{}
+
+        fromInt = fun v: I64 -> Self.
+            Self{ .kind = .integer, .int_val = v }
+
+        fromSlice = fun s: ptr $RS slice U8 -> Self
+            with [/mem/Read RS, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                id = local Self{ .kind = .string }
+                unwind defer id.deinit ()
+                id.str_val.appendSlice s
+                id
+
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/Alloc R].
+                self.str_val.deinit ()
+                self.kind <- .null_id
+                self.int_val <- 0
+
+        fromJsonNode = fun
+            doc: ptr $RDocPtr (/json/Document $RDoc)
+            node_id: /json/NodeId
+        -> opt Self
+            with [/mem/Read RDocPtr, /mem/Read RDoc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                match doc.kind node_id.
+                    .int => Self{ .kind = .integer, .int_val = doc.asI64 node_id }
+                    .string => do
+                        id = local Self{ .kind = .string }
+                        unwind defer id.deinit ()
+                        id.str_val.appendSlice (doc.asStr node_id)
+                        id
+                    .null => Self{ .kind = .null_id }
+                    _ => null
+
+        writeJson = fun self: ptr $R2 Self -> ()
+            with [/mem/Read R2, /mem/Read R, /io/Out 'Lsp].
+                match self.kind.
+                    .integer => /json/writeInt 'Lsp self.int_val
+                    .string => /json/writeString 'Lsp (self.str_val.slice ())
+                    .null_id => /json/writeNull 'Lsp
+
+public ReadStatus = enum {
+    .ok
+    .eof
+    .invalid_header
+    .missing_content_length
+    .message_too_large
+    .unexpected_eof
+}
+
+private trimEndCr = fun s: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    end = local s.len
+    while end > 0, s[end - 1] == '\r'.
+        end <- end - 1
+    s[0 ..< end]
+
+private trimSpacesTabs = fun s: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    lo = local USize 0
+    while lo < s.len, s[lo] == ' ' or s[lo] == '\t'.
+        lo <- lo + 1
+    hi = local s.len
+    while hi > lo, s[hi - 1] == ' ' or s[hi - 1] == '\t'.
+        hi <- hi - 1
+    s[lo ..< hi]
+
+private eqlIgnoreCase = fun a: ptr $R1 slice U8, b: ptr $R2 slice U8 -> Bool
+    with [/mem/Read R1, /mem/Read R2].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when /str/toLower a[i] != /str/toLower b[i]. return false
+            i <- i + 1
+        true
+
+;;; Reads a single LSP-framed JSON-RPC message (`Content-Length: N\r\n\r\n<payload>`) into `out`.
+;;; Returns `.eof` on clean EOF before any header bytes are read.
+public readMessage = fun
+    r: ptr $R2 (/io/BufReader $RBuf 'Lsp)
+    out: ptr $ROutPtr (/mem/ArrayList $ROut U8)
+-> ReadStatus
+    with [
+        /mem/ReadWrite R2
+        /mem/ReadWrite RBuf
+        /mem/ReadWrite ROutPtr
+        /mem/ReadWrite ROut
+        /mem/Alloc ROut
+        /io/In 'Lsp
+        /ctrl/Err
+    ].
+        out.clear ()
+        content_length = local (opt USize) null
+        too_large_len = local (opt U64) null
+        header_err = local (opt ReadStatus) null
+        saw_any_header = local false
+        line_buf = local [U8 0] ** 4096
+        line_dst = line_buf[0 ..< 4096]
+
+        loop do
+            raw_len = local USize 0
+            is_eof = local false
+            is_too_long = local false
+            do
+                match r.readLine line_dst.
+                    val sl => raw_len <- sl.len
+                    null => is_eof <- true
+            where
+                /ctrl/Reject => is_too_long <- true
+
+            when is_too_long.
+                return .invalid_header
+            when is_eof.
+                if not saw_any_header. return .eof
+                else return .unexpected_eof
+
+            line = trimEndCr line_dst[0 ..< raw_len]
+            when line.len == 0.
+                unless saw_any_header.
+                    continue
+                break
+
+            saw_any_header <- true
+
+            colon_opt = /str/indexOfByte line ':'
+            match colon_opt.
+                null => do
+                    when header_err == null. header_err <- .invalid_header
+                val colon => do
+                    header_name = trimSpacesTabs line[0 ..< colon]
+                    header_val = trimSpacesTabs line[colon + 1 ..< line.len]
+
+                    when eqlIgnoreCase header_name "Content-Length".
+                        if content_length != null.
+                            header_err <- .invalid_header
+                        else
+                            parsed_opt: opt U64 = /str/parseU64 header_val catch null
+                            match parsed_opt.
+                                null => when header_err == null. header_err <- .invalid_header
+                                val parsed_u64 => do
+                                    if parsed_u64 > U64 max_message_bytes.
+                                        too_large_len <- parsed_u64
+                                        header_err <- .message_too_large
+                                    else
+                                        content_length <- /instr/castWrap USize parsed_u64
+
+        ;; Abort immediately on oversized or malformed headers instead of draining untrusted lengths
+        when header_err is val err_st.
+            return err_st
+
+        msg_len = content_length orelse return .missing_content_length
+        when msg_len > 0.
+            out.ensureCapacity msg_len
+            buf = out.data orelse unreachable
+            got = r.readAll (/unsafe/eraseAction buf[0 ..< msg_len])
+            when got < msg_len. return .unexpected_eof
+            out.count <- msg_len
+        .ok
+
+private countOutBytesInto = fun
+    total: ptr $R USize
+    body: fun () -> () with [/io/Out 'Lsp, ...$Rest]
+-> () with [/mem/ReadWrite R, ...Rest].
+    body () where
+        (/io/Out 'Lsp).writeChunk ch => do
+            total.* <- total.* + USize ch.len
+
+private countOutBytes = fun body: fun () -> () with [/io/Out 'Lsp, ...$Rest] -> USize
+    with [...Rest].
+        count = local USize 0
+        countOutBytesInto @count body
+        count
+
+;;; Writes a single LSP-framed JSON-RPC payload (`Content-Length: <len>\r\n\r\n<payload>`).
+public writeMessage = fun payload: ptr $RP slice U8 -> ()
+    with [/mem/Read RP, /io/Out 'Lsp].
+        /io/write 'Lsp "Content-Length: "
+        /io/writeUInt 'Lsp (U64 payload.len)
+        /io/write 'Lsp "\r\n\r\n"
+        /io/write 'Lsp payload
+
+private writeResponseBody = fun
+    id: ptr $RIdPtr (RequestId $RId)
+    result_json: ptr $RRes slice U8
+-> () with [/mem/Read RIdPtr, /mem/Read RId, /mem/Read RRes, /io/Out 'Lsp].
+    /io/write 'Lsp "{\"jsonrpc\":\"2.0\",\"id\":"
+    id.writeJson ()
+    /io/write 'Lsp ",\"result\":"
+    /io/write 'Lsp result_json
+    /io/writeByte 'Lsp '}'
+
+public writeResponseRaw = fun
+    id: ptr $RIdPtr (RequestId $RId)
+    result_json: ptr $RRes slice U8
+-> () with [/mem/Read RIdPtr, /mem/Read RId, /mem/Read RRes, /io/Out 'Lsp].
+    n = countOutBytes. fun (). writeResponseBody id result_json
+    /io/write 'Lsp "Content-Length: "
+    /io/writeUInt 'Lsp (U64 n)
+    /io/write 'Lsp "\r\n\r\n"
+    writeResponseBody id result_json
+
+public writeNullResponse = fun id: ptr $RIdPtr (RequestId $RId) -> ()
+    with [/mem/Read RIdPtr, /mem/Read RId, /io/Out 'Lsp].
+        writeResponseRaw id "null"
+
+private writeErrorBody = fun
+    id: ptr $RIdPtr (RequestId $RId)
+    code: I32
+    message: ptr $RMsg slice U8
+-> () with [/mem/Read RIdPtr, /mem/Read RId, /mem/Read RMsg, /io/Out 'Lsp].
+    /io/write 'Lsp "{\"jsonrpc\":\"2.0\",\"id\":"
+    id.writeJson ()
+    /io/write 'Lsp ",\"error\":{\"code\":"
+    /json/writeInt 'Lsp (I64 code)
+    /io/write 'Lsp ",\"message\":"
+    /json/writeString 'Lsp message
+    /io/write 'Lsp "}}"
+
+public writeErrorResponse = fun
+    id: ptr $RIdPtr (RequestId $RId)
+    code: I32
+    message: ptr $RMsg slice U8
+-> () with [/mem/Read RIdPtr, /mem/Read RId, /mem/Read RMsg, /io/Out 'Lsp].
+    n = countOutBytes. fun (). writeErrorBody id code message
+    /io/write 'Lsp "Content-Length: "
+    /io/writeUInt 'Lsp (U64 n)
+    /io/write 'Lsp "\r\n\r\n"
+    writeErrorBody id code message
+
+private writeNotificationBody = fun
+    method: ptr $RM slice U8
+    params_json: ptr $RP slice U8
+-> () with [/mem/Read RM, /mem/Read RP, /io/Out 'Lsp].
+    /io/write 'Lsp "{\"jsonrpc\":\"2.0\",\"method\":"
+    /json/writeString 'Lsp method
+    /io/write 'Lsp ",\"params\":"
+    /io/write 'Lsp params_json
+    /io/writeByte 'Lsp '}'
+
+public writeNotificationRaw = fun
+    method: ptr $RM slice U8
+    params_json: ptr $RP slice U8
+-> () with [/mem/Read RM, /mem/Read RP, /io/Out 'Lsp].
+    n = countOutBytes. fun (). writeNotificationBody method params_json
+    /io/write 'Lsp "Content-Length: "
+    /io/writeUInt 'Lsp (U64 n)
+    /io/write 'Lsp "\r\n\r\n"
+    writeNotificationBody method params_json
+
+test jsonrpc_roundtrip = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        wire = local (/mem/ArrayList 'C U8).empty
+        defer wire.deinit ()
+
+        /io/withArrayListOut 'Lsp @wire. fun ().
+            writeNotificationRaw "initialized" "{}"
+
+            id_int = local (RequestId 'C).fromInt 42
+            defer id_int.deinit ()
+            writeResponseRaw @id_int "{\"ok\":true}"
+
+            id_str = local (RequestId 'C).fromSlice "req-1"
+            defer id_str.deinit ()
+            writeErrorResponse @id_str err_method_not_found "unknown"
+
+            id_null = local (RequestId 'C).nullId
+            defer id_null.deinit ()
+            writeNullResponse @id_null
+
+        rbuf = local [U8 0] ** 64
+        br = local /io/bufReader 'Lsp rbuf[0 ..< 64]
+
+        msg = local (/mem/ArrayList 'C U8).empty
+        defer msg.deinit ()
+
+        /io/withSliceIn 'Lsp (wire.slice ()). fun ().
+            /testing/expect. readMessage @br @msg == .ok
+            /testing/expect. /str/contains (msg.slice ()) "\"method\":\"initialized\""
+
+            /testing/expect. readMessage @br @msg == .ok
+            /testing/expect. /str/contains (msg.slice ()) "\"id\":42"
+            /testing/expect. /str/contains (msg.slice ()) "\"ok\":true"
+
+            /testing/expect. readMessage @br @msg == .ok
+            /testing/expect. /str/contains (msg.slice ()) "\"id\":\"req-1\""
+            /testing/expect. /str/contains (msg.slice ()) "-32601"
+
+            /testing/expect. readMessage @br @msg == .ok
+            /testing/expect. /str/contains (msg.slice ()) "\"id\":null"
+            /testing/expect. /str/contains (msg.slice ()) "\"result\":null"
+
+            /testing/expect. readMessage @br @msg == .eof
+
+test jsonrpc_headers_and_from_json = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        raw = "\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: 13\r\n\r\n{\"hello\":123}"
+        rbuf = local [U8 0] ** 32
+        br = local /io/bufReader 'Lsp rbuf[0 ..< 32]
+
+        msg = local (/mem/ArrayList 'C U8).empty
+        defer msg.deinit ()
+
+        /io/withSliceIn 'Lsp raw. fun ().
+            /testing/expect. readMessage @br @msg == .ok
+            /testing/expect. /str/eql (msg.slice ()) "{\"hello\":123}"
+
+        doc = local /json/parse 'C "{\"a\":7,\"b\":\"hi\",\"c\":null,\"d\":true}"
+        defer doc.deinit ()
+        root = doc.root ()
+
+        na = doc.getField root "a" orelse unreachable
+        match (RequestId 'C).fromJsonNode @doc na.
+            null => /testing/expect false
+            val rv => do
+                rid = local rv
+                defer rid.deinit ()
+                /testing/expect. rid.kind == .integer
+                /testing/expectEqual (I64 7) rid.int_val
+
+        nb = doc.getField root "b" orelse unreachable
+        match (RequestId 'C).fromJsonNode @doc nb.
+            null => /testing/expect false
+            val rv => do
+                rid = local rv
+                defer rid.deinit ()
+                /testing/expect. rid.kind == .string
+                /testing/expect. /str/eql (rid.str_val.slice ()) "hi"
+
+        nc = doc.getField root "c" orelse unreachable
+        match (RequestId 'C).fromJsonNode @doc nc.
+            null => /testing/expect false
+            val rv => do
+                rid = local rv
+                defer rid.deinit ()
+                /testing/expect. rid.kind == .null_id
+
+        nd = doc.getField root "d" orelse unreachable
+        /testing/expect. (RequestId 'C).fromJsonNode @doc nd == null
+
+test jsonrpc_errors_and_escaping = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        msg = local (/mem/ArrayList 'C U8).empty
+        defer msg.deinit ()
+        rbuf = local [U8 0] ** 64
+
+        /io/withSliceIn 'Lsp "\r\n\r\n". fun ().
+            b0 = local /io/bufReader 'Lsp rbuf[0 ..< 64]
+            /testing/expect. readMessage @b0 @msg == .eof
+
+        /io/withSliceIn 'Lsp "Content-Type: text/plain\r\n\r\n". fun ().
+            b1 = local /io/bufReader 'Lsp rbuf[0 ..< 64]
+            /testing/expect. readMessage @b1 @msg == .missing_content_length
+
+        /io/withSliceIn 'Lsp "MalformedHeader\r\n\r\n". fun ().
+            b2 = local /io/bufReader 'Lsp rbuf[0 ..< 64]
+            /testing/expect. readMessage @b2 @msg == .invalid_header
+
+        /io/withSliceIn 'Lsp "Content-Length: nope\r\n\r\n". fun ().
+            b3 = local /io/bufReader 'Lsp rbuf[0 ..< 64]
+            /testing/expect. readMessage @b3 @msg == .invalid_header
+
+        /io/withSliceIn 'Lsp "Content-Length: 67108865\r\n\r\n". fun ().
+            b4 = local /io/bufReader 'Lsp rbuf[0 ..< 64]
+            /testing/expect. readMessage @b4 @msg == .message_too_large
+
+        /io/withSliceIn 'Lsp "Content-Length: 10\r\n\r\nhi". fun ().
+            b5 = local /io/bufReader 'Lsp rbuf[0 ..< 64]
+            /testing/expect. readMessage @b5 @msg == .unexpected_eof
+
+        /io/withSliceIn 'Lsp "Content-Length: 2\r\n". fun ().
+            b6 = local /io/bufReader 'Lsp rbuf[0 ..< 64]
+            /testing/expect. readMessage @b6 @msg == .unexpected_eof
+
+        wire = local (/mem/ArrayList 'C U8).empty
+        defer wire.deinit ()
+        /io/withArrayListOut 'Lsp @wire. fun ().
+            id_esc = local (RequestId 'C).fromSlice "a\"b\\c"
+            defer id_esc.deinit ()
+            writeErrorResponse @id_esc err_parse_error "bad\n\"json\""
+            writeMessage "{\"raw\":1}"
+
+        /io/withSliceIn 'Lsp (wire.slice ()). fun ().
+            b7 = local /io/bufReader 'Lsp rbuf[0 ..< 64]
+            /testing/expect. readMessage @b7 @msg == .ok
+            /testing/expect. /str/eql (msg.slice ()) "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\\\\c\",\"error\":{\"code\":-32700,\"message\":\"bad\\n\\\"json\\\"\"}}"
+            /testing/expect. readMessage @b7 @msg == .ok
+            /testing/expect. /str/eql (msg.slice ()) "{\"raw\":1}"
+            /testing/expect. readMessage @b7 @msg == .eof

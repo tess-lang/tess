@@ -1,0 +1,685 @@
+;;; single-pass UTF-8 Tess lexer with lossless trivia attachment
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+uni = /unicode
+tk = ~/text/token
+
+private LexCursor = fun R: Region -> Type.
+    newtype struct {
+        .source_id: ids/SourceId = ids/SourceId.invalid
+        .bytes: ptr R slice U8
+        .pos: USize = 0
+    } with
+        isEof = fun self: ptr $R2 Self -> Bool with [/mem/Read R2].
+            self.pos >= self.bytes.len
+
+        save = fun self: ptr $R2 Self -> USize with [/mem/Read R2].
+            self.pos
+
+        restore = fun self: ptr $R2 Self, p: USize -> () with [/mem/Write R2].
+            self.pos <- p
+
+        peek = fun self: ptr $R2 Self -> opt uni/DecodedCp with [/mem/Read R2, /mem/Read R].
+            uni/decodeUtf8 self.bytes self.pos
+
+        peekByte = fun self: ptr $R2 Self -> opt U8 with [/mem/Read R2, /mem/Read R].
+            if self.pos < self.bytes.len. self.bytes[self.pos] else null
+
+        advanceBy = fun self: ptr $R2 Self, n: USize -> () with [/mem/ReadWrite R2].
+            self.pos <- self.pos + n
+
+        takeByte = fun self: ptr $R2 Self, ch: U8 -> Bool with [/mem/ReadWrite R2, /mem/Read R].
+            when self.pos < self.bytes.len and self.bytes[self.pos] == ch.
+                self.pos <- self.pos + 1
+                return true
+            false
+
+        nextCp = fun self: ptr $R2 Self -> opt uni/DecodedCp with [/mem/ReadWrite R2, /mem/Read R].
+            dec = uni/decodeUtf8 self.bytes self.pos orelse return null
+            self.pos <- self.pos + USize dec.len
+            dec
+
+        fail = fun self: ptr $R2 Self, start: USize, end_pos: USize, msg: ptr 'Constant slice U8 -> ()
+            with [/mem/Read R2, dg/DiagSink R, /ctrl/Reject].
+                loc = sp/SourceSpan{
+                    .source = self.source_id
+                    .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 end_pos)
+                }
+                dg/emitError R loc msg
+                unwind ()
+
+        takeSpaces = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /mem/Read R].
+            start = self.pos
+            while self.pos < self.bytes.len and self.bytes[self.pos] == ' '.
+                self.pos <- self.pos + 1
+            self.pos > start
+
+        takeLinebreaks = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /mem/Read R].
+            start = self.pos
+            while self.pos < self.bytes.len and self.bytes[self.pos] == '\n'.
+                self.pos <- self.pos + 1
+            self.pos > start
+
+        takeComment = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /mem/Read R].
+            when
+                self.pos + 1 < self.bytes.len
+                self.bytes[self.pos] == ';'
+                self.bytes[self.pos + 1] == ';'
+            .
+                self.pos <- self.pos + 2
+                while self.pos < self.bytes.len and self.bytes[self.pos] != '\n'.
+                    self.pos <- self.pos + 1
+                return true
+            false
+
+        takeShebang = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /mem/Read R].
+            when
+                self.pos == 0
+                self.bytes.len >= 2
+                self.bytes[0] == '#'
+                self.bytes[1] == '!'
+            .
+                self.pos <- 2
+                while self.pos < self.bytes.len and self.bytes[self.pos] != '\n'.
+                    self.pos <- self.pos + 1
+                return true
+            false
+
+        takeName = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /mem/Read R].
+            dec = self.peek () orelse return false
+            unless uni/isXidStart dec.cp or dec.cp == '_'. return false
+            self.advanceBy (USize dec.len)
+            loop do
+                nxt = self.peek () orelse break
+                unless uni/isXidContinue nxt.cp. break
+                self.advanceBy (USize nxt.len)
+            true
+
+        completeEscape = fun self: ptr $R2 Self -> Bool
+            with [/mem/ReadWrite R2, /mem/Read R, dg/DiagSink R, /ctrl/Reject].
+                start = self.pos
+                dec = self.nextCp () orelse return false
+                match dec.cp.
+                    'u' => do
+                        unless self.takeByte '{'.
+                            self.fail self.pos self.pos "expected character '{'"
+                        h0 = self.peek () orelse do
+                            self.fail self.pos self.pos "expected hexadecimal digit in unicode escape"
+                            unreachable
+                        unless uni/isHexDigit h0.cp.
+                            self.fail self.pos self.pos "expected hexadecimal digit in unicode escape"
+                        self.advanceBy (USize h0.len)
+                        loop do
+                            hc = self.peek () orelse break
+                            unless uni/isHexCont hc.cp. break
+                            self.advanceBy (USize hc.len)
+                        unless self.takeByte '}'.
+                            self.fail self.pos self.pos "expected character '}'"
+                        true
+                    'x' => do
+                        h1 = self.peek () orelse do
+                            self.fail self.pos self.pos "expected first hexadecimal digit in byte escape"
+                            unreachable
+                        unless uni/isHexDigit h1.cp.
+                            self.fail self.pos self.pos "expected first hexadecimal digit in byte escape"
+                        self.advanceBy (USize h1.len)
+                        h2 = self.peek () orelse do
+                            self.fail self.pos self.pos "expected second hexadecimal digit in byte escape"
+                            unreachable
+                        unless uni/isHexDigit h2.cp.
+                            self.fail self.pos self.pos "expected second hexadecimal digit in byte escape"
+                        self.advanceBy (USize h2.len)
+                        true
+                    '0' | '\\' | '\'' | '"' | 'r' | 'n' | 't' | 'v' | 'a' => true
+                    _ => do
+                        self.fail start self.pos "invalid escape sequence character"
+                        false
+
+        takeCodepoint = fun self: ptr $R2 Self -> Bool
+            with [/mem/ReadWrite R2, /mem/Read R, dg/DiagSink R, /ctrl/Reject].
+                start = self.pos
+                unless self.takeByte '\''. return false
+                ok = local false
+                if self.takeByte '\\'.
+                    ;; Distinguish `'\x..'`, `'\u{..}'`, `'\c'` from escaped keyword symbols like `'\fun` or `'\null`
+                    looks_like_char_esc = local false
+                    when self.pos < self.bytes.len.
+                        eb = self.bytes[self.pos]
+                        if
+                            eb == 'u'
+                            self.pos + 1 < self.bytes.len
+                            self.bytes[self.pos + 1] == '{'
+                        .
+                            looks_like_char_esc <- true
+                        else if eb == 'x' and ((self.pos + 3 < self.bytes.len and self.bytes[self.pos + 3] == '\'') or (self.pos + 2 < self.bytes.len and self.bytes[self.pos + 2] == '\'')).
+                            looks_like_char_esc <- true
+                        else when self.pos + 1 < self.bytes.len and self.bytes[self.pos + 1] == '\''.
+                            looks_like_char_esc <- true
+                    when looks_like_char_esc.
+                        ok <- self.completeEscape ()
+                else
+                    when self.peek () is val dec.
+                        when not uni/isControl dec.cp and dec.cp != '\''.
+                            self.advanceBy (USize dec.len)
+                            ok <- true
+                when ok and self.takeByte '\''.
+                    return true
+                self.restore start
+                false
+
+        takeMultilineStringLine = fun self: ptr $R2 Self -> Bool
+            with [/mem/ReadWrite R2, /mem/Read R, dg/DiagSink R, /ctrl/Reject].
+                unless
+                    self.pos + 1 < self.bytes.len
+                    self.bytes[self.pos] == '\\'
+                    self.bytes[self.pos + 1] == '\\'
+                .
+                    return false
+                start = self.pos
+                self.pos <- self.pos + 2
+                while self.pos < self.bytes.len.
+                    b = self.bytes[self.pos]
+                    when b == '\n'. break
+                    when b == '\r'.
+                        when
+                            self.pos + 1 < self.bytes.len
+                            self.bytes[self.pos + 1] == '\n'
+                        .
+                            break
+                        self.fail start self.pos "bare carriage return in multiline string literal"
+                    dec = self.peek () orelse do
+                        self.fail start self.pos "invalid UTF-8 in multiline string literal"
+                        unreachable
+                    when dec.cp != U32 '\t' and uni/isControl dec.cp.
+                        self.fail start self.pos "invalid control character in multiline string literal"
+                    self.advanceBy (USize dec.len)
+                true
+
+        takeString = fun self: ptr $R2 Self -> Bool
+            with [/mem/ReadWrite R2, /mem/Read R, dg/DiagSink R, /ctrl/Reject].
+                start = self.pos
+                unless self.takeByte '"'. return false
+                loop do
+                    dec = self.peek () orelse do
+                        self.fail start self.pos "unterminated string literal or invalid control character"
+                        unreachable
+                    when uni/isControl dec.cp.
+                        self.fail start self.pos "unterminated string literal or invalid control character"
+                    self.advanceBy (USize dec.len)
+                    when dec.cp == '"'. return true
+                    when dec.cp == '\\'.
+                        esc_pos = self.pos
+                        unless self.completeEscape ().
+                            self.fail esc_pos esc_pos "incomplete escape sequence"
+                false
+
+        takeDecContAll = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /mem/Read R].
+            has_digit = local false
+            while self.pos < self.bytes.len and uni/isDecCont (U32 self.bytes[self.pos]).
+                when self.bytes[self.pos] != '_'. has_digit <- true
+                self.pos <- self.pos + 1
+            has_digit
+
+        takeBinContAll = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /mem/Read R].
+            has_digit = local false
+            while self.pos < self.bytes.len and uni/isBinCont (U32 self.bytes[self.pos]).
+                when self.bytes[self.pos] != '_'. has_digit <- true
+                self.pos <- self.pos + 1
+            has_digit
+
+        takeHexContAll = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /mem/Read R].
+            has_digit = local false
+            while self.pos < self.bytes.len and uni/isHexCont (U32 self.bytes[self.pos]).
+                when self.bytes[self.pos] != '_'. has_digit <- true
+                self.pos <- self.pos + 1
+            has_digit
+
+        takeNumber = fun self: ptr $R2 Self -> opt tk/TokenTag
+            with [/mem/ReadWrite R2, /mem/Read R, dg/DiagSink R, /ctrl/Reject].
+                b0 = self.peekByte () orelse return null
+                unless uni/isDecDigit (U32 b0). return null
+                self.pos <- self.pos + 1
+
+                tag = local tk/TokenTag .dec_int
+                when b0 == '0'.
+                    if self.takeByte 'b'.
+                        unless self.takeBinContAll ().
+                            self.fail self.pos self.pos "expected binary digits after '0b'"
+                        tag <- .bin_int
+                    else if self.takeByte 'x'.
+                        unless self.takeHexContAll ().
+                            self.fail self.pos self.pos "expected hexadecimal digits after '0x'"
+                        tag <- .hex_int
+                    else
+                        when self.peekByte () is val nb.
+                            when uni/isDecCont (U32 nb).
+                                self.fail self.pos (self.pos + 1) "disallowed character (leading zeros are not permitted in decimal literals)"
+
+                when tag == .dec_int.
+                    self.takeDecContAll ()
+                    saved = self.pos
+                    when self.takeByte '.'.
+                        if self.takeDecContAll ().
+                            if self.takeByte 'e' or self.takeByte 'E'.
+                                self.takeByte '+' or self.takeByte '-'
+                                unless self.takeDecContAll ().
+                                    self.fail self.pos self.pos "expected exponent digits in floating-point literal"
+                                tag <- .sci_float
+                            else
+                                tag <- .dec_float
+                        else
+                            self.restore saved
+
+                when self.peek () is val trailing_cp.
+                    when uni/isXidContinue trailing_cp.cp.
+                        self.fail self.pos (self.pos + USize trailing_cp.len) "disallowed character (trailing identifier characters on number literal)"
+
+                tk/TokenTag tag
+
+        takeOperator = fun self: ptr $R2 Self -> opt tk/TokenTag with [
+            /mem/ReadWrite R2
+            /mem/Read R
+        ].
+            b0 = self.peekByte () orelse return null
+            b1 : U8 = if self.pos + 1 < self.bytes.len. self.bytes[self.pos + 1] else 0
+            b2 : U8 = if self.pos + 2 < self.bytes.len. self.bytes[self.pos + 2] else 0
+            match b0.
+                '.' =>
+                    if b1 == '.' and b2 == '.'.
+                        self.pos <- self.pos + 3
+                        .op_ellipsis
+                    else if b1 == '.' and b2 == '/'.
+                        self.pos <- self.pos + 3
+                        .op_parent_scope
+                    else if b1 == '.' and b2 == '<'.
+                        self.pos <- self.pos + 3
+                        .op_range_excl
+                    else if b1 == '.' and b2 == '='.
+                        self.pos <- self.pos + 3
+                        .op_range_incl
+                    else if b1 == '*'.
+                        self.pos <- self.pos + 2
+                        .op_dot_star
+                    else if b1 == '?'.
+                        self.pos <- self.pos + 2
+                        .op_dot_qmark
+                    else
+                        self.pos <- self.pos + 1
+                        .op_dot
+                '~' =>
+                    if b1 == '/'.
+                        self.pos <- self.pos + 2
+                        .op_package_scope
+                    else null
+                '+' =>
+                    if b1 == '+'.
+                        self.pos <- self.pos + 2
+                        .op_plus_plus
+                    else
+                        self.pos <- self.pos + 1
+                        .op_plus
+                '-' =>
+                    if b1 == '-'.
+                        self.pos <- self.pos + 2
+                        .op_minus_minus
+                    else if b1 == '>'.
+                        self.pos <- self.pos + 2
+                        .op_arrow
+                    else
+                        self.pos <- self.pos + 1
+                        .op_minus
+                '*' =>
+                    if b1 == '*'.
+                        self.pos <- self.pos + 2
+                        .op_star_star
+                    else
+                        self.pos <- self.pos + 1
+                        .op_star
+                '=' =>
+                    if b1 == '>'.
+                        self.pos <- self.pos + 2
+                        .op_fat_arrow
+                    else if b1 == '='.
+                        self.pos <- self.pos + 2
+                        .op_eq_eq
+                    else
+                        self.pos <- self.pos + 1
+                        .op_eq
+                '<' =>
+                    if b1 == '-'.
+                        self.pos <- self.pos + 2
+                        .op_assign
+                    else if b1 == '='.
+                        self.pos <- self.pos + 2
+                        .op_le
+                    else
+                        self.pos <- self.pos + 1
+                        .op_lt
+                '>' =>
+                    if b1 == '='.
+                        self.pos <- self.pos + 2
+                        .op_ge
+                    else
+                        self.pos <- self.pos + 1
+                        .op_gt
+                '!' =>
+                    if b1 == '='.
+                        self.pos <- self.pos + 2
+                        .op_ne
+                    else null
+                ':' => do
+                    self.pos <- self.pos + 1
+                    .op_colon
+                '\'' => do
+                    self.pos <- self.pos + 1
+                    .op_quote
+                ',' => do
+                    self.pos <- self.pos + 1
+                    .op_comma
+                ';' => do
+                    self.pos <- self.pos + 1
+                    .op_semi
+                '[' => do
+                    self.pos <- self.pos + 1
+                    .op_lbracket
+                ']' => do
+                    self.pos <- self.pos + 1
+                    .op_rbracket
+                '(' => do
+                    self.pos <- self.pos + 1
+                    .op_lparen
+                ')' => do
+                    self.pos <- self.pos + 1
+                    .op_rparen
+                '{' => do
+                    self.pos <- self.pos + 1
+                    .op_lbrace
+                '}' => do
+                    self.pos <- self.pos + 1
+                    .op_rbrace
+                '^' => do
+                    self.pos <- self.pos + 1
+                    .op_caret
+                '/' => do
+                    self.pos <- self.pos + 1
+                    .op_slash
+                '%' => do
+                    self.pos <- self.pos + 1
+                    .op_percent
+                '|' => do
+                    self.pos <- self.pos + 1
+                    .op_pipe
+                '&' =>
+                    if b1 == '&'.
+                        null
+                    else
+                        self.pos <- self.pos + 1
+                        .op_amp
+                '$' => do
+                    self.pos <- self.pos + 1
+                    .op_dollar
+                '@' => do
+                    self.pos <- self.pos + 1
+                    .op_at
+                _ => null
+
+        nextLexeme = fun self: ptr $R2 Self -> opt tk/Lexeme
+            with [/mem/ReadWrite R2, /mem/Read R, dg/DiagSink R, /ctrl/Reject].
+                when self.isEof (). return null
+                start = self.pos
+
+                when self.takeSpaces ().
+                    return tk/Lexeme{
+                        .id = tk/stdId .space
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+                when self.takeLinebreaks ().
+                    return tk/Lexeme{
+                        .id = tk/stdId .linebreak
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+                when self.takeComment ().
+                    return tk/Lexeme{
+                        .id = tk/stdId .comment
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+                when self.takeShebang ().
+                    return tk/Lexeme{
+                        .id = tk/stdId .shebang
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+
+                when self.takeMultilineStringLine ().
+                    return tk/Lexeme{
+                        .id = tk/stdId .multiline_string_line
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+
+                style = local tk/TokenStyle .standard
+                when self.takeByte '\\'.
+                    style <- .escaped
+
+                when self.takeNumber () is val num_tag.
+                    return tk/Lexeme{
+                        .id = tk/Identity{ .tag = num_tag, .style = style }
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+
+                when self.takeName ().
+                    ;; keyword lookup checks full range including any leading `\`
+                    ;; so escaped names like `\fun` always classify as `.name` with `.escaped` style
+                    full_slice = self.bytes[start ..< self.pos]
+                    tag : tk/TokenTag = tk/lookupKeyword full_slice orelse .name
+                    return tk/Lexeme{
+                        .id = tk/Identity{ .tag = tag, .style = style }
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+
+                when self.takeCodepoint ().
+                    return tk/Lexeme{
+                        .id = tk/Identity{ .tag = .codepoint, .style = style }
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+
+                when self.takeString ().
+                    return tk/Lexeme{
+                        .id = tk/Identity{ .tag = .string, .style = style }
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+
+                when self.takeOperator () is val op_tag.
+                    return tk/Lexeme{
+                        .id = tk/Identity{ .tag = op_tag, .style = style }
+                        .span = sp/makeSpan (/instr/castWrap U32 start) (/instr/castWrap U32 self.pos)
+                    }
+
+                self.restore start
+                self.fail start start "unrecognized token in input"
+                null
+
+private flushTriviaToStream = fun
+    R: Region
+    out: ptr $Rs (tk/TokenStream R)
+    pending: ptr $Rt (/mem/ArrayList R tk/Lexeme)
+    split_idx: opt USize
+    sem_lex: opt tk/Lexeme
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    triv_sl = pending.slice ()
+    when sem_lex is val lex.
+        tok_count = out.tokens.len ()
+        leading_start : USize = if tok_count == 0. 0 else split_idx orelse triv_sl.len
+
+        when tok_count > 0 and leading_start > 0.
+            t_start = out.trivia.len ()
+            i = local USize 0
+            while i < leading_start.
+                out.trivia.append triv_sl[i]
+                i <- i + 1
+            prev = out.tokens.getPtr (tok_count - 1) catch unreachable
+            prev.trailing <- ids/makeRange t_start leading_start
+
+        l_len = triv_sl.len - leading_start
+        l_range = local ids/empty_range
+        when l_len > 0.
+            l_start = out.trivia.len ()
+            i = local USize leading_start
+            while i < triv_sl.len.
+                out.trivia.append triv_sl[i]
+                i <- i + 1
+            l_range <- ids/makeRange l_start l_len
+
+        out.tokens.append tk/Token{
+            .semantic = lex
+            .leading = l_range
+            .trailing = ids/empty_range
+        }
+        pending.clear ()
+        return
+
+    ;; EOF flush of remaining trivia
+    when triv_sl.len == 0. return
+    t_start = out.trivia.len ()
+    i = local USize 0
+    while i < triv_sl.len.
+        out.trivia.append triv_sl[i]
+        i <- i + 1
+    trange = ids/makeRange t_start triv_sl.len
+    tok_count = out.tokens.len ()
+    if tok_count > 0.
+        prev = out.tokens.getPtr (tok_count - 1) catch unreachable
+        prev.trailing <- trange
+    else
+        out.tokens.append tk/Token{
+            .semantic = tk/lexeme_sentinel
+            .leading = trange
+            .trailing = ids/empty_range
+        }
+    pending.clear ()
+
+;;; fail-fast lexing of a source file
+public scanSource = fun
+    R: Region
+    source_id: ids/SourceId
+    sf: ptr $Rs (sp/SourceFile R)
+-> tk/TokenStream R with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Reject
+    /ctrl/Err
+].
+    out = local (tk/TokenStream R).init source_id
+    unwind defer out.deinit ()
+
+    pending = local (/mem/ArrayList R tk/Lexeme).empty
+    defer pending.deinit ()
+
+    cur = local (LexCursor R){
+        .source_id = source_id
+        .bytes = sf.contentSlice ()
+        .pos = 0
+    }
+    split_idx = local (opt USize) null
+
+    loop do
+        lex = cur.nextLexeme () orelse break
+        if tk/tagKind lex.id.tag == .trivia.
+            pending.append lex
+            when lex.id.tag == .linebreak and split_idx == null.
+                split_idx <- pending.len ()
+        else
+            flushTriviaToStream R @out @pending split_idx lex
+            split_idx <- null
+
+    flushTriviaToStream R @out @pending split_idx null
+    out
+
+;;; multi-error recovering lexing of a source file
+public scanSourceRecovering = fun
+    R: Region
+    source_id: ids/SourceId
+    sf: ptr $Rs (sp/SourceFile R)
+-> tk/TokenStream R with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Reject
+    /ctrl/Err
+].
+    out = local (tk/TokenStream R).init source_id
+    unwind defer out.deinit ()
+
+    pending = local (/mem/ArrayList R tk/Lexeme).empty
+    defer pending.deinit ()
+
+    cur = local (LexCursor R){
+        .source_id = source_id
+        .bytes = sf.contentSlice ()
+        .pos = 0
+    }
+    split_idx = local (opt USize) null
+    had_err = local false
+
+    while not cur.isEof ().
+        before = cur.save ()
+        maybe_lex = cur.nextLexeme () catch do
+            had_err <- true
+            when cur.save () == before.
+                when cur.nextCp () == null and cur.pos < cur.bytes.len.
+                    cur.pos <- cur.pos + 1
+            continue
+        lex = maybe_lex orelse break
+        if tk/tagKind lex.id.tag == .trivia.
+            pending.append lex
+            when lex.id.tag == .linebreak and split_idx == null.
+                split_idx <- pending.len ()
+        else
+            flushTriviaToStream R @out @pending split_idx lex
+            split_idx <- null
+
+    when had_err. unwind ()
+    flushTriviaToStream R @out @pending split_idx null
+    out
+
+;;; Best-effort recovering lexing that always returns the scanned token stream even when lexical errors occur
+;;; (used by LSP semantic tokens and comment folding so mid-edit syntax errors never blank highlighting).
+public scanSourceLenient = fun
+    R: Region
+    source_id: ids/SourceId
+    sf: ptr $Rs (sp/SourceFile R)
+-> tk/TokenStream R with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, dg/DiagSink R, /ctrl/Err].
+    out = local (tk/TokenStream R).init source_id
+    unwind defer out.deinit ()
+
+    pending = local (/mem/ArrayList R tk/Lexeme).empty
+    defer pending.deinit ()
+
+    cur = local (LexCursor R){
+        .source_id = source_id
+        .bytes = sf.contentSlice ()
+        .pos = 0
+    }
+    split_idx = local (opt USize) null
+
+    while not cur.isEof ().
+        before = cur.save ()
+        maybe_lex = cur.nextLexeme () catch do
+            when cur.save () == before.
+                when cur.nextCp () == null and cur.pos < cur.bytes.len.
+                    cur.pos <- cur.pos + 1
+            continue
+        lex = maybe_lex orelse break
+        if tk/tagKind lex.id.tag == .trivia.
+            pending.append lex
+            when lex.id.tag == .linebreak and split_idx == null.
+                split_idx <- pending.len ()
+        else
+            flushTriviaToStream R @out @pending split_idx lex
+            split_idx <- null
+
+    flushTriviaToStream R @out @pending split_idx null
+    out

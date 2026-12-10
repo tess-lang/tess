@@ -1,0 +1,482 @@
+;;; Shared Wasm32 Emitter module state & constant serializer
+
+mids = ~/mir/ids
+mty = ~/mir/types
+mmod = ~/mir/module
+enc = ~/wasm/enc
+abi = ~/wasm/abi
+sc = ~/wasm/soft_core
+
+public cont_slab_bytes : U32 = 32768
+public cont_slab_shift : U32 = 15
+public cont_slab_count : U32 = 32
+
+public f32_qnan : F32 = /refl/bitCast F32 (U32 0x7FC0_0000)
+public f64_qnan : F64 = /refl/bitCast F64 (U64 0x7FF8_0000_0000_0000)
+
+public EmitOptions = struct {
+    .stack_size_bytes: U32 = 65536
+    .extra_heap_pages: U32 = 1
+    .export_tags: Bool = true
+    .optimize: Bool = false
+}
+
+public StaticMemLoc = struct {
+    .memory: mids/MemoryId = mids/MemoryId.fromUSize 0
+    .addr: U32 = 0
+}
+
+public GlobalLoc = union [/attr/tagged] {
+    .void_loc: ()
+    .wasm_global: U32
+    .static_mem: StaticMemLoc
+}
+
+public ExtraDataSeg = fun R: Region -> Type.
+    struct {
+        .memory: mids/MemoryId = mids/MemoryId.fromUSize 0
+        .offset: U32 = 0
+        .bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    }
+
+public EmitterState = fun R: Region -> Type.
+    newtype struct {
+        .opts: EmitOptions = EmitOptions{}
+        .types: enc/TypeRegistry R = (enc/TypeRegistry R).empty
+
+        ;; Memory mapping (`MemoryId -> wasm_mem_idx`)
+        .mem_map: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .imported_mems: /mem/ArrayList R mids/MemoryId = (/mem/ArrayList R mids/MemoryId).empty
+        .defined_mems: /mem/ArrayList R mids/MemoryId = (/mem/ArrayList R mids/MemoryId).empty
+        .mem_initial_pages: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+
+        ;; Function mapping (`FuncId -> wasm_func_idx`)
+        .func_map: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .func_abis: /mem/ArrayList R (abi/FuncAbi R) = (/mem/ArrayList R (abi/FuncAbi R)).empty
+        .func_type_idxs: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .imported_funcs: /mem/ArrayList R mids/FuncId = (/mem/ArrayList R mids/FuncId).empty
+        .defined_funcs: /mem/ArrayList R mids/FuncId = (/mem/ArrayList R mids/FuncId).empty
+
+        ;; Tag mapping (`TagId -> wasm_tag_idx`, always 1:1)
+        .tag_reprs: /mem/ArrayList R abi/TagPayloadRepr = (/mem/ArrayList R abi/TagPayloadRepr).empty
+        .tag_reply_reprs: /mem/ArrayList R abi/TagPayloadRepr = (/mem/ArrayList R abi/TagPayloadRepr).empty
+        .tag_type_idxs: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+
+        ;; Continuation type mapping (`MirTypeId(.cont_ref) -> wasm cont type idx`)
+        .cont_type_idxs: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+
+        ;; Indirect call table (`table 0 funcref`) & declarative `ref.func` list
+        .table_slot_map: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .table_wasm_funcs: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .has_indirect_calls: Bool = false
+        .declared_wasm_funcs: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+
+        ;; Globals & Memory 0 layout
+        .sp_global_idx: U32 = 0
+        .heap_base_global_idx: U32 = 1
+        .stack_limit_global_idx: U32 = 2
+        .has_wasmfx: Bool = false
+        .cont_slab_mask_global_idx: U32 = 3
+        .stack_limit: U32 = 0
+        .stack_top: U32 = 0
+        .cont_slab_top: U32 = 0
+        .heap_base: U32 = 0
+        .default_mem_wasm_idx: U32 = 0
+        .global_locs: /mem/ArrayList R GlobalLoc = (/mem/ArrayList R GlobalLoc).empty
+        .wasm_user_globals: /mem/ArrayList R mids/GlobalId = (/mem/ArrayList R mids/GlobalId).empty
+        .exported_static_globals: /mem/ArrayList R (opt U32) = (/mem/ArrayList R (opt U32)).empty
+        .static_addr_globals: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .ev_wasm_globals: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .extra_data: /mem/ArrayList R (ExtraDataSeg R) = (/mem/ArrayList R (ExtraDataSeg R)).empty
+
+        ;; Lazily emitted soft-float & wide-int helpers
+        .soft_helper_map: array 39 (opt U32) = [
+            null, null, null, null, null, null, null, null
+            null, null, null, null, null, null, null, null
+            null, null, null, null, null, null, null, null
+            null, null, null, null, null, null, null, null
+            null, null, null, null, null, null, null
+        ]
+        .helper_type_idxs: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .helper_bodies: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    } with
+        init = fun
+            num_mems: USize
+            num_funcs: USize
+            num_tags: USize
+            num_types: USize
+            num_globals: USize
+            opts: EmitOptions
+        -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            st = local Self{ .opts = opts }
+            ok = local false
+            defer when not ok. st.deinit ()
+
+            i = local USize 0
+            while i < num_mems.
+                st.mem_map.append 0
+                st.mem_initial_pages.append 0
+                i <- i + 1
+
+            i <- 0
+            while i < num_funcs.
+                st.func_map.append 0
+                st.func_abis.append (abi/FuncAbi R).empty
+                st.func_type_idxs.append 0
+                st.table_slot_map.append 0
+                i <- i + 1
+
+            i <- 0
+            while i < num_tags.
+                st.tag_reprs.append .void_rep
+                st.tag_reply_reprs.append .void_rep
+                st.tag_type_idxs.append 0
+                i <- i + 1
+
+            i <- 0
+            while i < num_types.
+                st.cont_type_idxs.append 0
+                i <- i + 1
+
+            i <- 0
+            while i < num_globals.
+                st.global_locs.append .void_loc
+                st.exported_static_globals.append null
+                i <- i + 1
+
+            ok <- true
+            st
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.types.deinit ()
+            self.mem_map.deinit ()
+            self.imported_mems.deinit ()
+            self.defined_mems.deinit ()
+            self.mem_initial_pages.deinit ()
+            self.func_map.deinit ()
+            nfa = self.func_abis.len ()
+            i = local USize 0
+            while i < nfa.
+                fap = self.func_abis.getPtr i catch unreachable
+                fap.deinit ()
+                i <- i + 1
+            self.func_abis.deinit ()
+            self.func_type_idxs.deinit ()
+            self.imported_funcs.deinit ()
+            self.defined_funcs.deinit ()
+            self.tag_reprs.deinit ()
+            self.tag_reply_reprs.deinit ()
+            self.tag_type_idxs.deinit ()
+            self.cont_type_idxs.deinit ()
+            self.table_slot_map.deinit ()
+            self.table_wasm_funcs.deinit ()
+            self.declared_wasm_funcs.deinit ()
+            self.global_locs.deinit ()
+            self.wasm_user_globals.deinit ()
+            self.exported_static_globals.deinit ()
+            self.static_addr_globals.deinit ()
+            self.ev_wasm_globals.deinit ()
+            ned = self.extra_data.len ()
+            i <- 0
+            while i < ned.
+                edp = self.extra_data.getPtr i catch unreachable
+                edp.bytes.deinit ()
+                i <- i + 1
+            self.extra_data.deinit ()
+            self.helper_type_idxs.deinit ()
+            nhb = self.helper_bodies.len ()
+            i <- 0
+            while i < nhb.
+                hbp = self.helper_bodies.getPtr i catch unreachable
+                hbp.deinit ()
+                i <- i + 1
+            self.helper_bodies.deinit ()
+
+        wasmMemIdx = fun self: ptr $R2 Self, id: mids/MemoryId -> U32 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.mem_map[id.toUSize ()]
+
+        wasmFuncIdx = fun self: ptr $R2 Self, id: mids/FuncId -> U32 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.func_map[id.toUSize ()]
+
+        wasmTagIdx = fun self: ptr $R2 Self, id: mids/TagId -> U32 with [/mem/Read R2].
+            self
+            id.raw ()
+
+        tableSlot = fun self: ptr $R2 Self, id: mids/FuncId -> U32 with [/mem/Read R2, /mem/Read R].
+            self.table_slot_map[id.toUSize ()]
+
+public alignUp = fun v: U32, a: U32 -> U32.
+    (v + (a - 1)) band bnot a - 1
+
+public emitZeroConst = fun sec: ptr $Rb (enc/Buf $Rbuf), vt: enc/ValType -> ()
+    with [/mem/ReadWrite Rb, /mem/ReadWrite Rbuf, /mem/Alloc Rbuf, /ctrl/Err].
+        match vt.
+            .i32 => sec.i32Const 0
+            .i64 => sec.i64Const 0
+            .f32 => sec.f32Const 0.0
+            .f64 => sec.f64Const 0.0
+            _ => unreachable
+
+public emitPoisonConst = fun sec: ptr $Rb (enc/Buf $Rbuf), vt: enc/ValType -> ()
+    with [/mem/ReadWrite Rb, /mem/ReadWrite Rbuf, /mem/Alloc Rbuf, /ctrl/Err].
+        match vt.
+            .i32 => sec.i32Const (/refl/bitCast I32 (U32 0xAAAA_AAAA))
+            .i64 => sec.i64Const (/refl/bitCast I64 (U64 0xAAAA_AAAA_AAAA_AAAA))
+            .f32 => sec.f32Const f32_qnan
+            .f64 => sec.f64Const f64_qnan
+            _ => unreachable
+
+private writeU16Le = fun dst: ptr $Rd slice U8, off: USize, v: U16 -> () with [/mem/ReadWrite Rd].
+    dst[off] <- /instr/castWrap U8 v
+    dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+
+private writeU32Le = fun dst: ptr $Rd slice U8, off: USize, v: U32 -> () with [/mem/ReadWrite Rd].
+    dst[off] <- /instr/castWrap U8 v
+    dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+    dst[off + 2] <- /instr/castWrap U8 (v bshr 16)
+    dst[off + 3] <- /instr/castWrap U8 (v bshr 24)
+
+private writeU64Le = fun dst: ptr $Rd slice U8, off: USize, v: U64 -> () with [/mem/ReadWrite Rd].
+    dst[off] <- /instr/castWrap U8 v
+    dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+    dst[off + 2] <- /instr/castWrap U8 (v bshr 16)
+    dst[off + 3] <- /instr/castWrap U8 (v bshr 24)
+    dst[off + 4] <- /instr/castWrap U8 (v bshr 32)
+    dst[off + 5] <- /instr/castWrap U8 (v bshr 40)
+    dst[off + 6] <- /instr/castWrap U8 (v bshr 48)
+    dst[off + 7] <- /instr/castWrap U8 (v bshr 56)
+
+public fillUndefBytes = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    ty: mids/MirTypeId
+    dst: ptr $Rd slice U8
+-> () with [/mem/Read Rm, /mem/Read Rmod, /mem/ReadWrite Rd].
+    entry = mod.getType ty
+    when entry.kind is .float_ty ft.
+        match ft.
+            .f16 => when dst.len >= 2. writeU16Le dst 0 0x7E00
+            .f32 => when dst.len >= 4. writeU32Le dst 0 (/refl/bitCast U32 f32_qnan)
+            .f64 => when dst.len >= 8. writeU64Le dst 0 (/refl/bitCast U64 f64_qnan)
+            .f128 => when dst.len >= 16.
+                writeU64Le dst 0 0
+                writeU64Le dst 8 0x7FFF_8000_0000_0000
+        return
+    /mem/fill dst (U8 0xAA)
+
+public normalizeConstI32 = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    ty: mids/MirTypeId
+    v: I256
+-> I32 with [/mem/Read Rm, /mem/Read Rmod].
+    raw = /instr/castWrap U32 (/refl/bitCast U256 v)
+    info = abi/intInfo mod ty orelse return /refl/bitCast I32 raw
+    when info.bits >= 32. return /refl/bitCast I32 raw
+    shift = 32 - info.bits
+    if info.signed.
+        s = /refl/bitCast I32 (raw bshl U32 shift)
+        s bshr (I32 shift)
+    else
+        mask = (U32 1 bshl U32 info.bits) - 1
+        /refl/bitCast I32 (raw band mask)
+
+public normalizeConstI64 = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    ty: mids/MirTypeId
+    v: I256
+-> I64 with [/mem/Read Rm, /mem/Read Rmod].
+    raw = /instr/castWrap U64 (/refl/bitCast U256 v)
+    info = abi/intInfo mod ty orelse return /refl/bitCast I64 raw
+    when info.bits >= 64. return /refl/bitCast I64 raw
+    shift = 64 - info.bits
+    if info.signed.
+        s = /refl/bitCast I64 (raw bshl U64 shift)
+        s bshr (I64 shift)
+    else
+        mask = (U64 1 bshl U64 info.bits) - 1
+        /refl/bitCast I64 (raw band mask)
+
+;;; Serializes a MIR `ConstValue` of type `ty` into exact little-endian bytes according to `Tess.Layout`
+public serializeConstBytes = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rst (EmitterState $Rs)
+    ty: mids/MirTypeId
+    cid: mids/ConstId
+    dst: ptr $Rd slice U8
+-> () with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rs, /mem/Read Rst, /mem/ReadWrite Rd].
+    entry = mod.getType ty
+    when mty/entryIsZeroSized entry or dst.len == 0. return
+
+    c = mod.getConst cid
+    match c.
+        .unit => ()
+        .undef => when mod.safety == .safe. fillUndefBytes mod ty dst
+        .bool_val b => dst[0] <- if b. U8 1 else U8 0
+        .int_val idx => do
+            v = mod.getConstInt idx
+            u = /refl/bitCast U256 v
+            n = if dst.len < 32. dst.len else USize 32
+            i = local USize 0
+            while i < n.
+                dst[i] <- /instr/castWrap U8 (u bshr U256 (i * 8))
+                i <- i + 1
+            when abi/intInfo mod ty is val info.
+                rem_bits = info.bits % 8
+                when rem_bits != 0.
+                    top_idx = USize ((info.bits - 1) / 8)
+                    when top_idx < dst.len.
+                        if info.signed.
+                            sh = I32 (32 - rem_bits)
+                            ext = (I32 dst[top_idx] bshl sh) bshr sh
+                            dst[top_idx] <- /instr/castWrap U8 ext
+                        else
+                            mask = (U8 1 bshl /instr/castWrap U8 rem_bits) - 1
+                            dst[top_idx] <- dst[top_idx] band mask
+        .float_val idx => do
+            v = mod.getConstFloat idx
+            when entry.kind is .float_ty ft.
+                match ft.
+                    .f16 => when dst.len >= 2.
+                        h = /refl/convert F16 v
+                        writeU16Le dst 0 (/refl/bitCast U16 h)
+                    .f32 => when dst.len >= 4.
+                        f = /refl/convert F32 v
+                        writeU32Le dst 0 (/refl/bitCast U32 f)
+                    .f64 => when dst.len >= 8.
+                        d = /refl/convert F64 v
+                        writeU64Le dst 0 (/refl/bitCast U64 d)
+                    .f128 => when dst.len >= 16.
+                        bits = /refl/bitCast U128 v
+                        writeU64Le dst 0 (/instr/castWrap U64 bits)
+                        writeU64Le dst 8 (/instr/castWrap U64 (bits bshr 64))
+        .null_val => /mem/fill dst (U8 0)
+        .func_ref fid => when dst.len >= 4. writeU32Le dst 0 (st.tableSlot fid)
+        .data_ptr dp => do
+            seg = mod.getData dp.data
+            addr_val = seg.offset + dp.byte_offset
+            tmp = local (array 4 U8) undefined
+            writeU32Le tmp[0 ..< 4] 0 addr_val
+            n = if dst.len < 4. dst.len else USize 4
+            i = local USize 0
+            while i < n.
+                dst[i] <- tmp[i]
+                i <- i + 1
+        .slice_val sl => do
+            seg = mod.getData sl.data
+            ptmp = local (array 4 U8) undefined
+            ltmp = local (array 4 U8) undefined
+            writeU32Le ptmp[0 ..< 4] 0 (seg.offset + sl.byte_offset)
+            writeU32Le ltmp[0 ..< 4] 0 (/instr/castWrap U32 sl.len)
+            match entry.kind.
+                .slice_ty st_ty => do
+                    dl = mod.target.layout
+                    pbytes = USize ((mty/slicePtrBits st_ty dl + 7) / 8)
+                    lbytes = USize ((mty/sliceLenBits st_ty dl + 7) / 8)
+                    loff = USize (mty/sliceLenByteOffset st_ty dl)
+                    when pbytes <= dst.len.
+                        i = local USize 0
+                        while i < pbytes.
+                            dst[i] <- ptmp[i]
+                            i <- i + 1
+                    when loff + lbytes <= dst.len.
+                        i = local USize 0
+                        while i < lbytes.
+                            dst[loff + i] <- ltmp[i]
+                            i <- i + 1
+                .ptr_ty _ | .buffer_ty _ => do
+                    n = if dst.len < 4. dst.len else USize 4
+                    i = local USize 0
+                    while i < n.
+                        dst[i] <- ptmp[i]
+                        i <- i + 1
+                _ => when dst.len >= 8.
+                    i = local USize 0
+                    while i < 4.
+                        dst[i] <- ptmp[i]
+                        dst[4 + i] <- ltmp[i]
+                        i <- i + 1
+        .aggregate rng => do
+            elems = mod.getConstAggregate rng
+            match entry.kind.
+                .struct_ty sty => do
+                    flds = mod.types.getStructFields sty.fields
+                    if sty.kind == .standard.
+                        fi = local USize 0
+                        while fi < flds.len and fi < elems.len.
+                            fentry = mod.getType flds[fi].ty
+                            off = /instr/castWrap USize (flds[fi].bit_offset / 8)
+                            sz = /instr/castWrap USize (mty/entryByteSize fentry)
+                            when off + sz <= dst.len.
+                                serializeConstBytes mod st flds[fi].ty elems[fi] dst[off ..< (off + sz)]
+                            fi <- fi + 1
+                    else
+                        /mem/fill dst (U8 0)
+                        fi = local USize 0
+                        while fi < flds.len and fi < elems.len.
+                            fentry = mod.getType flds[fi].ty
+                            fbits = /instr/castWrap USize fentry.layout.size_bits
+                            when fbits > 0.
+                                fbytes = /instr/castWrap USize (mty/entryByteSize fentry)
+                                when fbytes <= 32.
+                                    fbuf = local (array 32 U8) undefined
+                                    /mem/fill fbuf[0 ..< 32] (U8 0)
+                                    serializeConstBytes mod st flds[fi].ty elems[fi] fbuf[0 ..< fbytes]
+                                    b = local USize 0
+                                    while b < fbits.
+                                        when (fbuf[b / 8] bshr /instr/castWrap U8 (b % 8)) band 1 != 0.
+                                            dst_bit = /instr/castWrap USize flds[fi].bit_offset + b
+                                            when dst_bit / 8 < dst.len.
+                                                dst[dst_bit / 8] <- dst[dst_bit / 8] bor (U8 1 bshl /instr/castWrap U8 (dst_bit % 8))
+                                        b <- b + 1
+                            fi <- fi + 1
+                .array_ty arr => do
+                    elem_sz = /instr/castWrap USize (mty/entryByteSize (mod.getType arr.elem))
+                    stride = /instr/castWrap USize arr.stride_bytes
+                    i = local USize 0
+                    while i < elems.len.
+                        off = i * stride
+                        when off + elem_sz <= dst.len.
+                            serializeConstBytes mod st arr.elem elems[i] dst[off ..< (off + elem_sz)]
+                        i <- i + 1
+                    when arr.sentinel is val sent_cid.
+                        sent_off = /instr/castWrap USize arr.len * stride
+                        when sent_off + elem_sz <= dst.len.
+                            serializeConstBytes mod st arr.elem sent_cid dst[sent_off ..< (sent_off + elem_sz)]
+                .vec_ty v => do
+                    elem_entry = mod.getType v.elem
+                    elem_bits = /instr/castWrap USize elem_entry.layout.size_bits
+                    if elem_bits > 0 and elem_bits % 8 != 0.
+                        /mem/fill dst (U8 0)
+                        fbytes = /instr/castWrap USize (mty/entryByteSize elem_entry)
+                        i = local USize 0
+                        while i < elems.len.
+                            when fbytes <= 32.
+                                fbuf = local (array 32 U8) undefined
+                                /mem/fill fbuf[0 ..< 32] (U8 0)
+                                serializeConstBytes mod st v.elem elems[i] fbuf[0 ..< fbytes]
+                                b = local USize 0
+                                while b < elem_bits.
+                                    when (fbuf[b / 8] bshr /instr/castWrap U8 (b % 8)) band 1 != 0.
+                                        dst_bit = i * elem_bits + b
+                                        when dst_bit / 8 < dst.len.
+                                            dst[dst_bit / 8] <- dst[dst_bit / 8] bor (U8 1 bshl /instr/castWrap U8 (dst_bit % 8))
+                                    b <- b + 1
+                            i <- i + 1
+                    else
+                        elem_sz = /instr/castWrap USize (mty/entryByteSize elem_entry)
+                        i = local USize 0
+                        while i < elems.len.
+                            off = i * elem_sz
+                            when off + elem_sz <= dst.len.
+                                serializeConstBytes mod st v.elem elems[i] dst[off ..< (off + elem_sz)]
+                            i <- i + 1
+                _ => ()

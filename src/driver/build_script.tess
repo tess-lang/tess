@@ -1,0 +1,787 @@
+;;; Tier 2 effectful `build.tess` script runner
+;;;
+;;; Compiles the `build.tess` file linked via `.build = "build.tess"` in `package.tess`
+;;; to Wasm32 and executes its exported `public build` function inside a sandboxed
+;;; Wasmtime instance with deny-all default host capabilities and controlled
+;;; `tess_build/*` host handlers confined to `root_dir` (read) and `out_dir` (write).
+
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+proj = ~/core/project
+tm = ~/ir/term
+irmod = ~/ir/module
+elab = ~/sema/elab/elab
+mmod = ~/mir/module
+mver = ~/mir/verify
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+wem = ~/wasm/emitter
+cli = ~/driver/cli
+mm = ~/driver/module_meta
+WT = ~/driver/wasmtime_ffi
+wrt = ~/driver/wasm_rt
+hcb = ~/driver/host_callbacks
+app = ~/driver/app
+
+public isSafeRelativePath = fun rel: ptr $R slice U8 -> Bool with [/mem/Read R].
+    when rel.len == 0. return false
+    when /str/indexOfByte rel 0 != null. return false
+    when rel[0] == '/' or rel[0] == '\\'. return false
+    ;; Reject drive-letter prefixes such as `C:` or `c:\foo`
+    when rel.len >= 2 and rel[1] == ':'.
+        c0 = rel[0]
+        when (c0 >= 'A' and c0 <= 'Z') or (c0 >= 'a' and c0 <= 'z').
+            return false
+    ;; Reject any `/` or `\` separated segment equal to `".."`
+    i = local USize 0
+    while i < rel.len.
+        while i < rel.len, rel[i] == '/' or rel[i] == '\\'.
+            i <- i + 1
+        start : USize = i
+        while i < rel.len, rel[i] != '/' and rel[i] != '\\'.
+            i <- i + 1
+        when i - start == 2 and rel[start] == '.' and rel[start + 1] == '.'.
+            return false
+    true
+
+private isSepChar = fun c: U8 -> Bool.
+    c == '/' or c == '\\'
+
+private hasDanglingSymlinkInSuffix = fun
+    base_dir: ptr $Rb slice U8
+    suffix: ptr $Rs slice U8
+-> Bool with [
+    /mem/Read Rb
+    /mem/Read Rs
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /fs/FsRead 'C
+    /ctrl/Err
+].
+    probe = local (/mem/ArrayList 'C U8).empty
+    defer probe.deinit ()
+    probe.appendSlice base_dir
+    pos = local USize 0
+    while pos < suffix.len.
+        while pos < suffix.len, isSepChar suffix[pos].
+            pos <- pos + 1
+        when pos >= suffix.len. break
+        start : USize = pos
+        while pos < suffix.len, not isSepChar suffix[pos].
+            pos <- pos + 1
+        seg = suffix[start ..< pos]
+        when probe.len () > 0 and not isSepChar (probe.slice ())[probe.len () - 1].
+            probe.append '/'
+        probe.appendSlice seg
+        lst_opt : opt /fs/FileStat = (/fs/lstat 'C (probe.slice ())) catch null
+        when lst_opt is val lst, lst.kind == .symlink.
+            return true
+    false
+
+;;; Canonicalize `candidate` (resolving its deepest existing ancestor via `realpath`) and verify it stays inside `root_dir`.
+private isPathInsideRoot = fun root_dir: ptr $Rr slice U8, candidate: ptr $Rc slice U8 -> Bool
+    with [/mem/Read Rr, /mem/Read Rc, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop].
+        when /str/indexOfByte root_dir 0 != null or /str/indexOfByte candidate 0 != null.
+            return false
+        do
+            (/fs/hostFsRead 'C).run. fun ().
+                root_real = (/fs/realpath 'C root_dir) catch return false
+                defer /mem/free root_real
+                cand_canon = local (/mem/ArrayList 'C U8).empty
+                defer cand_canon.deinit ()
+                direct_opt : opt ptr 'C slice U8 = (/fs/realpath 'C candidate) catch null
+                if direct_opt is val dr.
+                    defer /mem/free dr
+                    cand_canon.appendSlice dr
+                else
+                    ;; Reject a dangling symlink directly at `candidate`
+                    lst_direct : opt /fs/FileStat = (/fs/lstat 'C candidate) catch null
+                    when lst_direct is val ld, ld.kind == .symlink.
+                        return false
+                    cur = local candidate
+                    found = local false
+                    loop do
+                        parent = /fs/pathDirname cur
+                        when parent.len == 0 or parent.len == cur.len. break
+                        p_real_opt : opt ptr 'C slice U8 = (/fs/realpath 'C parent) catch null
+                        when p_real_opt is val pr.
+                            defer /mem/free pr
+                            suffix = candidate[parent.len ..< candidate.len]
+                            when hasDanglingSymlinkInSuffix pr suffix.
+                                return false
+                            cand_canon.appendSlice pr
+                            when suffix.len > 0.
+                                if pr.len > 0 and isSepChar pr[pr.len - 1] and isSepChar suffix[0].
+                                    cand_canon.appendSlice suffix[1 ..< suffix.len]
+                                else
+                                    when
+                                        not isSepChar suffix[0]
+                                        pr.len == 0 or not isSepChar pr[pr.len - 1]
+                                    .
+                                        cand_canon.append '/'
+                                    cand_canon.appendSlice suffix
+                            found <- true
+                            break
+                        cur <- parent
+                    unless found. return false
+                cs = cand_canon.slice ()
+                r_end = local root_real.len
+                while r_end > 1, isSepChar root_real[r_end - 1]. r_end <- r_end - 1
+                rt = root_real[0 ..< r_end]
+                when cs.len < rt.len. return false
+                unless /str/eql cs[0 ..< rt.len] rt. return false
+                cs.len == rt.len or isSepChar cs[rt.len] or (rt.len == 1 and isSepChar rt[0])
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+
+private BuildHostState = newtype struct {
+    .std_host: ptr 'C hcb/HostState
+    .root_dir: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .out_dir: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .src_dir: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .pkg_name: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .deps: /mem/ArrayList 'C (proj/DepPackage 'C) = (/mem/ArrayList 'C (proj/DepPackage 'C)).empty
+    .has_stdlib_root: Bool = false
+    .stdlib_root: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .step_name: ptr 'Constant slice U8 = "default"
+    .safety: tgt/SafetyMode = .safe
+    .verify_mir: Bool = true
+    .stack_size_bytes: U32 = 65536
+    .extra_heap_pages: U32 = 1
+    .export_tags: Bool = true
+    .optimize: Bool = false
+} with
+    deinit = fun self: ptr $Rs Self -> () with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+    ].
+        self.root_dir.deinit ()
+        self.out_dir.deinit ()
+        self.src_dir.deinit ()
+        self.pkg_name.deinit ()
+        ds = self.deps.slice ()
+        i = local USize 0
+        while i < ds.len.
+            ds[i].deinit ()
+            i <- i + 1
+        self.deps.deinit ()
+        self.stdlib_root.deinit ()
+
+    copyFrom = fun
+        self: ptr $Rs Self
+        man: ptr $Rm (proj/Manifest $R)
+        stdlib_root: opt ptr R slice U8
+    -> () with [
+        /mem/ReadWrite Rs
+        /mem/Read Rm
+        /mem/Read R
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /ctrl/Err
+    ].
+        self.root_dir.appendSlice (man.root_dir.slice ())
+        self.out_dir.appendSlice (man.out_dir.slice ())
+        self.src_dir.appendSlice (man.src_dir.slice ())
+        self.pkg_name.appendSlice (man.name.slice ())
+        ds = man.deps.slice ()
+        di = local USize 0
+        while di < ds.len.
+            dp = local (proj/DepPackage 'C){}
+            dp_ok = local false
+            defer when not dp_ok. dp.deinit ()
+            dp.name.appendSlice (ds[di].name.slice ())
+            dp.root_dir.appendSlice (ds[di].root_dir.slice ())
+            dp.src_dir.appendSlice (ds[di].src_dir.slice ())
+            dp.package_name.appendSlice (ds[di].package_name.slice ())
+            self.deps.append dp
+            dp_ok <- true
+            di <- di + 1
+        when stdlib_root is val sr.
+            self.stdlib_root.appendSlice sr
+            self.has_stdlib_root <- true
+
+private HostCb = fun (
+    env: opt ptr 'C Opaque
+    caller: opt ptr 'C Opaque
+    args: opt ptr 'C buffer WT/TessVal
+    nargs: USize
+    results: opt ptr 'C buffer WT/TessVal
+    nresults: USize
+    err_buf: opt ptr 'C buffer U8
+    err_cap: USize
+    err_len: opt ptr 'C USize
+) -> Bool with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'C, /host/Interop]
+
+private stateFromEnv = fun env: opt ptr 'C Opaque -> ptr 'C BuildHostState.
+    /unsafe/eraseAction (/refl/bitCast (ptr 'C BuildHostState) (env orelse unreachable))
+
+private argU32 = fun args: opt ptr 'C buffer WT/TessVal, nargs: USize, idx: USize -> U32
+    with [/mem/Read 'C].
+        when idx >= nargs. return U32 0
+        when args is val a.
+            sl = /unsafe/eraseAction a[0 ..< nargs]
+            return wrt/asU32 (wrt/fromRawVal sl[idx])
+        U32 0
+
+private setResI32 = fun results: opt ptr 'C buffer WT/TessVal, nresults: USize, idx: USize, v: I32 -> ()
+    with [/mem/Write 'C].
+        when idx < nresults, results is val r.
+            sl = /unsafe/eraseAction r[0 ..< nresults]
+            sl[idx] <- wrt/toRawVal (wrt/valI32 v)
+
+private setResU32 = fun results: opt ptr 'C buffer WT/TessVal, nresults: USize, idx: USize, v: U32 -> ()
+    with [/mem/Write 'C].
+        when idx < nresults, results is val r.
+            sl = /unsafe/eraseAction r[0 ..< nresults]
+            sl[idx] <- wrt/toRawVal (wrt/valU32 v)
+
+private memSliceRange = fun mem: wrt/MemSlice, off: U32, len: U32 -> opt ptr 'C slice U8.
+    start = /instr/castWrap USize off
+    sz = /instr/castWrap USize len
+    when sz > mem.len or start > mem.len - sz. return null
+    when sz == 0. return /mem/emptySlice 'C U8
+    p = mem.ptr orelse return null
+    /unsafe/eraseAction p[start ..< start + sz]
+
+private runCb = fun
+    err_buf: opt ptr 'C buffer U8
+    err_cap: USize
+    err_len: opt ptr 'C USize
+    body: fun () -> () with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ]
+-> Bool with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'C, /host/Interop].
+    do
+        /c/c_allocator.run. fun (). body ()
+        true
+    where
+        /ctrl/Err => fun e: /ctrl/Error -> Bool.
+            wrt/writeCallbackErr e.msg err_buf err_cap err_len
+
+private compileWasmInProcess = fun
+    st: ptr 'C BuildHostState
+    entry_full: ptr 'C slice U8
+    out_full: ptr 'C slice U8
+-> Bool with [
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /fs/FsRead 'C
+    /fs/FsWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    sub_cdb = local (db/CompilerDb 'C).init tgt/target_wasm32
+    defer sub_cdb.deinit ()
+
+    sub_dlist = local (dg/DiagList 'C).empty
+    defer sub_dlist.deinit ()
+
+    db/runDiskLoader 'C. fun ().
+        dg/collectDiags 'C (@sub_dlist). fun ().
+            sub_cdb.setPackageRoot (st.src_dir.slice ())
+            sub_cdb.setPackageName (st.pkg_name.slice ())
+            ds = st.deps.slice ()
+            di = local USize 0
+            while di < ds.len.
+                sub_cdb.registerDepPackage
+                    (ds[di].name.slice ())
+                    (ds[di].root_dir.slice ())
+                    (ds[di].src_dir.slice ())
+                    (ds[di].package_name.slice ())
+                di <- di + 1
+            when st.has_stdlib_root.
+                sub_cdb.setStdlibRoot (st.stdlib_root.slice ())
+
+            sub_sid = match sub_cdb.loadSourceResult entry_full.
+                .ok s => s
+                .err le => do
+                    dg/renderSourceLoadErrorWithOpts 'C "build" "source file" entry_full le dg/RenderOptions{} false
+                    return false
+
+            pkg_root_opt : opt ptr 'C slice U8 = if sub_cdb.has_package_root. sub_cdb.packageRootSlice () else null
+            std_root_opt : opt ptr 'C slice U8 = if sub_cdb.has_stdlib_root. sub_cdb.stdlibRootSlice () else null
+            mod_name = local tm/invalid_name
+            when proj/deriveModulePath 'C entry_full pkg_root_opt std_root_opt is val mp_buf.
+                mp = local mp_buf
+                defer mp.deinit ()
+                mod_name <- sub_cdb.intern (mp.slice ())
+
+            pkg_name = if sub_cdb.package_name != tm/invalid_name. sub_cdb.package_name else sub_cdb.intern "main"
+            sub_ir = local elab/elaborateSource 'C @sub_cdb sub_sid mod_name pkg_name true
+            defer sub_ir.deinit ()
+            when sub_dlist.hasErrors (). return false
+
+            lopts = lctx/LowerOptions{
+                .target = tgt/target_wasm32
+                .safety = st.safety
+                .include_tests = false
+                .source_id = sub_sid
+            }
+            sub_mir = local mlow/lowerModule 'C 'C @sub_cdb @sub_ir lopts
+            defer sub_mir.deinit ()
+            when sub_dlist.hasErrors (). return false
+
+            when st.verify_mir.
+                rep = mver/verifyModule 'C @sub_mir
+                unless mver/isOk rep. return false
+
+            sub_wasm = local (wem/emit 'C @sub_mir @sub_cdb.interner wem/EmitOptions{
+                .stack_size_bytes = st.stack_size_bytes
+                .extra_heap_pages = st.extra_heap_pages
+                .export_tags = st.export_tags
+                .optimize = st.optimize
+            })
+            defer sub_wasm.deinit ()
+
+            parent = /fs/pathDirname out_full
+            when parent.len > 0.
+                (/fs/mkdir 'C parent) catch ()
+            /fs/writeFile out_full (sub_wasm.slice ())
+            true
+
+;; 1: tess_build/log(ptr, len) -> ()
+private cbBuildLog: HostCb = fun env, caller, args, nargs, results, nresults, err_buf, err_cap, err_len.
+    runCb err_buf err_cap err_len. fun ().
+        mem0 = wrt/callerMemory caller "memory" orelse /ctrl/fail 'MissingCallerMemory "missing caller memory"
+        msg_ptr = argU32 args nargs 0
+        msg_len = argU32 args nargs 1
+        msg = memSliceRange mem0 msg_ptr msg_len orelse /ctrl/fail 'OutOfBounds "OutOfBounds"
+        /io/stderr.writeAll "[build] "
+        when msg.len > 0.
+            /io/stderr.writeAll msg
+        /io/stderr.writeAll "\n"
+
+;; 2: tess_build/out_dir() -> (ptr, len)
+private cbBuildOutDir: HostCb = fun env, caller, args, nargs, results, nresults, err_buf, err_cap, err_len.
+    st = stateFromEnv env
+    runCb err_buf err_cap err_len. fun ().
+        out_d = st.out_dir.slice ()
+        slen = /instr/castWrap U32 out_d.len
+        alloc_res = st.std_host.bumpAlloc caller slen orelse /ctrl/fail 'OutOfMemory "OutOfMemory"
+        when slen > 0.
+            dst = memSliceRange alloc_res.mem alloc_res.ptr slen orelse /ctrl/fail 'OutOfBounds "OutOfBounds"
+            /mem/move dst out_d
+        setResU32 results nresults 0 alloc_res.ptr
+        setResU32 results nresults 1 slen
+
+;; 3: tess_build/step() -> (ptr, len)
+private cbBuildStep: HostCb = fun env, caller, args, nargs, results, nresults, err_buf, err_cap, err_len.
+    st = stateFromEnv env
+    runCb err_buf err_cap err_len. fun ().
+        slen = /instr/castWrap U32 st.step_name.len
+        alloc_res = st.std_host.bumpAlloc caller slen orelse /ctrl/fail 'OutOfMemory "OutOfMemory"
+        when slen > 0.
+            dst = memSliceRange alloc_res.mem alloc_res.ptr slen orelse /ctrl/fail 'OutOfBounds "OutOfBounds"
+            /mem/move dst st.step_name
+        setResU32 results nresults 0 alloc_res.ptr
+        setResU32 results nresults 1 slen
+
+;; 4: tess_build/write_artifact(pptr, plen, dptr, dlen) -> status
+private cbBuildWriteArtifact: HostCb = fun env, caller, args, nargs, results, nresults, err_buf, err_cap, err_len.
+    st = stateFromEnv env
+    runCb err_buf err_cap err_len. fun ().
+        mem0 = wrt/callerMemory caller "memory" orelse /ctrl/fail 'MissingCallerMemory "missing caller memory"
+        pptr = argU32 args nargs 0
+        plen = argU32 args nargs 1
+        dptr = argU32 args nargs 2
+        dlen = argU32 args nargs 3
+        rel = memSliceRange mem0 pptr plen orelse /ctrl/fail 'OutOfBounds "OutOfBounds"
+        data = memSliceRange mem0 dptr dlen orelse /ctrl/fail 'OutOfBounds "OutOfBounds"
+        unless isSafeRelativePath rel.
+            setResI32 results nresults 0 2
+            return
+        full = /fs/pathJoin 'C (st.out_dir.slice ()) rel
+        defer /mem/free full
+        unless isPathInsideRoot (st.out_dir.slice ()) full.
+            setResI32 results nresults 0 2
+            return
+        ok = do
+            (/fs/hostFsWrite 'C).run. fun ().
+                parent = /fs/pathDirname full
+                when parent.len > 0.
+                    (/fs/mkdir 'C parent) catch ()
+                /fs/writeFile full data
+            true
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+        setResI32 results nresults 0 (if ok. I32 0 else I32 1)
+
+;; 5: tess_build/read_input(pptr, plen) -> (status, ptr, len)
+private cbBuildReadInput: HostCb = fun env, caller, args, nargs, results, nresults, err_buf, err_cap, err_len.
+    st = stateFromEnv env
+    runCb err_buf err_cap err_len. fun ().
+        mem0 = wrt/callerMemory caller "memory" orelse /ctrl/fail 'MissingCallerMemory "missing caller memory"
+        pptr = argU32 args nargs 0
+        plen = argU32 args nargs 1
+        rel = memSliceRange mem0 pptr plen orelse /ctrl/fail 'OutOfBounds "OutOfBounds"
+        unless isSafeRelativePath rel.
+            setResI32 results nresults 0 2
+            setResI32 results nresults 1 0
+            setResI32 results nresults 2 0
+            return
+        full = /fs/pathJoin 'C (st.root_dir.slice ()) rel
+        defer /mem/free full
+        unless isPathInsideRoot (st.root_dir.slice ()) full.
+            setResI32 results nresults 0 2
+            setResI32 results nresults 1 0
+            setResI32 results nresults 2 0
+            return
+        max_bytes : U64 = 64 * 1024 * 1024
+        bytes_opt : opt ptr 'C slice U8 = do
+            (/fs/hostFsRead 'C).run. fun ().
+                fstat = /fs/stat 'C full
+                when fstat.kind == .directory or fstat.size > max_bytes.
+                    /ctrl/fail 'IoError "build input exceeds 64 MiB limit or is a directory"
+                /fs/readFile 'C full
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> opt ptr 'C slice U8. null
+        match bytes_opt.
+            null => do
+                setResI32 results nresults 0 1
+                setResI32 results nresults 1 0
+                setResI32 results nresults 2 0
+            val bytes => do
+                defer /mem/free bytes
+                when bytes.len > USize (64 * 1024 * 1024).
+                    setResI32 results nresults 0 1
+                    setResI32 results nresults 1 0
+                    setResI32 results nresults 2 0
+                    return
+                blen = /instr/castWrap U32 bytes.len
+                alloc_res = st.std_host.bumpAlloc caller blen orelse /ctrl/fail 'OutOfMemory "OutOfMemory"
+                when blen > 0.
+                    dst = memSliceRange alloc_res.mem alloc_res.ptr blen orelse /ctrl/fail 'OutOfBounds "OutOfBounds"
+                    /mem/move dst bytes
+                setResI32 results nresults 0 0
+                setResU32 results nresults 1 alloc_res.ptr
+                setResU32 results nresults 2 blen
+
+;; 6: tess_build/compile_wasm(eptr, elen, optr, olen) -> status
+private cbBuildCompileWasm: HostCb = fun env, caller, args, nargs, results, nresults, err_buf, err_cap, err_len.
+    st = stateFromEnv env
+    runCb err_buf err_cap err_len. fun ().
+        mem0 = wrt/callerMemory caller "memory" orelse /ctrl/fail 'MissingCallerMemory "missing caller memory"
+        eptr = argU32 args nargs 0
+        elen = argU32 args nargs 1
+        optr = argU32 args nargs 2
+        olen = argU32 args nargs 3
+        entry_rel = memSliceRange mem0 eptr elen orelse /ctrl/fail 'OutOfBounds "OutOfBounds"
+        out_rel = memSliceRange mem0 optr olen orelse /ctrl/fail 'OutOfBounds "OutOfBounds"
+        when not isSafeRelativePath entry_rel or not isSafeRelativePath out_rel.
+            setResI32 results nresults 0 2
+            return
+        entry_full = /fs/pathJoin 'C (st.root_dir.slice ()) entry_rel
+        defer /mem/free entry_full
+        out_full = /fs/pathJoin 'C (st.out_dir.slice ()) out_rel
+        defer /mem/free out_full
+        when not isPathInsideRoot (st.root_dir.slice ()) entry_full or not isPathInsideRoot (st.out_dir.slice ()) out_full.
+            setResI32 results nresults 0 2
+            return
+        ok = do
+            (/fs/hostFsRead 'C).run. fun ().
+                (/fs/hostFsWrite 'C).run. fun ().
+                    compileWasmInProcess st entry_full out_full
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+        setResI32 results nresults 0 (if ok. I32 0 else I32 1)
+
+private registerBuildImports = fun
+    rt: ptr $Rr wrt/WasmRuntime
+    meta: ptr $Rmeta (mm/ModuleMeta $Rm)
+    bh: ptr 'C BuildHostState
+    err_out: ptr $Re (/mem/ArrayList $Ra U8)
+-> Bool with [
+    /mem/Read Rr
+    /mem/Read Rm
+    /mem/Read Rmeta
+    /mem/ReadWrite Re
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    bh_env = /unsafe/eraseAction (/c/asCOpaque bh)
+    k_none : ptr 'C slice U8 = /mem/emptySlice 'C U8
+    k1_arr = local [WT/TESS_VAL_I32]
+    k1 = k1_arr[0 ..< 1]
+    k2_arr = local [WT/TESS_VAL_I32, WT/TESS_VAL_I32]
+    k2 = k2_arr[0 ..< 2]
+    k3_arr = local [WT/TESS_VAL_I32, WT/TESS_VAL_I32, WT/TESS_VAL_I32]
+    k3 = k3_arr[0 ..< 3]
+    k4_arr = local [WT/TESS_VAL_I32, WT/TESS_VAL_I32, WT/TESS_VAL_I32, WT/TESS_VAL_I32]
+    k4 = k4_arr[0 ..< 4]
+
+    reg_log = local false
+    reg_out_dir = local false
+    reg_step = local false
+    reg_write_artifact = local false
+    reg_read_input = local false
+    reg_compile_wasm = local false
+
+    ims = meta.imports.slice ()
+    i = local USize 0
+    while i < ims.len.
+        imp = @ims[i]
+        mname = imp.module.slice ()
+        when /str/eql mname "tess_build".
+            sname = imp.symbol.slice ()
+            ok = if /str/eql sname "log".
+                if reg_log. true
+                else do
+                    reg_log <- true
+                    rt.registerFunc "tess_build" "log" k2 k_none cbBuildLog bh_env err_out
+            else if /str/eql sname "out_dir".
+                if reg_out_dir. true
+                else do
+                    reg_out_dir <- true
+                    rt.registerFunc "tess_build" "out_dir" k_none k2 cbBuildOutDir bh_env err_out
+            else if /str/eql sname "step".
+                if reg_step. true
+                else do
+                    reg_step <- true
+                    rt.registerFunc "tess_build" "step" k_none k2 cbBuildStep bh_env err_out
+            else if /str/eql sname "write_artifact".
+                if reg_write_artifact. true
+                else do
+                    reg_write_artifact <- true
+                    rt.registerFunc "tess_build" "write_artifact" k4 k1 cbBuildWriteArtifact bh_env err_out
+            else if /str/eql sname "read_input".
+                if reg_read_input. true
+                else do
+                    reg_read_input <- true
+                    rt.registerFunc "tess_build" "read_input" k2 k3 cbBuildReadInput bh_env err_out
+            else if /str/eql sname "compile_wasm".
+                if reg_compile_wasm. true
+                else do
+                    reg_compile_wasm <- true
+                    rt.registerFunc "tess_build" "compile_wasm" k4 k1 cbBuildCompileWasm bh_env err_out
+            else
+                true
+            unless ok. return false
+        i <- i + 1
+    true
+
+private renderBuildErr = fun
+    msg: ptr $Rm slice U8
+    fallback: ptr 'Constant slice U8
+    render_opts: dg/RenderOptions
+-> () with [/mem/Read Rm, /host/Interop].
+    if msg.len > 0.
+        dg/renderPlainErrorWithOpts "build" msg render_opts
+    else
+        dg/renderPlainErrorWithOpts "build" fallback render_opts
+
+public runBuildScript = fun
+    man: ptr $Rm (proj/Manifest $R)
+    opts: ptr $Ro (cli/CliOpts R)
+    stdlib_root: opt ptr R slice U8
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Rm
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    build_script_path = man.build_script.slice ()
+    when not man.has_build_script or build_script_path.len == 0.
+        dg/renderPlainErrorWithOpts "build" "no build script configured in package.tess" render_opts
+        return I32 2
+
+    mode = local opts.explicit_mode orelse .debug
+    when opts.explicit_mode == null and man.has_mode.
+        when tgt/parseBuildMode (man.mode.slice ()) is val mm_mode.
+            mode <- mm_mode
+    safety = opts.explicit_safety orelse tgt/modeDefaultSafety mode
+    verify_mir = not opts.no_verify
+    stack_size : U32 = opts.explicit_stack_size orelse (man.stack_size orelse U32 65536)
+    extra_heap_pages : U32 = opts.explicit_extra_heap_pages orelse (man.extra_heap_pages orelse U32 1)
+    sub_export_tags = opts.explicit_export_tags orelse tgt/modeDefaultExportTags mode
+
+    do
+        cdb = local (db/CompilerDb R).init tgt/target_wasm32
+        defer cdb.deinit ()
+
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+
+        db/runDiskLoader R. fun ().
+            dg/collectDiags R (@dlist). fun ().
+                man.applyToDb @cdb
+                when stdlib_root is val sr.
+                    cdb.setStdlibRoot sr
+
+                sid = match cdb.loadSourceResult build_script_path.
+                    .ok s => s
+                    .err le => do
+                        dg/renderSourceLoadErrorWithOpts R "build" "build script" build_script_path le render_opts true
+                        return I32 2
+
+                pkg_root_opt : opt ptr R slice U8 = if cdb.has_package_root. cdb.packageRootSlice () else null
+                std_root_opt : opt ptr R slice U8 = if cdb.has_stdlib_root. cdb.stdlibRootSlice () else null
+                mod_name = local tm/invalid_name
+                when proj/deriveModulePath R build_script_path pkg_root_opt std_root_opt is val mp_buf.
+                    mp = local mp_buf
+                    defer mp.deinit ()
+                    mod_name <- cdb.intern (mp.slice ())
+
+                pkg_name = if cdb.package_name != tm/invalid_name. cdb.package_name else cdb.intern "main"
+                mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid mod_name pkg_name true) catch null
+                ir_m = local (mod_opt orelse do
+                    app/renderCollectedDiags @cdb @dlist "elaboration" render_opts
+                    return I32 1)
+                defer ir_m.deinit ()
+
+                when app/hasEffectiveErrors @dlist render_opts.
+                    app/renderCollectedDiags @cdb @dlist "elaboration" render_opts
+                    return I32 1
+
+                lopts = lctx/LowerOptions{
+                    .target = tgt/target_wasm32
+                    .safety = safety
+                    .include_tests = false
+                    .source_id = sid
+                }
+                mir_opt : opt (mmod/MirModule R) = (mlow/lowerModule R R @cdb @ir_m lopts) catch null
+                mir_m = local (mir_opt orelse do
+                    app/renderCollectedDiags @cdb @dlist "lowering" render_opts
+                    unless dlist.hasErrors ().
+                        dg/renderPlainErrorWithOpts "lowering" "MIR lowering failed" render_opts
+                    return I32 1)
+                defer mir_m.deinit ()
+
+                when app/hasEffectiveErrors @dlist render_opts.
+                    app/renderCollectedDiags @cdb @dlist "lowering" render_opts
+                    return I32 1
+
+                when dlist.warn_count > 0 and not render_opts.quiet and render_opts.format != .json.
+                    _ = app/renderCollectedDiags @cdb @dlist "lowering" render_opts
+
+                when verify_mir.
+                    rep = mver/verifyModule R @mir_m
+                    unless mver/isOk rep.
+                        vmsg = if rep.detail.len > 0. rep.detail else "MIR verification failed"
+                        dg/renderPlainErrorWithOpts "verify" vmsg render_opts
+                        return I32 1
+
+                wasm_opt_buf : opt (/mem/ArrayList R U8) = (wem/emit R @mir_m @cdb.interner wem/EmitOptions{
+                    .stack_size_bytes = stack_size
+                    .extra_heap_pages = extra_heap_pages
+                    .export_tags = true
+                    .optimize = mode != .debug
+                }) catch null
+                wasm_buf = local (wasm_opt_buf orelse do
+                    dg/renderPlainErrorWithOpts "codegen" "Wasm32 code generation failed for build script" render_opts
+                    return I32 1)
+                defer wasm_buf.deinit ()
+
+                meta = local mm/fromMir R @mir_m @cdb.interner true
+                defer meta.deinit ()
+
+                rt_err = local (/mem/ArrayList R U8).empty
+                defer rt_err.deinit ()
+
+                rt_opt = wrt/WasmRuntime.init @rt_err
+                rt = local (rt_opt orelse do
+                    renderBuildErr (rt_err.slice ()) "failed to initialize Wasmtime runtime" render_opts
+                    return I32 1)
+                defer rt.deinit ()
+
+                /c/c_allocator.run. fun ().
+                    ;; Deny-all default host state (no fs/env/proc capabilities)
+                    std_host = /mem/create 'C hcb/HostState
+                    std_host.* <- hcb/HostState.init ()
+                    defer do
+                        std_host.deinit ()
+                        /mem/destroy std_host
+
+                    ;; Forward `-Dkey=val`, `--list-steps`, and `-- <args...>` into sandboxed `std_host.args`
+                    defs = opts.build_defines.slice ()
+                    di_arg = local USize 0
+                    while di_arg < defs.len.
+                        std_host.args.append "-D"
+                        std_host.args.append defs[di_arg]
+                        di_arg <- di_arg + 1
+                    when opts.build_list_steps.
+                        std_host.args.append "--list-steps"
+                    eargs = opts.entry_args.slice ()
+                    ei_arg = local USize 0
+                    while ei_arg < eargs.len.
+                        std_host.args.append eargs[ei_arg]
+                        ei_arg <- ei_arg + 1
+
+                    unless hcb/registerMetaImports @rt @meta std_host (@rt_err).
+                        renderBuildErr (rt_err.slice ()) "failed to register default Wasm imports" render_opts
+                        return I32 1
+
+                    build_host = /mem/create 'C BuildHostState
+                    build_host.* <- BuildHostState{
+                        .std_host = std_host
+                        .step_name = opts.build_step orelse "default"
+                        .safety = safety
+                        .verify_mir = verify_mir
+                        .stack_size_bytes = stack_size
+                        .extra_heap_pages = extra_heap_pages
+                        .export_tags = sub_export_tags
+                        .optimize = mode != .debug
+                    }
+                    defer do
+                        build_host.deinit ()
+                        /mem/destroy build_host
+                    build_host.copyFrom man stdlib_root
+
+                    unless registerBuildImports @rt @meta build_host (@rt_err).
+                        renderBuildErr (rt_err.slice ()) "failed to register `tess_build/*` host imports" render_opts
+                        return I32 1
+
+                    mod_id = rt.compile (wasm_buf.slice ()) @rt_err orelse do
+                        renderBuildErr (rt_err.slice ()) "failed to compile build script Wasm module" render_opts
+                        return I32 1
+
+                    is_trap = local false
+                    inst_id = rt.instantiate mod_id @is_trap @rt_err orelse do
+                        renderBuildErr (rt_err.slice ()) "failed to instantiate build script Wasm module" render_opts
+                        return I32 1
+                    defer rt.instanceDrop inst_id
+
+                    no_vals : ptr 'C slice wrt/WasmVal = /mem/emptySlice 'C wrt/WasmVal
+                    outcome = local rt.instanceCall inst_id "build" no_vals no_vals
+                    defer outcome.deinit ()
+
+                    match outcome.status.
+                        .ok => I32 0
+                        .trap => do
+                            renderBuildErr (outcome.message.slice ()) "build script trapped" render_opts
+                            I32 1
+                        .exception => do
+                            dg/renderPlainErrorWithOpts "build" "build script terminated with uncaught effect/error" render_opts
+                            I32 1
+                        .runtime_error => do
+                            renderBuildErr (outcome.message.slice ()) "build script runtime error" render_opts
+                            I32 1
+                        .missing_export => do
+                            msg = local (/mem/ArrayList R U8).empty
+                            defer msg.deinit ()
+                            msg.appendSlice "build script '"
+                            msg.appendSlice build_script_path
+                            msg.appendSlice "' failed to invoke `public build`: missing export"
+                            dg/renderPlainErrorWithOpts "build" (msg.slice ()) render_opts
+                            I32 1
+                        .export_not_func | .unsupported_val_kind => do
+                            renderBuildErr (outcome.message.slice ()) "build script failed to invoke `public build`" render_opts
+                            I32 1
+    where
+        /ctrl/Err => fun e: /ctrl/Error -> I32.
+            dg/renderPlainErrorWithOpts "build" e.msg render_opts
+            I32 1

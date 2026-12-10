@@ -1,0 +1,2227 @@
+;;; Wasmtime host execution runners & Wasm32 test runner
+;;;
+;;; Provides:
+;;;   - `RunOptions R`, `RunResult R`
+;;;   - `runWithOptions`, `runWithMetaCaptured`, `runModuleCaptured` (for REPL, Wasm32 tests & CLI)
+;;;   - `runWasmWithMeta` (CLI `tess run` with `ModuleMeta`)
+;;;   - `runWasmFile` (direct `.wasm` execution via `moduleInspect` + `registerInspectedImports`)
+;;;   - `runWasmTests` (isolated `.tess-cache/`-aware Wasm32 test runner)
+
+ids = ~/core/ids
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+proj = ~/core/project
+lex = ~/text/lexer
+psr = ~/text/parser
+red = ~/text/reduce
+tm = ~/ir/term
+irmod = ~/ir/module
+elab = ~/sema/elab/elab
+mmod = ~/mir/module
+mver = ~/mir/verify
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+mopt = ~/mir/opt/pipeline
+wem = ~/wasm/emitter
+cli = ~/driver/cli
+nat = ~/driver/native
+wopt = ~/driver/wasm_opt
+sopt = ~/driver/spirv_opt
+mm = ~/driver/module_meta
+cache = ~/driver/cache
+app = ~/driver/app
+WT = ~/driver/wasmtime_ffi
+wrt = ~/driver/wasm_rt
+hcb = ~/driver/host_callbacks
+
+private ansi_reset : ptr 'Constant slice U8 = "\x1b[0m"
+private ansi_green_bold : ptr 'Constant slice U8 = "\x1b[1;32m"
+private ansi_red_bold : ptr 'Constant slice U8 = "\x1b[1;31m"
+private ansi_dim : ptr 'Constant slice U8 = "\x1b[2m"
+
+public RunOptions = fun R: Region -> Type.
+    struct {
+        .entry_name: opt ptr 'Constant slice U8 = null
+        .entry_args: ptr R slice (ptr 'Constant slice U8) = /mem/emptySlice R (ptr 'Constant slice U8)
+        .global_overrides: ptr R slice (ptr 'Constant slice U8) = /mem/emptySlice R (ptr 'Constant slice U8)
+        .caps_from_opts: opt ptr R (cli/CliOpts R) = null
+        .print_result: Bool = true
+        .capture_stdout: Bool = false
+        .capture_stderr: Bool = false
+        .capture_result: Bool = false
+    }
+
+public RunResult = fun R: Region -> Type.
+    newtype struct {
+        .exit_code: I32 = 0
+        .stdout_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .stderr_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .result_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.stdout_buf.deinit ()
+            self.stderr_buf.deinit ()
+            self.result_buf.deinit ()
+
+private digitVal = fun c: U8, radix: U64 -> opt U64.
+    d = if c >= '0' and c <= '9'. U64 (c - '0')
+    else if c >= 'a' and c <= 'f'. U64 (c - 'a') + 10
+    else if c >= 'A' and c <= 'F'. U64 (c - 'A') + 10
+    else return null
+    if d < radix. d else null
+
+private parseU64Auto = fun raw: ptr $Rs slice U8 -> opt U64 with [/mem/Read Rs].
+    when raw.len == 0. return null
+    i = local USize 0
+    when raw[0] == '+'. i <- 1
+    when i >= raw.len. return null
+
+    radix = local U64 10
+    when i + 2 <= raw.len and raw[i] == '0'.
+        c1 = raw[i + 1]
+        if c1 == 'x' or c1 == 'X'.
+            radix <- 16
+            i <- i + 2
+        else if c1 == 'b' or c1 == 'B'.
+            radix <- 2
+            i <- i + 2
+        else when c1 == 'o' or c1 == 'O'.
+            radix <- 8
+            i <- i + 2
+
+    when i >= raw.len. return null
+    acc = local U64 0
+    while i < raw.len.
+        d = digitVal raw[i] radix orelse return null
+        step : opt U64 = (/instr/addChecked U64 (/instr/mulChecked U64 acc radix) d) catch null
+        acc <- step orelse return null
+        i <- i + 1
+    acc
+
+private parseI64Auto = fun raw: ptr $Rs slice U8 -> opt I64 with [/mem/Read Rs].
+    when raw.len == 0. return null
+    i = local USize 0
+    neg = local false
+    if raw[0] == '-'.
+        neg <- true
+        i <- 1
+    else when raw[0] == '+'.
+        i <- 1
+    when i >= raw.len. return null
+
+    radix = local U64 10
+    when i + 2 <= raw.len and raw[i] == '0'.
+        c1 = raw[i + 1]
+        if c1 == 'x' or c1 == 'X'.
+            radix <- 16
+            i <- i + 2
+        else if c1 == 'b' or c1 == 'B'.
+            radix <- 2
+            i <- i + 2
+        else when c1 == 'o' or c1 == 'O'.
+            radix <- 8
+            i <- i + 2
+
+    when i >= raw.len. return null
+    mag = local U64 0
+    while i < raw.len.
+        d = digitVal raw[i] radix orelse return null
+        step : opt U64 = (/instr/addChecked U64 (/instr/mulChecked U64 mag radix) d) catch null
+        mag <- step orelse return null
+        i <- i + 1
+
+    if neg.
+        when mag > U64 9223372036854775808. return null
+        if mag == U64 9223372036854775808.
+            /instr/castWrap I64 mag
+        else
+            -(/instr/castWrap I64 mag)
+    else
+        when mag > U64 9223372036854775807. return null
+        /instr/castWrap I64 mag
+
+private parseU32Auto = fun raw: ptr $Rs slice U8 -> opt U32 with [/mem/Read Rs].
+    v64 = parseU64Auto raw orelse return null
+    when v64 > U64 4294967295. return null
+    /instr/castWrap U32 v64
+
+private parseI32Auto = fun raw: ptr $Rs slice U8 -> opt I32 with [/mem/Read Rs].
+    v64 = parseI64Auto raw orelse return null
+    when v64 < I64 -2147483648 or v64 > I64 2147483647. return null
+    /instr/castWrap I32 v64
+
+private parseF64Auto = fun raw: ptr $Rs slice U8 -> opt F64 with [/mem/Read Rs].
+    when /str/eql raw "inf" or /str/eql raw "+inf".
+        return /refl/bitCast F64 (U64 0x7FF0_0000_0000_0000)
+    when /str/eql raw "-inf".
+        return /refl/bitCast F64 (U64 0xFFF0_0000_0000_0000)
+    when /str/eql raw "nan" or /str/eql raw "+nan" or /str/eql raw "-nan".
+        return /refl/bitCast F64 (U64 0x7FF8_0000_0000_0000)
+    (/str/parseF64 raw) catch null
+
+private parseF32Auto = fun raw: ptr $Rs slice U8 -> opt F32 with [/mem/Read Rs].
+    v64 = parseF64Auto raw orelse return null
+    /refl/convert F32 v64
+
+private parseScalarForTypeDesc = fun ty: mm/TypeDesc, raw: ptr $Rs slice U8 -> opt wrt/WasmVal
+    with [/mem/Read Rs].
+        match ty.kind.
+            .bool => do
+                if /str/eql raw "true" or /str/eql raw "1". wrt/valI32 1
+                else if /str/eql raw "false" or /str/eql raw "0". wrt/valI32 0
+                else null
+            .int => do
+                if ty.bits <= 32.
+                    if ty.signed.
+                        v = parseI32Auto raw orelse return null
+                        wrt/valI32 v
+                    else
+                        v = parseU32Auto raw orelse return null
+                        wrt/valU32 v
+                else if ty.bits <= 64.
+                    if ty.signed.
+                        v = parseI64Auto raw orelse return null
+                        wrt/valI64 v
+                    else
+                        v = parseU64Auto raw orelse return null
+                        wrt/valU64 v
+                else
+                    null
+            .float => do
+                if ty.bits == 16 or ty.bits == 32.
+                    v = parseF32Auto raw orelse return null
+                    wrt/valF32 v
+                else if ty.bits == 64.
+                    v = parseF64Auto raw orelse return null
+                    wrt/valF64 v
+                else
+                    null
+            .ptr => do
+                v = parseU32Auto raw orelse return null
+                wrt/valU32 v
+            _ => null
+
+private parseValForRawKind = fun kind: U8, raw: ptr $Rs slice U8 -> opt wrt/WasmVal
+    with [/mem/Read Rs].
+        if kind == WT/TESS_VAL_I32.
+            v = parseI32Auto raw orelse return null
+            wrt/valI32 v
+        else if kind == WT/TESS_VAL_I64.
+            v = parseI64Auto raw orelse return null
+            wrt/valI64 v
+        else if kind == WT/TESS_VAL_F32.
+            v = parseF32Auto raw orelse return null
+            wrt/valF32 v
+        else if kind == WT/TESS_VAL_F64.
+            v = parseF64Auto raw orelse return null
+            wrt/valF64 v
+        else
+            null
+
+private valKindLabel = fun kind: U8 -> ptr 'Constant slice U8.
+    if kind == WT/TESS_VAL_I32. "i32"
+    else if kind == WT/TESS_VAL_I64. "i64"
+    else if kind == WT/TESS_VAL_F32. "f32"
+    else if kind == WT/TESS_VAL_F64. "f64"
+    else "unknown"
+
+private cloneCaps = fun src: ptr $Rc (hcb/Capabilities $R) -> hcb/Capabilities 'C
+    with [/mem/Read Rc, /mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        out = local (hcb/Capabilities 'C).empty
+        ok = local false
+        defer when not ok. out.deinit ()
+        out.allow_all <- src.allow_all
+        out.allow_read_all <- src.allow_read_all
+        out.allow_write_all <- src.allow_write_all
+        out.allow_env_all <- src.allow_env_all
+        out.allow_run <- src.allow_run
+        out.read_prefixes.appendSlice (src.read_prefixes.slice ())
+        out.write_prefixes.appendSlice (src.write_prefixes.slice ())
+        out.env_keys.appendSlice (src.env_keys.slice ())
+        ok <- true
+        out
+
+private parseMetaEntryArgs = fun
+    entry_func: ptr $Re (mm/ExportFunc $R)
+    cli_args: ptr $Ra slice (ptr 'Constant slice U8)
+    out_wasm_args: ptr $Ro (/mem/ArrayList 'C wrt/WasmVal)
+    host: ptr 'C hcb/HostState
+-> Bool with [
+    /mem/Read Re
+    /mem/Read R
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    out_wasm_args.clear ()
+    prs = entry_func.param_reprs.slice ()
+    ptys = entry_func.param_types.slice ()
+
+    expected_non_void = local USize 0
+    i = local USize 0
+    while i < prs.len.
+        when prs[i] != .void.
+            expected_non_void <- expected_non_void + 1
+        i <- i + 1
+
+    when expected_non_void == 0. return true
+
+    when cli_args.len != expected_non_void.
+        msg = local (/mem/ArrayList 'C U8).empty
+        defer msg.deinit ()
+        w = /io/arrayListWriter @msg
+        w.writeAll "error: expected "
+        w.writeUInt (U64 expected_non_void)
+        w.writeAll " argument(s) for entry function, got "
+        w.writeUInt (U64 cli_args.len)
+        w.writeByte '\n'
+        host.writeStderr (msg.slice ())
+        return false
+
+    cli_idx = local USize 0
+    k = local USize 0
+    while k < prs.len and k < ptys.len.
+        match prs[k].
+            .void => ()
+            .scalar => do
+                raw = cli_args[cli_idx]
+                cli_idx <- cli_idx + 1
+                v_opt = parseScalarForTypeDesc ptys[k] raw
+                match v_opt.
+                    val v => out_wasm_args.append v
+                    null => do
+                        msg = local (/mem/ArrayList 'C U8).empty
+                        defer msg.deinit ()
+                        w = /io/arrayListWriter @msg
+                        w.writeAll "error: invalid argument #"
+                        w.writeUInt (U64 cli_idx)
+                        w.writeAll " ('"
+                        w.writeAll raw
+                        w.writeAll "')\n"
+                        host.writeStderr (msg.slice ())
+                        return false
+            _ => do
+                msg = local (/mem/ArrayList 'C U8).empty
+                defer msg.deinit ()
+                w = /io/arrayListWriter @msg
+                w.writeAll "error: non-scalar entry parameter #"
+                w.writeUInt (U64 (cli_idx + 1))
+                w.writeAll " cannot be passed via CLI\n"
+                host.writeStderr (msg.slice ())
+                return false
+        k <- k + 1
+    true
+
+private applyMetaGlobalOverride = fun
+    meta: ptr $Rm (mm/ModuleMeta $R)
+    rt: ptr $Rr wrt/WasmRuntime
+    inst_id: U32
+    ov_raw: ptr $Rs slice U8
+    host: ptr 'C hcb/HostState
+-> Bool with [
+    /mem/Read Rm
+    /mem/Read R
+    /mem/Read Rr
+    /mem/Read Rs
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    eq_idx = /str/indexOfByte ov_raw '=' orelse do
+        msg = local (/mem/ArrayList 'C U8).empty
+        defer msg.deinit ()
+        msg.appendSlice "error: invalid global override '"
+        msg.appendSlice ov_raw
+        msg.appendSlice "' (expected 'name=val')\n"
+        host.writeStderr (msg.slice ())
+        return false
+    ov_name = ov_raw[0 ..< eq_idx]
+    ov_val = ov_raw[(eq_idx + 1) ..< ov_raw.len]
+    when ov_name.len == 0.
+        msg = local (/mem/ArrayList 'C U8).empty
+        defer msg.deinit ()
+        msg.appendSlice "error: empty global name in '--set "
+        msg.appendSlice ov_raw
+        msg.appendSlice "'\n"
+        host.writeStderr (msg.slice ())
+        return false
+
+    found_ty = local (opt mm/TypeDesc) null
+    gs = meta.globals.slice ()
+    gi = local USize 0
+    while gi < gs.len.
+        when /str/eql (gs[gi].name.slice ()) ov_name.
+            found_ty <- gs[gi].ty
+            break
+        gi <- gi + 1
+
+    parsed_val = match found_ty.
+        val td => parseScalarForTypeDesc td ov_val orelse do
+            msg = local (/mem/ArrayList 'C U8).empty
+            defer msg.deinit ()
+            msg.appendSlice "error: invalid value '"
+            msg.appendSlice ov_val
+            msg.appendSlice "' for global '"
+            msg.appendSlice ov_name
+            msg.appendSlice "'\n"
+            host.writeStderr (msg.slice ())
+            return false
+        null => do
+            v32 = parseI32Auto ov_val orelse do
+                msg = local (/mem/ArrayList 'C U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "error: unknown or non-i32 global '"
+                msg.appendSlice ov_name
+                msg.appendSlice "'\n"
+                host.writeStderr (msg.slice ())
+                return false
+            wrt/valI32 v32
+
+    err_buf = local (/mem/ArrayList 'C U8).empty
+    defer err_buf.deinit ()
+    st = rt.instanceGlobalSet inst_id ov_name parsed_val @err_buf
+    when st != 0.
+        msg = local (/mem/ArrayList 'C U8).empty
+        defer msg.deinit ()
+        msg.appendSlice "error: failed to set global '"
+        msg.appendSlice ov_name
+        msg.appendSlice "'"
+        when err_buf.len () > 0.
+            msg.appendSlice ": "
+            msg.appendSlice (err_buf.slice ())
+        msg.append '\n'
+        host.writeStderr (msg.slice ())
+        return false
+    true
+
+private formatMetaResultValue = fun
+    rt: ptr $Rr wrt/WasmRuntime
+    inst_id: U32
+    result_type: mm/TypeDesc
+    result_repr: mm/Repr
+    vals: ptr $Rv slice wrt/WasmVal
+    out: ptr $Ro (/mem/ArrayList 'C U8)
+-> () with [
+    /mem/Read Rr
+    /mem/Read Rv
+    /mem/ReadWrite Ro
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    match result_repr.
+        .void | .indirect_mem => ()
+        .scalar => hcb/formatMetaRawVals result_type vals out
+        .pair => do
+            when result_type.is_byte_slice and vals.len >= 2.
+                when rt.instanceMemory inst_id "memory" is val ms.
+                    p = /instr/castWrap USize (wrt/asU32 vals[0])
+                    l = /instr/castWrap USize (wrt/asU32 vals[1])
+                    when l <= ms.len and p <= ms.len - l.
+                        when l == 0. return
+                        when ms.ptr is val mp.
+                            out.appendSlice (/unsafe/eraseAction mp[p ..< p + l])
+                            return
+            hcb/formatMetaRawVals result_type vals out
+        .flat_mem => hcb/formatMetaRawVals result_type vals out
+
+private reportMetaException = fun
+    rt: ptr $Rr wrt/WasmRuntime
+    meta: ptr $Rm (mm/ModuleMeta $R)
+    inst_id: U32
+    exn_tag: U32
+    exn_fields: ptr $Rf slice wrt/WasmVal
+    host: ptr 'C hcb/HostState
+-> () with [
+    /mem/Read Rr
+    /mem/Read Rm
+    /mem/Read R
+    /mem/Read Rf
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    tag_name = local (/mem/ArrayList 'C U8).empty
+    defer tag_name.deinit ()
+    tag_name.appendSlice "unknown"
+    is_err_str = local false
+
+    ts = meta.tags.slice ()
+    ti = local USize 0
+    while ti < ts.len.
+        when rt.instanceTag inst_id (ts[ti].export_name.slice ()) is val wtag.
+            when rt.tagEq exn_tag wtag.
+                tag_name.clear ()
+                tag_name.appendSlice (ts[ti].display_name.slice ())
+                is_err_str <- ts[ti].is_error_string
+                break
+        ti <- ti + 1
+
+    msg = local (/mem/ArrayList 'C U8).empty
+    defer msg.deinit ()
+
+    when
+        is_err_str
+        exn_fields.len == 2
+        exn_fields[0].kind == WT/TESS_VAL_I32
+        exn_fields[1].kind == WT/TESS_VAL_I32
+    .
+        when rt.instanceMemory inst_id "memory" is val ms.
+            p = /instr/castWrap USize (wrt/asU32 exn_fields[0])
+            l = /instr/castWrap USize (wrt/asU32 exn_fields[1])
+            when l <= ms.len and p <= ms.len - l.
+                msg.appendSlice "error: uncaught "
+                msg.appendSlice (tag_name.slice ())
+                msg.appendSlice ": "
+                when l > 0, ms.ptr is val mp.
+                    msg.appendSlice (/unsafe/eraseAction mp[p ..< p + l])
+                msg.append '\n'
+                host.writeStderr (msg.slice ())
+                return
+
+    if exn_fields.len == 0.
+        msg.appendSlice "error: uncaught effect '"
+        msg.appendSlice (tag_name.slice ())
+        msg.appendSlice "'\n"
+    else
+        msg.appendSlice "error: uncaught effect '"
+        msg.appendSlice (tag_name.slice ())
+        msg.appendSlice "' with payload "
+        hcb/formatMetaRawVals mm/TypeDesc{} exn_fields @msg
+        msg.append '\n'
+    host.writeStderr (msg.slice ())
+
+;; Core Runners: `runWithMetaCaptured`, `runWithOptions`, `runModuleCaptured`,
+;; `runWasmWithMeta`
+
+private finalizeRunResult = fun
+    R: Region
+    host: ptr 'C hcb/HostState
+    exit_code: I32
+    result_buf_in: ptr $Rr (/mem/ArrayList R U8)
+-> RunResult R with [/mem/ReadWrite Rr, /mem/Read 'C, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (RunResult R).empty
+    ok = local false
+    defer when not ok. out.deinit ()
+    out.exit_code <- exit_code
+    out.stdout_buf.appendSlice (host.stdout_buf.slice ())
+    out.stderr_buf.appendSlice (host.stderr_buf.slice ())
+    out.result_buf <- result_buf_in.*
+    result_buf_in.* <- (/mem/ArrayList R U8).empty
+    ok <- true
+    out
+
+public runWithMetaCaptured = fun
+    meta: ptr $Rm (mm/ModuleMeta $R)
+    wasm_bytes: ptr $Rw slice U8
+    entry_name: ptr $Re slice U8
+    entry_args: ptr $Ra slice (ptr 'Constant slice U8)
+    global_overrides: ptr $Rg slice (ptr 'Constant slice U8)
+    caps: opt ptr $Rc (hcb/Capabilities R)
+    print_result: Bool
+    capture_stdout: Bool
+    capture_stderr: Bool
+    capture_result: Bool
+-> RunResult R
+    with [
+        /mem/Read Rm
+        /mem/Read Rw
+        /mem/Read Re
+        /mem/Read Ra
+        /mem/Read Rg
+        /mem/Read Rc
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/ReadWrite 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        result_buf = local (/mem/ArrayList R U8).empty
+        defer result_buf.deinit ()
+
+        /c/c_allocator.run. fun ().
+            host_sl = /mem/alloc 'C hcb/HostState 1
+            host_sl[0] <- hcb/HostState.init ()
+            defer do
+                host_sl[0].deinit ()
+                /mem/free host_sl
+            host_ptr = @host_sl[0]
+            host_ptr.capture_stdout <- capture_stdout
+            host_ptr.capture_stderr <- capture_stderr
+            host_ptr.args.appendSlice entry_args
+            when caps is val cp.
+                host_ptr.caps <- cloneCaps cp
+
+            entry_func = meta.findExport entry_name orelse do
+                msg = local (/mem/ArrayList 'C U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "error: no exported function named '"
+                msg.appendSlice entry_name
+                msg.appendSlice "'\n"
+                host_ptr.writeStderr (msg.slice ())
+                return finalizeRunResult R host_ptr (I32 2) @result_buf
+
+            when entry_func.has_sret.
+                msg = local (/mem/ArrayList 'C U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "error: entry function '"
+                msg.appendSlice entry_name
+                msg.appendSlice "' returns a large aggregate (indirect sret), which is not supported by `tess run`\n"
+                host_ptr.writeStderr (msg.slice ())
+                return finalizeRunResult R host_ptr (I32 2) @result_buf
+
+            wasm_args = local (/mem/ArrayList 'C wrt/WasmVal).empty
+            defer wasm_args.deinit ()
+            unless parseMetaEntryArgs entry_func entry_args @wasm_args host_ptr.
+                return finalizeRunResult R host_ptr (I32 2) @result_buf
+
+            err_buf = local (/mem/ArrayList 'C U8).empty
+            defer err_buf.deinit ()
+
+            rt_opt = wrt/WasmRuntime.init @err_buf
+            rt = local (rt_opt orelse do
+                msg = local (/mem/ArrayList 'C U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "error: failed to initialize Wasmtime runtime: "
+                msg.appendSlice (err_buf.slice ())
+                msg.append '\n'
+                host_ptr.writeStderr (msg.slice ())
+                return finalizeRunResult R host_ptr (I32 1) @result_buf)
+            defer rt.deinit ()
+
+            err_buf.clear ()
+            unless hcb/registerMetaImports @rt meta host_ptr (@err_buf).
+                msg = local (/mem/ArrayList 'C U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "error: failed to register Wasm host imports: "
+                msg.appendSlice (err_buf.slice ())
+                msg.append '\n'
+                host_ptr.writeStderr (msg.slice ())
+                return finalizeRunResult R host_ptr (I32 1) @result_buf
+
+            err_buf.clear ()
+            mod_id = rt.compile wasm_bytes @err_buf orelse do
+                msg = local (/mem/ArrayList 'C U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "error: failed to compile Wasm module in Wasmtime: "
+                msg.appendSlice (err_buf.slice ())
+                msg.append '\n'
+                host_ptr.writeStderr (msg.slice ())
+                return finalizeRunResult R host_ptr (I32 1) @result_buf
+
+            err_buf.clear ()
+            inst_is_trap = local false
+            inst_id = rt.instantiate mod_id @inst_is_trap @err_buf orelse do
+                when inst_is_trap, host_ptr.exit_code is val ec.
+                    return finalizeRunResult R host_ptr (I32 ec) @result_buf
+                unless inst_is_trap and host_ptr.reported_failure.
+                    msg = local (/mem/ArrayList 'C U8).empty
+                    defer msg.deinit ()
+                    msg.appendSlice "error: failed to instantiate Wasm module: "
+                    msg.appendSlice (err_buf.slice ())
+                    msg.append '\n'
+                    host_ptr.writeStderr (msg.slice ())
+                return finalizeRunResult R host_ptr (I32 1) @result_buf
+            defer rt.instanceDrop inst_id
+
+            gi = local USize 0
+            while gi < global_overrides.len.
+                unless applyMetaGlobalOverride meta @rt inst_id global_overrides[gi] host_ptr.
+                    return finalizeRunResult R host_ptr (I32 2) @result_buf
+                gi <- gi + 1
+
+            wasm_results = local (/mem/ArrayList 'C wrt/WasmVal).empty
+            defer wasm_results.deinit ()
+            n_res = entry_func.wasm_results.len ()
+            ri = local USize 0
+            while ri < n_res.
+                wasm_results.append wrt/WasmVal{}
+                ri <- ri + 1
+
+            outcome = local rt.instanceCall inst_id entry_name (wasm_args.slice ()) (wasm_results.slice ())
+            defer outcome.deinit ()
+
+            exit_code = match outcome.status.
+                .ok => do
+                    when print_result and n_res > 0.
+                        res_tmp = local (/mem/ArrayList 'C U8).empty
+                        defer res_tmp.deinit ()
+                        formatMetaResultValue @rt inst_id entry_func.result_type entry_func.result_repr (wasm_results.slice ()) @res_tmp
+                        res_tmp.append '\n'
+                        if capture_result.
+                            result_buf.appendSlice (res_tmp.slice ())
+                        else
+                            host_ptr.writeStdout (res_tmp.slice ())
+                    I32 0
+                .exception => do
+                    reportMetaException @rt meta inst_id outcome.exn_tag (outcome.exn_fields.slice ()) host_ptr
+                    I32 1
+                .trap => do
+                    if host_ptr.exit_code is val code.
+                        I32 code
+                    else
+                        unless host_ptr.reported_failure.
+                            msg = local (/mem/ArrayList 'C U8).empty
+                            defer msg.deinit ()
+                            msg.appendSlice "error: wasm trap: "
+                            msg.appendSlice (outcome.message.slice ())
+                            msg.append '\n'
+                            host_ptr.writeStderr (msg.slice ())
+                        I32 1
+                .runtime_error => do
+                    msg = local (/mem/ArrayList 'C U8).empty
+                    defer msg.deinit ()
+                    msg.appendSlice "error: wasmtime runtime error: "
+                    msg.appendSlice (outcome.message.slice ())
+                    msg.append '\n'
+                    host_ptr.writeStderr (msg.slice ())
+                    I32 1
+                _ => do
+                    msg = local (/mem/ArrayList 'C U8).empty
+                    defer msg.deinit ()
+                    msg.appendSlice "error: failed to invoke '"
+                    msg.appendSlice entry_name
+                    msg.appendSlice "'"
+                    when outcome.message.len () > 0.
+                        msg.appendSlice ": "
+                        msg.appendSlice (outcome.message.slice ())
+                    msg.append '\n'
+                    host_ptr.writeStderr (msg.slice ())
+                    I32 1
+
+            finalizeRunResult R host_ptr exit_code @result_buf
+
+public runWithOptions = fun
+    meta: ptr $Rm (mm/ModuleMeta $R)
+    wasm_bytes: ptr $Rw slice U8
+    run_opts: RunOptions R
+-> RunResult R
+    with [
+        /mem/Read Rm
+        /mem/Read Rw
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/ReadWrite 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        ename = run_opts.entry_name orelse "main"
+        caps = local (match run_opts.caps_from_opts.
+            val co => (hcb/Capabilities R).fromCliOpts co
+            null => (hcb/Capabilities R).empty)
+        defer caps.deinit ()
+        runWithMetaCaptured
+            meta
+            wasm_bytes
+            ename
+            run_opts.entry_args
+            run_opts.global_overrides
+            @caps
+            run_opts.print_result
+            run_opts.capture_stdout
+            run_opts.capture_stderr
+            run_opts.capture_result
+
+public runModuleCaptured = fun
+    R: Region
+    mir_mod: ptr $Rmod (mmod/MirModule $Rmir)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    wasm_bytes: ptr $Rw slice U8
+    entry_name: ptr $Re slice U8
+    entry_args: ptr $Ra slice (ptr 'Constant slice U8)
+    global_overrides: ptr $Rg slice (ptr 'Constant slice U8)
+    caps: opt ptr $Rc (hcb/Capabilities R)
+    print_result: Bool
+    capture_stdout: Bool
+    capture_stderr: Bool
+    capture_result: Bool
+-> RunResult R
+    with [
+        /mem/Read Rmod
+        /mem/Read Rmir
+        /mem/Read Rd
+        /mem/Read Ri
+        /mem/Read Rw
+        /mem/Read Re
+        /mem/Read Ra
+        /mem/Read Rg
+        /mem/Read Rc
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/ReadWrite 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        meta = local mm/fromMir R mir_mod interner true
+        defer meta.deinit ()
+        runWithMetaCaptured
+            @meta
+            wasm_bytes
+            entry_name
+            entry_args
+            global_overrides
+            caps
+            print_result
+            capture_stdout
+            capture_stderr
+            capture_result
+
+public runWasmWithMeta = fun
+    meta: ptr $Rm (mm/ModuleMeta $R)
+    wasm_bytes: ptr $Rw slice U8
+    opts: ptr $Ro (cli/CliOpts R)
+    render_opts: dg/RenderOptions
+-> I32
+    with [
+        /mem/Read Rm
+        /mem/Read Rw
+        /mem/Read Ro
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /process/Process R
+        /mem/ReadWrite 'C
+        /host/Interop
+    ].
+        res_opt : opt (RunResult R) = (do
+            ename = opts.entry_name orelse "main"
+            caps = local (hcb/Capabilities R).fromCliOpts opts
+            defer caps.deinit ()
+            runWithMetaCaptured
+                meta
+                wasm_bytes
+                ename
+                (opts.entry_args.slice ())
+                (opts.global_overrides.slice ())
+                @caps
+                (not opts.quiet)
+                false
+                false
+                false) catch null
+        match res_opt.
+            val r_val => do
+                r = local r_val
+                defer r.deinit ()
+                r.exit_code
+            null => do
+                dg/renderPlainErrorWithOpts "runtime" "out of memory while running Wasm module" render_opts
+                I32 1
+
+private nextTabField = fun
+    line: ptr $Rs slice U8
+    pos: ptr $Rp USize
+-> opt ptr Rs slice U8 with [/mem/Read Rs, /mem/ReadWrite Rp].
+    p = pos.*
+    when p > line.len. return null
+    start = p
+    i = local p
+    while i < line.len, line[i] != '\t'.
+        i <- i + 1
+    pos.* <- i + 1
+    line[start ..< i]
+
+public runWasmFile = fun
+    R: Region
+    wasm_bytes: ptr $Rw slice U8
+    opts: ptr $Ro (cli/CliOpts R)
+    render_opts: dg/RenderOptions
+-> I32
+    with [
+        /mem/Read Rw
+        /mem/Read Ro
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /process/Process R
+        /mem/ReadWrite 'C
+        /host/Interop
+    ].
+        rc = (/c/c_allocator.run. fun ().
+            entry_name = opts.entry_name orelse "main"
+            cli_args = opts.entry_args.slice ()
+            global_ovs = opts.global_overrides.slice ()
+
+            host_sl = /mem/alloc 'C hcb/HostState 1
+            host_sl[0] <- hcb/HostState.init ()
+            defer do
+                host_sl[0].deinit ()
+                /mem/free host_sl
+            host_ptr = @host_sl[0]
+            host_ptr.argv0 <- opts.input_path orelse "tess"
+            caps_tmp = local (hcb/Capabilities R).fromCliOpts opts
+            defer caps_tmp.deinit ()
+            host_ptr.caps <- cloneCaps @caps_tmp
+            host_ptr.args.appendSlice cli_args
+
+            err_buf = local (/mem/ArrayList 'C U8).empty
+            defer err_buf.deinit ()
+
+            rt_opt = wrt/WasmRuntime.init @err_buf
+            rt = local (rt_opt orelse do
+                /io/stderr.writeAll "error: failed to initialize Wasmtime runtime: "
+                /io/stderr.writeAll (err_buf.slice ())
+                /io/stderr.writeAll "\n"
+                return I32 1)
+            defer rt.deinit ()
+
+            err_buf.clear ()
+            mod_id = rt.compile wasm_bytes @err_buf orelse do
+                /io/stderr.writeAll "error: failed to compile Wasm binary: "
+                /io/stderr.writeAll (err_buf.slice ())
+                /io/stderr.writeAll "\n"
+                return I32 1
+
+            inspect_buf = local (/mem/ArrayList 'C U8).empty
+            defer inspect_buf.deinit ()
+            unless rt.moduleInspect mod_id (@inspect_buf).
+                /io/stderr.writeAll "error: failed to inspect Wasm module\n"
+                return I32 1
+
+            inspect_tsv = inspect_buf.slice ()
+            err_buf.clear ()
+            unless hcb/registerInspectedImports @rt inspect_tsv host_ptr (@err_buf).
+                /io/stderr.writeAll "error: failed to register Wasm imports: "
+                /io/stderr.writeAll (err_buf.slice ())
+                /io/stderr.writeAll "\n"
+                return I32 1
+
+            ;; Find entry export signature from `E\t<name>\t<params>\t<results>` lines
+            found_entry = local false
+            entry_params = local (/mem/ArrayList 'C U8).empty
+            defer entry_params.deinit ()
+            entry_results = local (/mem/ArrayList 'C U8).empty
+            defer entry_results.deinit ()
+
+            pos = local USize 0
+            while pos < inspect_tsv.len.
+                line_start : USize = pos
+                while pos < inspect_tsv.len, inspect_tsv[pos] != '\n'.
+                    pos <- pos + 1
+                line_end = local pos
+                when line_end > line_start and inspect_tsv[line_end - 1] == '\r'.
+                    line_end <- line_end - 1
+                when pos < inspect_tsv.len. pos <- pos + 1
+
+                line = inspect_tsv[line_start ..< line_end]
+                when line.len == 0. continue
+
+                cpos = local USize 0
+                kind = nextTabField line @cpos orelse continue
+                unless /str/eql kind "E". continue
+
+                ename = nextTabField line @cpos orelse continue
+                when /str/eql ename entry_name.
+                    p_str = nextTabField line @cpos orelse line[0 ..< 0]
+                    r_str = nextTabField line @cpos orelse line[0 ..< 0]
+                    unless hcb/parseValKindsCsv p_str (@entry_params).
+                        /io/stderr.writeAll "error: unsupported parameter val kind on entry export\n"
+                        return I32 2
+                    unless hcb/parseValKindsCsv r_str (@entry_results).
+                        /io/stderr.writeAll "error: unsupported result val kind on entry export\n"
+                        return I32 2
+                    found_entry <- true
+                    break
+
+            unless found_entry.
+                /io/stderr.writeAll "error: no exported function named '"
+                /io/stderr.writeAll entry_name
+                /io/stderr.writeAll "' in Wasm module\n"
+                return I32 2
+
+            ep = entry_params.slice ()
+            er = entry_results.slice ()
+
+            wasm_args = local (/mem/ArrayList 'C wrt/WasmVal).empty
+            defer wasm_args.deinit ()
+            when ep.len > 0.
+                when cli_args.len != ep.len.
+                    /io/stderr.writeAll "error: expected "
+                    /io/stderr.writeUInt (U64 ep.len)
+                    /io/stderr.writeAll " argument(s) for entry function '"
+                    /io/stderr.writeAll entry_name
+                    /io/stderr.writeAll "', got "
+                    /io/stderr.writeUInt (U64 cli_args.len)
+                    /io/stderr.writeAll "\n"
+                    return I32 2
+                ai = local USize 0
+                while ai < ep.len.
+                    raw = cli_args[ai]
+                    parsed = parseValForRawKind ep[ai] raw orelse do
+                        /io/stderr.writeAll "error: invalid "
+                        /io/stderr.writeAll (valKindLabel ep[ai])
+                        /io/stderr.writeAll " argument #"
+                        /io/stderr.writeUInt (U64 (ai + 1))
+                        /io/stderr.writeAll " ('"
+                        /io/stderr.writeAll raw
+                        /io/stderr.writeAll "')\n"
+                        return I32 2
+                    wasm_args.append parsed
+                    ai <- ai + 1
+
+            err_buf.clear ()
+            inst_is_trap = local false
+            inst_id = rt.instantiate mod_id @inst_is_trap @err_buf orelse do
+                when inst_is_trap, host_ptr.exit_code is val ec.
+                    return I32 ec
+                unless inst_is_trap and host_ptr.reported_failure.
+                    /io/stderr.writeAll "error: failed to instantiate Wasm module: "
+                    /io/stderr.writeAll (err_buf.slice ())
+                    /io/stderr.writeAll "\n"
+                return I32 1
+            defer rt.instanceDrop inst_id
+
+            ;; Apply `--set name=val` global overrides by inspecting live global kinds
+            gi = local USize 0
+            while gi < global_ovs.len.
+                ov_raw = global_ovs[gi]
+                eq_idx = /str/indexOfByte ov_raw '=' orelse do
+                    /io/stderr.writeAll "error: invalid global override '"
+                    /io/stderr.writeAll ov_raw
+                    /io/stderr.writeAll "' (expected 'name=val')\n"
+                    return I32 2
+                ov_name = ov_raw[0 ..< eq_idx]
+                ov_val = ov_raw[(eq_idx + 1) ..< ov_raw.len]
+                cur = rt.instanceGlobalGet inst_id ov_name orelse do
+                    /io/stderr.writeAll "error: failed to inspect global '"
+                    /io/stderr.writeAll ov_name
+                    /io/stderr.writeAll "'\n"
+                    return I32 2
+                new_val = parseValForRawKind cur.kind ov_val orelse do
+                    /io/stderr.writeAll "error: invalid "
+                    /io/stderr.writeAll (valKindLabel cur.kind)
+                    /io/stderr.writeAll " value '"
+                    /io/stderr.writeAll ov_val
+                    /io/stderr.writeAll "' for global '"
+                    /io/stderr.writeAll ov_name
+                    /io/stderr.writeAll "'\n"
+                    return I32 2
+                err_buf.clear ()
+                st = rt.instanceGlobalSet inst_id ov_name new_val @err_buf
+                when st != 0.
+                    /io/stderr.writeAll "error: failed to set global '"
+                    /io/stderr.writeAll ov_name
+                    /io/stderr.writeAll "'"
+                    when err_buf.len () > 0.
+                        /io/stderr.writeAll ": "
+                        /io/stderr.writeAll (err_buf.slice ())
+                    /io/stderr.writeAll "\n"
+                    return I32 2
+                gi <- gi + 1
+
+            wasm_results = local (/mem/ArrayList 'C wrt/WasmVal).empty
+            defer wasm_results.deinit ()
+            ri = local USize 0
+            while ri < er.len.
+                wasm_results.append wrt/WasmVal{}
+                ri <- ri + 1
+
+            outcome = local rt.instanceCall inst_id entry_name (wasm_args.slice ()) (wasm_results.slice ())
+            defer outcome.deinit ()
+
+            match outcome.status.
+                .ok => do
+                    when not opts.quiet and er.len > 0.
+                        out_line = local (/mem/ArrayList 'C U8).empty
+                        defer out_line.deinit ()
+                        rsl = wasm_results.slice ()
+                        k = local USize 0
+                        while k < rsl.len.
+                            when k > 0. out_line.appendSlice ", "
+                            hcb/formatValRaw rsl[k] @out_line
+                            k <- k + 1
+                        out_line.append '\n'
+                        /io/stdout.writeAll (out_line.slice ())
+                    I32 0
+                .trap => do
+                    if host_ptr.exit_code is val code.
+                        I32 code
+                    else
+                        unless host_ptr.reported_failure.
+                            /io/stderr.writeAll "error: wasm trap: "
+                            /io/stderr.writeAll (outcome.message.slice ())
+                            /io/stderr.writeAll "\n"
+                        I32 1
+                .exception => do
+                    /io/stderr.writeAll "error: uncaught wasm exception\n"
+                    I32 1
+                .runtime_error => do
+                    /io/stderr.writeAll "error: wasmtime runtime error: "
+                    /io/stderr.writeAll (outcome.message.slice ())
+                    /io/stderr.writeAll "\n"
+                    I32 1
+                _ => do
+                    /io/stderr.writeAll "error: failed to invoke '"
+                    /io/stderr.writeAll entry_name
+                    /io/stderr.writeAll "'"
+                    when outcome.message.len () > 0.
+                        /io/stderr.writeAll ": "
+                        /io/stderr.writeAll (outcome.message.slice ())
+                    /io/stderr.writeAll "\n"
+                    I32 1) catch do
+                        dg/renderPlainErrorWithOpts "runtime" "out of memory while running Wasm binary" render_opts
+                        return I32 1
+        rc
+
+private OwnedStr = fun R: Region -> Type.
+    /mem/ArrayList R U8
+
+private CompiledWasmMod = fun R: Region -> Type.
+    newtype struct {
+        .wasm_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .meta: mm/ModuleMeta R = (mm/ModuleMeta R).empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.wasm_bytes.deinit ()
+            self.meta.deinit ()
+
+private WasmTestCase = fun R: Region -> Type.
+    newtype struct {
+        .mod_idx: USize = 0
+        .export_name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .display_name: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.export_name.deinit ()
+            self.display_name.deinit ()
+
+private strLess = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        /str/cmp a b < 0
+
+private matchesFilters = fun
+    name: ptr $Rs slice U8
+    filters: ptr $Rf slice (ptr 'Constant slice U8)
+-> Bool with [/mem/Read Rs, /mem/Read Rf].
+    when filters.len == 0. return true
+    i = local USize 0
+    while i < filters.len.
+        when /str/contains name filters[i]. return true
+        i <- i + 1
+    false
+
+private collectTessFiles = fun
+    path: ptr $Rp slice U8
+    out: ptr $Ro (/mem/ArrayList $R (OwnedStr R))
+-> () with [
+    /mem/Read Rp
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    st_opt : opt /fs/FileStat = (/fs/stat R path) catch null
+    st = st_opt orelse return
+    if st.kind == .file.
+        when /str/endsWith path ".tess".
+            s = local (/mem/ArrayList R U8).empty
+            s.appendSlice path
+            out.append s
+    else when st.kind == .directory.
+        packed_opt : opt ptr R slice U8 = (/fs/readDirPacked R path) catch null
+        when packed_opt is val packed.
+            defer when packed.len > 0. /mem/free packed
+            it = local /fs/dirIter packed
+            loop do
+                ent = it.next () orelse break
+                child = local proj/resolveJoin R path ent
+                defer child.deinit ()
+                collectTessFiles (child.slice ()) out
+
+private resolveAbs = fun R: Region, path: ptr $Rp slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        rp_opt : opt ptr R slice U8 = (/fs/realpath R path) catch null
+        when rp_opt is val rp.
+            defer /mem/free rp
+            return proj/normalizePath R rp
+        cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+        when cwd_opt is val cwd_p.
+            defer /mem/free cwd_p
+            return proj/resolveJoin R cwd_p path
+        proj/normalizePath R path
+
+private fileHasTestItemAst = fun
+    cdb: ptr $Rdb (db/CompilerDb $R)
+    sid: ids/SourceId
+-> Bool with [
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    dg/DiagSink R
+    /ctrl/Err
+    /ctrl/Reject
+].
+    sf = cdb.sourcePtr sid
+    stream = local lex/scanSource R sid sf
+    defer stream.deinit ()
+    cst_tree = local psr/parseTokenStream R sid sf @stream
+    defer cst_tree.deinit ()
+    ast_tree = local red/reduceCst R sid @stream @cst_tree
+    defer ast_tree.deinit ()
+    roots = ast_tree.roots.slice ()
+    i = local USize 0
+    while i < roots.len.
+        n = ast_tree.nodes[roots[i].toUSize ()]
+        when n.kind is .test_vis _. return true
+        i <- i + 1
+    false
+
+private appendSanitizedTestPrefix = fun
+    raw: ptr $Rs slice U8
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.clear ()
+    end_idx = local raw.len
+    when /str/endsWith raw ".tess" and raw.len >= 5.
+        end_idx <- raw.len - 5
+    start_idx = local USize 0
+    while start_idx < end_idx.
+        c = raw[start_idx]
+        when c == '~' or c == '/' or c == '\\' or c == '.'.
+            start_idx <- start_idx + 1
+            continue
+        break
+    out.appendSlice "__tess_test_"
+    when start_idx < end_idx.
+        i = local start_idx
+        while i < end_idx.
+            c = raw[i]
+            if /str/isAlphanumeric c. out.append c else out.append '_'
+            i <- i + 1
+        out.append '_'
+
+private deriveWasmDisplayName = fun
+    R: Region
+    file_path: ptr $Rf slice U8
+    manifest_root: opt ptr $Rr slice U8
+    export_name: ptr $Re slice U8
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rf
+    /mem/Read Rr
+    /mem/Read Re
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    rel = local file_path
+    when manifest_root is val mr.
+        mtrim = proj/trimTrailingSep mr
+        when /str/startsWith file_path mtrim and file_path.len > mtrim.len.
+            sep = file_path[mtrim.len]
+            when sep == '/' or sep == '\\'.
+                rel <- file_path[(mtrim.len + 1) ..< file_path.len]
+
+    mod_label = if /str/endsWith rel ".tess" and rel.len > 5.
+        rel[0 ..< (rel.len - 5)]
+    else rel
+
+    pref = local (/mem/ArrayList R U8).empty
+    defer pref.deinit ()
+
+    short_name = local export_name
+    matched = local false
+
+    ;; full path prefix
+    appendSanitizedTestPrefix file_path @pref
+    when /str/startsWith export_name (pref.slice ()).
+        short_name <- export_name[pref.len () ..< export_name.len]
+        matched <- true
+
+    ;; Relative `mod_label` prefix
+    unless matched.
+        appendSanitizedTestPrefix mod_label @pref
+        when /str/startsWith export_name (pref.slice ()).
+            short_name <- export_name[pref.len () ..< export_name.len]
+            matched <- true
+
+    ;; `src/`-stripped prefix (matching `~/...` derived module paths)
+    when not matched and /str/startsWith mod_label "src/" and mod_label.len > 4.
+        appendSanitizedTestPrefix mod_label[4 ..< mod_label.len] @pref
+        when /str/startsWith export_name (pref.slice ()).
+            short_name <- export_name[pref.len () ..< export_name.len]
+            matched <- true
+
+    ;; Basename prefix
+    unless matched.
+        bn = proj/baseName mod_label
+        appendSanitizedTestPrefix bn @pref
+        when /str/startsWith export_name (pref.slice ()).
+            short_name <- export_name[pref.len () ..< export_name.len]
+            matched <- true
+
+    ;; Generic `__tess_test_` fallback
+    when not matched and /str/startsWith export_name "__tess_test_".
+        short_name <- export_name[12 ..< export_name.len]
+
+    out = local (/mem/ArrayList R U8).empty
+    out.appendSlice mod_label
+    out.appendSlice "::"
+    out.appendSlice short_name
+    out
+
+private appendCasesFromMeta = fun
+    mod_idx: USize
+    meta: ptr $Rm (mm/ModuleMeta $R)
+    file_path: ptr $Rf slice U8
+    manifest_root: opt ptr $Rr slice U8
+    filters: ptr $Rflt slice (ptr 'Constant slice U8)
+    out: ptr $Ro (/mem/ArrayList R (WasmTestCase R))
+-> USize with [
+    /mem/Read Rm
+    /mem/Read Rf
+    /mem/Read Rr
+    /mem/Read Rflt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    added = local USize 0
+    es = meta.exports.slice ()
+    i = local USize 0
+    while i < es.len.
+        when es[i].is_test.
+            exp_name = es[i].name.slice ()
+            disp = local deriveWasmDisplayName R file_path manifest_root exp_name
+            if matchesFilters (disp.slice ()) filters.
+                en_buf = local (/mem/ArrayList R U8).empty
+                en_buf.appendSlice exp_name
+                out.append (WasmTestCase R){
+                    .mod_idx = mod_idx
+                    .export_name = en_buf
+                    .display_name = disp
+                }
+                added <- added + 1
+            else
+                disp.deinit ()
+        i <- i + 1
+    added
+
+private appendFixed2 = fun
+    hundredths: U64
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    whole = hundredths / U64 100
+    frac = hundredths % U64 100
+    w = /io/arrayListWriter out
+    w.writeUInt whole
+    w.writeByte '.'
+    w.writeByte (U8 '0' + (/instr/castWrap U8 (frac / 10)))
+    w.writeByte (U8 '0' + (/instr/castWrap U8 (frac % 10)))
+
+private storeTestCache = fun
+    cache_dir: ptr $Rcd slice U8
+    key_inputs: cache/KeyInputs $R
+    cdb: ptr $Rdb (db/CompilerDb R)
+    wasm_bytes: ptr $Rw slice U8
+    meta_ptr: ptr $Rm (mm/ModuleMeta R)
+-> () with [
+    /mem/Read Rcd
+    /mem/Read Rdb
+    /mem/Read Rw
+    /mem/Read Rm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /ctrl/Err
+].
+    dep_owned = local cache/collectLoadedFilePaths R cdb
+    defer do
+        ds = dep_owned.slice ()
+        di = local USize 0
+        while di < ds.len.
+            ds[di].deinit ()
+            di <- di + 1
+        dep_owned.deinit ()
+
+    dep_slices = local (/mem/ArrayList R (ptr R slice U8)).empty
+    defer dep_slices.deinit ()
+    ds = dep_owned.slice ()
+    di = local USize 0
+    while di < ds.len.
+        dep_slices.append (ds[di].slice ())
+        di <- di + 1
+    cache/storeArtifact R cache_dir key_inputs (dep_slices.slice ()) wasm_bytes meta_ptr
+
+public runWasmTests = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+    stdlib_root: opt ptr R slice U8
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    t_suite_start = /host/clockNow ()
+
+    rc = (db/runDiskLoader R. fun ().
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+
+        dg/collectDiags R (@dlist). fun ().
+            ;; Discover / load manifest
+            manifest_path = local (/mem/ArrayList R U8).empty
+            defer manifest_path.deinit ()
+            has_manifest = local false
+            unless opts.no_manifest.
+                if opts.manifest_flag is val mf.
+                    am = resolveAbs R mf
+                    manifest_path <- am
+                    has_manifest <- true
+                else
+                    start_dir = local (/mem/ArrayList R U8).empty
+                    defer start_dir.deinit ()
+                    tpaths = opts.test_paths.slice ()
+                    if tpaths.len > 0.
+                        ap0 = local resolveAbs R tpaths[0]
+                        defer ap0.deinit ()
+                        st0 : opt /fs/FileStat = (/fs/stat R (ap0.slice ())) catch null
+                        if st0 is val s0, s0.kind == .directory.
+                            start_dir.appendSlice (ap0.slice ())
+                        else
+                            match proj/dirName (ap0.slice ()).
+                                val d => start_dir.appendSlice d
+                                null => start_dir.append (U8 '.')
+                    else
+                        cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+                        match cwd_opt.
+                            val cp => do
+                                defer /mem/free cp
+                                start_dir.appendSlice cp
+                            null => start_dir.append (U8 '.')
+                    when proj/discover R (start_dir.slice ()) is val found.
+                        manifest_path <- found
+                        has_manifest <- true
+
+            has_loaded_man = local false
+            man = local (proj/Manifest R){}
+            defer when has_loaded_man. man.deinit ()
+            when has_manifest.
+                m_opt : opt (proj/Manifest R) = (proj/load R (manifest_path.slice ())) catch null
+                match m_opt.
+                    val m => do
+                        man <- m
+                        has_loaded_man <- true
+                    null => do
+                        dg/renderPlainErrorWithOpts "manifest" "failed to load package.tess" render_opts
+                        return I32 1
+
+            ;; Discover `.tess` files
+            files = local (/mem/ArrayList R (OwnedStr R)).empty
+            defer do
+                fs = files.slice ()
+                fi = local USize 0
+                while fi < fs.len.
+                    fs[fi].deinit ()
+                    fi <- fi + 1
+                files.deinit ()
+
+            tpaths = opts.test_paths.slice ()
+            if tpaths.len > 0.
+                pi = local USize 0
+                while pi < tpaths.len.
+                    ap = local resolveAbs R tpaths[pi]
+                    defer ap.deinit ()
+                    collectTessFiles (ap.slice ()) @files
+                    pi <- pi + 1
+            else if has_loaded_man.
+                collectTessFiles (man.src_dir.slice ()) @files
+                test_dir = local proj/resolveJoin R (man.root_dir.slice ()) "test"
+                defer test_dir.deinit ()
+                when /fs/exists R (test_dir.slice ()).
+                    collectTessFiles (test_dir.slice ()) @files
+            else
+                dg/renderPlainErrorWithOpts "cli" "no test paths provided and no `package.tess` manifest found" render_opts
+                return I32 2
+
+            when files.len () == 0.
+                if opts.error_format == .json.
+                    /io/stderr.writeAll "{\"kind\":\"test_summary\",\"ok\":true,\"passed\":0,\"failed\":0,\"duration_ms\":0.0}\n"
+                else when not opts.quiet.
+                    /io/stdout.writeAll "No `.tess` test files found.\n"
+                return I32 0
+
+            ;; Sort file paths lexicographically via index sort
+            n_files = files.len ()
+            order = local (/mem/ArrayList R USize).empty
+            defer order.deinit ()
+            oi0 = local USize 0
+            while oi0 < n_files.
+                order.append oi0
+                oi0 <- oi0 + 1
+            /mem/sort (order.slice ()). fun a: USize, b: USize -> Bool.
+                strLess (files[a].slice ()) (files[b].slice ())
+
+            ;; Resolve effective build & codegen options
+            backend : cli/BackendKind = opts.explicit_backend orelse .qbe
+            mode = local opts.explicit_mode orelse .debug
+            when opts.explicit_mode == null and has_loaded_man and man.has_mode.
+                when tgt/parseBuildMode (man.mode.slice ()) is val mm_mode.
+                    mode <- mm_mode
+            safety = opts.explicit_safety orelse tgt/modeDefaultSafety mode
+            mir_opt = opts.explicit_mir_opt orelse tgt/modeDefaultMirOpt mode
+            stack_size : U32 = opts.explicit_stack_size orelse (if has_loaded_man. man.stack_size orelse U32 65536 else U32 65536)
+            extra_heap_pages : U32 = opts.explicit_extra_heap_pages orelse (if has_loaded_man. man.extra_heap_pages orelse U32 1 else U32 1)
+            eff_export_tags = opts.explicit_export_tags orelse true
+            eff_wasm_opt : wopt/Level = opts.explicit_wasm_opt orelse wopt/modeDefaultLevel mode
+            eff_spv_opt : sopt/Level = opts.explicit_spirv_opt orelse sopt/modeDefaultLevel mode
+
+            ;; Resolve `.tess-cache/` directory and static cache inputs
+            cache_dir_owned = local (/mem/ArrayList R U8).empty
+            defer cache_dir_owned.deinit ()
+            has_cache_dir = local false
+            unless opts.no_cache.
+                cd_opt = if has_loaded_man. cache/resolveCacheDir R @man
+                    else do
+                        no_m : opt ptr R (proj/Manifest R) = null
+                        cache/resolveCacheDir R no_m
+                when cd_opt is val cd.
+                    cache_dir_owned <- cd
+                    has_cache_dir <- true
+
+            cache_man_bytes = local (/mem/ArrayList R U8).empty
+            defer cache_man_bytes.deinit ()
+            has_cache_man_bytes = local false
+            cache_roots = local (/mem/ArrayList R (ptr R slice U8)).empty
+            defer cache_roots.deinit ()
+            when has_cache_dir and has_loaded_man.
+                mb_opt : opt ptr R slice U8 = (/fs/readFile R (man.manifest_path.slice ())) catch null
+                when mb_opt is val mb.
+                    cache_man_bytes.appendSlice mb
+                    /mem/free mb
+                    has_cache_man_bytes <- true
+                deps_sl = man.deps.slice ()
+                di = local USize 0
+                while di < deps_sl.len.
+                    cache_roots.append (deps_sl[di].src_dir.slice ())
+                    di <- di + 1
+            man_bytes_c : opt ptr R slice U8 = if has_cache_man_bytes. cache_man_bytes.slice () else null
+
+            ;; Resolve explicit package_root override once (if provided)
+            explicit_pkg_root = local (/mem/ArrayList R U8).empty
+            defer explicit_pkg_root.deinit ()
+            has_explicit_pkg_root = local false
+            when opts.package_root_flag is val prf.
+                apr = resolveAbs R prf
+                explicit_pkg_root <- apr
+                has_explicit_pkg_root <- true
+
+            ;; Resolve package_name for cache key
+            cache_pkg_name = local (/mem/ArrayList R U8).empty
+            defer cache_pkg_name.deinit ()
+            if opts.package_name_flag is val pnf.
+                cache_pkg_name.appendSlice pnf
+            else when has_loaded_man and man.name.len () > 0.
+                cache_pkg_name.appendSlice (man.name.slice ())
+            pkg_name_c : opt ptr R slice U8 = if cache_pkg_name.len () > 0. cache_pkg_name.slice () else null
+
+            compiler_fp = local cache/compilerFingerprint R app/compiler_version
+            defer compiler_fp.deinit ()
+
+            compiled_mods = local (/mem/ArrayList R (CompiledWasmMod R)).empty
+            defer do
+                ms = compiled_mods.slice ()
+                mi = local USize 0
+                while mi < ms.len.
+                    ms[mi].deinit ()
+                    mi <- mi + 1
+                compiled_mods.deinit ()
+
+            cases = local (/mem/ArrayList R (WasmTestCase R)).empty
+            defer do
+                cs = cases.slice ()
+                ci = local USize 0
+                while ci < cs.len.
+                    cs[ci].deinit ()
+                    ci <- ci + 1
+                cases.deinit ()
+
+            compile_failed = local false
+            filters = opts.test_filters.slice ()
+            man_root_opt : opt ptr R slice U8 = if has_loaded_man. man.root_dir.slice () else null
+
+            ;; discover and compile (or load from `.tess-cache/`) all Wasm32 test modules
+            ord_sl = order.slice ()
+            fi = local USize 0
+            while fi < ord_sl.len.
+                fpath = files[ord_sl[fi]].slice ()
+
+                src_bytes_opt : opt ptr R slice U8 = (/fs/readFile R fpath) catch null
+                src_bytes = src_bytes_opt orelse do
+                    dg/renderSourceLoadErrorWithOpts R "io" "test file" fpath dg/SourceLoadError{ .kind = .io_read } render_opts true
+                    return I32 2
+                defer /mem/free src_bytes
+
+                ;; Effective package_root for this file
+                file_pkg_root = local (/mem/ArrayList R U8).empty
+                defer file_pkg_root.deinit ()
+                if has_explicit_pkg_root.
+                    file_pkg_root.appendSlice (explicit_pkg_root.slice ())
+                else if has_loaded_man.
+                    file_pkg_root.appendSlice (man.src_dir.slice ())
+                else
+                    match proj/dirName fpath.
+                        val d => file_pkg_root.appendSlice d
+                        null => file_pkg_root.append (U8 '.')
+                pkg_root_c : opt ptr R slice U8 = if file_pkg_root.len () > 0. file_pkg_root.slice () else null
+
+                key_inputs = (cache/KeyInputs R){
+                    .compiler_version = app/compiler_version
+                    .compiler_fingerprint = compiler_fp.slice ()
+                    .target_name = "wasm32"
+                    .backend = backend
+                    .mode = mode
+                    .safety = safety
+                    .stack_size_bytes = stack_size
+                    .extra_heap_pages = extra_heap_pages
+                    .export_tags = eff_export_tags
+                    .wasm_opt = eff_wasm_opt
+                    .spirv_opt = eff_spv_opt
+                    .mir_opt = mir_opt
+                    .verify_mir = not opts.no_verify
+                    .warnings_as_errors = opts.warnings_as_errors
+                    .include_tests = true
+                    .stdlib_root = stdlib_root
+                    .package_root = pkg_root_c
+                    .package_name = pkg_name_c
+                    .roots = cache_roots.slice ()
+                    .manifest_bytes = man_bytes_c
+                    .root_source_bytes = src_bytes
+                }
+
+                ;; Cache hit fast-path
+                cache_hit = local false
+                when has_cache_dir.
+                    art_opt = cache/lookupArtifact R (cache_dir_owned.slice ()) key_inputs
+                    when art_opt is val art_v.
+                        mod_idx = compiled_mods.len ()
+                        compiled_mods.append (CompiledWasmMod R){
+                            .wasm_bytes = art_v.wasm_bytes
+                            .meta = art_v.meta
+                        }
+                        cm_sl = compiled_mods.slice ()
+                        appendCasesFromMeta mod_idx @cm_sl[mod_idx].meta fpath man_root_opt filters @cases
+                        cache_hit <- true
+
+                when cache_hit.
+                    fi <- fi + 1
+                    continue
+
+                ;; Cache miss: compile this file in a fresh CompilerDb so `.deps` tracks exact transitive imports
+                dlist.deinit ()
+                dlist <- (dg/DiagList R).empty
+
+                cdb_opt : opt (db/CompilerDb R) = (db/CompilerDb R).init tgt/target_wasm32 catch null
+                cdb = local cdb_opt orelse return I32 1
+                defer cdb.deinit ()
+                when stdlib_root is val sr. cdb.setStdlibRoot sr
+                when has_loaded_man. man.applyToDb @cdb
+                when pkg_root_c is val pr. cdb.setPackageRoot pr
+                when opts.package_name_flag is val pnf. cdb.setPackageName pnf
+
+                sid = match cdb.loadSourceResult fpath.
+                    .ok s => s
+                    .err le => do
+                        dg/renderSourceLoadErrorWithOpts R "io" "test file" fpath le render_opts false
+                        compile_failed <- true
+                        when opts.test_fail_fast. break
+                        fi <- fi + 1
+                        continue
+
+                ;; Fast-skip files without any top-level `test` items
+                has_t = (fileHasTestItemAst @cdb sid) catch true
+                unless has_t.
+                    when dlist.hasErrors ().
+                        app/renderCollectedDiags @cdb @dlist "parse" render_opts
+                        compile_failed <- true
+                        when opts.test_fail_fast. break
+                    fi <- fi + 1
+                    continue
+
+                pkg_root_opt : opt ptr R slice U8 = if cdb.has_package_root. cdb.packageRootSlice () else null
+                std_root_opt : opt ptr R slice U8 = if cdb.has_stdlib_root. cdb.stdlibRootSlice () else null
+                mod_name = local tm/invalid_name
+                if proj/deriveModulePath R fpath pkg_root_opt std_root_opt is val mp_buf.
+                    mp = local mp_buf
+                    defer mp.deinit ()
+                    mod_name <- cdb.intern (mp.slice ())
+                else
+                    bn = proj/baseName fpath
+                    stem = if
+                        /str/endsWith bn ".tess"
+                        bn.len > 5
+                    .
+                        bn[0 ..< (bn.len - 5)] else bn
+                    mod_name <- cdb.intern stem
+                pkg_name = if cdb.package_name != tm/invalid_name. cdb.package_name else cdb.intern "main"
+
+                mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid mod_name pkg_name true) catch null
+                ir_m = local (mod_opt orelse do
+                    app/renderCollectedDiags @cdb @dlist "elaboration" render_opts
+                    compile_failed <- true
+                    when opts.test_fail_fast. break
+                    fi <- fi + 1
+                    continue)
+                defer ir_m.deinit ()
+
+                when app/hasEffectiveErrors @dlist render_opts.
+                    app/renderCollectedDiags @cdb @dlist "elaboration" render_opts
+                    compile_failed <- true
+                    when opts.test_fail_fast. break
+                    fi <- fi + 1
+                    continue
+
+                ;; Confirm elaborated Core IR has at least one `test` item
+                has_core_test = local false
+                citems = ir_m.itemsSlice ()
+                ci = local USize 0
+                while ci < citems.len.
+                    when citems[ci].visibility == .test_vis.
+                        has_core_test <- true
+                        break
+                    ci <- ci + 1
+                unless has_core_test.
+                    fi <- fi + 1
+                    continue
+
+                lopts = lctx/LowerOptions{
+                    .target = tgt/target_wasm32
+                    .safety = safety
+                    .include_tests = true
+                    .source_id = sid
+                }
+                mir_opt_res : opt (mmod/MirModule R) = (mlow/lowerModule R R @cdb @ir_m lopts) catch null
+                mir_m = local (mir_opt_res orelse do
+                    app/renderCollectedDiags @cdb @dlist "lowering" render_opts
+                    unless dlist.hasErrors ().
+                        dg/renderPlainErrorWithOpts "lowering" "MIR lowering failed for test file" render_opts
+                    compile_failed <- true
+                    when opts.test_fail_fast. break
+                    fi <- fi + 1
+                    continue)
+                defer mir_m.deinit ()
+
+                when app/hasEffectiveErrors @dlist render_opts.
+                    app/renderCollectedDiags @cdb @dlist "lowering" render_opts
+                    compile_failed <- true
+                    when opts.test_fail_fast. break
+                    fi <- fi + 1
+                    continue
+
+                when dlist.warn_count > 0 and not render_opts.quiet.
+                    _ = app/renderCollectedDiags @cdb @dlist "lowering" render_opts
+
+                unless opts.no_verify.
+                    rep = mver/verifyModule R @mir_m
+                    unless mver/isOk rep.
+                        dg/renderPlainErrorWithOpts "verify" (if rep.detail.len > 0. rep.detail else "MIR verification failed") render_opts
+                        compile_failed <- true
+                        when opts.test_fail_fast. break
+                        fi <- fi + 1
+                        continue
+
+                when mir_opt != .none.
+                    opt_ok = local true
+                    (mopt/optimizeModule R @mir_m mopt/OptOptions{
+                        .level = mir_opt
+                        .verify_each_pass = opts.verify_each_pass
+                    }) catch do
+                        opt_ok <- false
+                    unless opt_ok.
+                        dg/renderPlainErrorWithOpts "mir-opt" "MIR optimization failed for test file" render_opts
+                        compile_failed <- true
+                        when opts.test_fail_fast. break
+                        fi <- fi + 1
+                        continue
+                    when not opts.no_verify and not opts.verify_each_pass.
+                        rep2 = mver/verifyModule R @mir_m
+                        unless mver/isOk rep2.
+                            dg/renderPlainErrorWithOpts "verify" (if rep2.detail.len > 0. rep2.detail else "post-opt MIR verification failed") render_opts
+                            compile_failed <- true
+                            when opts.test_fail_fast. break
+                            fi <- fi + 1
+                            continue
+
+                meta_opt : opt (mm/ModuleMeta R) = (mm/fromMir R @mir_m @cdb.interner eff_export_tags) catch null
+                meta_loc = local (meta_opt orelse do
+                    dg/renderPlainErrorWithOpts "codegen" "failed to extract Wasm module metadata" render_opts
+                    compile_failed <- true
+                    when opts.test_fail_fast. break
+                    fi <- fi + 1
+                    continue)
+                meta_moved = local false
+                defer when not meta_moved. meta_loc.deinit ()
+
+                wasm_buf = local (/mem/ArrayList R U8).empty
+                wasm_moved = local false
+                defer when not wasm_moved. wasm_buf.deinit ()
+
+                unless opts.test_list.
+                    wout_opt : opt (/mem/ArrayList R U8) = (wem/emit R @mir_m @cdb.interner wem/EmitOptions{
+                        .stack_size_bytes = stack_size
+                        .extra_heap_pages = extra_heap_pages
+                        .export_tags = eff_export_tags
+                        .optimize = mode != .debug
+                    }) catch null
+                    match wout_opt.
+                        val wb => do
+                            wasm_buf <- wb
+                        null => do
+                            dg/renderPlainErrorWithOpts "codegen" "Wasm32 code generation failed for test file" render_opts
+                            compile_failed <- true
+                            when opts.test_fail_fast. break
+                            fi <- fi + 1
+                            continue
+
+                    when eff_wasm_opt != .none.
+                        wores_opt : opt (wopt/OptResult R) = (wopt/optimize R (wasm_buf.slice ()) eff_wasm_opt) catch null
+                        when wores_opt is val wores_v.
+                            wores = local wores_v
+                            defer wores.deinit ()
+                            when wores.status == .ok.
+                                wasm_buf.deinit ()
+                                wasm_buf <- wores.bytes
+                                wores.bytes <- (/mem/ArrayList R U8).empty
+
+                    when has_cache_dir and dlist.warn_count == 0.
+                        storeTestCache (cache_dir_owned.slice ()) key_inputs @cdb (wasm_buf.slice ()) @meta_loc catch ()
+
+                mod_idx = compiled_mods.len ()
+                compiled_mods.append (CompiledWasmMod R){
+                    .wasm_bytes = wasm_buf
+                    .meta = meta_loc
+                }
+                wasm_moved <- true
+                meta_moved <- true
+                cm_sl = compiled_mods.slice ()
+                appendCasesFromMeta mod_idx @cm_sl[mod_idx].meta fpath man_root_opt filters @cases
+
+                fi <- fi + 1
+
+            ;; `--list` mode: print discovered test display names and exit
+            when opts.test_list.
+                csl = cases.slice ()
+                li = local USize 0
+                while li < csl.len.
+                    /io/stdout.writeAll (csl[li].display_name.slice ())
+                    /io/stdout.writeAll "\n"
+                    li <- li + 1
+                return if compile_failed. I32 1 else I32 0
+
+            ;; execute each test in a fresh isolated Wasmtime instance (parallelized across `-j` workers when jobs > 1)
+            caps = local (hcb/Capabilities R).fromCliOpts opts
+            defer caps.deinit ()
+            empty_args = /mem/emptySlice 'Constant (ptr 'Constant slice U8)
+            empty_ovs = /mem/emptySlice 'Constant (ptr 'Constant slice U8)
+
+            passed = local USize 0
+            failed = local USize 0
+            csl = cases.slice ()
+            cm_sl = compiled_mods.slice ()
+
+            raw_jobs : USize = if opts.test_no_capture. USize 1
+                else if opts.test_jobs > 0. USize opts.test_jobs
+                else USize 1
+            eff_jobs : USize = if raw_jobs < 1. USize 1
+                else if raw_jobs > 64. USize 64
+                else raw_jobs
+
+            self_exe_opt : opt ptr R slice U8 = if
+                eff_jobs > 1
+                csl.len > 1
+            .
+                (/fs/realpath R "/proc/self/exe") catch null else null
+            defer when self_exe_opt is val se. /mem/free se
+
+            if eff_jobs > 1 and csl.len > 1, self_exe_opt is val self_exe.
+                ;; Write each unique compiled Wasm module once to a temp file for parallel worker subprocesses
+                mod_files = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer do
+                    mfs = mod_files.slice ()
+                    mfi = local USize 0
+                    while mfi < mfs.len.
+                        (/fs/remove R (mfs[mfi].slice ())) catch ()
+                        mfs[mfi].deinit ()
+                        mfi <- mfi + 1
+                    mod_files.deinit ()
+                mi_w = local USize 0
+                while mi_w < cm_sl.len.
+                    tp = local nat/makeTempPath R "tess_wtest_mod_" mi_w
+                    tp.appendSlice ".wasm"
+                    /fs/writeBytes R (tp.slice ()) (cm_sl[mi_w].wasm_bytes.slice ())
+                    mod_files.append tp
+                    mi_w <- mi_w + 1
+
+                n_cases = csl.len
+                n_slots = if eff_jobs < n_cases. eff_jobs else n_cases
+                w_done = local (/mem/ArrayList R Bool).empty
+                defer w_done.deinit ()
+                w_exit = local (/mem/ArrayList R I32).empty
+                defer w_exit.deinit ()
+                w_dur = local (/mem/ArrayList R U64).empty
+                defer w_dur.deinit ()
+                w_out = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer do
+                    sl = w_out.slice ()
+                    i = local USize 0
+                    while i < sl.len.
+                        sl[i].deinit ()
+                        i <- i + 1
+                    w_out.deinit ()
+                w_err = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer do
+                    sl = w_err.slice ()
+                    i = local USize 0
+                    while i < sl.len.
+                        sl[i].deinit ()
+                        i <- i + 1
+                    w_err.deinit ()
+                ri0 = local USize 0
+                while ri0 < n_cases.
+                    w_done.append false
+                    w_exit.append -1
+                    w_dur.append 0
+                    w_out.append (/mem/ArrayList R U8).empty
+                    w_err.append (/mem/ArrayList R U8).empty
+                    ri0 <- ri0 + 1
+
+                s_active = local (/mem/ArrayList R Bool).empty
+                defer s_active.deinit ()
+                s_killed = local (/mem/ArrayList R Bool).empty
+                defer s_killed.deinit ()
+                s_pid = local (/mem/ArrayList R I64).empty
+                defer s_pid.deinit ()
+                s_cidx = local (/mem/ArrayList R USize).empty
+                defer s_cidx.deinit ()
+                s_start = local (/mem/ArrayList R I64).empty
+                defer s_start.deinit ()
+                s_outp = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                s_errp = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer do
+                    si = local USize 0
+                    while si < s_active.len ().
+                        when s_active[si].
+                            /process/Child{ .pid = s_pid[si] }.kill ()
+                            _ = (/process/Child{ .pid = s_pid[si] }.wait ()) catch I32 0
+                        (/fs/remove R (s_outp[si].slice ())) catch ()
+                        (/fs/remove R (s_errp[si].slice ())) catch ()
+                        s_outp[si].deinit ()
+                        s_errp[si].deinit ()
+                        si <- si + 1
+                    s_outp.deinit ()
+                    s_errp.deinit ()
+                si0 = local USize 0
+                while si0 < n_slots.
+                    s_active.append false
+                    s_killed.append false
+                    s_pid.append 0
+                    s_cidx.append 0
+                    s_start.append 0
+                    s_outp.append (nat/makeTempPath R "tess_wt_out_" si0)
+                    s_errp.append (nat/makeTempPath R "tess_wt_err_" si0)
+                    si0 <- si0 + 1
+
+                next_spawn = local USize 0
+                next_print = local USize 0
+                in_flight = local USize 0
+                stop_early = local false
+                loop do
+                    si = local USize 0
+                    while si < n_slots and next_spawn < n_cases and not stop_early.
+                        unless s_active[si].
+                            cidx : USize = next_spawn
+                            next_spawn <- next_spawn + 1
+                            cmd = local (/process/Command R).init self_exe
+                            defer cmd.deinit ()
+                            cmd.arg "run"
+                            cmd.arg "--target=wasm32"
+                            cmd.arg "--quiet"
+                            cmd.arg "--entry"
+                            cmd.arg (csl[cidx].export_name.slice ())
+                            when opts.allow_all. cmd.arg "--allow-all"
+                            when opts.allow_read_all. cmd.arg "--allow-read"
+                            when opts.allow_write_all. cmd.arg "--allow-write"
+                            when opts.allow_env_all. cmd.arg "--allow-env"
+                            when opts.allow_run. cmd.arg "--allow-run"
+                            rp_sl = opts.allow_read_paths.slice ()
+                            rpi = local USize 0
+                            while rpi < rp_sl.len.
+                                fbuf = local (/mem/ArrayList R U8).empty
+                                defer fbuf.deinit ()
+                                fbuf.appendSlice "--allow-read="
+                                fbuf.appendSlice rp_sl[rpi]
+                                cmd.arg (fbuf.slice ())
+                                rpi <- rpi + 1
+                            wp_sl = opts.allow_write_paths.slice ()
+                            wpi = local USize 0
+                            while wpi < wp_sl.len.
+                                fbuf = local (/mem/ArrayList R U8).empty
+                                defer fbuf.deinit ()
+                                fbuf.appendSlice "--allow-write="
+                                fbuf.appendSlice wp_sl[wpi]
+                                cmd.arg (fbuf.slice ())
+                                wpi <- wpi + 1
+                            ek_sl = opts.allow_env_keys.slice ()
+                            eki = local USize 0
+                            while eki < ek_sl.len.
+                                fbuf = local (/mem/ArrayList R U8).empty
+                                defer fbuf.deinit ()
+                                fbuf.appendSlice "--allow-env="
+                                fbuf.appendSlice ek_sl[eki]
+                                cmd.arg (fbuf.slice ())
+                                eki <- eki + 1
+                            cmd.arg (mod_files[csl[cidx].mod_idx].slice ())
+                            child_opt : opt /process/Child = (cmd.spawnToFiles (s_outp[si].slice ()) (s_errp[si].slice ())) catch null
+                            match child_opt.
+                                val ch => do
+                                    s_active[si] <- true
+                                    s_killed[si] <- false
+                                    s_pid[si] <- ch.pid
+                                    s_cidx[si] <- cidx
+                                    s_start[si] <- /host/clockNow ()
+                                    in_flight <- in_flight + 1
+                                null => do
+                                    w_done[cidx] <- true
+                                    w_exit[cidx] <- 1
+                                    when opts.test_fail_fast. stop_early <- true
+                        si <- si + 1
+
+                    while next_print < n_cases, w_done[next_print].
+                        ok = w_exit[next_print] == 0
+                        if ok. passed <- passed + 1 else failed <- failed + 1
+                        if opts.error_format == .json.
+                            line = local (/mem/ArrayList R U8).empty
+                            defer line.deinit ()
+                            w = /io/arrayListWriter @line
+                            w.writeAll "{\"kind\":\"test\",\"name\":"
+                            /json/writeStringBuf @line (csl[next_print].display_name.slice ())
+                            w.writeAll ",\"ok\":"
+                            /json/writeBoolBuf @line ok
+                            w.writeAll ",\"duration_ms\":"
+                            appendFixed2 (w_dur[next_print] / U64 10_000) @line
+                            unless ok.
+                                when w_out[next_print].len () > 0.
+                                    w.writeAll ",\"stdout\":"
+                                    /json/writeStringBuf @line (w_out[next_print].slice ())
+                                when w_err[next_print].len () > 0.
+                                    w.writeAll ",\"stderr\":"
+                                    /json/writeStringBuf @line (w_err[next_print].slice ())
+                            w.writeAll "}\n"
+                            /io/stderr.writeAll (line.slice ())
+                        else when not opts.quiet or not ok.
+                            line = local (/mem/ArrayList R U8).empty
+                            defer line.deinit ()
+                            when render_opts.use_color.
+                                line.appendSlice (if ok. ansi_green_bold else ansi_red_bold)
+                            line.appendSlice (if ok. "PASS" else "FAIL")
+                            when render_opts.use_color. line.appendSlice ansi_reset
+                            line.append ' '
+                            line.appendSlice (csl[next_print].display_name.slice ())
+                            line.append ' '
+                            when render_opts.use_color. line.appendSlice ansi_dim
+                            line.append '('
+                            appendFixed2 (w_dur[next_print] / U64 10_000) @line
+                            line.appendSlice "ms)"
+                            when render_opts.use_color. line.appendSlice ansi_reset
+                            line.append '\n'
+                            /io/stdout.writeAll (line.slice ())
+                            unless ok.
+                                out_sl = w_out[next_print].slice ()
+                                when out_sl.len > 0.
+                                    /io/stdout.writeAll "  --- stdout ---\n"
+                                    /io/stdout.writeAll out_sl
+                                    when out_sl[out_sl.len - 1] != '\n'. /io/stdout.writeAll "\n"
+                                err_sl = w_err[next_print].slice ()
+                                when err_sl.len > 0.
+                                    /io/stdout.writeAll "  --- stderr ---\n"
+                                    /io/stdout.writeAll err_sl
+                                    when err_sl[err_sl.len - 1] != '\n'. /io/stdout.writeAll "\n"
+                        next_print <- next_print + 1
+
+                    when in_flight == 0.
+                        when next_spawn >= n_cases or stop_early. break
+                        continue
+
+                    wr = /process/waitAny () orelse break
+                    now_ns = /host/clockNow ()
+                    found_si = local n_slots
+                    fi_s = local USize 0
+                    while fi_s < n_slots.
+                        when s_active[fi_s] and s_pid[fi_s] == wr.pid.
+                            found_si <- fi_s
+                            break
+                        fi_s <- fi_s + 1
+                    when found_si < n_slots.
+                        cidx : USize = s_cidx[found_si]
+                        was_k : Bool = s_killed[found_si]
+                        unless was_k.
+                            dur = if now_ns > s_start[found_si]. /instr/castWrap U64 (now_ns - s_start[found_si]) else U64 0
+                            w_exit[cidx] <- wr.exit_code
+                            w_dur[cidx] <- dur
+                            when wr.exit_code != 0.
+                                ob_opt : opt ptr R slice U8 = (/fs/readFile R (s_outp[found_si].slice ())) catch null
+                                when ob_opt is val ob.
+                                    defer when ob.len > 0. /mem/free ob
+                                    w_out[cidx].appendSlice ob
+                                eb_opt : opt ptr R slice U8 = (/fs/readFile R (s_errp[found_si].slice ())) catch null
+                                when eb_opt is val eb.
+                                    defer when eb.len > 0. /mem/free eb
+                                    w_err[cidx].appendSlice eb
+                            w_done[cidx] <- true
+                        (/fs/remove R (s_outp[found_si].slice ())) catch ()
+                        (/fs/remove R (s_errp[found_si].slice ())) catch ()
+                        s_active[found_si] <- false
+                        s_killed[found_si] <- false
+                        in_flight <- in_flight - 1
+                        when
+                            not was_k
+                            wr.exit_code != 0
+                            opts.test_fail_fast
+                            not stop_early
+                        .
+                            stop_early <- true
+                            ki = local USize 0
+                            while ki < n_slots.
+                                when s_active[ki].
+                                    s_killed[ki] <- true
+                                    /process/Child{ .pid = s_pid[ki] }.kill ()
+                                ki <- ki + 1
+            else
+                ci = local USize 0
+                while ci < csl.len.
+                    c_ptr = @csl[ci]
+                    cm_ptr = @cm_sl[c_ptr.mod_idx]
+                    capture = not opts.test_no_capture
+
+                    tc_start = /host/clockNow ()
+                    res = local (runWithMetaCaptured
+                        @cm_ptr.meta
+                        (cm_ptr.wasm_bytes.slice ())
+                        (c_ptr.export_name.slice ())
+                        empty_args
+                        empty_ovs
+                        @caps
+                        false
+                        capture
+                        capture
+                        false)
+                    defer res.deinit ()
+                    tc_end = /host/clockNow ()
+                    dur_ns = if tc_end > tc_start. /instr/castWrap U64 (tc_end - tc_start) else U64 0
+
+                    ok = res.exit_code == 0
+                    if ok.
+                        passed <- passed + 1
+                    else
+                        failed <- failed + 1
+
+                    if opts.error_format == .json.
+                        line = local (/mem/ArrayList R U8).empty
+                        defer line.deinit ()
+                        w = /io/arrayListWriter @line
+                        w.writeAll "{\"kind\":\"test\",\"name\":"
+                        /json/writeStringBuf @line (c_ptr.display_name.slice ())
+                        w.writeAll ",\"ok\":"
+                        /json/writeBoolBuf @line ok
+                        w.writeAll ",\"duration_ms\":"
+                        appendFixed2 (dur_ns / U64 10_000) @line
+                        unless ok.
+                            when res.stdout_buf.len () > 0.
+                                w.writeAll ",\"stdout\":"
+                                /json/writeStringBuf @line (res.stdout_buf.slice ())
+                            when res.stderr_buf.len () > 0.
+                                w.writeAll ",\"stderr\":"
+                                /json/writeStringBuf @line (res.stderr_buf.slice ())
+                        w.writeAll "}\n"
+                        /io/stderr.writeAll (line.slice ())
+                    else when not opts.quiet or not ok.
+                        line = local (/mem/ArrayList R U8).empty
+                        defer line.deinit ()
+                        when render_opts.use_color.
+                            line.appendSlice (if ok. ansi_green_bold else ansi_red_bold)
+                        line.appendSlice (if ok. "PASS" else "FAIL")
+                        when render_opts.use_color. line.appendSlice ansi_reset
+                        line.append ' '
+                        line.appendSlice (c_ptr.display_name.slice ())
+                        line.append ' '
+                        when render_opts.use_color. line.appendSlice ansi_dim
+                        line.append '('
+                        appendFixed2 (dur_ns / U64 10_000) @line
+                        line.appendSlice "ms)"
+                        when render_opts.use_color. line.appendSlice ansi_reset
+                        line.append '\n'
+                        /io/stdout.writeAll (line.slice ())
+
+                        when not ok and not opts.test_no_capture.
+                            out_sl = res.stdout_buf.slice ()
+                            when out_sl.len > 0.
+                                /io/stdout.writeAll "  --- stdout ---\n"
+                                /io/stdout.writeAll out_sl
+                                when out_sl[out_sl.len - 1] != '\n'.
+                                    /io/stdout.writeAll "\n"
+                            err_sl = res.stderr_buf.slice ()
+                            when err_sl.len > 0.
+                                /io/stdout.writeAll "  --- stderr ---\n"
+                                /io/stdout.writeAll err_sl
+                                when err_sl[err_sl.len - 1] != '\n'.
+                                    /io/stdout.writeAll "\n"
+
+                    when not ok and opts.test_fail_fast. break
+                    ci <- ci + 1
+
+            t_suite_end = /host/clockNow ()
+            suite_dur_ns = if t_suite_end > t_suite_start. /instr/castWrap U64 (t_suite_end - t_suite_start) else U64 0
+            all_ok = not compile_failed and failed == 0
+
+            if opts.error_format == .json.
+                sline = local (/mem/ArrayList R U8).empty
+                defer sline.deinit ()
+                w = /io/arrayListWriter @sline
+                w.writeAll "{\"kind\":\"test_summary\",\"ok\":"
+                /json/writeBoolBuf @sline all_ok
+                w.writeAll ",\"passed\":"
+                w.writeUInt (U64 passed)
+                w.writeAll ",\"failed\":"
+                w.writeUInt (U64 failed)
+                w.writeAll ",\"duration_ms\":"
+                appendFixed2 (suite_dur_ns / U64 10_000) @sline
+                w.writeAll "}\n"
+                /io/stderr.writeAll (sline.slice ())
+            else when not opts.quiet or not all_ok.
+                sline = local (/mem/ArrayList R U8).empty
+                defer sline.deinit ()
+                w = /io/arrayListWriter @sline
+                w.writeByte '\n'
+                w.writeUInt (U64 passed)
+                w.writeAll " passed, "
+                w.writeUInt (U64 failed)
+                w.writeAll " failed in "
+                appendFixed2 (suite_dur_ns / U64 10_000_000) @sline
+                w.writeAll "s\n"
+                /io/stdout.writeAll (sline.slice ())
+
+            if all_ok. I32 0 else I32 1) catch do
+                dg/renderPlainErrorWithOpts "tessc" "out of memory" render_opts
+                return I32 1
+    rc

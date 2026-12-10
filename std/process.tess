@@ -1,0 +1,653 @@
+;;; Effect-first subprocess execution (`Process R`, `Command R`, `HostProcess R`, `MockProcess R`) (`/process/*`).
+;;;
+;;; Uses NUL-delimited UTF-8 `argv` packing across the `tess_rt/proc_run_ext` boundary
+;;; (no shell interpolation, executes via `execvp`, portable across native and Wasm32).
+;;;
+;;; ```tess
+;;; (/process/hostProcess 'C).run. fun ().
+;;;     cmd = local (/process/Command 'C).init "echo"
+;;;     defer cmd.deinit ()
+;;;     cmd.arg "hello"
+;;;     out = local cmd.runCapture ()
+;;;     defer out.deinit ()
+;;; ```
+
+;;; 24-byte target-invariant capture metadata layout.
+public RawCaptureMeta = struct {
+    ;;; Child process exit status code.
+    .exit_code: I32 = 0
+    ;;; Explicit 4-byte alignment padding.
+    ._pad: I32 = 0
+    ;;; Number of stdout bytes written into the capture buffer.
+    .stdout_len: U64 = 0
+    ;;; Number of stderr bytes written into the capture buffer.
+    .stderr_len: U64 = 0
+}
+
+;;; 32-byte target-invariant extended subprocess metadata shared with `tess_rt/proc_run_ext`.
+public RawProcExtMeta = struct {
+    ;;; Child process exit status code.
+    .exit_code: I32 = 0
+    ;;; Explicit 4-byte alignment padding.
+    ._pad: I32 = 0
+    ;;; Number of stdout bytes written into the capture buffer.
+    .stdout_len: U64 = 0
+    ;;; Number of stderr bytes written into the capture buffer.
+    .stderr_len: U64 = 0
+    ;;; Peak resident set size of the child process in kibibytes.
+    .max_rss_kb: U64 = 0
+}
+
+private host_proc_run_ext =
+    external "tess_rt"/"proc_run_ext"
+        fun
+            args_ptr: ptr $R1 buffer U8
+            args_len: USize
+            cwd_ptr: ptr $R2 buffer U8
+            cwd_len: USize
+            env_ptr: ptr $R3 buffer U8
+            env_len: USize
+            stdin_ptr: ptr $R4 buffer U8
+            stdin_len: USize
+            stdout_ptr: ptr $R5 buffer U8
+            stdout_len: USize
+            stderr_ptr: ptr $R6 buffer U8
+            stderr_len: USize
+            capture: Bool
+            out_meta: ptr $R7 RawProcExtMeta
+        -> I32
+        with [
+            /mem/Read R1
+            /mem/Read R2
+            /mem/Read R3
+            /mem/Read R4
+            /mem/Write R5
+            /mem/Write R6
+            /mem/Write R7
+            /host/Interop
+        ]
+
+private host_proc_spawn =
+    external "tess_rt"/"proc_spawn"
+        fun
+            args_ptr: ptr $R1 buffer U8
+            args_len: USize
+            cwd_ptr: ptr $R2 buffer U8
+            cwd_len: USize
+            env_ptr: ptr $R3 buffer U8
+            env_len: USize
+            log_ptr: ptr $R4 buffer U8
+            log_len: USize
+            out_pid: ptr $R5 I64
+        -> I32
+        with [/mem/Read R1, /mem/Read R2, /mem/Read R3, /mem/Read R4, /mem/Write R5, /host/Interop]
+
+private host_proc_spawn_files =
+    external "tess_rt"/"proc_spawn_files"
+        fun
+            args_ptr: ptr $R1 buffer U8
+            args_len: USize
+            cwd_ptr: ptr $R2 buffer U8
+            cwd_len: USize
+            env_ptr: ptr $R3 buffer U8
+            env_len: USize
+            out_path_ptr: ptr $R4 buffer U8
+            out_path_len: USize
+            err_path_ptr: ptr $R5 buffer U8
+            err_path_len: USize
+            out_pid: ptr $R6 I64
+        -> I32
+        with [
+            /mem/Read R1
+            /mem/Read R2
+            /mem/Read R3
+            /mem/Read R4
+            /mem/Read R5
+            /mem/Write R6
+            /host/Interop
+        ]
+
+private host_proc_kill =
+    external "tess_rt"/"proc_kill"
+        fun pid: I64 -> I32
+        with [/host/Interop]
+
+private host_proc_wait =
+    external "tess_rt"/"proc_wait"
+        fun pid: I64, out_exit: ptr $R I32 -> I32
+        with [/mem/Write R, /host/Interop]
+
+private host_proc_wait_any =
+    external "tess_rt"/"proc_wait_any"
+        fun out_pid: ptr $R1 I64, out_exit: ptr $R2 I32 -> I32
+        with [/mem/Write R1, /mem/Write R2, /host/Interop]
+
+;;; Low-level subprocess launch status returned by raw `Process` operations.
+public ProcessStatus = enum {
+    ;;; Subprocess launched and completed normally.
+    .ok
+    ;;; Subprocess execution was blocked by sandbox permissions.
+    .permission_denied
+    ;;; OS failed to spawn the requested executable.
+    .spawn_failed
+}
+
+;;; Result returned by raw `Process.runRaw` (`status` and child `exit_code`).
+public RunResult = struct {
+    ;;; Launch outcome status.
+    .status: ProcessStatus = .ok
+    ;;; Process exit status code (valid when `.status == .ok`).
+    .exit_code: I32 = 0
+}
+
+;;; Result returned by raw `Process.runCaptureRaw` with captured byte counts.
+public CaptureResult = struct {
+    ;;; Launch outcome status.
+    .status: ProcessStatus = .ok
+    ;;; Process exit status code (valid when `.status == .ok`).
+    .exit_code: I32 = 0
+    ;;; Number of bytes written into the stdout buffer.
+    .stdout_len: USize = 0
+    ;;; Number of bytes written into the stderr buffer.
+    .stderr_len: USize = 0
+}
+
+;;; Owned stdout/stderr slices captured from a child process in region `R`.
+public CapturedOutput = fun R: Region -> Type.
+    newtype struct {
+        ;;; Child process exit status code.
+        .exit_code: I32 = 0
+        ;;; Captured standard output bytes allocated in region `R`.
+        .stdout: ptr R slice U8 = /mem/emptySlice R U8
+        ;;; Captured standard error bytes allocated in region `R`.
+        .stderr: ptr R slice U8 = /mem/emptySlice R U8
+        ;;; Peak resident set size of the child process in kibibytes.
+        .max_rss_kb: U64 = 0
+    } with
+        ;;; Free the captured `stdout` and `stderr` buffers in region `R`.
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            when self.stdout.len > 0. /mem/free self.stdout
+            when self.stderr.len > 0. /mem/free self.stderr
+            self.stdout <- /mem/emptySlice R U8
+            self.stderr <- /mem/emptySlice R U8
+
+;;; Exit code, wall-clock duration, and peak RSS reported by `Command.runTimed`.
+public TimedRunResult = struct {
+    ;;; Child process exit status code.
+    .exit_code: I32 = 0
+    ;;; Elapsed wall-clock execution duration in nanoseconds.
+    .wall_ns: U64 = 0
+    ;;; Peak resident set size of the child process in kibibytes.
+    .max_rss_kb: U64 = 0
+}
+
+;;; Handle to a spawned background child process.
+public Child = newtype struct {
+    ;;; Operating system process identifier.
+    .pid: I64 = 0
+} with
+    ;;; Terminate the child process immediately.
+    kill = fun self: Self -> () with [/host/Interop].
+        _ = host_proc_kill self.pid
+
+    ;;; Block until the child process exits and return its exit code.
+    wait = fun self: Self -> I32 with [/host/Interop, /ctrl/Err].
+        exit_code = local I32 -1
+        rc = host_proc_wait self.pid @exit_code
+        when rc != 0.
+            /ctrl/fail 'ProcessWaitFailed "failed to wait on child process"
+        exit_code
+
+;;; Result returned when reaping any completed child process via `waitAny`.
+public WaitResult = struct {
+    ;;; Process identifier of the reaped child.
+    .pid: I64 = 0
+    ;;; Exit status code of the reaped child.
+    .exit_code: I32 = -1
+}
+
+;;; Wait for any child process to terminate; returns `null` if no children remain.
+public waitAny = fun () -> opt WaitResult with [/host/Interop].
+    pid = local I64 0
+    exit_code = local I32 -1
+    rc = host_proc_wait_any @pid @exit_code
+    when rc != 0 or pid <= 0. return null
+    WaitResult{ .pid = pid, .exit_code = exit_code }
+
+private statusFromCode = fun code: I32 -> ProcessStatus.
+    if code == 0. .ok
+    else if code == 2. .permission_denied
+    else .spawn_failed
+
+;;; Ambient subprocess execution capability targeting argv and capture buffer region `R`.
+public Process = effect R: Region.
+    ;;; Launch a NUL-packed argv command inheriting stdio and return its launch status and exit code.
+    runRaw : fun argv_packed: ptr R slice U8 -> RunResult
+    ;;; Launch a NUL-packed argv command capturing stdout and stderr into the provided buffers.
+    runCaptureRaw : fun argv_packed: ptr R slice U8, stdout_buf: ptr R slice U8, stderr_buf: ptr R slice U8 -> CaptureResult
+
+;;; Fluent argv builder for running subprocesses via ambient `Process R`.
+public Command = fun R: Region -> Type.
+    newtype struct {
+        ;;; NUL-delimited executable and argument list.
+        .argv_packed: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Optional working directory path override.
+        .cwd_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; NUL-delimited `KEY=VAL` / `!KEY` environment overrides.
+        .env_packed: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Optional bytes piped to the child's standard input.
+        .stdin_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        ;;; Construct a new command targeting executable `program`.
+        init = fun program: ptr $RP slice U8 -> Self
+            with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                /ctrl/assert 'InvalidArgument (/str/indexOfByte program 0 == null). "program path contains NUL byte"
+                buf = local (/mem/ArrayList R U8).empty
+                buf.appendSlice program
+                buf.append 0
+                { .argv_packed = buf }
+
+        ;;; Release all argument, environment, working-directory, and stdin buffers.
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.argv_packed.deinit ()
+            self.cwd_buf.deinit ()
+            self.env_packed.deinit ()
+            self.stdin_buf.deinit ()
+
+        ;;; Append a single command-line argument (must not contain NUL bytes).
+        arg = fun self: ptr $R2 Self, value: ptr $RA slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/Read RA, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                /ctrl/assert 'InvalidArgument (/str/indexOfByte value 0 == null). "argument contains NUL byte"
+                self.argv_packed.appendSlice value
+                self.argv_packed.append 0
+
+        ;;; Set the child process working directory to `dir`.
+        setCwd = fun self: ptr $R2 Self, dir: ptr $RC slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/Read RC, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                /ctrl/assert 'InvalidArgument (/str/indexOfByte dir 0 == null). "cwd contains NUL byte"
+                self.cwd_buf.clear ()
+                self.cwd_buf.appendSlice dir
+
+        ;;; Set environment variable `key` to `val_s` in the child process.
+        setEnv = fun self: ptr $R2 Self, key: ptr $RK slice U8, val_s: ptr $RV slice U8 -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/Read RK
+                /mem/Read RV
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                /ctrl/assert 'InvalidArgument (key.len > 0 and key[0] != '!' and /str/indexOfByte key 0 == null and /str/indexOfByte key '=' == null).
+                    "invalid environment variable key"
+                /ctrl/assert 'InvalidArgument (/str/indexOfByte val_s 0 == null). "environment value contains NUL byte"
+                self.env_packed.appendSlice key
+                self.env_packed.append (U8 '=')
+                self.env_packed.appendSlice val_s
+                self.env_packed.append 0
+
+        ;;; Remove environment variable `key` from the child process environment.
+        unsetEnv = fun self: ptr $R2 Self, key: ptr $RK slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/Read RK, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                /ctrl/assert 'InvalidArgument (key.len > 0 and key[0] != '!' and /str/indexOfByte key 0 == null and /str/indexOfByte key '=' == null).
+                    "invalid environment variable key"
+                self.env_packed.append (U8 '!')
+                self.env_packed.appendSlice key
+                self.env_packed.append 0
+
+        ;;; Provide raw bytes to be written to the child process's standard input.
+        setStdin = fun self: ptr $R2 Self, bytes: ptr $RI slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/Read RI, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.stdin_buf.clear ()
+                self.stdin_buf.appendSlice bytes
+
+        ;;; Execute with cwd/env/stdin support and return exit code, wall time, and peak RSS.
+        runTimed = fun self: ptr $R2 Self -> TimedRunResult
+            with [/mem/Read R2, /mem/Read R, /host/Interop, /ctrl/Err].
+                unless /host/sandboxCanRun ().
+                    /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+                :'Tmp do
+                    t0 = /host/clockNow ()
+                    meta = local RawProcExtMeta{}
+                    empty_out = /mem/emptySlice 'Tmp U8
+                    argv_s = self.argv_packed.slice ()
+                    cwd_s = self.cwd_buf.slice ()
+                    env_s = self.env_packed.slice ()
+                    in_s = self.stdin_buf.slice ()
+                    rc = host_proc_run_ext
+                        argv_s.ptr
+                        argv_s.len
+                        cwd_s.ptr
+                        cwd_s.len
+                        env_s.ptr
+                        env_s.len
+                        in_s.ptr
+                        in_s.len
+                        empty_out.ptr
+                        empty_out.len
+                        empty_out.ptr
+                        empty_out.len
+                        false
+                        @meta
+                    t1 = /host/clockNow ()
+                    when rc != 0.
+                        /ctrl/fail 'ProcessSpawnFailed "failed to spawn subprocess"
+                    wall = if t1 > t0. /instr/castWrap U64 (t1 - t0) else U64 0
+                    {
+                        .exit_code = meta.exit_code
+                        .wall_ns = wall
+                        .max_rss_kb = meta.max_rss_kb
+                    }
+
+        ;;; Execute with cwd/env/stdin support, inheriting stdout and stderr.
+        runExt = fun self: ptr $R2 Self -> I32
+            with [/mem/Read R2, /mem/Read R, /host/Interop, /ctrl/Err].
+                (self.runTimed ()).exit_code
+
+        ;;; Execute with cwd/env/stdin support and unwind `/ctrl/Error` on non-zero exit.
+        runExtChecked = fun self: ptr $R2 Self -> ()
+            with [/mem/Read R2, /mem/Read R, /host/Interop, /ctrl/Err].
+                when self.runExt () != 0.
+                    /ctrl/fail 'ProcessFailed "subprocess exited with non-zero status"
+
+        ;;; Execute with cwd/env/stdin support and capture up to `max_bytes` each of stdout and stderr.
+        runCaptureExtSized = fun self: ptr $R2 Self, max_bytes: USize -> CapturedOutput R
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+                unless /host/sandboxCanRun ().
+                    /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+                out_buf = local /mem/alloc R U8 max_bytes
+                unwind defer when out_buf.len > 0. /mem/free out_buf
+                err_buf = local /mem/alloc R U8 max_bytes
+                unwind defer when err_buf.len > 0. /mem/free err_buf
+                meta = local RawProcExtMeta{}
+                argv_s = self.argv_packed.slice ()
+                cwd_s = self.cwd_buf.slice ()
+                env_s = self.env_packed.slice ()
+                in_s = self.stdin_buf.slice ()
+                rc = host_proc_run_ext
+                    argv_s.ptr
+                    argv_s.len
+                    cwd_s.ptr
+                    cwd_s.len
+                    env_s.ptr
+                    env_s.len
+                    in_s.ptr
+                    in_s.len
+                    out_buf.ptr
+                    out_buf.len
+                    err_buf.ptr
+                    err_buf.len
+                    true
+                    @meta
+                when rc != 0.
+                    /ctrl/fail 'ProcessSpawnFailed "failed to spawn subprocess"
+                out_len = /instr/castWrap USize meta.stdout_len
+                err_len = /instr/castWrap USize meta.stderr_len
+                if out_len == 0.
+                    when out_buf.len > 0. /mem/free out_buf
+                    out_buf <- /mem/emptySlice R U8
+                else when out_len < out_buf.len.
+                    out_buf <- /mem/realloc out_buf out_len
+                if err_len == 0.
+                    when err_buf.len > 0. /mem/free err_buf
+                    err_buf <- /mem/emptySlice R U8
+                else when err_len < err_buf.len.
+                    err_buf <- /mem/realloc err_buf err_len
+                {
+                    .exit_code = meta.exit_code
+                    .stdout = out_buf
+                    .stderr = err_buf
+                    .max_rss_kb = meta.max_rss_kb
+                }
+
+        ;;; Execute with cwd/env/stdin support and capture up to 1 MiB each of stdout and stderr.
+        runCaptureExt = fun self: ptr $R2 Self -> CapturedOutput R
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+                self.runCaptureExtSized 1048576
+
+        ;;; Spawn as a background process, redirecting combined stdout and stderr to `log_path`.
+        spawnToFile = fun self: ptr $R2 Self, log_path: ptr $RL slice U8 -> Child
+            with [/mem/Read R2, /mem/Read R, /mem/Read RL, /host/Interop, /ctrl/Err].
+                unless /host/sandboxCanRun ().
+                    /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+                argv_s = self.argv_packed.slice ()
+                cwd_s = self.cwd_buf.slice ()
+                env_s = self.env_packed.slice ()
+                pid = local I64 0
+                rc = host_proc_spawn
+                    argv_s.ptr
+                    argv_s.len
+                    cwd_s.ptr
+                    cwd_s.len
+                    env_s.ptr
+                    env_s.len
+                    log_path.ptr
+                    log_path.len
+                    @pid
+                when rc != 0.
+                    /ctrl/fail 'ProcessSpawnFailed "failed to spawn background subprocess"
+                { .pid = pid }
+
+        ;;; Spawn as a background process, redirecting stdout and stderr to separate files.
+        spawnToFiles = fun self: ptr $R2 Self, out_path: ptr $RO slice U8, err_path: ptr $RE slice U8 -> Child
+            with [/mem/Read R2, /mem/Read R, /mem/Read RO, /mem/Read RE, /host/Interop, /ctrl/Err].
+                unless /host/sandboxCanRun ().
+                    /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+                argv_s = self.argv_packed.slice ()
+                cwd_s = self.cwd_buf.slice ()
+                env_s = self.env_packed.slice ()
+                pid = local I64 0
+                rc = host_proc_spawn_files
+                    argv_s.ptr
+                    argv_s.len
+                    cwd_s.ptr
+                    cwd_s.len
+                    env_s.ptr
+                    env_s.len
+                    out_path.ptr
+                    out_path.len
+                    err_path.ptr
+                    err_path.len
+                    @pid
+                when rc != 0.
+                    /ctrl/fail 'ProcessSpawnFailed "failed to spawn background subprocess"
+                { .pid = pid }
+
+        ;;; Execute the command via ambient `Process R` and return its process exit code.
+        run = fun self: ptr $R2 Self -> I32 with [/mem/Read R2, Process R, /ctrl/Err].
+            res = (Process R).runRaw (self.argv_packed.slice ())
+            match res.status.
+                .ok => res.exit_code
+                .permission_denied => /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+                .spawn_failed => /ctrl/fail 'ProcessSpawnFailed "failed to spawn subprocess"
+
+        ;;; Execute the command and unwind `/ctrl/Error` if its exit code is non-zero.
+        runChecked = fun self: ptr $R2 Self -> () with [/mem/Read R2, Process R, /ctrl/Err].
+            when self.run () != 0.
+                /ctrl/fail 'ProcessFailed "subprocess exited with non-zero status"
+
+        ;;; Execute the command and capture up to `max_bytes` each of stdout and stderr in region `R`.
+        runCaptureSized = fun self: ptr $R2 Self, max_bytes: USize -> CapturedOutput R
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, Process R, /ctrl/Err].
+                out_buf = local /mem/alloc R U8 max_bytes
+                unwind defer when out_buf.len > 0. /mem/free out_buf
+                err_buf = local /mem/alloc R U8 max_bytes
+                unwind defer when err_buf.len > 0. /mem/free err_buf
+                res = (Process R).runCaptureRaw (self.argv_packed.slice ()) out_buf err_buf
+                match res.status.
+                    .ok => ()
+                    .permission_denied => /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+                    .spawn_failed => /ctrl/fail 'ProcessSpawnFailed "failed to spawn subprocess"
+                if res.stdout_len == 0.
+                    when out_buf.len > 0. /mem/free out_buf
+                    out_buf <- /mem/emptySlice R U8
+                else when res.stdout_len < out_buf.len.
+                    out_buf <- /mem/realloc out_buf res.stdout_len
+                if res.stderr_len == 0.
+                    when err_buf.len > 0. /mem/free err_buf
+                    err_buf <- /mem/emptySlice R U8
+                else when res.stderr_len < err_buf.len.
+                    err_buf <- /mem/realloc err_buf res.stderr_len
+                {
+                    .exit_code = res.exit_code
+                    .stdout = out_buf
+                    .stderr = err_buf
+                }
+
+        ;;; Execute the command and capture up to 256 KiB each of stdout and stderr in region `R`.
+        runCapture = fun self: ptr $R2 Self -> CapturedOutput R
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, Process R, /ctrl/Err].
+                self.runCaptureSized 262144
+
+;;; Host process runner backed by `tess_rt/proc_run_ext`.
+public HostProcess = fun R: Region -> Type.
+    newtype () with
+        ;;; Execute `body` with `Process R` backed by the host operating system.
+        run = fun self: Self, body: fun () -> $O with [Process R, ...$Rest] -> O
+            with [/mem/ReadWrite R, /host/Interop, ...Rest].
+                body () where
+                    (Process R).runRaw argv_packed => do
+                        unless /host/sandboxCanRun ().
+                            return { .status = .permission_denied }
+                        empty = /mem/emptySlice R U8
+                        meta = local RawProcExtMeta{}
+                        rc = host_proc_run_ext
+                            argv_packed.ptr
+                            argv_packed.len
+                            empty.ptr
+                            0
+                            empty.ptr
+                            0
+                            empty.ptr
+                            0
+                            empty.ptr
+                            0
+                            empty.ptr
+                            0
+                            false
+                            @meta
+                        {
+                            .status = statusFromCode rc
+                            .exit_code = meta.exit_code
+                        }
+                    (Process R).runCaptureRaw argv_packed out_buf err_buf => do
+                        unless /host/sandboxCanRun ().
+                            return { .status = .permission_denied }
+                        empty = /mem/emptySlice R U8
+                        meta = local RawProcExtMeta{}
+                        rc = host_proc_run_ext
+                            argv_packed.ptr
+                            argv_packed.len
+                            empty.ptr
+                            0
+                            empty.ptr
+                            0
+                            empty.ptr
+                            0
+                            out_buf.ptr
+                            out_buf.len
+                            err_buf.ptr
+                            err_buf.len
+                            true
+                            @meta
+                        if rc == 0.
+                            {
+                                .status = .ok
+                                .exit_code = meta.exit_code
+                                .stdout_len = /instr/castWrap USize meta.stdout_len
+                                .stderr_len = /instr/castWrap USize meta.stderr_len
+                            }
+                        else
+                            { .status = statusFromCode rc }
+
+;;; Construct a `HostProcess R` handler targeting region `R`.
+public hostProcess = fun R: Region -> HostProcess R.
+    (HostProcess R) ()
+
+;;; Deterministic in-memory mock process runner for unit testing build and reload pipelines.
+public MockProcess = fun R: Region -> Type.
+    newtype struct {
+        ;;; Configured status returned by the next mock invocation.
+        .next_status: ProcessStatus = .ok
+        ;;; Configured exit code returned by the next mock invocation.
+        .next_exit_code: I32 = 0
+        ;;; Total number of subprocess invocations recorded.
+        .call_count: U32 = 0
+        ;;; NUL-packed argv bytes from the most recent invocation.
+        .last_argv: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Configured stdout bytes returned by the next `runCaptureRaw` call.
+        .next_stdout: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Configured stderr bytes returned by the next `runCaptureRaw` call.
+        .next_stderr: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        ;;; Create a new `MockProcess R` initialized to return exit code `0`.
+        init = fun () -> Self. {}
+
+        ;;; Release all internal capture and recorded-argv buffers.
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.last_argv.deinit ()
+            self.next_stdout.deinit ()
+            self.next_stderr.deinit ()
+
+        ;;; Configure the exit code returned by subsequent invocations (sets status to `.ok`).
+        setNextExit = fun self: ptr $R2 Self, code: I32 -> () with [/mem/Write R2].
+            self.next_status <- .ok
+            self.next_exit_code <- code
+
+        ;;; Configure the launch status returned by subsequent invocations.
+        setNextStatus = fun self: ptr $R2 Self, status: ProcessStatus -> () with [/mem/Write R2].
+            self.next_status <- status
+
+        ;;; Configure the stdout and stderr payloads returned by subsequent capture calls.
+        setNextOutput = fun self: ptr $R2 Self, out_s: ptr $RO slice U8, err_s: ptr $RE slice U8 -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/Read RO
+                /mem/Read RE
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                self.next_stdout.clear ()
+                self.next_stdout.appendSlice out_s
+                self.next_stderr.clear ()
+                self.next_stderr.appendSlice err_s
+
+        ;;; Return the NUL-packed argv slice recorded from the most recent invocation.
+        lastPackedArgv = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2].
+            self.last_argv.slice ()
+
+        ;;; Execute `body` with `Process R` handled by this mock runner.
+        run = fun self: ptr $R2 Self, body: fun () -> $O with [Process R, ...$Rest] -> O
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, ...Rest].
+                body () where
+                    (Process R).runRaw argv_packed => do
+                        self.call_count <- self.call_count + 1
+                        self.last_argv.clear ()
+                        do
+                            self.last_argv.appendSlice argv_packed
+                        where
+                            /ctrl/Err => fun _: /ctrl/Error -> (). ()
+                        {
+                            .status = self.next_status
+                            .exit_code = self.next_exit_code
+                        }
+                    (Process R).runCaptureRaw argv_packed out_buf err_buf => do
+                        self.call_count <- self.call_count + 1
+                        self.last_argv.clear ()
+                        do
+                            self.last_argv.appendSlice argv_packed
+                        where
+                            /ctrl/Err => fun _: /ctrl/Error -> (). ()
+                        out_src = self.next_stdout.slice ()
+                        err_src = self.next_stderr.slice ()
+                        out_n = /math/min out_src.len out_buf.len
+                        err_n = /math/min err_src.len err_buf.len
+                        when out_n > 0. /mem/move out_buf[0 ..< out_n] out_src[0 ..< out_n]
+                        when err_n > 0. /mem/move err_buf[0 ..< err_n] err_src[0 ..< err_n]
+                        {
+                            .status = self.next_status
+                            .exit_code = self.next_exit_code
+                            .stdout_len = out_n
+                            .stderr_len = err_n
+                        }

@@ -1,0 +1,642 @@
+;;; layered module-level compilation database (`CompilerDb`) and `SourceLoader` effect
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tgt = ~/core/target
+tk = ~/text/token
+lex = ~/text/lexer
+cst = ~/text/cst
+psr = ~/text/parser
+ast = ~/text/ast
+red = ~/text/reduce
+tm = ~/ir/term
+tir = ~/ir/intern
+irmod = ~/ir/module
+pre = ~/sema/prelude
+sidx = ~/sema/semantic_index
+
+;;; ambient source file loading effect (disk, VFS overlays, in-memory tests)
+;;; `readFile` returns an owned byte slice allocated in region `R` (caller frees with `/mem/free`), or `null` on failure
+public SourceLoader = effect R: Region.
+    readFile : fun path: ptr R slice U8 -> opt ptr R slice U8
+    fileExists : fun path: ptr R slice U8 -> Bool
+
+;;; default disk-backed handler discharging `SourceLoader R` via `/fs/FsRead R`
+public runDiskLoader = fun
+    R: Region
+    body: fun () -> $O with [SourceLoader R, ...$Rest]
+-> O with [/fs/FsRead R, /mem/ReadWrite R, /mem/Alloc R, ...Rest].
+    body () where
+        (SourceLoader R).readFile path =>
+            (/fs/readFile R path) catch null
+        (SourceLoader R).fileExists path =>
+            /fs/exists R path
+
+;;; registered local dependency package mounted under `/<name>/...`
+public DepPackage = fun R: Region -> Type.
+    newtype struct {
+        .name: ids/NameId = tm/invalid_name
+        .root_dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .src_dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .package_name: ids/NameId = tm/invalid_name
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.root_dir.deinit ()
+            self.src_dir.deinit ()
+
+;;; per-module LSP cache metadata (`SemanticIndex` + direct imports) parallel to `CompilerDb.modules`
+public CachedModuleMeta = fun R: Region -> Type.
+    newtype struct {
+        .path_id: ids/NameId = tm/invalid_name
+        .sidx: opt ptr R (sidx/SemanticIndex R) = null
+        .direct_imports: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
+        .alive: Bool = false
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            when self.sidx is val sp_ptr.
+                sp_ptr.deinit ()
+                /mem/destroy sp_ptr
+                self.sidx <- null
+            self.direct_imports.deinit ()
+            self.alive <- false
+
+;;; result of `CompilerDb.loadSourceResult` distinguishing I/O, UTF-8, tab, and OOM failures
+public SourceLoadResult = union [/attr/tagged] {
+    .ok: ids/SourceId
+    .err: dg/SourceLoadError
+}
+
+;;; persistent compiler database living in region `R` (`'Db`)
+public CompilerDb = fun R: Region -> Type.
+    newtype struct {
+        .target: tgt/Target = tgt/hostNative ()
+        .safety: tgt/SafetyMode = .safe
+        .opt_level: tgt/OptLevel = .none
+        .sources: /mem/ArrayList R (ptr R (sp/SourceFile R)) = (/mem/ArrayList R (ptr R (sp/SourceFile R))).empty
+        .source_by_path: /mem/HashMap R /mem/InternId ids/SourceId = (/mem/HashMap R /mem/InternId ids/SourceId).empty
+        .interner: /mem/StringInterner R = (/mem/StringInterner R).empty
+
+        ;; shared Core IR pool and lazily initialized prelude
+        .pool: tir/TermPool R = (tir/TermPool R){}
+        .pool_inited: Bool = false
+        .prelude: pre/Prelude R = (pre/Prelude R){}
+        .has_prelude: Bool = false
+        .next_frame_region_id: U32 = 0
+
+        ;; memoized parsed+reduced ASTs (pointer-stable heap allocations indexed by SourceId -> index in `asts`)
+        .asts: /mem/ArrayList R (opt ptr R (ast/AstTree R)) = (/mem/ArrayList R (opt ptr R (ast/AstTree R))).empty
+        .ast_by_source: /mem/HashMap R U32 U32 = (/mem/HashMap R U32 U32).empty
+
+        ;; memoized elaborated modules (pointer-stable dense list; evicted slots are set to `null`)
+        .modules: /mem/ArrayList R (opt ptr R (irmod/IrModule R)) = (/mem/ArrayList R (opt ptr R (irmod/IrModule R))).empty
+        .module_meta: /mem/ArrayList R (CachedModuleMeta R) = (/mem/ArrayList R (CachedModuleMeta R)).empty
+        .module_by_path: /mem/HashMap R /mem/InternId U32 = (/mem/HashMap R /mem/InternId U32).empty
+        .loading_modules: /mem/HashMap R /mem/InternId Bool = (/mem/HashMap R /mem/InternId Bool).empty
+        .virtual_modules: /mem/HashMap R /mem/InternId ids/SourceId = (/mem/HashMap R /mem/InternId ids/SourceId).empty
+
+        ;; package & stdlib resolution config
+        .package_name: ids/NameId = tm/invalid_name
+        .package_root_dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_package_root: Bool = false
+        .stdlib_root: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_stdlib_root: Bool = false
+        .dep_packages: /mem/ArrayList R (DepPackage R) = (/mem/ArrayList R (DepPackage R)).empty
+        .embedded_files: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
+        .embedded_file_set: /mem/HashMap R /mem/InternId Bool = (/mem/HashMap R /mem/InternId Bool).empty
+    } with
+        init = fun target: tgt/Target -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            pool = (tir/TermPool R).init ()
+            Self{
+                .target = target
+                .pool = pool
+                .pool_inited = true
+            }
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            srcs = self.sources.slice ()
+            i = local USize 0
+            while i < srcs.len.
+                sp_p : ptr R (sp/SourceFile R) = srcs[i]
+                sp_p.deinit ()
+                /mem/destroy sp_p
+                i <- i + 1
+            self.sources.deinit ()
+            self.source_by_path.deinit ()
+
+            asts = self.asts.slice ()
+            ai = local USize 0
+            while ai < asts.len.
+                when asts[ai] is val ap.
+                    ap.deinit ()
+                    /mem/destroy ap
+                ai <- ai + 1
+            self.asts.deinit ()
+            self.ast_by_source.deinit ()
+
+            mods = self.modules.slice ()
+            mi = local USize 0
+            while mi < mods.len.
+                when mods[mi] is val mp.
+                    mp.deinit ()
+                    /mem/destroy mp
+                mi <- mi + 1
+            self.modules.deinit ()
+
+            metas = self.module_meta.slice ()
+            mmi = local USize 0
+            while mmi < metas.len.
+                metas[mmi].deinit ()
+                mmi <- mmi + 1
+            self.module_meta.deinit ()
+            self.module_by_path.deinit ()
+            self.loading_modules.deinit ()
+            self.virtual_modules.deinit ()
+
+            deps = self.dep_packages.slice ()
+            di = local USize 0
+            while di < deps.len.
+                deps[di].deinit ()
+                di <- di + 1
+            self.dep_packages.deinit ()
+            self.embedded_files.deinit ()
+            self.embedded_file_set.deinit ()
+
+            when self.has_prelude. self.prelude.deinit ()
+            when self.pool_inited. self.pool.deinit ()
+            self.interner.deinit ()
+            self.package_root_dir.deinit ()
+            self.stdlib_root.deinit ()
+
+        intern = fun self: ptr $R2 Self, s: ptr $Rs slice U8 -> ids/NameId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.interner.intern s
+
+        nameSlice = fun self: ptr $R2 Self, id: ids/NameId -> ptr R slice U8
+            with [/mem/Read R2, /mem/Read R].
+                self.interner.get id
+
+        recordEmbeddedFile = fun self: ptr $R2 Self, path_id: ids/NameId -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                unless self.embedded_file_set.contains path_id.
+                    _ = self.embedded_file_set.put path_id true
+                    self.embedded_files.append path_id
+
+        ensurePrelude = fun self: ptr $R2 Self -> ptr R2 (pre/Prelude R)
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                unless self.has_prelude.
+                    self.prelude <- (pre/Prelude R).init @self.pool @self.interner self.target
+                    self.has_prelude <- true
+                @self.prelude
+
+        setStdlibRoot = fun self: ptr $R2 Self, path: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.stdlib_root.clear ()
+                self.stdlib_root.appendSlice path
+                self.has_stdlib_root <- path.len > 0
+
+        stdlibRootSlice = fun self: ptr $R2 Self -> ptr R slice U8
+            with [/mem/Read R2, /mem/Read R].
+                self.stdlib_root.slice ()
+
+        setPackageRoot = fun self: ptr $R2 Self, path: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.package_root_dir.clear ()
+                self.package_root_dir.appendSlice path
+                self.has_package_root <- path.len > 0
+
+        packageRootSlice = fun self: ptr $R2 Self -> ptr R slice U8
+            with [/mem/Read R2, /mem/Read R].
+                self.package_root_dir.slice ()
+
+        setPackageName = fun self: ptr $R2 Self, name: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.package_name <- self.interner.intern name
+
+        registerDepPackage = fun
+            self: ptr $R2 Self
+            name: ptr $Rn slice U8
+            root_dir: ptr $Rr slice U8
+            src_dir: ptr $Rs slice U8
+            pkg_name: ptr $Rp slice U8
+        -> () with [
+            /mem/Read Rn
+            /mem/Read Rr
+            /mem/Read Rs
+            /mem/Read Rp
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            nm_id = self.interner.intern name
+            pkg_id = self.interner.intern pkg_name
+            dep = local (DepPackage R){
+                .name = nm_id
+                .package_name = pkg_id
+            }
+            dep.root_dir.appendSlice root_dir
+            dep.src_dir.appendSlice src_dir
+            self.dep_packages.append dep
+
+        findDepPackage = fun self: ptr $R2 Self, name: ids/NameId -> opt ptr R (DepPackage R)
+            with [/mem/Read R2, /mem/Read R].
+                deps = self.dep_packages.slice ()
+                i = local USize 0
+                while i < deps.len.
+                    when deps[i].name == name.
+                        return self.dep_packages.getPtr i catch unreachable
+                    i <- i + 1
+                null
+
+        addSource = fun self: ptr $R2 Self, name: ptr $Rn slice U8, content: ptr $Rc slice U8 -> ids/SourceId
+            with [
+                /mem/Read Rn
+                /mem/Read Rc
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                path_id = self.interner.intern name
+                sf_tmp = local (sp/SourceFile R).init name content
+                sf_owned = local true
+                unwind defer when sf_owned. sf_tmp.deinit ()
+                sf_ptr = /mem/create R (sp/SourceFile R)
+                sf_ptr.* <- sf_tmp
+                sf_owned <- false
+                ptr_owned = local true
+                unwind defer when ptr_owned.
+                    sf_ptr.deinit ()
+                    /mem/destroy sf_ptr
+                idx = self.sources.len ()
+                sid = ids/SourceId.fromUSize idx
+                self.sources.append sf_ptr
+                ptr_owned <- false
+                self.source_by_path.put path_id sid
+                sid
+
+        registerVirtualModule = fun self: ptr $R2 Self, mod_path: ptr $Rp slice U8, content: ptr $Rc slice U8 -> ids/SourceId
+            with [
+                /mem/Read Rp
+                /mem/Read Rc
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                sid = self.addSource mod_path content
+                path_id = self.interner.intern mod_path
+                self.virtual_modules.put path_id sid
+                sid
+
+        loadSourceBytesResult = fun self: ptr $R2 Self, name: ptr $Rp slice U8, bytes: ptr $Rb slice U8 -> SourceLoadResult
+            with [/mem/Read Rp, /mem/Read Rb, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                path_id = self.interner.intern name catch return .err dg/SourceLoadError{ .kind = .out_of_memory }
+                path_in_r = self.interner.get path_id
+
+                err_out = local dg/SourceLoadError{ .kind = .out_of_memory }
+                sf_opt : opt (sp/SourceFile R) = do
+                    (sp/SourceFile R).init path_in_r bytes
+                where
+                    /ctrl/Unwind e => do
+                        when /str/contains e.msg "tab" or /str/contains e.msg "UTF-8".
+                            if sp/validateSourceBytes bytes is val ve.
+                                err_out <- dg/SourceLoadError{
+                                    .kind = if ve.kind == .tab_character. .tab_character else .invalid_utf8
+                                    .line = ve.line + 1
+                                    .column = ve.column + 1
+                                }
+                            else
+                                err_out <- dg/SourceLoadError{
+                                    .kind = if /str/contains e.msg "tab". .tab_character else .invalid_utf8
+                                }
+                        null
+
+                sf_val = sf_opt orelse return .err err_out
+                sf_owned = local true
+                sf_tmp = local sf_val
+                defer when sf_owned. sf_tmp.deinit ()
+
+                sf_ptr = /mem/create R (sp/SourceFile R) catch return .err dg/SourceLoadError{ .kind = .out_of_memory }
+                sf_ptr.* <- sf_tmp
+                sf_owned <- false
+                ptr_owned = local true
+                defer when ptr_owned.
+                    sf_ptr.deinit ()
+                    /mem/destroy sf_ptr
+
+                idx = self.sources.len ()
+                sid = ids/SourceId.fromUSize idx
+                self.sources.append sf_ptr catch return .err dg/SourceLoadError{ .kind = .out_of_memory }
+                ptr_owned <- false
+                self.source_by_path.put path_id sid catch return .err dg/SourceLoadError{ .kind = .out_of_memory }
+                .ok sid
+
+        loadSourceResult = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> SourceLoadResult
+            with [/mem/Read Rp, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, SourceLoader R].
+                path_id = self.interner.intern path catch return .err dg/SourceLoadError{ .kind = .out_of_memory }
+                when self.source_by_path.get path_id is val existing.
+                    return .ok existing
+                path_in_r = self.interner.get path_id
+                bytes = (SourceLoader R).readFile path_in_r orelse
+                    return .err dg/SourceLoadError{ .kind = .io_read }
+                defer /mem/free bytes
+                self.loadSourceBytesResult path_in_r bytes
+
+        loadSource = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> ids/SourceId
+            with [
+                /mem/Read Rp
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                SourceLoader R
+                /ctrl/Err
+            ].
+                match self.loadSourceResult path.
+                    .ok sid => sid
+                    .err e => match e.kind.
+                        .io_read => /ctrl/fail 'IoError "failed to read source file"
+                        .tab_character => /ctrl/fail 'BadEncoding "tab characters are not permitted in Tess source files"
+                        .invalid_utf8 => /ctrl/fail 'BadEncoding "invalid UTF-8 sequence in source file"
+                        .out_of_memory => /ctrl/fail 'OutOfMemory "out of memory"
+
+        sourcePtr = fun self: ptr $R2 Self, sid: ids/SourceId -> ptr R (sp/SourceFile R)
+            with [/mem/Read R2, /mem/Read R].
+                self.sources[sid.toUSize ()]
+
+        getOrParseAst = fun self: ptr $R2 Self, sid: ids/SourceId -> ptr R (ast/AstTree R)
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, dg/DiagSink R, /ctrl/Err].
+                when self.ast_by_source.get (sid.raw ()) is val aidx.
+                    when self.asts[USize aidx] is val existing_ast.
+                        return existing_ast
+                sf = self.sourcePtr sid
+                stream = local lex/scanSource R sid sf catch /ctrl/fail 'ParseError "lexer error"
+                defer stream.deinit ()
+                cst_tree = local psr/parseTokenStream R sid sf @stream catch /ctrl/fail 'ParseError "parser error"
+                defer cst_tree.deinit ()
+                ast_ptr = /mem/create R (ast/AstTree R)
+                ast_ptr.* <- red/reduceCst R sid @stream @cst_tree catch /ctrl/fail 'ParseError "reducer error"
+                aidx = /instr/castWrap U32 (self.asts.len ())
+                self.asts.append ast_ptr
+                self.ast_by_source.put (sid.raw ()) aidx
+                ast_ptr
+
+        evictSourceAst = fun self: ptr $R2 Self, sid: ids/SourceId -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                when self.ast_by_source.remove (sid.raw ()) is val aidx.
+                    slot = self.asts.getPtr (USize aidx) catch return
+                    when slot.* is val ap.
+                        ap.deinit ()
+                        /mem/destroy ap
+                        slot.* <- null
+
+        sourceByPath = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> opt ids/SourceId
+            with [/mem/Read Rp, /mem/Read R2, /mem/Read R].
+                path_id = self.interner.lookup path orelse return null
+                self.source_by_path.get path_id
+
+        ;;; Adds a fresh immutable `SourceFile` snapshot for `name`/`content`, reusing the existing
+        ;;; `SourceId` when contents are byte-identical and evicting any prior cached AST otherwise.
+        updateSource = fun self: ptr $R2 Self, name: ptr $Rn slice U8, content: ptr $Rc slice U8 -> ids/SourceId
+            with [
+                /mem/Read Rn
+                /mem/Read Rc
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                path_id = self.interner.intern name
+                when self.source_by_path.get path_id is val prev_sid.
+                    when /str/eql ((self.sourcePtr prev_sid).contentSlice ()) content.
+                        return prev_sid
+                    self.evictSourceAst prev_sid
+                self.addSource name content
+
+        ;;; Removes a cached on-disk source path and its parsed AST so the next `loadSource` re-reads from disk.
+        evictSourceByPath = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> ()
+            with [/mem/Read Rp, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                when self.interner.lookup path is val path_id.
+                    when self.source_by_path.remove path_id is val prev_sid.
+                        self.evictSourceAst prev_sid
+
+        ;;; Evicts and frees a single cached module entry without cascading to dependents.
+        evictSingleModule = fun self: ptr $R2 Self, path_id: ids/NameId -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                when self.module_by_path.remove path_id is val midx.
+                    mslot = self.modules.getPtr (USize midx) catch return
+                    when mslot.* is val mod_p.
+                        mod_p.deinit ()
+                        /mem/destroy mod_p
+                        mslot.* <- null
+                    when USize midx < self.module_meta.len ().
+                        mp = self.module_meta.getPtr (USize midx) catch return
+                        mp.deinit ()
+
+        removeVirtualModule = fun self: ptr $R2 Self, mod_path: ptr $Rp slice U8 -> ()
+            with [/mem/Read Rp, /mem/ReadWrite R2, /mem/ReadWrite R].
+                when self.interner.lookup mod_path is val path_id.
+                    _ = self.virtual_modules.remove path_id
+
+        clearVirtualModules = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/Write R].
+                self.virtual_modules.clear ()
+
+        getLoadedModule = fun self: ptr $R2 Self, path_id: ids/NameId -> opt ptr R (irmod/IrModule R)
+            with [/mem/Read R2, /mem/Read R].
+                when self.module_by_path.get path_id is val midx.
+                    return self.modules[USize midx]
+                null
+
+        getCachedModuleSidx = fun self: ptr $R2 Self, path_id: ids/NameId -> opt ptr R (sidx/SemanticIndex R)
+            with [/mem/Read R2, /mem/Read R].
+                when self.module_by_path.get path_id is val midx.
+                    when USize midx < self.module_meta.len ().
+                        mp = self.module_meta.getPtr (USize midx) catch return null
+                        when mp.alive. return mp.sidx
+                null
+
+        storeLoadedModuleWithMeta = fun
+            self: ptr $R2 Self
+            path_id: ids/NameId
+            mod: irmod/IrModule R
+            sidx_opt: opt ptr R (sidx/SemanticIndex R)
+            direct_imports: ptr $Ri slice ids/NameId
+        -> ptr R (irmod/IrModule R)
+            with [/mem/Read Ri, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                ;; free any prior module stored under the same canonical path
+                when self.module_by_path.get path_id is val old_midx.
+                    mslot = self.modules.getPtr (USize old_midx) catch unreachable
+                    when mslot.* is val old_mp.
+                        old_mp.deinit ()
+                        /mem/destroy old_mp
+                        mslot.* <- null
+                    when USize old_midx < self.module_meta.len ().
+                        mp = self.module_meta.getPtr (USize old_midx) catch unreachable
+                        mp.deinit ()
+
+                mod_ptr = /mem/create R (irmod/IrModule R)
+                mod_ptr.* <- mod
+                midx = /instr/castWrap U32 (self.modules.len ())
+                self.modules.append mod_ptr
+                meta = local (CachedModuleMeta R){
+                    .path_id = path_id
+                    .sidx = sidx_opt
+                    .alive = true
+                }
+                when direct_imports.len > 0.
+                    meta.direct_imports.appendSlice direct_imports
+                self.module_meta.append meta
+                self.module_by_path.put path_id midx
+                mod_ptr
+
+        storeLoadedModule = fun self: ptr $R2 Self, path_id: ids/NameId, mod: irmod/IrModule R -> ptr R (irmod/IrModule R)
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                empty_imps = /mem/emptySlice R ids/NameId
+                self.storeLoadedModuleWithMeta path_id mod null empty_imps
+
+        ;;; Transitively imports cached `SemanticIndex` definitions for `path_id` and its `direct_imports` into `dst_sidx`.
+        importTransitiveModuleDefs = fun
+            self: ptr $R2 Self
+            path_id: ids/NameId
+            dst_sidx: ptr $Rd2 (sidx/SemanticIndex R)
+            visited: ptr $Rvp (/mem/HashMap $Rv /mem/InternId Bool)
+        -> () with [
+            /mem/Read R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite Rd2
+            /mem/ReadWrite Rvp
+            /mem/ReadWrite Rv
+            /mem/Alloc Rv
+            /ctrl/Err
+        ].
+            when visited.contains path_id. return
+            visited.put path_id true
+            midx = self.module_by_path.get path_id orelse return
+            when USize midx >= self.module_meta.len (). return
+            meta_p = self.module_meta.getPtr (USize midx) catch return
+            unless meta_p.alive. return
+            when meta_p.sidx is val cached_si.
+                dst_sidx.importDefsFrom cached_si
+            imps = meta_p.direct_imports.slice ()
+            i = local USize 0
+            while i < imps.len.
+                self.importTransitiveModuleDefs imps[i] dst_sidx visited
+                i <- i + 1
+
+        ;;; Transitively evicts `seed_paths` and every cached module that directly or transitively imports them.
+        ;;; Appends all evicted canonical `NameId`s into `evicted_out`.
+        evictModules = fun
+            self: ptr $R2 Self
+            seed_paths: ptr $Rs slice ids/NameId
+            evicted_out: ptr $Ro (/mem/ArrayList $Roa ids/NameId)
+        -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite Ro
+            /mem/ReadWrite Roa
+            /mem/Alloc Roa
+            /ctrl/Err
+        ].
+            ev_set = local (/mem/HashMap R /mem/InternId Bool).empty
+            defer ev_set.deinit ()
+
+            si = local USize 0
+            while si < seed_paths.len.
+                ev_set.put seed_paths[si] true
+                si <- si + 1
+
+            changed = local true
+            while changed.
+                changed <- false
+                mi = local USize 0
+                n_meta = self.module_meta.len ()
+                while mi < n_meta.
+                    mp = self.module_meta.getPtr mi catch unreachable
+                    when mp.alive, not ev_set.contains mp.path_id.
+                        imps = mp.direct_imports.slice ()
+                        ii = local USize 0
+                        while ii < imps.len.
+                            when ev_set.contains imps[ii].
+                                ev_set.put mp.path_id true
+                                changed <- true
+                                break
+                            ii <- ii + 1
+                    mi <- mi + 1
+
+            ;; free evicted modules & report them
+            mi2 = local USize 0
+            n_meta2 = self.module_meta.len ()
+            while mi2 < n_meta2.
+                mp = self.module_meta.getPtr mi2 catch unreachable
+                when mp.alive, ev_set.contains mp.path_id.
+                    pid = mp.path_id
+                    self.module_by_path.remove pid
+                    mslot = self.modules.getPtr mi2 catch unreachable
+                    when mslot.* is val mod_p.
+                        mod_p.deinit ()
+                        /mem/destroy mod_p
+                        mslot.* <- null
+                    mp.deinit ()
+                    evicted_out.append pid
+                mi2 <- mi2 + 1
+
+        ;;; Rough heap footprint estimate (bytes) used by LSP `ProjectSession` for 256 MiB reset capping.
+        approxMemoryBytes = fun self: ptr $R2 Self -> USize
+            with [/mem/Read R2, /mem/Read R].
+                pool_est = self.pool.nodes.len () * 32
+                    + self.pool.flags.len () * 4
+                    + self.pool.hashes.len () * 8
+                    + self.pool.buckets.len () * 4
+                    + self.pool.args.slabs.len () * 4096 * 4
+                    + self.pool.kvs.slabs.len () * 4096 * 8
+                    + self.pool.i256_pool.len () * 32
+                    + self.pool.f128_pool.len () * 16
+                    + self.pool.newtypes.len () * 64
+                    + self.pool.ifaces.len () * 64
+                    + self.pool.insts.len () * 32
+                    + self.pool.func_origins.len () * 24
+                str_est = self.interner.bytes.len () * 2
+                src_est = local USize 0
+                srcs = self.sources.slice ()
+                i = local USize 0
+                while i < srcs.len.
+                    src_est <- src_est + srcs[i].content.len () + srcs[i].lines.len () * 12
+                    i <- i + 1
+                ast_est = local USize 0
+                asts = self.asts.slice ()
+                ai = local USize 0
+                while ai < asts.len.
+                    when asts[ai] is val ap.
+                        ast_est <- ast_est + ap.nodes.len () * 32 + ap.children.len () * 4
+                    ai <- ai + 1
+                mod_est = local USize 0
+                metas = self.module_meta.slice ()
+                mi = local USize 0
+                while mi < metas.len.
+                    when metas[mi].alive.
+                        mod_est <- mod_est + 256 + metas[mi].direct_imports.len () * 4
+                        when metas[mi].sidx is val si.
+                            mod_est <- mod_est + si.defs.len () * 64 + si.refs.len () * 24 + si.exprs.len () * 24
+                    mi <- mi + 1
+                pool_est + str_est + src_est + ast_est + mod_est
+
+        isModuleLoading = fun self: ptr $R2 Self, path_id: ids/NameId -> Bool
+            with [/mem/Read R2, /mem/Read R].
+                self.loading_modules.get path_id orelse false
+
+        setModuleLoading = fun self: ptr $R2 Self, path_id: ids/NameId, flag: Bool -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.loading_modules.put path_id flag

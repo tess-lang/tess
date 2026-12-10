@@ -1,0 +1,580 @@
+;;; Opt-in semantic side-table populated during `~/sema/elab` passes for IDE / LSP & Playground queries.
+;;; Zero overhead during normal compilation (only allocated and populated when attached to `ElabCtx`).
+
+ids = ~/core/ids
+sp = ~/core/span
+iop = ~/ir/op
+tm = ~/ir/term
+intern = ~/ir/intern
+irmod = ~/ir/module
+
+public DefId = U32
+
+public DefKind = enum [/attr/backing U8] {
+    .function = 0
+    .variable = 1
+    .parameter = 2
+    .type_def = 3
+    .module = 4
+    .module_item = 5
+    .builtin = 6
+    .field = 7
+    .enum_variant = 8
+    .method = 9
+    .associate = 10
+    .interface_member = 11
+    .region_label = 12
+}
+
+public Mutability = enum [/attr/backing U8] {
+    .immutable = 0
+    .local_mut = 1
+    .shared_mut = 2
+}
+
+public Def = struct {
+    .id: DefId = 0
+    .name: ids/NameId = tm/invalid_name
+    .kind: DefKind = .variable
+    .origin: sp/SourceSpan = sp/SourceSpan{}
+    .selection_origin: sp/SourceSpan = sp/SourceSpan{}
+    ;;; Lexical scope span in which a local variable, parameter, or scoped region label is visible
+    ;;; (`sp/span_sentinel` for module-level items, fields, methods, and builtins)
+    .scope_range: sp/Span = sp/span_sentinel
+    .term: ids/TermId = ids/TermId.invalid
+    .ty: ids/TermId = ids/TermId.invalid
+    .effects: ids/TermId = ids/TermId.invalid
+    .visibility: opt iop/Visibility = null
+    .mutability: Mutability = .immutable
+    .stage: iop/Stage = .compilation
+    .is_builtin: Bool = false
+    .finalized: Bool = false
+    .doc: opt (ptr 'Constant slice U8) = null
+}
+
+public Ref = struct {
+    .origin: sp/SourceSpan = sp/SourceSpan{}
+    .def_id: DefId = 0
+    .is_write: Bool = false
+}
+
+public ExprType = struct {
+    .origin: sp/SourceSpan = sp/SourceSpan{}
+    .ty: ids/TermId = ids/TermId.invalid
+    .effects: ids/TermId = ids/TermId.invalid
+}
+
+private OriginKey = newtype struct {
+    .source: U32 = 0
+    .start: U32 = 0
+    .end: U32 = 0
+} with
+    instance /hash/Hash Self.
+        hash = fun k.
+            h0 = /hash/fnvMixU32 /hash/fnv_offset k.source
+            h1 = /hash/fnvMixU32 h0 k.start
+            /hash/fnvMixU32 h1 k.end
+        eql = fun a, b.
+            a.source == b.source and a.start == b.start and a.end == b.end
+
+private RefKey = newtype struct {
+    .source: U32 = 0
+    .start: U32 = 0
+    .end: U32 = 0
+    .def_id: DefId = 0
+} with
+    instance /hash/Hash Self.
+        hash = fun k.
+            h0 = /hash/fnvMixU32 /hash/fnv_offset k.source
+            h1 = /hash/fnvMixU32 h0 k.start
+            h2 = /hash/fnvMixU32 h1 k.end
+            /hash/fnvMixU32 h2 k.def_id
+        eql = fun a, b.
+            a.source == b.source and a.start == b.start and a.end == b.end and a.def_id == b.def_id
+
+private packPairKey = fun hi: U32, lo: U32 -> U64.
+    ((U64 hi) bshl 32) bor (U64 lo)
+
+private isValidOrigin = fun origin: sp/SourceSpan -> Bool.
+    origin.source.isValid () and not sp/isSentinelSpan origin.span
+
+private makeOriginKey = fun origin: sp/SourceSpan -> opt OriginKey.
+    unless isValidOrigin origin. return null
+    OriginKey{
+        .source = origin.source.raw ()
+        .start = origin.span.start
+        .end = origin.span.end
+    }
+
+private isTypeLikeBuiltin = fun b: iop/Builtin -> Bool.
+    match b.
+        .ty | .effect_kind | .interface_kind | .row | .constraint => true
+        _ => false
+
+public classifyValueKind = fun pool: ptr $Rp (intern/TermPool $Rd), ty: ids/TermId -> DefKind
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty.isValid (). return .variable
+        match pool.getNode ty.
+            .builtin b => do
+                when b == .module_kind. return .module
+                when isTypeLikeBuiltin b. return .type_def
+                .variable
+            .pi _ => do
+                cur = local ty
+                guard = local USize 0
+                while guard < 16.
+                    match pool.getNode cur.
+                        .pi pd => do
+                            cur <- pd.result
+                            guard <- guard + 1
+                        _ => break
+                match pool.getNode cur.
+                    .builtin b => if isTypeLikeBuiltin b. .type_def else .function
+                    _ => .function
+            _ => .variable
+
+public newtypeIdOf = fun pool: ptr $Rp (intern/TermPool $Rd), ty: ids/TermId -> opt ids/NewtypeId
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty.isValid (). return null
+        match pool.getNode ty.
+            .newtype_val idx => (pool.getNewtype idx).id
+            .fix fd => do
+                match pool.getNode fd.group.
+                    .rec_group rg => do
+                        bodies = pool.getArgs rg.bodies
+                        when USize fd.index >= bodies.len. return null
+                        match pool.getNode bodies[USize fd.index].
+                            .newtype_val idx => (pool.getNewtype idx).id
+                            _ => null
+                    _ => null
+            _ => null
+
+private originContains = fun origin: sp/SourceSpan, sid: ids/SourceId, offset: U32 -> opt U32.
+    unless origin.source == sid. return null
+    when sp/isSentinelSpan origin.span. return null
+    when offset >= origin.span.start and offset <= origin.span.end.
+        return origin.span.end - origin.span.start
+    null
+
+public SemanticIndex = fun R: Region -> Type.
+    newtype struct {
+        .defs: /mem/ArrayList R Def = (/mem/ArrayList R Def).empty
+        .refs: /mem/ArrayList R Ref = (/mem/ArrayList R Ref).empty
+        .exprs: /mem/ArrayList R ExprType = (/mem/ArrayList R ExprType).empty
+        ;;; Maps `(source_id, item_name_id)` -> `DefId` for cross-module item identity
+        .item_defs: /mem/HashMap R U64 DefId = (/mem/HashMap R U64 DefId).empty
+        ;;; Maps `(source_id, start, end)` -> `DefId` to deduplicate definitions & enable O(1) lookup
+        .origin_defs: /mem/HashMap R OriginKey DefId = (/mem/HashMap R OriginKey DefId).empty
+        ;;; Maps `(source_id, start, end, def_id)` -> index in `refs` to deduplicate refs
+        .ref_set: /mem/HashMap R RefKey USize = (/mem/HashMap R RefKey USize).empty
+        ;;; Maps `(source_id, start, end)` -> index in `refs` for O(1) exact token lookup
+        .origin_refs: /mem/HashMap R OriginKey USize = (/mem/HashMap R OriginKey USize).empty
+        ;;; Maps interned canonical builtin name (`NameId`) -> `DefId`
+        .builtin_defs: /mem/HashMap R /mem/InternId DefId = (/mem/HashMap R /mem/InternId DefId).empty
+        ;;; Maps `(newtype_id, member_name)` -> `DefId` for `with`-scope and propagated body fields/variants
+        .newtype_member_defs: /mem/HashMap R U64 DefId = (/mem/HashMap R U64 DefId).empty
+        ;;; Maps `(iface_id, member_name)` -> `DefId` for interface decls/defaults/scope and effect ops/scope
+        .iface_member_defs: /mem/HashMap R U64 DefId = (/mem/HashMap R U64 DefId).empty
+        ;;; Maps `(table_term_id, field_name)` -> `DefId` for plain struct/enum/union fields and variants
+        .table_field_defs: /mem/HashMap R U64 DefId = (/mem/HashMap R U64 DefId).empty
+        ;;; Tracks dependency `SemanticIndex` pointer addresses already imported into `self`
+        .imported_indices: /mem/HashMap R USize Bool = (/mem/HashMap R USize Bool).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/Alloc R].
+                self.defs.deinit ()
+                self.refs.deinit ()
+                self.exprs.deinit ()
+                self.item_defs.deinit ()
+                self.origin_defs.deinit ()
+                self.ref_set.deinit ()
+                self.origin_refs.deinit ()
+                self.builtin_defs.deinit ()
+                self.newtype_member_defs.deinit ()
+                self.iface_member_defs.deinit ()
+                self.table_field_defs.deinit ()
+                self.imported_indices.deinit ()
+
+        addDef = fun self: ptr $R2 Self, def_in: Def -> DefId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when def_in.is_builtin and def_in.name != tm/invalid_name.
+                    when self.builtin_defs.get def_in.name is val existing_bid.
+                        return existing_bid
+                sel = if def_in.selection_origin.source.isValid (). def_in.selection_origin else def_in.origin
+                when makeOriginKey sel is val key.
+                    when self.origin_defs.get key is val existing_id.
+                        dp = self.defs.getPtr (USize existing_id) catch unreachable
+                        when def_in.term.isValid (). dp.term <- def_in.term
+                        when def_in.ty.isValid (). dp.ty <- def_in.ty
+                        when def_in.effects.isValid (). dp.effects <- def_in.effects
+                        when def_in.visibility is val v. dp.visibility <- v
+                        when def_in.origin.source.isValid (). dp.origin <- def_in.origin
+                        unless sp/isSentinelSpan def_in.scope_range. dp.scope_range <- def_in.scope_range
+                        when def_in.doc is val ds. dp.doc <- ds
+                        if dp.kind == .variable and def_in.kind != .variable.
+                            dp.kind <- def_in.kind
+                        else when dp.kind == .function and def_in.kind == .method.
+                            dp.kind <- .method
+                        return existing_id
+
+                id = /instr/castWrap DefId (self.defs.len ())
+                d = local def_in
+                d.id <- id
+                unless d.selection_origin.source.isValid ().
+                    d.selection_origin <- d.origin
+                self.defs.append d
+                when d.is_builtin and d.name != tm/invalid_name.
+                    self.builtin_defs.put d.name id
+                when makeOriginKey d.selection_origin is val key.
+                    self.origin_defs.put key id
+                id
+
+        registerNewtypeMember = fun self: ptr $R2 Self, nt_id: ids/NewtypeId, member_name: ids/NameId, def_id: DefId -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.newtype_member_defs.put (packPairKey (nt_id.raw ()) (U32 member_name)) def_id
+
+        lookupNewtypeMember = fun self: ptr $R2 Self, nt_id: ids/NewtypeId, member_name: ids/NameId -> opt DefId
+            with [/mem/Read R2, /mem/Read R].
+                self.newtype_member_defs.get (packPairKey (nt_id.raw ()) (U32 member_name))
+
+        registerIfaceMember = fun self: ptr $R2 Self, iface_id: ids/IfaceId, member_name: ids/NameId, def_id: DefId -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.iface_member_defs.put (packPairKey (iface_id.raw ()) (U32 member_name)) def_id
+
+        lookupIfaceMember = fun self: ptr $R2 Self, iface_id: ids/IfaceId, member_name: ids/NameId -> opt DefId
+            with [/mem/Read R2, /mem/Read R].
+                self.iface_member_defs.get (packPairKey (iface_id.raw ()) (U32 member_name))
+
+        registerTableField = fun self: ptr $R2 Self, tbl_term: ids/TermId, field_name: ids/NameId, def_id: DefId -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                unless tbl_term.isValid (). return
+                self.table_field_defs.put (packPairKey (tbl_term.raw ()) (U32 field_name)) def_id
+
+        lookupTableField = fun self: ptr $R2 Self, tbl_term: ids/TermId, field_name: ids/NameId -> opt DefId
+            with [/mem/Read R2, /mem/Read R].
+                unless tbl_term.isValid (). return null
+                self.table_field_defs.get (packPairKey (tbl_term.raw ()) (U32 field_name))
+
+        ;;; Resolves a field, variant, method, or associate `DefId` on `container_ty`
+        ;;; (possibly a `Newtype`/`Fix(Newtype)` or `ptr _ Newtype`) or its unwrapped `struct`/`enum`/`union` table.
+        lookupMemberInType = fun
+            self: ptr $R2 Self
+            pool: ptr $Rp (intern/TermPool $Rd)
+            container_ty: ids/TermId
+            unwrapped_ty: ids/TermId
+            member_name: ids/NameId
+        -> opt DefId with [/mem/Read R2, /mem/Read R, /mem/Read Rp, /mem/Read Rd].
+            when newtypeIdOf pool container_ty is val nt_id.
+                when self.lookupNewtypeMember nt_id member_name is val did.
+                    return did
+            when container_ty.isValid (), pool.asBuiltinApp container_ty is val ba.
+                when ba.builtin == .ptr, ba.args.len == 3.
+                    when newtypeIdOf pool ba.args[2] is val nt_id.
+                        when self.lookupNewtypeMember nt_id member_name is val did.
+                            return did
+            when unwrapped_ty.isValid (), pool.asBuiltinApp unwrapped_ty is val ba.
+                when
+                    ba.builtin == .struct_ty or ba.builtin == .enum_ty or ba.builtin == .union_ty
+                    ba.args.len >= 2
+                .
+                    match pool.getNode ba.args[1].
+                        .table _ => when self.lookupTableField ba.args[1] member_name is val did.
+                            return did
+                        _ => ()
+            null
+
+        ;;; Imports all definitions and member lookup tables from a cached dependency `SemanticIndex`.
+        importDefsFrom = fun
+            self: ptr $R2 Self
+            other: ptr $R3 Self
+        -> () with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /mem/Read R3, /ctrl/Err].
+            self_addr = /unsafe/eraseAction (/refl/bitCast USize self)
+            other_addr = /unsafe/eraseAction (/refl/bitCast USize other)
+            when self_addr == other_addr or self.imported_indices.contains other_addr. return
+            self.imported_indices.put other_addr true
+
+            other_defs = other.defs.slice ()
+            when other_defs.len == 0. return
+
+            id_map = local (/mem/ArrayList R DefId).empty
+            defer id_map.deinit ()
+            id_map.ensureCapacity other_defs.len
+
+            di = local USize 0
+            while di < other_defs.len.
+                copy = local other_defs[di]
+                copy.finalized <- true
+                mapped = self.addDef copy
+                id_map.append mapped
+                di <- di + 1
+            map_sl = id_map.slice ()
+
+            when other.item_defs.entries is val es_buf.
+                es = /unsafe/eraseAction es_buf[0 ..< other.item_defs.capacity]
+                i = local USize 0
+                while i < es.len.
+                    when es[i].state == 1.
+                        v = USize es[i].value
+                        when v < map_sl.len.
+                            self.item_defs.put es[i].key map_sl[v]
+                    i <- i + 1
+
+            when other.newtype_member_defs.entries is val es_buf.
+                es = /unsafe/eraseAction es_buf[0 ..< other.newtype_member_defs.capacity]
+                i = local USize 0
+                while i < es.len.
+                    when es[i].state == 1.
+                        v = USize es[i].value
+                        when v < map_sl.len.
+                            self.newtype_member_defs.put es[i].key map_sl[v]
+                    i <- i + 1
+
+            when other.iface_member_defs.entries is val es_buf.
+                es = /unsafe/eraseAction es_buf[0 ..< other.iface_member_defs.capacity]
+                i = local USize 0
+                while i < es.len.
+                    when es[i].state == 1.
+                        v = USize es[i].value
+                        when v < map_sl.len.
+                            self.iface_member_defs.put es[i].key map_sl[v]
+                    i <- i + 1
+
+            when other.table_field_defs.entries is val es_buf.
+                es = /unsafe/eraseAction es_buf[0 ..< other.table_field_defs.capacity]
+                i = local USize 0
+                while i < es.len.
+                    when es[i].state == 1.
+                        v = USize es[i].value
+                        when v < map_sl.len.
+                            self.table_field_defs.put es[i].key map_sl[v]
+                    i <- i + 1
+
+        registerModuleItem = fun
+            self: ptr $R2 Self
+            pool: ptr $Rp (intern/TermPool $Rd)
+            source_id: ids/SourceId
+            item: irmod/IrItem
+        -> DefId with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/Read Rp
+            /mem/Read Rd
+            /ctrl/Err
+        ].
+            ikey = packPairKey (source_id.raw ()) (U32 item.name)
+            when self.item_defs.get ikey is val existing.
+                return existing
+
+            orig = sp/SourceSpan{ .source = source_id, .span = item.span }
+            sel_span = if not sp/isSentinelSpan item.name_span. item.name_span else item.span
+            sel = sp/SourceSpan{ .source = source_id, .span = sel_span }
+            kind = classifyValueKind pool item.ty
+            mut_kind: Mutability = if item.is_shared. .shared_mut else .immutable
+            id = self.addDef Def{
+                .name = item.name
+                .kind = kind
+                .origin = orig
+                .selection_origin = sel
+                .term = item.term
+                .ty = item.ty
+                .effects = item.effects
+                .visibility = item.visibility
+                .mutability = mut_kind
+            }
+            self.item_defs.put ikey id
+            id
+
+        recordBuiltinRef = fun
+            self: ptr $R2 Self
+            pool: ptr $Rp (intern/TermPool $Rd)
+            ref_origin: sp/SourceSpan
+            qualified_name: ids/NameId
+            term: ids/TermId
+            ty: ids/TermId
+            doc: opt (ptr 'Constant slice U8)
+        -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/Read Rp
+            /mem/Read Rd
+            /ctrl/Err
+        ].
+            unless isValidOrigin ref_origin. return
+            def_id = match self.builtin_defs.get qualified_name.
+                val existing => existing
+                null => do
+                    id = self.addDef Def{
+                        .name = qualified_name
+                        .kind = classifyValueKind pool ty
+                        .term = term
+                        .ty = ty
+                        .is_builtin = true
+                        .doc = doc
+                    }
+                    self.builtin_defs.put qualified_name id
+                    id
+            self.addRef ref_origin def_id false
+
+        recordModuleItemRef = fun
+            self: ptr $R2 Self
+            pool: ptr $Rp (intern/TermPool $Rd)
+            ref_origin: sp/SourceSpan
+            source_id: ids/SourceId
+            item: irmod/IrItem
+        -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/Read Rp
+            /mem/Read Rd
+            /ctrl/Err
+        ].
+            unless isValidOrigin ref_origin. return
+            def_id = self.registerModuleItem pool source_id item
+            self.addRef ref_origin def_id false
+
+        addRef = fun self: ptr $R2 Self, origin: sp/SourceSpan, def_id: DefId, is_write: Bool -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                okey = makeOriginKey origin orelse return
+                rkey = RefKey{
+                    .source = okey.source
+                    .start = okey.start
+                    .end = okey.end
+                    .def_id = def_id
+                }
+                when self.ref_set.get rkey is val existing_idx.
+                    when is_write.
+                        rp = self.refs.getPtr existing_idx catch unreachable
+                        rp.is_write <- true
+                    return
+                idx = self.refs.len ()
+                self.refs.append Ref{
+                    .origin = origin
+                    .def_id = def_id
+                    .is_write = is_write
+                }
+                self.ref_set.put rkey idx
+                self.origin_refs.put okey idx
+
+        recordExpr = fun self: ptr $R2 Self, origin: sp/SourceSpan, ty: ids/TermId, effects: ids/TermId -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                unless isValidOrigin origin. return
+                self.exprs.append ExprType{
+                    .origin = origin
+                    .ty = ty
+                    .effects = effects
+                }
+
+        ;;; Releases per-document refs, exprs, and builtin defs so a cached dependency `SemanticIndex`
+        ;;; retains only its definitions and member lookup tables.
+        stripRefsAndExprs = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/Alloc R].
+                self.refs.deinit ()
+                self.ref_set.deinit ()
+                self.origin_refs.deinit ()
+                self.exprs.deinit ()
+                self.builtin_defs.deinit ()
+
+        ;;; Deep-zonks all recorded types/terms via caller-supplied `zonkFn` so hover and navigation see concrete solved types.
+        finalizeWith = fun
+            self: ptr $R2 Self
+            zonkFn: fun ids/TermId -> ids/TermId with [...$Eff]
+        -> () with [/mem/ReadWrite R2, /mem/ReadWrite R, ...Eff].
+            n_defs = self.defs.len ()
+            di = local USize 0
+            while di < n_defs.
+                dp = self.defs.getPtr di catch unreachable
+                unless dp.finalized.
+                    when dp.ty.isValid ().
+                        dp.ty <- zonkFn dp.ty
+                    when dp.term.isValid ().
+                        dp.term <- zonkFn dp.term
+                    when dp.effects.isValid ().
+                        dp.effects <- zonkFn dp.effects
+                    dp.finalized <- true
+                di <- di + 1
+
+            n_exprs = self.exprs.len ()
+            ei = local USize 0
+            while ei < n_exprs.
+                ep = self.exprs.getPtr ei catch unreachable
+                when ep.ty.isValid ().
+                    ep.ty <- zonkFn ep.ty
+                when ep.effects.isValid ().
+                    ep.effects <- zonkFn ep.effects
+                ei <- ei + 1
+
+        getDef = fun self: ptr $R2 Self, id: DefId -> opt Def
+            with [/mem/Read R2, /mem/Read R].
+                when USize id >= self.defs.len (). return null
+                self.defs[USize id]
+
+        getDefPtr = fun self: ptr $R2 Self, id: DefId -> opt ptr R Def
+            with [/mem/Read R2].
+                when USize id >= self.defs.len (). return null
+                self.defs.getPtr (USize id) catch null
+
+        findDefExact = fun self: ptr $R2 Self, origin: sp/SourceSpan -> opt Def
+            with [/mem/Read R2, /mem/Read R].
+                key = makeOriginKey origin orelse return null
+                id = self.origin_defs.get key orelse return null
+                self.getDef id
+
+        findRefExact = fun self: ptr $R2 Self, origin: sp/SourceSpan -> opt Ref
+            with [/mem/Read R2, /mem/Read R].
+                key = makeOriginKey origin orelse return null
+                idx = self.origin_refs.get key orelse return null
+                when idx >= self.refs.len (). return null
+                self.refs[idx]
+
+        ;;; Finds the innermost `Def` whose `selection_origin` contains `offset` in `sid`.
+        findDefAt = fun self: ptr $R2 Self, sid: ids/SourceId, offset: U32 -> opt Def
+            with [/mem/Read R2, /mem/Read R].
+                ds = self.defs.slice ()
+                best = local (opt Def) null
+                best_len = local U32 0xFFFFFFFF
+                i = local USize 0
+                while i < ds.len.
+                    d = ds[i]
+                    when originContains d.selection_origin sid offset is val slen.
+                        when slen <= best_len.
+                            best_len <- slen
+                            best <- d
+                    i <- i + 1
+                best
+
+        ;;; Finds the innermost `Ref` whose `origin` contains `offset` in `sid`.
+        findRefAt = fun self: ptr $R2 Self, sid: ids/SourceId, offset: U32 -> opt Ref
+            with [/mem/Read R2, /mem/Read R].
+                rs = self.refs.slice ()
+                best = local (opt Ref) null
+                best_len = local U32 0xFFFFFFFF
+                i = local USize 0
+                while i < rs.len.
+                    r = rs[i]
+                    when originContains r.origin sid offset is val slen.
+                        when slen <= best_len.
+                            best_len <- slen
+                            best <- r
+                    i <- i + 1
+                best
+
+        ;;; Finds the innermost `ExprType` whose `origin` contains `offset` in `sid`.
+        findExprAt = fun self: ptr $R2 Self, sid: ids/SourceId, offset: U32 -> opt ExprType
+            with [/mem/Read R2, /mem/Read R].
+                es = self.exprs.slice ()
+                best = local (opt ExprType) null
+                best_len = local U32 0xFFFFFFFF
+                i = local USize 0
+                while i < es.len.
+                    e = es[i]
+                    when originContains e.origin sid offset is val slen.
+                        when slen <= best_len.
+                            best_len <- slen
+                            best <- e
+                    i <- i + 1
+                best

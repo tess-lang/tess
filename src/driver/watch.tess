@@ -1,0 +1,463 @@
+;;; File watcher with debounce for `tess watch <check|build|run|test>` and `-w`/`--watch`
+
+db = ~/core/db
+dg = ~/core/diag
+proj = ~/core/project
+cli = ~/driver/cli
+
+public FileStamp = struct {
+    .mtime_ns: I128 = 0
+    .size: U64 = 0
+}
+
+private TrackedEntry = fun R: Region -> Type.
+    struct {
+        .path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .stamp: FileStamp = FileStamp{}
+    }
+
+public Snapshot = fun R: Region -> Type.
+    newtype struct {
+        .entries: /mem/ArrayList R (TrackedEntry R) = (/mem/ArrayList R (TrackedEntry R)).empty
+        .watched_dirs: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            esl = self.entries.slice ()
+            i = local USize 0
+            while i < esl.len.
+                esl[i].path.deinit ()
+                i <- i + 1
+            self.entries.deinit ()
+            dsl = self.watched_dirs.slice ()
+            j = local USize 0
+            while j < dsl.len.
+                dsl[j].deinit ()
+                j <- j + 1
+            self.watched_dirs.deinit ()
+
+        containsFile = fun self: ptr $Rs Self, path: ptr $Rp slice U8 -> Bool
+            with [/mem/Read Rs, /mem/Read R, /mem/Read Rp].
+                esl = self.entries.slice ()
+                i = local USize 0
+                while i < esl.len.
+                    when /str/eql (esl[i].path.slice ()) path. return true
+                    i <- i + 1
+                false
+
+        addFile = fun self: ptr $Rs Self, path: ptr $Rp slice U8 -> ()
+            with [
+                /mem/ReadWrite Rs
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /mem/Read Rp
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                when self.containsFile path. return
+                st_opt : opt /fs/FileStat = (/fs/stat R path) catch null
+                st = st_opt orelse return
+                pbuf = local (/mem/ArrayList R U8).empty
+                ok = local false
+                defer when not ok. pbuf.deinit ()
+                pbuf.appendSlice path
+                self.entries.append (TrackedEntry R){
+                    .path = pbuf
+                    .stamp = FileStamp{ .mtime_ns = st.mtime_ns, .size = st.size }
+                }
+                ok <- true
+
+        addWatchedDir = fun self: ptr $Rs Self, dir_path: ptr $Rp slice U8 -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rp, /ctrl/Err].
+                dsl = self.watched_dirs.slice ()
+                i = local USize 0
+                while i < dsl.len.
+                    when /str/eql (dsl[i].slice ()) dir_path. return
+                    i <- i + 1
+                dbuf = local (/mem/ArrayList R U8).empty
+                ok = local false
+                defer when not ok. dbuf.deinit ()
+                dbuf.appendSlice dir_path
+                self.watched_dirs.append dbuf
+                ok <- true
+
+        addDirTessFiles = fun self: ptr $Rs Self, dir_path: ptr $Rp slice U8 -> ()
+            with [
+                /mem/ReadWrite Rs
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /mem/Read Rp
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                st_opt : opt /fs/FileStat = (/fs/stat R dir_path) catch null
+                st = st_opt orelse return
+                when st.kind != .directory. return
+
+                ;; Iterative BFS over subdirectories to avoid deep recursion
+                queue = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+                defer do
+                    qsl = queue.slice ()
+                    qi = local USize 0
+                    while qi < qsl.len.
+                        qsl[qi].deinit ()
+                        qi <- qi + 1
+                    queue.deinit ()
+
+                root_buf = local (/mem/ArrayList R U8).empty
+                root_ok = local false
+                defer when not root_ok. root_buf.deinit ()
+                root_buf.appendSlice dir_path
+                queue.append root_buf
+                root_ok <- true
+
+                head = local USize 0
+                while head < queue.len ().
+                    cur = (queue.slice ())[head].slice ()
+                    self.addWatchedDir cur
+                    packed_opt : opt ptr R slice U8 = (/fs/readDirPacked R cur) catch null
+                    when packed_opt is val packed.
+                        defer /mem/free packed
+                        it = local (/fs/DirIter R).init packed
+                        loop do
+                            match it.next ().
+                                null => break ()
+                                val name => do
+                                    when name.len == 0 or /str/eql name "." or /str/eql name "..".
+                                        continue
+                                    full = local (/mem/ArrayList R U8).empty
+                                    full_ok = local false
+                                    defer when not full_ok. full.deinit ()
+                                    full.appendSlice cur
+                                    when
+                                        cur.len > 0
+                                        cur[cur.len - 1] != U8 '/'
+                                        cur[cur.len - 1] != U8 '\\'
+                                    .
+                                        full.append (U8 '/')
+                                    full.appendSlice name
+                                    est_opt : opt /fs/FileStat = (/fs/stat R (full.slice ())) catch null
+                                    when est_opt is val est.
+                                        if est.kind == .directory.
+                                            queue.append full
+                                            full_ok <- true
+                                        else when est.kind == .file and /str/endsWith name ".tess".
+                                            self.addFile (full.slice ())
+                    head <- head + 1
+
+        ;;; Returns true if any tracked file was modified, deleted, or if a new `.tess` file appeared.
+        hasChanges = fun self: ptr $Rs Self -> Bool
+            with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R].
+                esl = self.entries.slice ()
+                i = local USize 0
+                while i < esl.len.
+                    ep = @esl[i]
+                    st_opt : opt /fs/FileStat = (/fs/stat R (ep.path.slice ())) catch null
+                    st = st_opt orelse return true
+                    when st.mtime_ns != ep.stamp.mtime_ns or st.size != ep.stamp.size.
+                        return true
+                    i <- i + 1
+
+                ;; Check watched directories for newly created `.tess` files
+                dsl = self.watched_dirs.slice ()
+                di = local USize 0
+                while di < dsl.len.
+                    dpath = dsl[di].slice ()
+                    packed_opt : opt ptr R slice U8 = (/fs/readDirPacked R dpath) catch null
+                    packed = packed_opt orelse return true
+                    changed = local false
+                    it = local (/fs/DirIter R).init packed
+                    loop do
+                        match it.next ().
+                            null => break ()
+                            val name => do
+                                when
+                                    name.len > 0
+                                    not /str/eql name "."
+                                    not /str/eql name ".."
+                                .
+                                    full = local (/mem/ArrayList R U8).empty
+                                    defer full.deinit ()
+                                    (do
+                                        full.appendSlice dpath
+                                        when
+                                            dpath.len > 0
+                                            dpath[dpath.len - 1] != U8 '/'
+                                            dpath[dpath.len - 1] != U8 '\\'
+                                        .
+                                            full.append (U8 '/')
+                                        full.appendSlice name) catch continue
+                                    est_opt : opt /fs/FileStat = (/fs/stat R (full.slice ())) catch null
+                                    when est_opt is val est.
+                                        if est.kind == .file and /str/endsWith name ".tess".
+                                            unless self.containsFile (full.slice ()).
+                                                changed <- true
+                                                break ()
+                                        else when est.kind == .directory.
+                                            ;; Detect newly created subdirectories
+                                            known_dir = local false
+                                            kdi = local USize 0
+                                            while kdi < dsl.len.
+                                                when /str/eql (dsl[kdi].slice ()) (full.slice ()).
+                                                    known_dir <- true
+                                                    break
+                                                kdi <- kdi + 1
+                                            unless known_dir.
+                                                changed <- true
+                                                break ()
+                    /mem/free packed
+                    when changed. return true
+                    di <- di + 1
+                false
+
+public collectWatchedFiles = fun
+    R: Region
+    opts: ptr $Ro (cli/CliOpts R)
+    manifest: opt ptr $Rm (proj/Manifest R)
+-> Snapshot R with [
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Ro
+    /mem/Read Rm
+    /fs/FsRead R
+    /ctrl/Err
+].
+    snap = local (Snapshot R).empty
+    ok = local false
+    defer when not ok. snap.deinit ()
+
+    when manifest is val m.
+        snap.addFile (m.manifest_path.slice ())
+        when m.has_build_script.
+            snap.addFile (m.build_script.slice ())
+        snap.addDirTessFiles (m.src_dir.slice ())
+
+        test_dir = local (/mem/ArrayList R U8).empty
+        defer test_dir.deinit ()
+        test_dir.appendSlice (m.root_dir.slice ())
+        when
+            m.root_dir.len () > 0
+            (m.root_dir.slice ())[m.root_dir.len () - 1] != U8 '/'
+            (m.root_dir.slice ())[m.root_dir.len () - 1] != U8 '\\'
+        .
+            test_dir.append (U8 '/')
+        test_dir.appendSlice "test"
+        snap.addDirTessFiles (test_dir.slice ())
+
+        ex_dir = local (/mem/ArrayList R U8).empty
+        defer ex_dir.deinit ()
+        ex_dir.appendSlice (m.root_dir.slice ())
+        when m.root_dir.len () > 0 and (m.root_dir.slice ())[m.root_dir.len () - 1] != U8 '/'.
+            ex_dir.append (U8 '/')
+        ex_dir.appendSlice "examples"
+        snap.addDirTessFiles (ex_dir.slice ())
+
+        build_dir = local (/mem/ArrayList R U8).empty
+        defer build_dir.deinit ()
+        build_dir.appendSlice (m.root_dir.slice ())
+        when m.root_dir.len () > 0 and (m.root_dir.slice ())[m.root_dir.len () - 1] != U8 '/'.
+            build_dir.append (U8 '/')
+        build_dir.appendSlice "build"
+        snap.addDirTessFiles (build_dir.slice ())
+
+        deps_sl = m.deps.slice ()
+        di = local USize 0
+        while di < deps_sl.len.
+            snap.addDirTessFiles (deps_sl[di].src_dir.slice ())
+            di <- di + 1
+
+    when opts.input_path is val ip.
+        unless /str/eql ip "-".
+            snap.addFile ip
+            when manifest == null.
+                when proj/dirName ip is val d.
+                    snap.addDirTessFiles d
+
+    tps = opts.test_paths.slice ()
+    ti = local USize 0
+    while ti < tps.len.
+        tp = tps[ti]
+        if /str/endsWith tp ".tess".
+            snap.addFile tp
+        else
+            snap.addDirTessFiles tp
+        ti <- ti + 1
+
+    when opts.stdlib_flag is val sr.
+        snap.addDirTessFiles sr
+
+    ok <- true
+    snap
+
+;;; Formats a `HH:MM:SS` UTC wall-clock timestamp into an 8-byte buffer.
+public formatTimestamp = fun buf: ptr $Rb (array 8 U8) -> ()
+    with [/mem/ReadWrite Rb, /host/Interop].
+        ns = /time/wallNowNs ()
+        secs = if ns > 0. /instr/castWrap U64 (ns / 1_000_000_000) else U64 0
+        day_secs = secs % 86400
+        hh = day_secs / 3600
+        mm = (day_secs % 3600) / 60
+        ss = day_secs % 60
+        buf[0] <- U8 '0' + /instr/castWrap U8 (hh / 10)
+        buf[1] <- U8 '0' + /instr/castWrap U8 (hh % 10)
+        buf[2] <- U8 ':'
+        buf[3] <- U8 '0' + /instr/castWrap U8 (mm / 10)
+        buf[4] <- U8 '0' + /instr/castWrap U8 (mm % 10)
+        buf[5] <- U8 ':'
+        buf[6] <- U8 '0' + /instr/castWrap U8 (ss / 10)
+        buf[7] <- U8 '0' + /instr/castWrap U8 (ss % 10)
+
+;;; Waits until any watched file or directory in `snap` changes (100ms portable poll).
+public waitForChange = fun snap: ptr $Rs (Snapshot $R) -> ()
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop].
+        while not snap.hasChanges ().
+            /time/sleepMs 100
+
+private watchCmdName = fun c: cli/CommandKind -> ptr 'Constant slice U8.
+    match c.
+        .build => "build"
+        .run => "run"
+        .check => "check"
+        .test_cmd => "test"
+        .dump => "dump"
+        _ => "build"
+
+private printWatchHeader = fun run_count: USize, cmd: cli/CommandKind, use_clear: Bool -> ()
+    with [/host/Interop].
+        when use_clear and run_count > 1.
+            /io/stderr.writeAll "\x1b[2J\x1b[H"
+        ts = local (array 8 U8) ([U8 '0'] ** 8)
+        formatTimestamp @ts
+        ts_sl = ts[0 ..< 8]
+        /io/stderr.writeAll "["
+        /io/stderr.writeAll ts_sl
+        /io/stderr.writeAll " #"
+        /io/stderr.writeUInt (U64 run_count)
+        /io/stderr.writeAll "] tess "
+        /io/stderr.writeAll (watchCmdName cmd)
+        /io/stderr.writeAll "\n"
+
+;;; Runs `run_once` immediately, then watches project/file set and re-runs on changes
+;;; with 50ms debounce. Reloads `package.tess` on each cycle for live manifest edits.
+public runLoop = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+    use_clear: Bool
+    run_once: fun () -> I32 with [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /process/Process R
+        /host/Interop
+        ...$Rest
+    ]
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    ...Rest
+].
+    run_count = local USize 0
+    loop do
+        run_count <- run_count + 1
+        printWatchHeader run_count opts.cmd use_clear
+
+        ;; Discover & load manifest fresh for the file snapshot
+        has_man = local false
+        man = local (proj/Manifest R){}
+        (db/runDiskLoader R. fun ().
+            dg/suppressDiags R. fun ().
+                unless opts.no_manifest.
+                    mpath_opt : opt (/mem/ArrayList R U8) =
+                        if opts.manifest_flag is val mp.
+                            do
+                                b = local (/mem/ArrayList R U8).empty
+                                b.appendSlice mp
+                                b
+                        else
+                            start_dir = if opts.input_path is val ip, not /str/eql ip "-".
+                                (proj/dirName ip) orelse "."
+                            else "."
+                            (proj/discover R start_dir) catch null
+                    when mpath_opt is val mpath_v.
+                        mp_buf = local mpath_v
+                        defer mp_buf.deinit ()
+                        loaded_opt : opt (proj/Manifest R) = (proj/load R (mp_buf.slice ())) catch null
+                        when loaded_opt is val loaded.
+                            man <- loaded
+                            has_man <- true) catch ()
+
+        snap_opt : opt (Snapshot R) =
+            (do
+                if has_man.
+                    collectWatchedFiles R opts @man
+                else
+                    no_man : opt ptr R (proj/Manifest R) = null
+                    collectWatchedFiles R opts no_man) catch null
+
+        run_once ()
+
+        when has_man.
+            man.deinit ()
+
+        match snap_opt.
+            val sv => do
+                snap = local sv
+                defer snap.deinit ()
+                waitForChange @snap
+                ;; Short 50ms debounce so atomic editor saves settle
+                /time/sleepMs 50
+            null => /time/sleepMs 200
+    I32 0
+
+test watch_detects_mod_create_delete = fun () -> () with [/ctrl/Err, /host/Interop].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            (/fs/hostFsRead 'Test).run. fun ().
+                (/fs/hostFsWrite 'Test).run. fun ().
+                    (/fs/hostFsWrite 'Constant).run. fun ().
+                        dir = "/tmp/tessc_watch_unit_test"
+                        f1 = "/tmp/tessc_watch_unit_test/a.tess"
+                        f2 = "/tmp/tessc_watch_unit_test/b.tess"
+                        /fs/mkdir 'Test dir
+                        /fs/writeFile f1 "x = 1\n"
+                        /fs/remove 'Test f2 catch ()
+                        defer do
+                            /fs/remove 'Test f1 catch ()
+                            /fs/remove 'Test f2 catch ()
+                            /fs/remove 'Test dir catch ()
+
+                        snap = local (Snapshot 'Test).empty
+                        defer snap.deinit ()
+                        snap.addDirTessFiles dir
+                        /testing/expect. not snap.hasChanges ()
+
+                        ;; Modify tracked file (size changes -> deterministic even on coarse mtime fs)
+                        /fs/writeFile f1 "x = 123456\n"
+                        /testing/expect. snap.hasChanges ()
+
+                        ;; Re-snapshot and test new `.tess` file creation
+                        snap2 = local (Snapshot 'Test).empty
+                        defer snap2.deinit ()
+                        snap2.addDirTessFiles dir
+                        /testing/expect. not snap2.hasChanges ()
+
+                        /fs/writeFile f2 "y = 2\n"
+                        /testing/expect. snap2.hasChanges ()
+
+                        ;; Re-snapshot and test deletion
+                        snap3 = local (Snapshot 'Test).empty
+                        defer snap3.deinit ()
+                        snap3.addDirTessFiles dir
+                        /testing/expect. not snap3.hasChanges ()
+                        /fs/remove 'Test f2
+                        /testing/expect. snap3.hasChanges ()

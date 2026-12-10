@@ -1,0 +1,1912 @@
+;;; MIR Function -> C11 statement & expression lowering
+
+mids = ~/mir/ids
+mty = ~/mir/types
+minst = ~/mir/inst
+mmod = ~/mir/module
+qty = ~/qbe/types
+cty = ~/runtime/c_types
+ce = ~/c/const_emit
+cops = ~/c/func_ops
+
+private isProvablyValidAlignedPtr = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    ptr_id: mids/InstId
+    req_align: U64
+-> Bool with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rb].
+    cur = local ptr_id
+    acc_off = local U64 0
+    depth = local USize 0
+    while depth < 16.
+        match body.insts[cur.toUSize ()].op.
+            .slot_addr sid => do
+                slot_align = body.stack_slots[sid.toUSize ()].layout.align.toByteUnits ()
+                return req_align <= 1 or (slot_align >= req_align and acc_off % req_align == 0)
+            .global_addr gid => do
+                g_align = (mod.getType (mod.getGlobal gid).ty).layout.align.toByteUnits ()
+                return req_align <= 1 or (g_align >= req_align and acc_off % req_align == 0)
+            .ptr_offset po => do
+                acc_off <- acc_off + U64 po.byte_offset
+                cur <- po.base
+            _ => return false
+        depth <- depth + 1
+    false
+
+private CFnCtx = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rf: Region, Rb: Region, Ro: Region, Ra: Region -> Type.
+    newtype struct {
+        .mod: ptr Rmod (mmod/MirModule Rm)
+        .interner: ptr Ri (/mem/StringInterner Rd)
+        .fid: mids/FuncId
+        .func: ptr Rf (mmod/MirFunction Rm)
+        .body: ptr Rb (mmod/MirDefinedBody Rm)
+        .out: ptr Ro (/mem/ArrayList Ra U8)
+        .can_unwind: ptr Ra slice Bool
+        .fn_can_unwind: Bool = false
+        .unwind_dispatch_stack: /mem/ArrayList Ra USize = (/mem/ArrayList Ra USize).empty
+        .unwind_catch_used: /mem/ArrayList Ra Bool = (/mem/ArrayList Ra Bool).empty
+        .tmp_counter: USize = 0
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc Ra].
+            self.unwind_dispatch_stack.deinit ()
+            self.unwind_catch_used.deinit ()
+
+        nextTmp = fun self: ptr $R2 Self -> USize with [/mem/ReadWrite R2].
+            id = self.tmp_counter
+            self.tmp_counter <- id + 1
+            id
+
+        formatUnwindStmt = fun self: ptr $R2 Self, buf: ptr $Rb2 (/mem/ArrayList Ra U8) -> ()
+            with [
+                /mem/Read Rm
+                /mem/Read Rmod
+                /mem/Read Rf
+                /mem/ReadWrite R2
+                /mem/ReadWrite Rb2
+                /mem/ReadWrite Ra
+                /mem/Alloc Ra
+                /ctrl/Err
+            ].
+                buf.clear ()
+                st = self.unwind_dispatch_stack.slice ()
+                when st.len > 0.
+                    (self.unwind_catch_used.slice ())[st.len - 1] <- true
+                    buf.appendSlice "goto _eh_catch_"
+                    qty/writeUSize buf st[st.len - 1]
+                    buf.append (U8 ';')
+                    return
+                unless self.fn_can_unwind.
+                    buf.appendSlice "tess_trap();"
+                    return
+                match qty/storageClass self.mod self.func.sig.result.
+                    .void_sc | .aggregate => buf.appendSlice "return 1u;"
+                    .scalar => do
+                        buf.appendSlice "return ("
+                        cty/writeEhRetCType self.mod self.func.sig.result buf
+                        buf.appendSlice "){ 0, 1u };"
+
+        emitUnwindJump = fun self: ptr $R2 Self, depth: USize -> ()
+            with [
+                /mem/Read Rm
+                /mem/Read Rmod
+                /mem/Read Rf
+                /mem/ReadWrite R2
+                /mem/ReadWrite Ro
+                /mem/ReadWrite Ra
+                /mem/Alloc Ra
+                /ctrl/Err
+            ].
+                u = local (/mem/ArrayList Ra U8).empty
+                defer u.deinit ()
+                self.formatUnwindStmt @u
+                ce/emitIndent self.out depth
+                self.out.appendSlice (u.slice ())
+                self.out.append (U8 10)
+
+        emitNormalRet = fun self: ptr $R2 Self, val_opt: opt mids/InstId, depth: USize -> ()
+            with [
+                /mem/Read Rm
+                /mem/Read Rmod
+                /mem/Read Rf
+                /mem/Read Rb
+                /mem/Read R2
+                /mem/ReadWrite Ro
+                /mem/ReadWrite Ra
+                /mem/Alloc Ra
+                /ctrl/Err
+            ].
+                out = self.out
+                ret_ty = self.func.sig.result
+                rsc = qty/storageClass self.mod ret_ty
+                ce/emitIndent out depth
+                unless self.fn_can_unwind.
+                    if
+                        val_opt is val vid
+                        rsc != .void_sc
+                        not qty/isVoidType self.mod self.body.insts[vid.toUSize ()].ty
+                    .
+                        out.appendSlice "return v"
+                        qty/writeU32 out (vid.raw ())
+                        out.appendSlice ";\n"
+                    else
+                        out.appendSlice "return;\n"
+                    return
+                match rsc.
+                    .void_sc => out.appendSlice "return 0u;\n"
+                    .scalar => do
+                        out.appendSlice "return ("
+                        cty/writeEhRetCType self.mod ret_ty out
+                        out.appendSlice "){ "
+                        if
+                            val_opt is val vid
+                            not qty/isVoidType self.mod self.body.insts[vid.toUSize ()].ty
+                        .
+                            vb = local (/mem/ArrayList Ra U8).empty
+                            defer vb.deinit ()
+                            vb.append (U8 'v')
+                            qty/writeU32 @vb (vid.raw ())
+                            cty/writeEhValFromScalar self.mod ret_ty (vb.slice ()) out
+                        else
+                            out.append (U8 '0')
+                        out.appendSlice ", 0u };\n"
+                    .aggregate => do
+                        when
+                            val_opt is val vid
+                            not qty/isVoidType self.mod self.body.insts[vid.toUSize ()].ty
+                        .
+                            out.appendSlice "*_ret_out = v"
+                            qty/writeU32 out (vid.raw ())
+                            out.appendSlice "; "
+                        out.appendSlice "return 0u;\n"
+
+private emitCatchTransfer = fun
+    ctx: ptr $Rc (CFnCtx $Rm $Rmod $Rd $Ri $Rf $Rb $Ro $Ra)
+    target: mids/LabelId
+    frame_id: USize
+    payload_ty_opt: opt mids/MirTypeId
+    capture_exn_ref: Bool
+    depth: USize
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rf
+    /mem/Read Rb
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    lid = target.toUSize ()
+    lbl = ctx.body.labels[lid]
+    out = ctx.out
+
+    when payload_ty_opt is val pty.
+        unless qty/isVoidType ctx.mod pty.
+            when lbl.catch_payload_local is val ploc.
+                ce/emitIndent out depth
+                out.appendSlice "memcpy((void*)&l"
+                qty/writeU32 out (ploc.raw ())
+                out.appendSlice ", _caught"
+                qty/writeUSize out frame_id
+                out.appendSlice ".payload, sizeof(l"
+                qty/writeU32 out (ploc.raw ())
+                out.appendSlice "));\n"
+            when
+                lbl.kind != .loop_lbl
+                not qty/isVoidType ctx.mod lbl.payload_ty
+                lbl.payload_ty == pty
+            .
+                ce/emitIndent out depth
+                out.appendSlice "memcpy((void*)&lr"
+                qty/writeUSize out lid
+                out.appendSlice ", _caught"
+                qty/writeUSize out frame_id
+                out.appendSlice ".payload, sizeof(lr"
+                qty/writeUSize out lid
+                out.appendSlice "));\n"
+
+    when capture_exn_ref.
+        when lbl.catch_exn_local is val eloc.
+            ce/emitIndent out depth
+            out.appendSlice "memcpy((void*)&l"
+            qty/writeU32 out (eloc.raw ())
+            out.appendSlice ", &_caught"
+            qty/writeUSize out frame_id
+            out.appendSlice ", sizeof(tess_exn_t));\n"
+        is_lbl_exn = match (ctx.mod.getType lbl.payload_ty).kind. .exn_ref => true; _ => false
+        when lbl.kind != .loop_lbl and is_lbl_exn.
+            ce/emitIndent out depth
+            out.appendSlice "memcpy((void*)&lr"
+            qty/writeUSize out lid
+            out.appendSlice ", &_caught"
+            qty/writeUSize out frame_id
+            out.appendSlice ", sizeof(tess_exn_t));\n"
+
+    ce/emitIndent out depth
+    out.appendSlice "goto L"
+    qty/writeUSize out lid
+    out.appendSlice (if lbl.kind == .loop_lbl. "_head;\n" else "_end;\n")
+
+private emitRegion = fun
+    ctx: ptr $Rc (CFnCtx $Rm $Rmod $Rd $Ri $Rf $Rb $Ro $Ra)
+    reg_id: mids/RegionId
+    dst_var: opt ptr $Rdv slice U8
+    depth: USize
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rf
+    /mem/Read Rb
+    /mem/Read Rdv
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    reg = ctx.body.regions[reg_id.toUSize ()]
+    rinsts = ctx.body.getRegionInsts reg
+    i = local USize 0
+    while i < rinsts.len.
+        emitInst ctx rinsts[i] depth
+        i <- i + 1
+    when dst_var is val dv.
+        when reg.result is val res_id.
+            unless qty/isVoidType ctx.mod ctx.body.insts[res_id.toUSize ()].ty.
+                ce/emitIndent ctx.out depth
+                ctx.out.appendSlice dv
+                ctx.out.appendSlice " = v"
+                qty/writeU32 ctx.out (res_id.raw ())
+                ctx.out.appendSlice ";\n"
+
+private emitInst = fun
+    ctx: ptr $Rc (CFnCtx $Rm $Rmod $Rd $Ri $Rf $Rb $Ro $Ra)
+    iid: mids/InstId
+    depth: USize
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rf
+    /mem/Read Rb
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    out = ctx.out
+    mod = ctx.mod
+    body = ctx.body
+    inst = body.insts[iid.toUSize ()]
+    is_void = qty/isVoidType mod inst.ty
+    entry = mod.getType inst.ty
+
+    vbuf = local (/mem/ArrayList Ra U8).empty
+    defer vbuf.deinit ()
+    vbuf.append (U8 'v')
+    qty/writeU32 @vbuf (iid.raw ())
+    vname = vbuf.slice ()
+
+    match inst.op.
+        .const_unit => ()
+        .const_undef => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice "memset(&"
+            out.appendSlice vname
+            out.appendSlice (if mod.safety == .safe. ", 0xaa, sizeof(" else ", 0x00, sizeof(")
+            out.appendSlice vname
+            out.appendSlice "));\n"
+        .const_bool b => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice (if b. " = 1u;\n" else " = 0u;\n")
+        .const_i64 iv => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = "
+            if qty/isRawPointerType mod inst.ty.
+                u : U64 = /refl/bitCast U64 iv
+                out.appendSlice "(uint8_t*)(uintptr_t)"
+                qty/writeU64 out u
+                out.appendSlice "ULL;\n"
+            else
+                ce/emitIntConstExpr mod inst.ty (I256 iv) out
+                out.appendSlice ";\n"
+        .const_f64 fv => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = "
+            ft = match entry.kind. .float_ty f => f; _ => .f64
+            ce/emitFloatConstExpr ft (F128 fv) out
+            out.appendSlice ";\n"
+        .const_ref cid => when not is_void.
+            ce/emitConstInitStmt mod ctx.interner cid inst.ty vname depth out
+        .func_ref fid => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = ("
+            cty/writeCType mod inst.ty out
+            out.appendSlice ")(void(*)(void))&"
+            qty/writeFuncSym mod ctx.interner fid out
+            out.appendSlice ";\n"
+        .local_get lid => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = l"
+            qty/writeU32 out (lid.raw ())
+            out.appendSlice ";\n"
+        .local_set ls => do
+            lty = body.locals[ls.local_id.toUSize ()].ty
+            unless qty/isVoidType mod lty.
+                ce/emitIndent out depth
+                out.appendSlice "l"
+                qty/writeU32 out (ls.local_id.raw ())
+                out.appendSlice " = v"
+                qty/writeU32 out (ls.val.raw ())
+                out.appendSlice ";\n"
+        .global_get gid => when not is_void.
+            g = mod.getGlobal gid
+            ce/emitIndent out depth
+            out.appendSlice vname
+            if g.ev_slot is val slot.
+                out.appendSlice " = (uint8_t*)tess_ev_heads["
+                qty/writeU32 out slot
+                out.appendSlice "u];\n"
+            else
+                out.appendSlice " = "
+                qty/writeGlobalSym mod ctx.interner gid out
+                out.appendSlice ";\n"
+        .global_set gs => do
+            g = mod.getGlobal gs.global
+            if g.ev_slot is val slot.
+                ce/emitIndent out depth
+                out.appendSlice "tess_ev_heads["
+                qty/writeU32 out slot
+                out.appendSlice "u] = (void*)v"
+                qty/writeU32 out (gs.val.raw ())
+                out.appendSlice ";\n"
+            else when not qty/isVoidType mod g.ty.
+                ce/emitIndent out depth
+                qty/writeGlobalSym mod ctx.interner gs.global out
+                out.appendSlice " = v"
+                qty/writeU32 out (gs.val.raw ())
+                out.appendSlice ";\n"
+        .global_addr gid => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            if qty/isVoidType mod (mod.getGlobal gid).ty.
+                out.appendSlice " = (uint8_t*)(uintptr_t)16u;\n"
+            else
+                out.appendSlice " = (uint8_t*)&"
+                qty/writeGlobalSym mod ctx.interner gid out
+                out.appendSlice ";\n"
+        .slot_addr sid => when not is_void.
+            slot = body.stack_slots[sid.toUSize ()]
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = __frame + "
+            qty/writeU32 out slot.frame_offset
+            out.appendSlice "u;\n"
+        .ptr_offset po => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = v"
+            qty/writeU32 out (po.base.raw ())
+            out.appendSlice " + "
+            qty/writeU32 out po.byte_offset
+            out.appendSlice "u;\n"
+        .ptr_index pi => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = v"
+            qty/writeU32 out (pi.base.raw ())
+            out.appendSlice " + ((size_t)v"
+            qty/writeU32 out (pi.index.raw ())
+            out.appendSlice " * (size_t)"
+            qty/writeU32 out pi.elem_stride_bytes
+            out.appendSlice "u);\n"
+        .load ld => when not is_void.
+            byte_sz = mty/entryByteSize entry
+            c_sz = mty/alignForward byte_sz (entry.layout.align.toByteUnits ())
+            req_al = ld.alignment.toByteUnits ()
+            when mod.safety == .safe and not isProvablyValidAlignedPtr mod body ld.ptr_val req_al.
+                ce/emitIndent out depth
+                out.appendSlice "tess_check_ptr(v"
+                qty/writeU32 out (ld.ptr_val.raw ())
+                out.appendSlice ", "
+                qty/writeU64 out req_al
+                out.appendSlice "u);\n"
+            ce/emitIndent out depth
+            if byte_sz < c_sz.
+                out.appendSlice "memset(&"
+                out.appendSlice vname
+                out.appendSlice ", 0, sizeof("
+                out.appendSlice vname
+                out.appendSlice ")); memcpy(&"
+                out.appendSlice vname
+                out.appendSlice ", v"
+                qty/writeU32 out (ld.ptr_val.raw ())
+                out.appendSlice ", "
+                qty/writeU64 out byte_sz
+                out.appendSlice "ULL);"
+                when qty/intBits mod inst.ty is val ii, ii.signed.
+                    if ii.bits <= 64.
+                        out.append (U8 ' ')
+                        out.appendSlice vname
+                        out.appendSlice " = ("
+                        cty/writeCType mod inst.ty out
+                        out.appendSlice ")tess_sext_i64((uint64_t)"
+                        out.appendSlice vname
+                        out.appendSlice ", "
+                        qty/writeU32 out (U32 ii.bits)
+                        out.appendSlice "u);"
+                    else if ii.bits <= 128.
+                        out.append (U8 ' ')
+                        out.appendSlice vname
+                        out.appendSlice " = ("
+                        cty/writeCType mod inst.ty out
+                        out.appendSlice ")tess_sext_i128((tess_u128)"
+                        out.appendSlice vname
+                        out.appendSlice ", "
+                        qty/writeU32 out (U32 ii.bits)
+                        out.appendSlice "u);"
+                    else
+                        out.appendSlice " tess_qbe_unop_256((uint8_t*)&"
+                        out.appendSlice vname
+                        out.appendSlice ", (uint8_t*)&"
+                        out.appendSlice vname
+                        out.appendSlice ", 9, "
+                        qty/writeU32 out (U32 ii.bits)
+                        out.appendSlice "u);"
+                out.append (U8 10)
+            else
+                out.appendSlice "memcpy(&"
+                out.appendSlice vname
+                out.appendSlice ", v"
+                qty/writeU32 out (ld.ptr_val.raw ())
+                out.appendSlice ", sizeof("
+                out.appendSlice vname
+                out.appendSlice "));\n"
+        .store st => do
+            vty = body.insts[st.val.toUSize ()].ty
+            unless qty/isVoidType mod vty.
+                ve = mod.getType vty
+                byte_sz = mty/entryByteSize ve
+                c_sz = mty/alignForward byte_sz (ve.layout.align.toByteUnits ())
+                req_al = st.alignment.toByteUnits ()
+                when
+                    mod.safety == .safe
+                    not isProvablyValidAlignedPtr mod body st.ptr_val req_al
+                .
+                    ce/emitIndent out depth
+                    out.appendSlice "tess_check_ptr(v"
+                    qty/writeU32 out (st.ptr_val.raw ())
+                    out.appendSlice ", "
+                    qty/writeU64 out req_al
+                    out.appendSlice "u);\n"
+                ce/emitIndent out depth
+                out.appendSlice "memcpy(v"
+                qty/writeU32 out (st.ptr_val.raw ())
+                out.appendSlice ", &v"
+                qty/writeU32 out (st.val.raw ())
+                if byte_sz < c_sz.
+                    out.appendSlice ", "
+                    qty/writeU64 out byte_sz
+                    out.appendSlice "ULL);\n"
+                else
+                    out.appendSlice ", sizeof(v"
+                    qty/writeU32 out (st.val.raw ())
+                    out.appendSlice "));\n"
+        .load_bits lb => when not is_void.
+            ce/emitIndent out depth
+            helper = if lb.bit_size <= 64.
+                if lb.signed. "tess_load_bits_i64" else "tess_load_bits_u64"
+            else
+                if lb.signed. "tess_load_bits_i128" else "tess_load_bits_u128"
+            out.appendSlice vname
+            out.appendSlice " = ("
+            cty/writeCType mod inst.ty out
+            out.append (U8 ')')
+            out.appendSlice helper
+            out.appendSlice "(v"
+            qty/writeU32 out (lb.ptr_val.raw ())
+            out.appendSlice ", "
+            qty/writeU64 out lb.bit_offset
+            out.appendSlice "ULL, "
+            qty/writeU32 out (U32 lb.bit_size)
+            out.appendSlice "u);\n"
+        .store_bits sb => do
+            ce/emitIndent out depth
+            if sb.bit_size <= 64.
+                out.appendSlice "tess_store_bits_u64(v"
+                qty/writeU32 out (sb.ptr_val.raw ())
+                out.appendSlice ", "
+                qty/writeU64 out sb.bit_offset
+                out.appendSlice "ULL, "
+                qty/writeU32 out (U32 sb.bit_size)
+                out.appendSlice "u, (uint64_t)v"
+                qty/writeU32 out (sb.val.raw ())
+                out.appendSlice ");\n"
+            else
+                out.appendSlice "tess_store_bits_u128(v"
+                qty/writeU32 out (sb.ptr_val.raw ())
+                out.appendSlice ", "
+                qty/writeU64 out sb.bit_offset
+                out.appendSlice "ULL, "
+                qty/writeU32 out (U32 sb.bit_size)
+                out.appendSlice "u, (tess_u128)v"
+                qty/writeU32 out (sb.val.raw ())
+                out.appendSlice ");\n"
+        .mem_copy mc => do
+            ce/emitIndent out depth
+            out.appendSlice "if (v"
+            qty/writeU32 out (mc.byte_len.raw ())
+            out.appendSlice " > 0) memmove(v"
+            qty/writeU32 out (mc.dst_ptr.raw ())
+            out.appendSlice ", v"
+            qty/writeU32 out (mc.src_ptr.raw ())
+            out.appendSlice ", (size_t)v"
+            qty/writeU32 out (mc.byte_len.raw ())
+            out.appendSlice ");\n"
+        .mem_fill mf => do
+            ce/emitIndent out depth
+            out.appendSlice "if (v"
+            qty/writeU32 out (mf.byte_len.raw ())
+            out.appendSlice " > 0) memset(v"
+            qty/writeU32 out (mf.dst_ptr.raw ())
+            out.appendSlice ", (int)(uint8_t)v"
+            qty/writeU32 out (mf.byte_val.raw ())
+            out.appendSlice ", (size_t)v"
+            qty/writeU32 out (mf.byte_len.raw ())
+            out.appendSlice ");\n"
+
+        .unary u => do
+            ubuf = local (/mem/ArrayList Ra U8).empty
+            defer ubuf.deinit ()
+            when u.kind == .neg_checked. ctx.formatUnwindStmt @ubuf
+            cops/emitUnary mod vname inst.ty u.kind u.operand (ubuf.slice ()) depth out
+        .binary b => do
+            ubuf = local (/mem/ArrayList Ra U8).empty
+            defer ubuf.deinit ()
+            when minst/binaryIsChecked b.kind. ctx.formatUnwindStmt @ubuf
+            cops/emitBinary mod body vname inst.ty b.kind b.lhs b.rhs (ubuf.slice ()) depth out
+        .ternary t => cops/emitTernary mod body vname inst.ty t.kind t.a t.b t.c depth out
+        .cast c => do
+            ubuf = local (/mem/ArrayList Ra U8).empty
+            defer ubuf.deinit ()
+            when c.kind == .int_cast_checked or c.kind == .float_to_int_checked. ctx.formatUnwindStmt @ubuf
+            cops/emitCast mod body vname inst.ty c.kind c.val (ubuf.slice ()) depth out
+
+        .make_struct erng => when not is_void.
+            elems = body.getInstArgs erng
+            st = match entry.kind. .struct_ty s => s; _ => unreachable
+            flds = mod.types.getStructFields st.fields
+            ce/emitIndent out depth
+            out.appendSlice "memset(&"
+            out.appendSlice vname
+            out.appendSlice ", 0, sizeof("
+            out.appendSlice vname
+            out.appendSlice "));\n"
+            if st.kind == .standard.
+                bb = qty/isByteBackedStruct mod inst.ty
+                fi = local USize 0
+                while fi < flds.len.
+                    unless qty/isVoidType mod flds[fi].ty.
+                        ce/emitIndent out depth
+                        if bb.
+                            out.appendSlice "memcpy("
+                            out.appendSlice vname
+                            out.appendSlice ".bytes + "
+                            qty/writeU64 out (flds[fi].bit_offset / 8)
+                            out.appendSlice "ULL, &v"
+                            qty/writeU32 out (elems[fi].raw ())
+                            out.appendSlice ", "
+                            qty/writeU64 out (mty/entryByteSize (mod.getType flds[fi].ty))
+                            out.appendSlice "ULL);\n"
+                        else
+                            out.appendSlice vname
+                            out.appendSlice ".f"
+                            qty/writeUSize out fi
+                            out.appendSlice " = v"
+                            qty/writeU32 out (elems[fi].raw ())
+                            out.appendSlice ";\n"
+                    fi <- fi + 1
+            else
+                fi = local USize 0
+                while fi < flds.len.
+                    unless qty/isVoidType mod flds[fi].ty.
+                        fbits = (mod.getType flds[fi].ty).layout.size_bits
+                        ce/emitIndent out depth
+                        if fbits <= 64.
+                            out.appendSlice "tess_store_bits_u64("
+                            out.appendSlice vname
+                            out.appendSlice ".bytes, "
+                            qty/writeU64 out flds[fi].bit_offset
+                            out.appendSlice "ULL, "
+                            qty/writeU64 out fbits
+                            out.appendSlice "u, (uint64_t)v"
+                            qty/writeU32 out (elems[fi].raw ())
+                            out.appendSlice ");\n"
+                        else
+                            out.appendSlice "tess_store_bits_u128("
+                            out.appendSlice vname
+                            out.appendSlice ".bytes, "
+                            qty/writeU64 out flds[fi].bit_offset
+                            out.appendSlice "ULL, "
+                            qty/writeU64 out fbits
+                            out.appendSlice "u, (tess_u128)v"
+                            qty/writeU32 out (elems[fi].raw ())
+                            out.appendSlice ");\n"
+                    fi <- fi + 1
+        .make_array erng => when not is_void.
+            elems = body.getInstArgs erng
+            a = match entry.kind. .array_ty aa => aa; _ => unreachable
+            elem_bytes = mty/entryByteSize (mod.getType a.elem)
+            ce/emitIndent out depth
+            out.appendSlice "memset(&"
+            out.appendSlice vname
+            out.appendSlice ", 0, sizeof("
+            out.appendSlice vname
+            out.appendSlice "));\n"
+            unless qty/isVoidType mod a.elem.
+                ei = local USize 0
+                while ei < elems.len.
+                    ce/emitIndent out depth
+                    if a.stride_bytes == elem_bytes.
+                        out.appendSlice vname
+                        out.appendSlice ".elems["
+                        qty/writeUSize out ei
+                        out.appendSlice "] = v"
+                        qty/writeU32 out (elems[ei].raw ())
+                        out.appendSlice ";\n"
+                    else
+                        out.appendSlice "memcpy("
+                        out.appendSlice vname
+                        out.appendSlice ".bytes + "
+                        qty/writeU64 out ((U64 ei) * a.stride_bytes)
+                        out.appendSlice "ULL, &v"
+                        qty/writeU32 out (elems[ei].raw ())
+                        out.appendSlice ", sizeof(v"
+                        qty/writeU32 out (elems[ei].raw ())
+                        out.appendSlice "));\n"
+                    ei <- ei + 1
+                when a.sentinel is val sent_cid.
+                    if a.stride_bytes == elem_bytes.
+                        sub = local (/mem/ArrayList Ra U8).empty
+                        defer sub.deinit ()
+                        sub.appendSlice vname
+                        sub.appendSlice ".elems["
+                        qty/writeU64 @sub a.len
+                        sub.append (U8 ']')
+                        ce/emitConstInitStmt mod ctx.interner sent_cid a.elem (sub.slice ()) depth out
+                    else
+                        ce/emitIndent out depth
+                        out.appendSlice "{ "
+                        cty/writeCType mod a.elem out
+                        out.appendSlice " _s; "
+                        ce/emitConstInitStmt mod ctx.interner sent_cid a.elem "_s" 0 out
+                        out.appendSlice " memcpy("
+                        out.appendSlice vname
+                        out.appendSlice ".bytes + "
+                        qty/writeU64 out (a.len * a.stride_bytes)
+                        out.appendSlice "ULL, &_s, sizeof(_s)); }\n"
+        .make_vec erng => when not is_void.
+            elems = body.getInstArgs erng
+            ce/emitIndent out depth
+            out.appendSlice "memset(&"
+            out.appendSlice vname
+            out.appendSlice ", 0, sizeof("
+            out.appendSlice vname
+            out.appendSlice "));\n"
+            ei = local USize 0
+            while ei < elems.len.
+                ce/emitIndent out depth
+                out.appendSlice vname
+                out.appendSlice ".elems["
+                qty/writeUSize out ei
+                out.appendSlice "] = v"
+                qty/writeU32 out (elems[ei].raw ())
+                out.appendSlice ";\n"
+                ei <- ei + 1
+        .make_slice ms => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice "memset(&"
+            out.appendSlice vname
+            out.appendSlice ", 0, sizeof("
+            out.appendSlice vname
+            out.appendSlice "));\n"
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice ".ptr = v"
+            qty/writeU32 out (ms.ptr_val.raw ())
+            out.appendSlice ";\n"
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice ".len = v"
+            qty/writeU32 out (ms.len.raw ())
+            out.appendSlice ";\n"
+        .extract_field ef => when not is_void.
+            agg_ty = body.insts[ef.agg.toUSize ()].ty
+            st = match (mod.getType agg_ty).kind. .struct_ty s => s; _ => unreachable
+            flds = mod.types.getStructFields st.fields
+            fld = flds[USize ef.field_idx]
+            ce/emitIndent out depth
+            if st.kind == .standard.
+                if qty/isByteBackedStruct mod agg_ty.
+                    fbytes = mty/entryByteSize (mod.getType fld.ty)
+                    out.appendSlice "memset(&"
+                    out.appendSlice vname
+                    out.appendSlice ", 0, sizeof("
+                    out.appendSlice vname
+                    out.appendSlice ")); memcpy(&"
+                    out.appendSlice vname
+                    out.appendSlice ", v"
+                    qty/writeU32 out (ef.agg.raw ())
+                    out.appendSlice ".bytes + "
+                    qty/writeU64 out (fld.bit_offset / 8)
+                    out.appendSlice "ULL, "
+                    qty/writeU64 out fbytes
+                    out.appendSlice "ULL);\n"
+                else
+                    out.appendSlice vname
+                    out.appendSlice " = v"
+                    qty/writeU32 out (ef.agg.raw ())
+                    out.appendSlice ".f"
+                    qty/writeU32 out ef.field_idx
+                    out.appendSlice ";\n"
+            else
+                fe = mod.getType fld.ty
+                fbits = fe.layout.size_bits
+                signed = mty/entryIsSignedInt fe
+                helper = if fbits <= 64.
+                    if signed. "tess_load_bits_i64" else "tess_load_bits_u64"
+                else
+                    if signed. "tess_load_bits_i128" else "tess_load_bits_u128"
+                out.appendSlice vname
+                out.appendSlice " = ("
+                cty/writeCType mod inst.ty out
+                out.append (U8 ')')
+                out.appendSlice helper
+                out.appendSlice "(v"
+                qty/writeU32 out (ef.agg.raw ())
+                out.appendSlice ".bytes, "
+                qty/writeU64 out fld.bit_offset
+                out.appendSlice "ULL, "
+                qty/writeU64 out fbits
+                out.appendSlice "u);\n"
+        .extract_elem ee => when not is_void.
+            agg_ty = body.insts[ee.agg.toUSize ()].ty
+            agg_entry = mod.getType agg_ty
+            ce/emitIndent out depth
+            match agg_entry.kind.
+                .vec_ty _ => do
+                    out.appendSlice vname
+                    out.appendSlice " = v"
+                    qty/writeU32 out (ee.agg.raw ())
+                    out.appendSlice ".elems[(size_t)v"
+                    qty/writeU32 out (ee.index.raw ())
+                    out.appendSlice "];\n"
+                .array_ty a => do
+                    elem_bytes = mty/entryByteSize (mod.getType a.elem)
+                    if a.stride_bytes == elem_bytes.
+                        out.appendSlice vname
+                        out.appendSlice " = v"
+                        qty/writeU32 out (ee.agg.raw ())
+                        out.appendSlice ".elems[(size_t)v"
+                        qty/writeU32 out (ee.index.raw ())
+                        out.appendSlice "];\n"
+                    else
+                        out.appendSlice "memcpy(&"
+                        out.appendSlice vname
+                        out.appendSlice ", v"
+                        qty/writeU32 out (ee.agg.raw ())
+                        out.appendSlice ".bytes + ((size_t)v"
+                        qty/writeU32 out (ee.index.raw ())
+                        out.appendSlice " * "
+                        qty/writeU64 out a.stride_bytes
+                        out.appendSlice "ULL), sizeof("
+                        out.appendSlice vname
+                        out.appendSlice "));\n"
+                _ => /ctrl/fail 'UnsupportedNativeOp "extract_elem on non-array/vec"
+        .slice_ptr s => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = v"
+            qty/writeU32 out (s.raw ())
+            out.appendSlice ".ptr;\n"
+        .slice_len s => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = v"
+            qty/writeU32 out (s.raw ())
+            out.appendSlice ".len;\n"
+
+        .opt_none => when not is_void.
+            o = match entry.kind. .optional_ty oo => oo; _ => unreachable
+            ce/emitIndent out depth
+            if o.repr == .null_pointer_niche.
+                out.appendSlice vname
+                out.appendSlice (if qty/isRawPointerType mod o.payload. " = NULL;\n" else " = 0;\n")
+            else
+                out.appendSlice "memset(&"
+                out.appendSlice vname
+                out.appendSlice ", 0, sizeof("
+                out.appendSlice vname
+                out.appendSlice "));\n"
+        .opt_some val_id => when not is_void.
+            o = match entry.kind. .optional_ty oo => oo; _ => unreachable
+            ce/emitIndent out depth
+            if o.repr == .null_pointer_niche.
+                out.appendSlice vname
+                out.appendSlice " = v"
+                qty/writeU32 out (val_id.raw ())
+                out.appendSlice ";\n"
+            else if qty/isByteBackedOptional mod inst.ty.
+                tag_off = o.tag_byte_offset orelse U64 0
+                pay_sz = mty/entryByteSize (mod.getType o.payload)
+                out.appendSlice "memset(&"
+                out.appendSlice vname
+                out.appendSlice ", 0, sizeof("
+                out.appendSlice vname
+                out.appendSlice "));\n"
+                unless qty/isVoidType mod o.payload.
+                    ce/emitIndent out depth
+                    out.appendSlice "memcpy("
+                    out.appendSlice vname
+                    out.appendSlice ".bytes, &v"
+                    qty/writeU32 out (val_id.raw ())
+                    out.appendSlice ", "
+                    qty/writeU64 out pay_sz
+                    out.appendSlice "ULL);\n"
+                ce/emitIndent out depth
+                out.appendSlice vname
+                out.appendSlice ".bytes["
+                qty/writeU64 out tag_off
+                out.appendSlice "u] = 1u;\n"
+            else
+                out.appendSlice "memset(&"
+                out.appendSlice vname
+                out.appendSlice ", 0, sizeof("
+                out.appendSlice vname
+                out.appendSlice "));\n"
+                unless qty/isVoidType mod o.payload.
+                    ce/emitIndent out depth
+                    out.appendSlice vname
+                    out.appendSlice ".val = v"
+                    qty/writeU32 out (val_id.raw ())
+                    out.appendSlice ";\n"
+                ce/emitIndent out depth
+                out.appendSlice vname
+                out.appendSlice ".tag = 1u;\n"
+        .opt_is_some val_id => when not is_void.
+            opt_ty = body.insts[val_id.toUSize ()].ty
+            o = match (mod.getType opt_ty).kind. .optional_ty oo => oo; _ => unreachable
+            ce/emitIndent out depth
+            if o.repr == .null_pointer_niche.
+                opt_bytes = mty/entryByteSize (mod.getType opt_ty)
+                need_niche_chk = mod.safety == .safe and opt_bytes >= 4 and (match body.insts[val_id.toUSize ()].op. .opt_some _ | .opt_none => false; _ => true)
+                when need_niche_chk.
+                    out.appendSlice "tess_check_niche_opt((uint64_t)(uintptr_t)v"
+                    qty/writeU32 out (val_id.raw ())
+                    out.appendSlice ", "
+                    qty/writeU64 out opt_bytes
+                    out.appendSlice "u);\n"
+                    ce/emitIndent out depth
+                out.appendSlice vname
+                out.appendSlice " = (uint8_t)(v"
+                qty/writeU32 out (val_id.raw ())
+                out.appendSlice " != 0);\n"
+            else if qty/isByteBackedOptional mod opt_ty.
+                tag_off = o.tag_byte_offset orelse U64 0
+                when mod.safety == .safe.
+                    out.appendSlice "if (v"
+                    qty/writeU32 out (val_id.raw ())
+                    out.appendSlice ".bytes["
+                    qty/writeU64 out tag_off
+                    out.appendSlice "u] > 1u) tess_trap();\n"
+                    ce/emitIndent out depth
+                out.appendSlice vname
+                out.appendSlice " = (uint8_t)(v"
+                qty/writeU32 out (val_id.raw ())
+                out.appendSlice ".bytes["
+                qty/writeU64 out tag_off
+                out.appendSlice "u] != 0u);\n"
+            else
+                when mod.safety == .safe.
+                    out.appendSlice "if (v"
+                    qty/writeU32 out (val_id.raw ())
+                    out.appendSlice ".tag > 1u) tess_trap();\n"
+                    ce/emitIndent out depth
+                out.appendSlice vname
+                out.appendSlice " = (uint8_t)(v"
+                qty/writeU32 out (val_id.raw ())
+                out.appendSlice ".tag != 0u);\n"
+        .opt_unwrap_unchecked val_id => when not is_void.
+            opt_ty = body.insts[val_id.toUSize ()].ty
+            o = match (mod.getType opt_ty).kind. .optional_ty oo => oo; _ => unreachable
+            ce/emitIndent out depth
+            if qty/isByteBackedOptional mod opt_ty.
+                pay_sz = mty/entryByteSize (mod.getType o.payload)
+                out.appendSlice "memset(&"
+                out.appendSlice vname
+                out.appendSlice ", 0, sizeof("
+                out.appendSlice vname
+                out.appendSlice ")); memcpy(&"
+                out.appendSlice vname
+                out.appendSlice ", v"
+                qty/writeU32 out (val_id.raw ())
+                out.appendSlice ".bytes, "
+                qty/writeU64 out pay_sz
+                out.appendSlice "ULL);"
+                when qty/intBits mod o.payload is val ii, ii.signed.
+                    if ii.bits <= 64.
+                        out.append (U8 ' ')
+                        out.appendSlice vname
+                        out.appendSlice " = ("
+                        cty/writeCType mod inst.ty out
+                        out.appendSlice ")tess_sext_i64((uint64_t)"
+                        out.appendSlice vname
+                        out.appendSlice ", "
+                        qty/writeU32 out (U32 ii.bits)
+                        out.appendSlice "u);"
+                    else if ii.bits <= 128.
+                        out.append (U8 ' ')
+                        out.appendSlice vname
+                        out.appendSlice " = ("
+                        cty/writeCType mod inst.ty out
+                        out.appendSlice ")tess_sext_i128((tess_u128)"
+                        out.appendSlice vname
+                        out.appendSlice ", "
+                        qty/writeU32 out (U32 ii.bits)
+                        out.appendSlice "u);"
+                    else
+                        out.appendSlice " tess_qbe_unop_256((uint8_t*)&"
+                        out.appendSlice vname
+                        out.appendSlice ", (uint8_t*)&"
+                        out.appendSlice vname
+                        out.appendSlice ", 9, "
+                        qty/writeU32 out (U32 ii.bits)
+                        out.appendSlice "u);"
+                out.append (U8 10)
+            else
+                opt_bytes = mty/entryByteSize (mod.getType opt_ty)
+                need_niche_chk = o.repr == .null_pointer_niche and mod.safety == .safe and opt_bytes >= 4 and (match body.insts[val_id.toUSize ()].op. .opt_some _ | .opt_none => false; _ => true)
+                when need_niche_chk.
+                    out.appendSlice "tess_check_niche_opt((uint64_t)(uintptr_t)v"
+                    qty/writeU32 out (val_id.raw ())
+                    out.appendSlice ", "
+                    qty/writeU64 out opt_bytes
+                    out.appendSlice "u);\n"
+                    ce/emitIndent out depth
+                out.appendSlice vname
+                out.appendSlice " = v"
+                qty/writeU32 out (val_id.raw ())
+                out.appendSlice (if o.repr == .null_pointer_niche. ";\n" else ".val;\n")
+
+        .union_init ui => when not is_void.
+            u = match entry.kind. .union_ty uu => uu; _ => unreachable
+            vars = mod.types.getUnionVariants u.variants
+            vinfo = vars[USize ui.variant_idx]
+            ce/emitIndent out depth
+            out.appendSlice "memset(&"
+            out.appendSlice vname
+            out.appendSlice ", 0, sizeof("
+            out.appendSlice vname
+            out.appendSlice "));\n"
+            unless qty/isVoidType mod vinfo.ty.
+                ce/emitIndent out depth
+                out.appendSlice "memcpy("
+                out.appendSlice vname
+                out.appendSlice ".bytes, &v"
+                qty/writeU32 out (ui.payload.raw ())
+                out.appendSlice ", sizeof(v"
+                qty/writeU32 out (ui.payload.raw ())
+                out.appendSlice "));\n"
+            when u.tag_ty is val tt.
+                unless qty/isVoidType mod tt.
+                    tag_off = u.tag_byte_offset orelse U64 0
+                    tv = vinfo.tag_value
+                    ce/emitIndent out depth
+                    out.appendSlice "{ "
+                    cty/writeCType mod tt out
+                    out.appendSlice " _ut = "
+                    ce/emitIntConstExpr mod tt tv out
+                    out.appendSlice "; memcpy("
+                    out.appendSlice vname
+                    out.appendSlice ".bytes + "
+                    qty/writeU64 out tag_off
+                    out.appendSlice "u, &_ut, sizeof(_ut)); }\n"
+        .union_tag u_id => when not is_void.
+            u_ty = body.insts[u_id.toUSize ()].ty
+            u = match (mod.getType u_ty).kind. .union_ty uu => uu; _ => unreachable
+            tag_off = u.tag_byte_offset orelse U64 0
+            ce/emitIndent out depth
+            out.appendSlice "memcpy(&"
+            out.appendSlice vname
+            out.appendSlice ", v"
+            qty/writeU32 out (u_id.raw ())
+            out.appendSlice ".bytes + "
+            qty/writeU64 out tag_off
+            out.appendSlice "u, sizeof("
+            out.appendSlice vname
+            out.appendSlice "));\n"
+        .union_payload up => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice "memcpy(&"
+            out.appendSlice vname
+            out.appendSlice ", v"
+            qty/writeU32 out (up.agg.raw ())
+            out.appendSlice ".bytes, sizeof("
+            out.appendSlice vname
+            out.appendSlice "));\n"
+
+        .call_direct cd => do
+            callee = mod.getFuncPtr cd.func
+            is_c_ext = callee.body_kind == .external and /str/eql (ctx.interner.get callee.external_spec.module_name) "c"
+            ptys = mod.types.getTypeList callee.sig.params
+            cargs = body.getInstArgs cd.args
+            callee_unwinds = ctx.can_unwind[cd.func.toUSize ()]
+            rsc = qty/storageClass mod inst.ty
+            ce/emitIndent out depth
+            if not callee_unwinds.
+                has_agg_c_sig = local false
+                when is_c_ext.
+                    when qty/storageClass mod callee.sig.result == .aggregate.
+                        has_agg_c_sig <- true
+                    pi_chk = local USize 0
+                    while pi_chk < ptys.len and not has_agg_c_sig.
+                        when qty/storageClass mod ptys[pi_chk] == .aggregate.
+                            has_agg_c_sig <- true
+                        pi_chk <- pi_chk + 1
+                unless is_void.
+                    out.appendSlice vname
+                    out.appendSlice " = "
+                    when is_c_ext and not has_agg_c_sig.
+                        out.append (U8 '(')
+                        cty/writeCType mod inst.ty out
+                        out.append (U8 ')')
+                if is_c_ext and has_agg_c_sig.
+                    out.appendSlice "(("
+                    cty/writeCType mod callee.sig.result out
+                    out.appendSlice " (*)("
+                    emitted_pt = local false
+                    pi = local USize 0
+                    while pi < ptys.len.
+                        unless qty/isVoidType mod ptys[pi].
+                            when emitted_pt. out.appendSlice ", "
+                            cty/writeCType mod ptys[pi] out
+                            emitted_pt <- true
+                        pi <- pi + 1
+                    unless emitted_pt. out.appendSlice "void"
+                    out.appendSlice "))(void (*)(void))&"
+                    qty/writeFuncSym mod ctx.interner cd.func out
+                    out.appendSlice ")("
+                else
+                    qty/writeFuncSym mod ctx.interner cd.func out
+                    out.append (U8 '(')
+                emitted = local false
+                ai = local USize 0
+                while ai < cargs.len.
+                    unless qty/isVoidType mod ptys[ai].
+                        when emitted. out.appendSlice ", "
+                        when is_c_ext and not has_agg_c_sig and qty/isRawPointerType mod ptys[ai].
+                            out.appendSlice "(void*)"
+                        out.append (U8 'v')
+                        qty/writeU32 out (cargs[ai].raw ())
+                        emitted <- true
+                    ai <- ai + 1
+                out.appendSlice ");\n"
+            else
+                ubuf = local (/mem/ArrayList Ra U8).empty
+                defer ubuf.deinit ()
+                ctx.formatUnwindStmt @ubuf
+                match rsc.
+                    .void_sc => do
+                        out.appendSlice "if (TESS_UNLIKELY("
+                        qty/writeFuncSym mod ctx.interner cd.func out
+                        out.append (U8 '(')
+                        emitted = local false
+                        ai = local USize 0
+                        while ai < cargs.len.
+                            unless qty/isVoidType mod ptys[ai].
+                                when emitted. out.appendSlice ", "
+                                out.append (U8 'v')
+                                qty/writeU32 out (cargs[ai].raw ())
+                                emitted <- true
+                            ai <- ai + 1
+                        out.appendSlice "))) { "
+                        out.appendSlice (ubuf.slice ())
+                        out.appendSlice " }\n"
+                    .scalar => do
+                        out.appendSlice "{ "
+                        cty/writeEhRetCType mod inst.ty out
+                        out.appendSlice " _cr = "
+                        qty/writeFuncSym mod ctx.interner cd.func out
+                        out.append (U8 '(')
+                        emitted = local false
+                        ai = local USize 0
+                        while ai < cargs.len.
+                            unless qty/isVoidType mod ptys[ai].
+                                when emitted. out.appendSlice ", "
+                                out.append (U8 'v')
+                                qty/writeU32 out (cargs[ai].raw ())
+                                emitted <- true
+                            ai <- ai + 1
+                        out.appendSlice "); if (TESS_UNLIKELY(_cr.unwound)) { "
+                        out.appendSlice (ubuf.slice ())
+                        out.appendSlice " } "
+                        out.appendSlice vname
+                        out.appendSlice " = "
+                        cty/writeScalarFromEhVal mod inst.ty "_cr.val" out
+                        out.appendSlice "; }\n"
+                    .aggregate => do
+                        out.appendSlice "if (TESS_UNLIKELY("
+                        qty/writeFuncSym mod ctx.interner cd.func out
+                        out.appendSlice "(&"
+                        out.appendSlice vname
+                        ai = local USize 0
+                        while ai < cargs.len.
+                            unless qty/isVoidType mod ptys[ai].
+                                out.appendSlice ", v"
+                                qty/writeU32 out (cargs[ai].raw ())
+                            ai <- ai + 1
+                        out.appendSlice "))) { "
+                        out.appendSlice (ubuf.slice ())
+                        out.appendSlice " }\n"
+        .make_closure mc => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice ".fn = (void (*)(void))&"
+            qty/writeFuncSym mod ctx.interner mc.func out
+            out.appendSlice ";\n"
+            ce/emitIndent out depth
+            out.appendSlice vname
+            if qty/isVoidType mod body.insts[mc.env_ptr.toUSize ()].ty.
+                out.appendSlice ".env = NULL;\n"
+            else
+                out.appendSlice ".env = v"
+                qty/writeU32 out (mc.env_ptr.raw ())
+                out.appendSlice ";\n"
+        .call_closure cc => do
+            cl_ty = body.insts[cc.closure.toUSize ()].ty
+            cl = match (mod.getType cl_ty).kind. .closure c => c; _ => unreachable
+            ptys = mod.types.getTypeList cl.sig.params
+            cargs = body.getInstArgs cc.args
+            rsc = qty/storageClass mod cl.sig.result
+            ubuf = local (/mem/ArrayList Ra U8).empty
+            defer ubuf.deinit ()
+            ctx.formatUnwindStmt @ubuf
+            ce/emitIndent out depth
+            match rsc.
+                .void_sc => do
+                    out.appendSlice "if (TESS_UNLIKELY(((uint8_t (*)(uint8_t*"
+                    pi = local USize 0
+                    while pi < ptys.len.
+                        unless qty/isVoidType mod ptys[pi].
+                            out.appendSlice ", "
+                            cty/writeCType mod ptys[pi] out
+                        pi <- pi + 1
+                    out.appendSlice "))v"
+                    qty/writeU32 out (cc.closure.raw ())
+                    out.appendSlice ".fn)(v"
+                    qty/writeU32 out (cc.closure.raw ())
+                    out.appendSlice ".env"
+                    ai = local USize 0
+                    while ai < cargs.len.
+                        unless qty/isVoidType mod ptys[ai].
+                            out.appendSlice ", v"
+                            qty/writeU32 out (cargs[ai].raw ())
+                        ai <- ai + 1
+                    out.appendSlice "))) { "
+                    out.appendSlice (ubuf.slice ())
+                    out.appendSlice " }\n"
+                .scalar => do
+                    out.appendSlice "{ "
+                    cty/writeEhRetCType mod cl.sig.result out
+                    out.appendSlice " _cr = (("
+                    cty/writeEhRetCType mod cl.sig.result out
+                    out.appendSlice " (*)(uint8_t*"
+                    pi = local USize 0
+                    while pi < ptys.len.
+                        unless qty/isVoidType mod ptys[pi].
+                            out.appendSlice ", "
+                            cty/writeCType mod ptys[pi] out
+                        pi <- pi + 1
+                    out.appendSlice "))v"
+                    qty/writeU32 out (cc.closure.raw ())
+                    out.appendSlice ".fn)(v"
+                    qty/writeU32 out (cc.closure.raw ())
+                    out.appendSlice ".env"
+                    ai = local USize 0
+                    while ai < cargs.len.
+                        unless qty/isVoidType mod ptys[ai].
+                            out.appendSlice ", v"
+                            qty/writeU32 out (cargs[ai].raw ())
+                        ai <- ai + 1
+                    out.appendSlice "); if (TESS_UNLIKELY(_cr.unwound)) { "
+                    out.appendSlice (ubuf.slice ())
+                    out.appendSlice " } "
+                    out.appendSlice vname
+                    out.appendSlice " = "
+                    cty/writeScalarFromEhVal mod cl.sig.result "_cr.val" out
+                    out.appendSlice "; }\n"
+                .aggregate => do
+                    out.appendSlice "if (TESS_UNLIKELY(((uint8_t (*)("
+                    cty/writeCType mod cl.sig.result out
+                    out.appendSlice "*, uint8_t*"
+                    pi = local USize 0
+                    while pi < ptys.len.
+                        unless qty/isVoidType mod ptys[pi].
+                            out.appendSlice ", "
+                            cty/writeCType mod ptys[pi] out
+                        pi <- pi + 1
+                    out.appendSlice "))v"
+                    qty/writeU32 out (cc.closure.raw ())
+                    out.appendSlice ".fn)(&"
+                    out.appendSlice vname
+                    out.appendSlice ", v"
+                    qty/writeU32 out (cc.closure.raw ())
+                    out.appendSlice ".env"
+                    ai = local USize 0
+                    while ai < cargs.len.
+                        unless qty/isVoidType mod ptys[ai].
+                            out.appendSlice ", v"
+                            qty/writeU32 out (cargs[ai].raw ())
+                        ai <- ai + 1
+                    out.appendSlice "))) { "
+                    out.appendSlice (ubuf.slice ())
+                    out.appendSlice " }\n"
+        .call_indirect ci => do
+            fn_ty = body.insts[ci.callee.toUSize ()].ty
+            sig = match (mod.getType fn_ty).kind. .fn_ref s => s; _ => unreachable
+            ptys = mod.types.getTypeList sig.params
+            cargs = body.getInstArgs ci.args
+            rsc = qty/storageClass mod sig.result
+            ce/emitIndent out depth
+            if not sig.can_unwind.
+                unless is_void.
+                    out.appendSlice vname
+                    out.appendSlice " = "
+                out.append (U8 'v')
+                qty/writeU32 out (ci.callee.raw ())
+                out.append (U8 '(')
+                emitted = local false
+                ai = local USize 0
+                while ai < cargs.len.
+                    unless qty/isVoidType mod ptys[ai].
+                        when emitted. out.appendSlice ", "
+                        out.append (U8 'v')
+                        qty/writeU32 out (cargs[ai].raw ())
+                        emitted <- true
+                    ai <- ai + 1
+                out.appendSlice ");\n"
+            else
+                ubuf = local (/mem/ArrayList Ra U8).empty
+                defer ubuf.deinit ()
+                ctx.formatUnwindStmt @ubuf
+                match rsc.
+                    .void_sc => do
+                        out.appendSlice "if (TESS_UNLIKELY(v"
+                        qty/writeU32 out (ci.callee.raw ())
+                        out.append (U8 '(')
+                        emitted = local false
+                        ai = local USize 0
+                        while ai < cargs.len.
+                            unless qty/isVoidType mod ptys[ai].
+                                when emitted. out.appendSlice ", "
+                                out.append (U8 'v')
+                                qty/writeU32 out (cargs[ai].raw ())
+                                emitted <- true
+                            ai <- ai + 1
+                        out.appendSlice "))) { "
+                        out.appendSlice (ubuf.slice ())
+                        out.appendSlice " }\n"
+                    .scalar => do
+                        out.appendSlice "{ "
+                        cty/writeEhRetCType mod sig.result out
+                        out.appendSlice " _cr = v"
+                        qty/writeU32 out (ci.callee.raw ())
+                        out.append (U8 '(')
+                        emitted = local false
+                        ai = local USize 0
+                        while ai < cargs.len.
+                            unless qty/isVoidType mod ptys[ai].
+                                when emitted. out.appendSlice ", "
+                                out.append (U8 'v')
+                                qty/writeU32 out (cargs[ai].raw ())
+                                emitted <- true
+                            ai <- ai + 1
+                        out.appendSlice "); if (TESS_UNLIKELY(_cr.unwound)) { "
+                        out.appendSlice (ubuf.slice ())
+                        out.appendSlice " } "
+                        out.appendSlice vname
+                        out.appendSlice " = "
+                        cty/writeScalarFromEhVal mod sig.result "_cr.val" out
+                        out.appendSlice "; }\n"
+                    .aggregate => do
+                        out.appendSlice "if (TESS_UNLIKELY(v"
+                        qty/writeU32 out (ci.callee.raw ())
+                        out.appendSlice "(&"
+                        out.appendSlice vname
+                        ai = local USize 0
+                        while ai < cargs.len.
+                            unless qty/isVoidType mod ptys[ai].
+                                out.appendSlice ", v"
+                                qty/writeU32 out (cargs[ai].raw ())
+                            ai <- ai + 1
+                        out.appendSlice "))) { "
+                        out.appendSlice (ubuf.slice ())
+                        out.appendSlice " }\n"
+
+        .block blk => do
+            lid = blk.label.toUSize ()
+            lbl = body.labels[lid]
+            lbl_void = qty/isVoidType mod lbl.payload_ty
+            lrbuf = local (/mem/ArrayList Ra U8).empty
+            defer lrbuf.deinit ()
+            unless lbl_void.
+                lrbuf.appendSlice "lr"
+                qty/writeUSize @lrbuf lid
+            ce/emitIndent out depth
+            out.appendSlice "{\n"
+            dst_opt : opt ptr Ra slice U8 = if not lbl_void. lrbuf.slice () else null
+            emitRegion ctx blk.body dst_opt (depth + 1)
+            ce/emitIndent out depth
+            out.appendSlice "}\n"
+            ce/emitIndent out depth
+            out.append (U8 'L')
+            qty/writeUSize out lid
+            out.appendSlice "_end:;\n"
+            when not is_void and not lbl_void.
+                ce/emitIndent out depth
+                out.appendSlice vname
+                out.appendSlice " = lr"
+                qty/writeUSize out lid
+                out.appendSlice ";\n"
+        .loop_expr lp => do
+            lid = lp.label.toUSize ()
+            ce/emitIndent out depth
+            out.append (U8 'L')
+            qty/writeUSize out lid
+            out.appendSlice "_head:;\n"
+            ce/emitIndent out depth
+            out.appendSlice "{\n"
+            dst_opt : opt ptr Ra slice U8 = if not is_void. vname else null
+            emitRegion ctx lp.body dst_opt (depth + 1)
+            ce/emitIndent out depth
+            out.appendSlice "}\n"
+        .if_expr ie => do
+            when mod.safety == .safe.
+                ce/emitIndent out depth
+                out.appendSlice "if (v"
+                qty/writeU32 out (ie.cond.raw ())
+                out.appendSlice " > 1u) tess_trap();\n"
+            ce/emitIndent out depth
+            match ie.hint.
+                .none => do
+                    out.appendSlice "if (v"
+                    qty/writeU32 out (ie.cond.raw ())
+                    out.appendSlice " != 0u) {\n"
+                .likely => do
+                    out.appendSlice "if (TESS_LIKELY(v"
+                    qty/writeU32 out (ie.cond.raw ())
+                    out.appendSlice " != 0u)) {\n"
+                .unlikely => do
+                    out.appendSlice "if (TESS_UNLIKELY(v"
+                    qty/writeU32 out (ie.cond.raw ())
+                    out.appendSlice " != 0u)) {\n"
+            dst_opt : opt ptr Ra slice U8 = if not is_void. vname else null
+            emitRegion ctx ie.then_region dst_opt (depth + 1)
+            when ie.else_region is val er.
+                ce/emitIndent out depth
+                out.appendSlice "} else {\n"
+                emitRegion ctx er dst_opt (depth + 1)
+            ce/emitIndent out depth
+            out.appendSlice "}\n"
+        .switch_int sw => do
+            dst_opt : opt ptr Ra slice U8 = if not is_void. vname else null
+            cases = body.getSwitchCases sw.cases
+            ce/emitIndent out depth
+            out.appendSlice "switch ((int64_t)v"
+            qty/writeU32 out (sw.scrutinee.raw ())
+            out.appendSlice ") {\n"
+            ci = local USize 0
+            while ci < cases.len.
+                ce/emitIndent out (depth + 1)
+                out.appendSlice "case "
+                if cases[ci].value == -9223372036854775807 - 1.
+                    out.appendSlice "(-9223372036854775807LL - 1LL)"
+                else
+                    qty/writeI64 out cases[ci].value
+                    out.appendSlice "LL"
+                out.appendSlice ": {\n"
+                emitRegion ctx cases[ci].body dst_opt (depth + 2)
+                ce/emitIndent out (depth + 2)
+                out.appendSlice "break;\n"
+                ce/emitIndent out (depth + 1)
+                out.appendSlice "}\n"
+                ci <- ci + 1
+            ce/emitIndent out (depth + 1)
+            out.appendSlice "default: {\n"
+            emitRegion ctx sw.default_region dst_opt (depth + 2)
+            ce/emitIndent out (depth + 2)
+            out.appendSlice "break;\n"
+            ce/emitIndent out (depth + 1)
+            out.appendSlice "}\n"
+            ce/emitIndent out depth
+            out.appendSlice "}\n"
+        .br b => do
+            lid = b.target.toUSize ()
+            lbl = body.labels[lid]
+            when lbl.kind != .loop_lbl.
+                when b.val is val val_id.
+                    unless qty/isVoidType mod lbl.payload_ty.
+                        ce/emitIndent out depth
+                        out.appendSlice "lr"
+                        qty/writeUSize out lid
+                        out.appendSlice " = v"
+                        qty/writeU32 out (val_id.raw ())
+                        out.appendSlice ";\n"
+            ce/emitIndent out depth
+            out.appendSlice "goto L"
+            qty/writeUSize out lid
+            out.appendSlice (if lbl.kind == .loop_lbl. "_head;\n" else "_end;\n")
+        .br_if b => do
+            when mod.safety == .safe.
+                ce/emitIndent out depth
+                out.appendSlice "if (v"
+                qty/writeU32 out (b.cond.raw ())
+                out.appendSlice " > 1u) tess_trap();\n"
+            lid = b.target.toUSize ()
+            lbl = body.labels[lid]
+            ce/emitIndent out depth
+            out.appendSlice "if (v"
+            qty/writeU32 out (b.cond.raw ())
+            out.appendSlice " != 0u) {\n"
+            when lbl.kind != .loop_lbl.
+                when b.val is val val_id.
+                    unless qty/isVoidType mod lbl.payload_ty.
+                        ce/emitIndent out (depth + 1)
+                        out.appendSlice "lr"
+                        qty/writeUSize out lid
+                        out.appendSlice " = v"
+                        qty/writeU32 out (val_id.raw ())
+                        out.appendSlice ";\n"
+            ce/emitIndent out (depth + 1)
+            out.appendSlice "goto L"
+            qty/writeUSize out lid
+            out.appendSlice (if lbl.kind == .loop_lbl. "_head;\n" else "_end;\n")
+            ce/emitIndent out depth
+            out.appendSlice "}\n"
+        .ret rv => ctx.emitNormalRet rv depth
+        .trap => do
+            ce/emitIndent out depth
+            out.appendSlice "tess_trap();\n"
+        .unreachable_hint => do
+            ce/emitIndent out depth
+            out.appendSlice "tess_unreachable();\n"
+
+        .try_table tt => do
+            frame_id = ctx.nextTmp ()
+            dst_opt : opt ptr Ra slice U8 = if not is_void. vname else null
+            ce/emitIndent out depth
+            out.appendSlice "{\n"
+            ctx.unwind_dispatch_stack.append frame_id
+            ctx.unwind_catch_used.append false
+            emitRegion ctx tt.body dst_opt (depth + 1)
+            ctx.unwind_dispatch_stack.pop ()
+            catch_used = ctx.unwind_catch_used.pop () orelse false
+            when catch_used.
+                ce/emitIndent out (depth + 1)
+                out.appendSlice "goto _eh_done_"
+                qty/writeUSize out frame_id
+                out.appendSlice ";\n"
+                ce/emitIndent out depth
+                out.appendSlice "_eh_catch_"
+                qty/writeUSize out frame_id
+                out.appendSlice ":;\n"
+                ce/emitIndent out (depth + 1)
+                out.appendSlice "{\n"
+                ce/emitIndent out (depth + 2)
+                out.appendSlice "tess_exn_t _caught"
+                qty/writeUSize out frame_id
+                out.appendSlice " = tess_eh_cur;\n"
+
+                catches = body.getCatchClauses tt.catches
+                has_catch_all = local false
+                ci = local USize 0
+                while ci < catches.len.
+                    kw = if ci == 0. "if" else "else if"
+                    match catches[ci].
+                        .catch_tag c => do
+                            ce/emitIndent out (depth + 2)
+                            out.appendSlice kw
+                            out.appendSlice " (_caught"
+                            qty/writeUSize out frame_id
+                            out.appendSlice ".tag == "
+                            qty/writeU32 out (c.tag.raw ())
+                            out.appendSlice "u) {\n"
+                            emitCatchTransfer ctx c.target frame_id (mod.getTag c.tag).payload_ty false (depth + 3)
+                            ce/emitIndent out (depth + 2)
+                            out.appendSlice "}\n"
+                        .catch_tag_ref c => do
+                            ce/emitIndent out (depth + 2)
+                            out.appendSlice kw
+                            out.appendSlice " (_caught"
+                            qty/writeUSize out frame_id
+                            out.appendSlice ".tag == "
+                            qty/writeU32 out (c.tag.raw ())
+                            out.appendSlice "u) {\n"
+                            emitCatchTransfer ctx c.target frame_id (mod.getTag c.tag).payload_ty true (depth + 3)
+                            ce/emitIndent out (depth + 2)
+                            out.appendSlice "}\n"
+                        .catch_all target => do
+                            has_catch_all <- true
+                            ce/emitIndent out (depth + 2)
+                            out.appendSlice (if ci == 0. "{\n" else "else {\n")
+                            emitCatchTransfer ctx target frame_id null false (depth + 3)
+                            ce/emitIndent out (depth + 2)
+                            out.appendSlice "}\n"
+                            break
+                        .catch_all_ref target => do
+                            has_catch_all <- true
+                            ce/emitIndent out (depth + 2)
+                            out.appendSlice (if ci == 0. "{\n" else "else {\n")
+                            emitCatchTransfer ctx target frame_id null true (depth + 3)
+                            ce/emitIndent out (depth + 2)
+                            out.appendSlice "}\n"
+                            break
+                    ci <- ci + 1
+                unless has_catch_all.
+                    ubuf = local (/mem/ArrayList Ra U8).empty
+                    defer ubuf.deinit ()
+                    ctx.formatUnwindStmt @ubuf
+                    ce/emitIndent out (depth + 2)
+                    if catches.len > 0.
+                        out.appendSlice "else { tess_eh_set_ref(_caught"
+                        qty/writeUSize out frame_id
+                        out.appendSlice "); "
+                        out.appendSlice (ubuf.slice ())
+                        out.appendSlice " }\n"
+                    else
+                        out.appendSlice "tess_eh_set_ref(_caught"
+                        qty/writeUSize out frame_id
+                        out.appendSlice "); "
+                        out.appendSlice (ubuf.slice ())
+                        out.append (U8 10)
+                ce/emitIndent out (depth + 1)
+                out.appendSlice "}\n"
+                ce/emitIndent out depth
+                out.appendSlice "_eh_done_"
+                qty/writeUSize out frame_id
+                out.appendSlice ":;\n"
+            ce/emitIndent out depth
+            out.appendSlice "}\n"
+        .throw th => do
+            ce/emitIndent out depth
+            emitted_p = local false
+            when th.payload is val pid.
+                unless qty/isVoidType mod body.insts[pid.toUSize ()].ty.
+                    out.appendSlice "tess_eh_set("
+                    qty/writeU32 out (th.tag.raw ())
+                    out.appendSlice "u, &v"
+                    qty/writeU32 out (pid.raw ())
+                    out.appendSlice ", sizeof(v"
+                    qty/writeU32 out (pid.raw ())
+                    out.appendSlice "));\n"
+                    emitted_p <- true
+            unless emitted_p.
+                out.appendSlice "tess_eh_set("
+                qty/writeU32 out (th.tag.raw ())
+                out.appendSlice "u, NULL, 0u);\n"
+            ctx.emitUnwindJump depth
+        .throw_ref exn => do
+            ce/emitIndent out depth
+            out.appendSlice "tess_eh_set_ref(v"
+            qty/writeU32 out (exn.raw ())
+            out.appendSlice ");\n"
+            ctx.emitUnwindJump depth
+
+        .effect_suspend es => do
+            ubuf = local (/mem/ArrayList Ra U8).empty
+            defer ubuf.deinit ()
+            ctx.formatUnwindStmt @ubuf
+            ce/emitIndent out depth
+            out.appendSlice "if (TESS_UNLIKELY(tess_cont_suspend("
+            qty/writeU32 out (es.tag.raw ())
+            out.appendSlice "u, "
+            has_p = match es.payload.
+                val pid => not qty/isVoidType mod body.insts[pid.toUSize ()].ty
+                null => false
+            if has_p.
+                pid = es.payload orelse unreachable
+                out.appendSlice "&v"
+                qty/writeU32 out (pid.raw ())
+                out.appendSlice ", sizeof(v"
+                qty/writeU32 out (pid.raw ())
+                out.appendSlice "), "
+            else
+                out.appendSlice "NULL, 0u, "
+            if not is_void.
+                out.append (U8 '&')
+                out.appendSlice vname
+                out.appendSlice ", sizeof("
+                out.appendSlice vname
+                out.appendSlice ")))) { "
+            else
+                out.appendSlice "NULL, 0u))) { "
+            out.appendSlice (ubuf.slice ())
+            out.appendSlice " }\n"
+        .cont_new target_fid => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = tess_cont_create(&tess_cont_tramp_f"
+            qty/writeU32 out (target_fid.raw ())
+            out.appendSlice ");\n"
+        .cont_bind cb => when not is_void.
+            ce/emitIndent out depth
+            has_v = match cb.val.
+                val vid => not qty/isVoidType mod body.insts[vid.toUSize ()].ty
+                null => false
+            if has_v.
+                vid = cb.val orelse unreachable
+                out.appendSlice vname
+                out.appendSlice " = tess_cont_bind_val(v"
+                qty/writeU32 out (cb.cont.raw ())
+                out.appendSlice ", &v"
+                qty/writeU32 out (vid.raw ())
+                out.appendSlice ", sizeof(v"
+                qty/writeU32 out (vid.raw ())
+                out.appendSlice "));\n"
+            else
+                out.appendSlice vname
+                out.appendSlice " = v"
+                qty/writeU32 out (cb.cont.raw ())
+                out.appendSlice ";\n"
+        .cont_resume cr => do
+            rid = ctx.nextTmp ()
+            ce/emitIndent out depth
+            out.appendSlice "{\n"
+            ce/emitIndent out (depth + 1)
+            out.appendSlice "tess_cont_t* _rc"
+            qty/writeUSize out rid
+            out.appendSlice " = v"
+            qty/writeU32 out (cr.cont.raw ())
+            out.appendSlice ";\n"
+            ce/emitIndent out (depth + 1)
+            out.appendSlice "for (;;) {\n"
+            ce/emitIndent out (depth + 2)
+            out.appendSlice "uint32_t _out"
+            qty/writeUSize out rid
+            out.appendSlice " = tess_cont_step(_rc"
+            qty/writeUSize out rid
+            out.appendSlice ");\n"
+            ce/emitIndent out (depth + 2)
+            out.appendSlice "if (_out"
+            qty/writeUSize out rid
+            out.appendSlice " == TESS_OUTCOME_RETURNED) {\n"
+            unless is_void.
+                ce/emitIndent out (depth + 3)
+                out.appendSlice "memcpy(&"
+                out.appendSlice vname
+                out.appendSlice ", _rc"
+                qty/writeUSize out rid
+                out.appendSlice "->xfer, sizeof("
+                out.appendSlice vname
+                out.appendSlice "));\n"
+            ce/emitIndent out (depth + 3)
+            out.appendSlice "tess_cont_destroy(_rc"
+            qty/writeUSize out rid
+            out.appendSlice ");\n"
+            ce/emitIndent out (depth + 3)
+            out.appendSlice "break;\n"
+            ce/emitIndent out (depth + 2)
+            out.appendSlice "} else if (_out"
+            qty/writeUSize out rid
+            out.appendSlice " == TESS_OUTCOME_THROWN) {\n"
+            ce/emitIndent out (depth + 3)
+            out.appendSlice "tess_cont_take_throw(_rc"
+            qty/writeUSize out rid
+            out.appendSlice ");\n"
+            ctx.emitUnwindJump (depth + 3)
+            ce/emitIndent out (depth + 2)
+            out.appendSlice "} else {\n"
+
+            hs = body.getResumeHandlers cr.handlers
+            hi = local USize 0
+            while hi < hs.len.
+                kw = if hi == 0. "if" else "else if"
+                h = hs[hi]
+                lid = h.target.toUSize ()
+                lbl = body.labels[lid]
+                payload_ty = (mod.getTag h.tag).payload_ty
+                ce/emitIndent out (depth + 3)
+                out.appendSlice kw
+                out.appendSlice " (_rc"
+                qty/writeUSize out rid
+                out.appendSlice "->suspend_tag == "
+                qty/writeU32 out (h.tag.raw ())
+                out.appendSlice "u) {\n"
+                unless qty/isVoidType mod payload_ty.
+                    when lbl.catch_payload_local is val ploc.
+                        ce/emitIndent out (depth + 4)
+                        out.appendSlice "memcpy((void*)&l"
+                        qty/writeU32 out (ploc.raw ())
+                        out.appendSlice ", _rc"
+                        qty/writeUSize out rid
+                        out.appendSlice "->xfer, sizeof(l"
+                        qty/writeU32 out (ploc.raw ())
+                        out.appendSlice "));\n"
+                    when
+                        lbl.kind != .loop_lbl
+                        not qty/isVoidType mod lbl.payload_ty
+                        lbl.payload_ty == payload_ty
+                    .
+                        ce/emitIndent out (depth + 4)
+                        out.appendSlice "memcpy((void*)&lr"
+                        qty/writeUSize out lid
+                        out.appendSlice ", _rc"
+                        qty/writeUSize out rid
+                        out.appendSlice "->xfer, sizeof(lr"
+                        qty/writeUSize out lid
+                        out.appendSlice "));\n"
+                when lbl.resume_cont_local is val cloc.
+                    ce/emitIndent out (depth + 4)
+                    out.appendSlice "l"
+                    qty/writeU32 out (cloc.raw ())
+                    out.appendSlice " = _rc"
+                    qty/writeUSize out rid
+                    out.appendSlice ";\n"
+                ce/emitIndent out (depth + 4)
+                out.appendSlice "goto L"
+                qty/writeUSize out lid
+                out.appendSlice (if lbl.kind == .loop_lbl. "_head;\n" else "_end;\n")
+                ce/emitIndent out (depth + 3)
+                out.appendSlice "}\n"
+                hi <- hi + 1
+
+            ce/emitIndent out (depth + 3)
+            out.appendSlice (if hs.len > 0. "else {\n" else "{\n")
+            ubuf_p = local (/mem/ArrayList Ra U8).empty
+            defer ubuf_p.deinit ()
+            ctx.formatUnwindStmt @ubuf_p
+            ce/emitIndent out (depth + 4)
+            out.appendSlice "if (TESS_UNLIKELY(tess_cont_propagate_suspend(_rc"
+            qty/writeUSize out rid
+            out.appendSlice "))) { "
+            out.appendSlice (ubuf_p.slice ())
+            out.appendSlice " }\n"
+            ce/emitIndent out (depth + 3)
+            out.appendSlice "}\n"
+            ce/emitIndent out (depth + 2)
+            out.appendSlice "}\n"
+            ce/emitIndent out (depth + 1)
+            out.appendSlice "}\n"
+            ce/emitIndent out depth
+            out.appendSlice "}\n"
+        .cont_resume_throw rt => do
+            ubuf_a = local (/mem/ArrayList Ra U8).empty
+            defer ubuf_a.deinit ()
+            ctx.formatUnwindStmt @ubuf_a
+            ce/emitIndent out depth
+            out.appendSlice "if (TESS_UNLIKELY(tess_cont_abort(v"
+            qty/writeU32 out (rt.cont.raw ())
+            out.appendSlice ", "
+            qty/writeU32 out (rt.tag.raw ())
+            out.appendSlice "u))) { "
+            out.appendSlice (ubuf_a.slice ())
+            out.appendSlice " }\n"
+        .cont_stack_alloc => when not is_void.
+            ce/emitIndent out depth
+            out.appendSlice vname
+            out.appendSlice " = 0u;\n"
+        .cont_stack_free _ => ()
+        .gpu_barrier _ | .gpu_sample _ | .wasm_heap_base | .wasm_memory_size | .wasm_memory_grow _ =>
+            /ctrl/fail 'UnsupportedNativeOp "target-specific instruction not supported in C11 backend"
+
+public emitFunction = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    fid: mids/FuncId
+    func: ptr $Rf (mmod/MirFunction Rm)
+    can_unwind: ptr $Ra slice Bool
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rf
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    bp = func.defined_body orelse return
+    fn_unwinds = can_unwind[fid.toUSize ()]
+    ctx = local (CFnCtx Rm Rmod Rd Ri Rf Rm Ro Ra){
+        .mod = mod
+        .interner = interner
+        .fid = fid
+        .func = func
+        .body = bp
+        .out = out
+        .can_unwind = can_unwind
+        .fn_can_unwind = fn_unwinds
+    }
+    defer ctx.deinit ()
+
+    cty/writeFuncProtoWithLinkage mod interner fid func true false fn_unwinds out
+    out.appendSlice " {\n"
+
+    when func.visibility == .public and not mod.is_runtime_fragment.
+        out.appendSlice "    tess_init_globals();\n"
+
+    when bp.frame_size_bytes > 0 or bp.stack_slots.len () > 0.
+        falign = bp.frame_align.toByteUnits ()
+        fsize : U32 = if bp.frame_size_bytes > 0. bp.frame_size_bytes else U32 1
+        out.appendSlice "    _Alignas("
+        qty/writeU64 out falign
+        out.appendSlice ") uint8_t __frame["
+        qty/writeU32 out fsize
+        out.appendSlice "];\n"
+
+    n_params = (mod.types.getTypeList func.sig.params).len
+    locs = bp.locals.slice ()
+    li = local USize 0
+    while li < locs.len.
+        unless qty/isVoidType mod locs[li].ty.
+            out.appendSlice "    "
+            cty/writeCType mod locs[li].ty out
+            out.appendSlice " l"
+            qty/writeUSize out li
+            when li < n_params.
+                out.appendSlice " = p"
+                qty/writeUSize out li
+            out.appendSlice ";\n"
+        li <- li + 1
+
+    lbls = bp.labels.slice ()
+    lbi = local USize 0
+    while lbi < lbls.len.
+        when lbls[lbi].kind != .loop_lbl and not qty/isVoidType mod lbls[lbi].payload_ty.
+            out.appendSlice "    "
+            cty/writeCType mod lbls[lbi].payload_ty out
+            out.appendSlice " lr"
+            qty/writeUSize out lbi
+            out.appendSlice ";\n"
+        lbi <- lbi + 1
+
+    insts = bp.insts.slice ()
+    ii = local USize 0
+    while ii < insts.len.
+        unless qty/isVoidType mod insts[ii].ty.
+            out.appendSlice "    "
+            cty/writeCType mod insts[ii].ty out
+            out.appendSlice " v"
+            qty/writeUSize out ii
+            out.appendSlice ";\n"
+        ii <- ii + 1
+
+    emitRegion @ctx bp.entry (null : opt ptr Ra slice U8) 1
+
+    entry_reg = bp.regions[bp.entry.toUSize ()]
+    if not qty/isVoidType mod func.sig.result.
+        match entry_reg.result.
+            val res_id => do
+                if not qty/isVoidType mod bp.insts[res_id.toUSize ()].ty.
+                    ctx.emitNormalRet res_id 1
+                else
+                    out.appendSlice "    tess_unreachable();\n"
+            null => out.appendSlice "    tess_unreachable();\n"
+    else when fn_unwinds.
+        ctx.emitNormalRet null 1
+
+    out.appendSlice "}\n"

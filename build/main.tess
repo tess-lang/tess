@@ -1,0 +1,348 @@
+;;; Root Tess self-hosted build script.
+;;; Usage:
+;;;   ./tess-out/bin/tess build --list-steps
+;;;   ./tess-out/bin/tess build [step] [-Dmode=release-safe] [-Dkey=val] [-- <args>]
+
+qbe = ~/qbe
+cli_t = ~/cli_tests
+boot = ~/bootstrap
+dist = ~/dist
+pub = ~/publish
+ugen = ~/unicode_gen
+
+private compilerHasEmbeddedQbe = fun R: Region, bin: ptr $Rb slice U8 -> Bool
+    with [
+        /mem/Read Rb
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ].
+        cmd = local (/process/Command R).init bin
+        defer cmd.deinit ()
+        cmd.arg "--internal-qbe"
+        cmd.arg "-h"
+        cap_opt : opt (/process/CapturedOutput R) = (cmd.runCaptureSized 512) catch null
+        match cap_opt.
+            val c0 => do
+                c = local c0
+                ok = c.exit_code == 0
+                c.deinit ()
+                ok
+            null => false
+
+private replaceBin = fun R: Region, is_win: Bool, src: ptr $Rs slice U8, dst: ptr $Rd slice U8 -> ()
+    with [
+        /mem/Read Rs
+        /mem/Read Rd
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsWrite R
+        /ctrl/Err
+    ].
+        unless is_win.
+            /fs/rename R src dst
+            return
+        ;; On Windows a running `.exe` cannot be overwritten in place, but can be renamed aside first.
+        renamed = local true
+        /fs/rename R src dst catch do
+            renamed <- false
+        unless renamed.
+            old_p = local (/mem/ArrayList R U8).empty
+            defer old_p.deinit ()
+            old_p.appendSlice dst
+            old_p.appendSlice ".old"
+            (/fs/remove R (old_p.slice ())) catch ()
+            /fs/rename R dst (old_p.slice ())
+            /fs/rename R src dst
+
+private buildMinCompiler = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    mode = ctx.mode ()
+    bin_dir = local ctx.outPath "bin"
+    defer bin_dir.deinit ()
+    /fs/mkdir R (bin_dir.slice ())
+
+    is_win = ctx.hostOs () == .windows
+    bin_name : ptr 'Constant slice U8 = if is_win. "tess-min.exe" else "tess-min"
+    new_name : ptr 'Constant slice U8 = if is_win. "tess-min.new.exe" else "tess-min.new"
+    out_bin = /fs/pathJoin R (bin_dir.slice ()) bin_name
+    defer when out_bin.len > 0. /mem/free out_bin
+    out_new = /fs/pathJoin R (bin_dir.slice ()) new_name
+    defer when out_new.len > 0. /mem/free out_new
+
+    man_path = local ctx.path "package.tess"
+    defer man_path.deinit ()
+    std_path = local ctx.path "std"
+    defer std_path.deinit ()
+
+    ctx.log "Building minimal self-hosted compiler -> tess-out/bin/tess-min (embedded QBE)"
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "build"
+    cmd.arg "--no-build-script"
+    cmd.arg "--target-name=min"
+    unless compilerHasEmbeddedQbe R (ctx.compiler ()).
+        qbe_rel : ptr 'Constant slice U8 = if is_win. "bin/tess-qbe.exe" else "bin/tess-qbe"
+        qbe_boot = local ctx.outPath qbe_rel
+        defer qbe_boot.deinit ()
+        unless /fs/exists R (qbe_boot.slice ()).
+            qbe/buildBootstrapQbeBin ctx
+        cmd.setEnv "TESS_QBE_BIN" (qbe_boot.slice ())
+    cmd.arg "--mode"
+    cmd.arg mode
+    cmd.arg "--manifest"
+    cmd.arg (man_path.slice ())
+    cmd.arg "--stdlib-root"
+    cmd.arg (std_path.slice ())
+    cmd.arg "-o"
+    cmd.arg out_new
+    ctx.runChecked @cmd "failed to compile minimal self-hosted tess-min compiler"
+    /fs/setExecutable out_new
+    replaceBin R is_win out_new out_bin
+
+    ;; Clean up legacy companion files if left over from pre-embedded builds
+    old_lsp = /fs/pathJoin R (bin_dir.slice ()) "tess-lsp"
+    defer when old_lsp.len > 0. /mem/free old_lsp
+    (/fs/remove R old_lsp) catch ()
+    old_qbe = /fs/pathJoin R (bin_dir.slice ()) (if is_win. "tess-qbe.exe" else "tess-qbe")
+    defer when old_qbe.len > 0. /mem/free old_qbe
+    (/fs/remove R old_qbe) catch ()
+
+private buildTessCompiler = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    mode = ctx.mode ()
+    is_win = ctx.hostOs () == .windows
+    bin_dir = local ctx.outPath "bin"
+    defer bin_dir.deinit ()
+    /fs/mkdir R (bin_dir.slice ())
+
+    wt_manifest = local ctx.path "deps/wasmtime/Cargo.toml"
+    defer wt_manifest.deinit ()
+    wt_target = local ctx.path "deps/wasmtime/target"
+    defer wt_target.deinit ()
+    wt_lib_rel : ptr 'Constant slice U8 = if is_win.
+        "deps/wasmtime/target/x86_64-pc-windows-gnu/release/libtess_wasmtime.a"
+    else
+        "deps/wasmtime/target/release/libtess_wasmtime.a"
+    wt_lib = local ctx.path wt_lib_rel
+    defer wt_lib.deinit ()
+    wt_rs = local ctx.path "deps/wasmtime/src/lib.rs"
+    defer wt_rs.deinit ()
+
+    wt_ins = local [wt_rs.slice (), wt_manifest.slice ()]
+    rust_tgt : opt ptr 'Constant slice U8 = if is_win. "x86_64-pc-windows-gnu" else null
+    ctx.buildCargoRelease (wt_manifest.slice ()) (wt_target.slice ()) (wt_lib.slice ()) rust_tgt wt_ins[0 ..< 2]
+    when is_win.
+        ;; Mirror GNU-target staticlib into target/release/ so package.tess lib_dirs finds it uniformly
+        wt_rel_dir = local ctx.path "deps/wasmtime/target/release"
+        defer wt_rel_dir.deinit ()
+        /fs/mkdir R (wt_rel_dir.slice ())
+        wt_rel_lib = local ctx.path "deps/wasmtime/target/release/libtess_wasmtime.a"
+        defer wt_rel_lib.deinit ()
+        /fs/copyFile R (wt_lib.slice ()) (wt_rel_lib.slice ())
+
+    default_rel : ptr 'Constant slice U8 = if is_win. "bin/tess.exe" else "bin/tess"
+    default_out = local ctx.outPath default_rel
+    defer default_out.deinit ()
+    out_path = local ctx.optionOr "out" (default_out.slice ())
+    defer out_path.deinit ()
+
+    tmp_out = local (/mem/ArrayList R U8).empty
+    defer tmp_out.deinit ()
+    op_sl = out_path.slice ()
+    if is_win and /str/endsWith op_sl ".exe".
+        tmp_out.appendSlice op_sl[0 ..< op_sl.len - 4]
+        tmp_out.appendSlice ".new.exe"
+    else
+        tmp_out.appendSlice op_sl
+        tmp_out.appendSlice ".new"
+
+    man_path = local ctx.path "package.tess"
+    defer man_path.deinit ()
+    std_path = local ctx.path "std"
+    defer std_path.deinit ()
+
+    ctx.log "Building production compiler (Wasmtime + embedded QBE + LSP) -> tess-out/bin/tess"
+    min_bin = local ctx.outPath (if is_win. "bin/tess-min.exe" else "bin/tess-min")
+    defer min_bin.deinit ()
+    tess_bin = local ctx.outPath default_rel
+    defer tess_bin.deinit ()
+    use_bin = if /fs/exists R (min_bin.slice ()). min_bin.slice ()
+        else if /fs/exists R (tess_bin.slice ()). tess_bin.slice ()
+        else ctx.compiler ()
+
+    cmd = local (/process/Command R).init use_bin
+    defer cmd.deinit ()
+    cmd.arg "build"
+    cmd.arg "--no-build-script"
+    cmd.arg "--target-name=tess"
+    unless compilerHasEmbeddedQbe R use_bin.
+        cmd.arg "--backend=c"
+    cmd.arg "--mode"
+    cmd.arg mode
+    cmd.arg "--manifest"
+    cmd.arg (man_path.slice ())
+    cmd.arg "--stdlib-root"
+    cmd.arg (std_path.slice ())
+    cmd.arg "-o"
+    cmd.arg (tmp_out.slice ())
+    ctx.runChecked @cmd "failed to compile tess"
+    /fs/setExecutable (tmp_out.slice ())
+    replaceBin R is_win (tmp_out.slice ()) (out_path.slice ())
+
+private buildLibTess = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    mode = ctx.mode ()
+    is_win = ctx.hostOs () == .windows
+    skip_wt = ctx.optionBool "min" false
+
+    lib_dir = local ctx.outPath "lib"
+    defer lib_dir.deinit ()
+    inc_dir = local ctx.outPath "include"
+    defer inc_dir.deinit ()
+    /fs/mkdir R (lib_dir.slice ())
+    /fs/mkdir R (inc_dir.slice ())
+
+    default_lib_rel : ptr 'Constant slice U8 = if is_win. "lib/tess.lib" else "lib/libtess.a"
+    default_lib = local ctx.outPath default_lib_rel
+    defer default_lib.deinit ()
+    out_lib = local ctx.optionOr "out" (default_lib.slice ())
+    defer out_lib.deinit ()
+
+    default_hdr = local ctx.outPath "include/tess.h"
+    defer default_hdr.deinit ()
+    out_hdr = local ctx.optionOr "header" (default_hdr.slice ())
+    defer out_hdr.deinit ()
+
+    man_path = local ctx.path "package.tess"
+    defer man_path.deinit ()
+    std_path = local ctx.path "std"
+    defer std_path.deinit ()
+
+    min_bin = local ctx.outPath (if is_win. "bin/tess-min.exe" else "bin/tess-min")
+    defer min_bin.deinit ()
+    tess_bin = local ctx.outPath (if is_win. "bin/tess.exe" else "bin/tess")
+    defer tess_bin.deinit ()
+    use_bin = if /fs/exists R (min_bin.slice ()). min_bin.slice ()
+        else if /fs/exists R (tess_bin.slice ()). tess_bin.slice ()
+        else ctx.compiler ()
+
+    ctx.log "Building embeddable libtess static archive + C header -> tess-out/lib/ + tess-out/include/tess.h"
+    cmd = local (/process/Command R).init use_bin
+    defer cmd.deinit ()
+    cmd.arg "build"
+    cmd.arg "--no-build-script"
+    cmd.arg "--target-name=lib"
+    cmd.arg "--emit=staticlib"
+    cmd.arg "--mode"
+    cmd.arg mode
+    cmd.arg "--manifest"
+    cmd.arg (man_path.slice ())
+    cmd.arg "--stdlib-root"
+    cmd.arg (std_path.slice ())
+    cmd.arg "-o"
+    cmd.arg (out_lib.slice ())
+    hdr_flag = local (/mem/ArrayList R U8).empty
+    defer hdr_flag.deinit ()
+    hdr_flag.appendSlice "--emit-header="
+    hdr_flag.appendSlice (out_hdr.slice ())
+    cmd.arg (hdr_flag.slice ())
+    ctx.runChecked @cmd "failed to compile libtess static library"
+
+    wt_hdr_src = local ctx.path "deps/wasmtime/tess_wasmtime.h"
+    defer wt_hdr_src.deinit ()
+    when /fs/exists R (wt_hdr_src.slice ()).
+        wt_hdr_dst = local ctx.outPath "include/tess_wasmtime.h"
+        defer wt_hdr_dst.deinit ()
+        /fs/copyFile R (wt_hdr_src.slice ()) (wt_hdr_dst.slice ())
+
+    unless skip_wt.
+        wt_manifest = local ctx.path "deps/wasmtime/Cargo.toml"
+        defer wt_manifest.deinit ()
+        wt_target = local ctx.path "deps/wasmtime/target"
+        defer wt_target.deinit ()
+        wt_lib_rel : ptr 'Constant slice U8 = if is_win.
+            "deps/wasmtime/target/x86_64-pc-windows-gnu/release/libtess_wasmtime.a"
+        else
+            "deps/wasmtime/target/release/libtess_wasmtime.a"
+        wt_lib = local ctx.path wt_lib_rel
+        defer wt_lib.deinit ()
+        wt_rs = local ctx.path "deps/wasmtime/src/lib.rs"
+        defer wt_rs.deinit ()
+        when /fs/exists R (wt_manifest.slice ()).
+            wt_ins = local [wt_rs.slice (), wt_manifest.slice ()]
+            rust_tgt : opt ptr 'Constant slice U8 = if is_win. "x86_64-pc-windows-gnu" else null
+            ctx.buildCargoRelease (wt_manifest.slice ()) (wt_target.slice ()) (wt_lib.slice ()) rust_tgt wt_ins[0 ..< 2]
+            wt_lib_dst = local ctx.outPath "lib/libtess_wasmtime.a"
+            defer wt_lib_dst.deinit ()
+            /fs/copyFile R (wt_lib.slice ()) (wt_lib_dst.slice ())
+
+private runUnitTests = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running self-hosted unit test suite"
+    is_win = ctx.hostOs () == .windows
+    man_path = local ctx.path "package.tess"
+    defer man_path.deinit ()
+    std_path = local ctx.path "std"
+    defer std_path.deinit ()
+    tess_bin = local ctx.outPath (if is_win. "bin/tess.exe" else "bin/tess")
+    defer tess_bin.deinit ()
+    min_bin = local ctx.outPath (if is_win. "bin/tess-min.exe" else "bin/tess-min")
+    defer min_bin.deinit ()
+    use_bin = if /fs/exists R (tess_bin.slice ()). tess_bin.slice ()
+        else if /fs/exists R (min_bin.slice ()). min_bin.slice ()
+        else ctx.compiler ()
+
+    cmd = local (/process/Command R).init use_bin
+    defer cmd.deinit ()
+    cmd.arg "test"
+    cmd.arg "--target=native"
+    cmd.arg "--manifest"
+    cmd.arg (man_path.slice ())
+    cmd.arg "--stdlib-root"
+    cmd.arg (std_path.slice ())
+    when ctx.option "filter" is val flt.
+        cmd.arg "--filter"
+        cmd.arg flt
+    when ctx.option "jobs" is val jv.
+        cmd.arg "--jobs"
+        cmd.arg jv
+    i = local USize 0
+    while i < ctx.passthroughCount ().
+        cmd.arg (ctx.passthroughArg i)
+        i <- i + 1
+    ctx.runChecked @cmd "unit test suite failed"
+
+private runClean = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Cleaning tess-out/ and .tess-cache/"
+    /fs/removeTree R (ctx.outDir ()) catch false
+    _ = /fs/removeTree R (ctx.cacheDir ()) catch false
+
+public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
+    s_qbe = b.addNamedTask "qbe" "Build vendored QBE 1.3 static archive (tess-out/lib/libtess_qbe.a)" qbe/buildQbe
+
+    s_min = b.addNamedTask "min" "Build minimal self-hosted compiler without Wasmtime (tess-out/bin/tess-min)" buildMinCompiler
+    b.dependOn s_min s_qbe
+
+    s_tess = b.addNamedTask "tess" "Build production compiler with Wasmtime + embedded QBE (tess-out/bin/tess)" buildTessCompiler
+    b.dependOn s_tess s_qbe
+
+    s_lib = b.addNamedTask "lib" "Build embeddable libtess static archive + C headers (tess-out/lib/libtess.a, tess-out/include/tess.h)" buildLibTess
+    b.dependOn s_lib s_qbe
+
+    b.aliasStep "default" "Default step (builds production tess with Wasmtime + embedded QBE)" s_tess
+
+    s_unit = b.addNamedTask "test-unit" "Run all self-hosted Tess unit tests" runUnitTests
+    s_cli = b.addNamedTask "test-cli" "Run end-to-end CLI & cross-backend integration suite (-Dstage=...)" cli_t/runCliTests
+    _ = b.addNamedTask "test-windows" "Cross-compile & run Windows x86_64 parity, unit, and tess.exe smoke tests under Wine" cli_t/runWindowsTests
+
+    s_test = b.step "test" "Run unit tests + CLI integration suite"
+    b.dependOn s_test s_unit
+    b.dependOn s_test s_cli
+
+    b.addNamedTask "bootstrap" "Run 3-stage fixed-point bootstrap verification (-Dfixed-point-only=true)" boot/runBootstrap
+    b.addNamedTask "bootstrap-all" "Run full 3-stage bootstrap + unit, CLI, full & dist gates" boot/runBootstrapAll
+    b.addNamedTask "dist" "Package and verify standalone single-binary distribution (tess-out/dist/)" dist/packageDist
+    s_rel = b.addNamedTask "release" "Package verified release archives + SHA-256 checksums (tess-out/release/)" dist/packageRelease
+    b.dependOn s_rel s_tess
+    b.addNamedTask "publish-stage0" "Emit verified C11 Stage 0 seed and stage/push to $STAGE0_DIR" pub/publishStage0
+    _ = b.addNamedTask "unicode-gen" "Download official Unicode 18.0.0 UCD and regenerate std/unicode.tess tables" ugen/generateUnicodeTables
+    _ = b.addNamedTask "clean" "Remove tess-out/ and .tess-cache/" runClean

@@ -1,0 +1,578 @@
+;;; Content-addressed `.tess-cache/` for compiled `.wasm` artifacts
+;;;
+;;; Uses a two-level SHA-256 scheme:
+;;; - `entry_hash` hashes compiler version, target/mode/safety/codegen options,
+;;;    `package.tess` content, and root source content -> looks up `v2-<entry_hash>.deps`
+;;;    listing all transitively imported disk files from the prior build.
+;;; - `full_hash` extends `entry_hash` with the current contents of every transitive
+;;;    dependency file -> looks up `v2-<full_hash>.wasm` and `v2-<full_hash>.meta`.
+;;; Any edit to a config flag, manifest, root source, or transitive import invalidates cleanly.
+
+tgt = ~/core/target
+proj = ~/core/project
+db = ~/core/db
+cli = ~/driver/cli
+wopt = ~/driver/wasm_opt
+sopt = ~/driver/spirv_opt
+sha = ~/driver/sha256
+mm = ~/driver/module_meta
+
+;;; Cache key inputs covering compiler, target, flags, manifest, and root sources.
+public KeyInputs = fun Rk: Region -> Type.
+    struct {
+        .compiler_version: ptr 'Constant slice U8 = ""
+        .compiler_fingerprint: opt ptr Rk slice U8 = null
+        .target_name: ptr 'Constant slice U8 = ""
+        .backend: cli/BackendKind = .qbe
+        .mode: tgt/BuildMode = .debug
+        .safety: tgt/SafetyMode = .safe
+        .stack_size_bytes: U32 = 65536
+        .extra_heap_pages: U32 = 1
+        .export_tags: Bool = true
+        .wasm_opt: wopt/Level = .none
+        .spirv_opt: sopt/Level = .none
+        .mir_opt: tgt/OptLevel = .none
+        .verify_mir: Bool = true
+        .warnings_as_errors: Bool = false
+        .include_tests: Bool = false
+        .stdlib_root: opt ptr Rk slice U8 = null
+        .package_root: opt ptr Rk slice U8 = null
+        .package_name: opt ptr Rk slice U8 = null
+        .roots: ptr Rk slice (ptr Rk slice U8) = /mem/emptySlice Rk (ptr Rk slice U8)
+        .manifest_bytes: opt ptr Rk slice U8 = null
+        .root_source_bytes: ptr Rk slice U8 = /mem/emptySlice Rk U8
+    }
+
+;;; Cached `.wasm` binary paired with its deserialized `ModuleMeta`.
+public CachedArtifact = fun R: Region -> Type.
+    newtype struct {
+        .wasm_bytes: /mem/ArrayList R U8
+        .meta: mm/ModuleMeta R
+    } with
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                self.wasm_bytes.deinit ()
+                self.meta.deinit ()
+
+;;; Resolves the global user cache directory (`$XDG_CACHE_HOME/tess` > `$LOCALAPPDATA/tess/cache` > `$HOME/.cache/tess`).
+public resolveGlobalCacheDir = fun R: Region -> opt (/mem/ArrayList R U8)
+    with [/mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        xdg : opt ptr 'Constant slice U8 = (/host/envGet "XDG_CACHE_HOME") catch null
+        when xdg is val xd, xd.len > 0.
+            return proj/resolveJoin R xd "tess"
+        la : opt ptr 'Constant slice U8 = (/host/envGet "LOCALAPPDATA") catch null
+        when la is val lav, lav.len > 0.
+            return proj/resolveJoin R lav "tess/cache"
+        home : opt ptr 'Constant slice U8 = (/host/envGet "HOME") catch null
+        when home is val hm, hm.len > 0.
+            return proj/resolveJoin R hm ".cache/tess"
+        null
+
+;;; Resolves the active cache directory in priority order:
+;;; `$TESS_CACHE_DIR` > `<manifest.root_dir>/.tess-cache` > `$XDG_CACHE_HOME/tess` > `$LOCALAPPDATA/tess/cache` > `$HOME/.cache/tess`.
+public resolveCacheDir = fun
+    R: Region
+    manifest: opt ptr $Rm (proj/Manifest $Rm2)
+-> opt (/mem/ArrayList R U8)
+    with [/mem/Read Rm, /mem/Read Rm2, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        env_dir : opt ptr 'Constant slice U8 = (/host/envGet "TESS_CACHE_DIR") catch null
+        when env_dir is val d, d.len > 0.
+            out = local (/mem/ArrayList R U8).empty
+            unwind defer out.deinit ()
+            out.appendSlice d
+            return out
+        when manifest is val m.
+            return proj/resolveJoin R (m.root_dir.slice ()) ".tess-cache"
+        resolveGlobalCacheDir R
+
+private backendTagName = fun b: cli/BackendKind -> ptr 'Constant slice U8.
+    match b.
+        .c => "c"
+        .qbe => "qbe"
+
+private modeTagName = fun m: tgt/BuildMode -> ptr 'Constant slice U8.
+    match m.
+        .debug => "debug"
+        .release_safe => "release_safe"
+        .release_fast => "release_fast"
+
+private safetyTagName = fun s: tgt/SafetyMode -> ptr 'Constant slice U8.
+    match s.
+        .safe => "safe"
+        .unchecked => "unchecked"
+
+private wasmOptTagName = fun l: wopt/Level -> ptr 'Constant slice U8.
+    match l.
+        .none => "none"
+        .opt_o1 => "O1"
+        .opt_o2 => "O2"
+        .opt_o3 => "O3"
+        .opt_os => "Os"
+        .opt_oz => "Oz"
+
+private spirvOptTagName = fun l: sopt/Level -> ptr 'Constant slice U8.
+    match l.
+        .none => "none"
+        .opt_o => "O"
+        .opt_os => "Os"
+
+private mirOptTagName = fun l: tgt/OptLevel -> ptr 'Constant slice U8.
+    match l.
+        .none => "none"
+        .basic => "basic"
+        .full => "full"
+
+;;; Computes a runtime compiler identity string combining `base_version` with the running
+;;; executable's resolved path, byte size, and mtime so `.tess-cache/` invalidates across
+;;; compiler rebuilds or binary switches without affecting binary reproducibility.
+public compilerFingerprint = fun R: Region, base_version: ptr 'Constant slice U8 -> /mem/ArrayList R U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        unwind defer out.deinit ()
+        out.appendSlice base_version
+
+        exe_owned = local (/mem/ArrayList R U8).empty
+        defer exe_owned.deinit ()
+        exe_opt : opt ptr R slice U8 = (/fs/realpath R "/proc/self/exe") catch null
+        if exe_opt is val ep.
+            defer when ep.len > 0. /mem/free ep
+            exe_owned.appendSlice ep
+        else
+            a0 = /host/argv0 ()
+            when a0.len > 0.
+                rp_opt : opt ptr R slice U8 = (/fs/realpath R a0) catch null
+                if rp_opt is val rp.
+                    defer when rp.len > 0. /mem/free rp
+                    exe_owned.appendSlice rp
+                else
+                    exe_owned.appendSlice a0
+
+        when exe_owned.len () > 0.
+            exe_sl = exe_owned.slice ()
+            out.append (U8 ':')
+            out.appendSlice exe_sl
+            st_opt : opt /fs/FileStat = (/fs/stat R exe_sl) catch null
+            when st_opt is val st.
+                w = /io/arrayListWriter @out
+                w.writeAll ":"
+                w.writeUInt st.size
+                w.writeAll ":"
+                w.printVal st.mtime_ns
+        out
+
+;;; Computes the level-1 entry hash.
+public computeEntryHash = fun inputs: KeyInputs $Rk -> sha/HexDigest
+    with [/mem/Read Rk].
+        h = local sha/Hasher.init ()
+        h.update "tess-cache-v2"
+        h.updateByte 0
+        h.updateField inputs.compiler_version
+        h.updateOptField inputs.compiler_fingerprint
+        h.updateField inputs.target_name
+        h.updateField (backendTagName inputs.backend)
+        h.updateField (modeTagName inputs.mode)
+        h.updateField (safetyTagName inputs.safety)
+        h.updateField (wasmOptTagName inputs.wasm_opt)
+        h.updateField (spirvOptTagName inputs.spirv_opt)
+        h.updateField (mirOptTagName inputs.mir_opt)
+        h.updateU32Le inputs.stack_size_bytes
+        h.updateU32Le inputs.extra_heap_pages
+        h.updateByte (if inputs.export_tags. U8 1 else U8 0)
+        h.updateByte (if inputs.verify_mir. U8 1 else U8 0)
+        h.updateByte (if inputs.warnings_as_errors. U8 1 else U8 0)
+        h.updateByte (if inputs.include_tests. U8 1 else U8 0)
+        h.updateOptField inputs.stdlib_root
+        h.updateOptField inputs.package_root
+        h.updateOptField inputs.package_name
+        h.updateU32Le (/instr/castWrap U32 inputs.roots.len)
+        i = local USize 0
+        while i < inputs.roots.len.
+            h.updateField inputs.roots[i]
+            i <- i + 1
+        h.updateOptField inputs.manifest_bytes
+        h.updateField inputs.root_source_bytes
+        h.finalHex ()
+
+;;; Computes the level-2 full hash by extending `entry_hex` with every dependency file path and content.
+;;; Returns `null` if any dependency file cannot be read or exceeds 16 MiB.
+public computeFullHash = fun
+    R: Region
+    entry_hex: ptr $Rh sha/HexDigest
+    dep_paths: ptr $Rl slice (ptr $Rd slice U8)
+-> opt sha/HexDigest
+    with [/mem/Read Rh, /mem/Read Rl, /mem/Read Rd, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R].
+        h = local sha/Hasher.init ()
+        h.update entry_hex[0 ..< 64]
+        h.updateU32Le (/instr/castWrap U32 dep_paths.len)
+        i = local USize 0
+        while i < dep_paths.len.
+            p = dep_paths[i]
+            h.updateField p
+            bytes_opt : opt ptr R slice U8 = (/fs/readFile R p) catch null
+            bytes = bytes_opt orelse return null
+            defer /mem/free bytes
+            when bytes.len > 16777216. return null
+            h.updateField bytes
+            i <- i + 1
+        h.finalHex ()
+
+private buildCacheFilePath = fun
+    R: Region
+    cache_dir: ptr $Rcd slice U8
+    hex: ptr $Rh sha/HexDigest
+    ext: ptr 'Constant slice U8
+-> /mem/ArrayList R U8
+    with [/mem/Read Rcd, /mem/Read Rh, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        fname = local (/mem/ArrayList R U8).empty
+        defer fname.deinit ()
+        fname.appendSlice "v2-"
+        fname.appendSlice hex[0 ..< 64]
+        fname.appendSlice ext
+        proj/resolveJoin R cache_dir (fname.slice ())
+
+private parseDepsLines = fun
+    R: Region
+    deps_content: ptr $Rc slice U8
+-> /mem/ArrayList R (ptr Rc slice U8)
+    with [/mem/Read Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (/mem/ArrayList R (ptr Rc slice U8)).empty
+        unwind defer out.deinit ()
+        start = local USize 0
+        i = local USize 0
+        while i < deps_content.len.
+            when deps_content[i] == U8 '\n'.
+                when i > start.
+                    out.append deps_content[start ..< i]
+                start <- i + 1
+            i <- i + 1
+        when deps_content.len > start.
+            out.append deps_content[start ..< deps_content.len]
+        out
+
+;;; Attempts to load a cached `.wasm` binary for `inputs`. Returns owned bytes on hit, `null` on miss.
+public lookupWasm = fun
+    R: Region
+    cache_dir: ptr $Rcd slice U8
+    inputs: KeyInputs $Rk
+-> opt (/mem/ArrayList R U8)
+    with [/mem/Read Rcd, /mem/Read Rk, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        entry_hex = local computeEntryHash inputs
+        deps_path = local buildCacheFilePath R cache_dir @entry_hex ".deps"
+        defer deps_path.deinit ()
+
+        deps_opt : opt ptr R slice U8 = (/fs/readFile R (deps_path.slice ())) catch null
+        deps_content = deps_opt orelse return null
+        defer /mem/free deps_content
+        when deps_content.len > 1048576. return null
+
+        dep_paths = local parseDepsLines R deps_content
+        defer dep_paths.deinit ()
+
+        full_hex_val = computeFullHash R @entry_hex (dep_paths.slice ()) orelse return null
+        full_hex = local full_hex_val
+
+        wasm_path = local buildCacheFilePath R cache_dir @full_hex ".wasm"
+        defer wasm_path.deinit ()
+
+        wasm_opt : opt ptr R slice U8 = (/fs/readFile R (wasm_path.slice ())) catch null
+        wasm_sl = wasm_opt orelse return null
+        defer /mem/free wasm_sl
+        when wasm_sl.len > 268435456. return null
+
+        out = local (/mem/ArrayList R U8).empty
+        unwind defer out.deinit ()
+        out.appendSlice wasm_sl
+        out
+
+;;; Attempts to load both cached `.wasm` bytes and serialized `ModuleMeta` for `inputs`.
+public lookupArtifact = fun
+    R: Region
+    cache_dir: ptr $Rcd slice U8
+    inputs: KeyInputs $Rk
+-> opt (CachedArtifact R)
+    with [/mem/Read Rcd, /mem/Read Rk, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        entry_hex = local computeEntryHash inputs
+        deps_path = local buildCacheFilePath R cache_dir @entry_hex ".deps"
+        defer deps_path.deinit ()
+
+        deps_opt : opt ptr R slice U8 = (/fs/readFile R (deps_path.slice ())) catch null
+        deps_content = deps_opt orelse return null
+        defer /mem/free deps_content
+        when deps_content.len > 1048576. return null
+
+        dep_paths = local parseDepsLines R deps_content
+        defer dep_paths.deinit ()
+
+        full_hex_val = computeFullHash R @entry_hex (dep_paths.slice ()) orelse return null
+        full_hex = local full_hex_val
+
+        wasm_path = local buildCacheFilePath R cache_dir @full_hex ".wasm"
+        defer wasm_path.deinit ()
+
+        meta_path = local buildCacheFilePath R cache_dir @full_hex ".meta"
+        defer meta_path.deinit ()
+
+        wasm_opt : opt ptr R slice U8 = (/fs/readFile R (wasm_path.slice ())) catch null
+        wasm_sl = wasm_opt orelse return null
+        defer /mem/free wasm_sl
+        when wasm_sl.len > 268435456. return null
+
+        meta_opt : opt ptr R slice U8 = (/fs/readFile R (meta_path.slice ())) catch null
+        meta_sl = meta_opt orelse return null
+        defer /mem/free meta_sl
+        when meta_sl.len > 16777216. return null
+
+        meta_parsed : opt (mm/ModuleMeta R) = (mm/fromJson R meta_sl) catch null
+        meta_val = meta_parsed orelse return null
+
+        wasm_buf = local (/mem/ArrayList R U8).empty
+        meta_local = local meta_val
+        ok = local false
+        defer when not ok.
+            wasm_buf.deinit ()
+            meta_local.deinit ()
+        wasm_buf.appendSlice wasm_sl
+        ok <- true
+        (CachedArtifact R){
+            .wasm_bytes = wasm_buf
+            .meta = meta_local
+        }
+
+;;; Stores compiled `.wasm` bytes, optional serialized `ModuleMeta`, and sorted transitive deps in `cache_dir`.
+;;; Swallows filesystem I/O errors so cache write failures never fail a compilation.
+public storeArtifact = fun
+    R: Region
+    cache_dir: ptr $Rcd slice U8
+    inputs: KeyInputs $Rk
+    dep_paths_unsorted: ptr $Rl slice (ptr $Rd slice U8)
+    wasm_bytes: ptr $Rw slice U8
+    meta_opt: opt ptr $Rm (mm/ModuleMeta $Rm2)
+-> ()
+    with [
+        /mem/Read Rcd
+        /mem/Read Rk
+        /mem/Read Rl
+        /mem/Read Rd
+        /mem/Read Rw
+        /mem/Read Rm
+        /mem/Read Rm2
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /ctrl/Err
+    ].
+        (/fs/mkdir R cache_dir) catch return
+
+        dep_paths = local (/mem/ArrayList R (ptr Rd slice U8)).empty
+        defer dep_paths.deinit ()
+        dep_paths.appendSlice dep_paths_unsorted
+        /mem/sort (dep_paths.slice ()). fun a: ptr Rd slice U8, b: ptr Rd slice U8 -> Bool with [/mem/Read Rd].
+            /str/cmp a b < 0
+
+        entry_hex = local computeEntryHash inputs
+        full_hex_val = computeFullHash R @entry_hex (dep_paths.slice ()) orelse return
+        full_hex = local full_hex_val
+
+        ;; Write `.wasm` artifact atomically
+        wasm_path = local buildCacheFilePath R cache_dir @full_hex ".wasm"
+        defer wasm_path.deinit ()
+        writeAtomicCacheBytes R (wasm_path.slice ()) wasm_bytes catch return
+
+        ;; Write `.meta` artifact atomically if provided
+        when meta_opt is val meta_ptr.
+            json_buf = local (/mem/ArrayList R U8).empty
+            defer json_buf.deinit ()
+            (mm/toJson meta_ptr @json_buf) catch return
+            meta_path = local buildCacheFilePath R cache_dir @full_hex ".meta"
+            defer meta_path.deinit ()
+            writeAtomicCacheBytes R (meta_path.slice ()) (json_buf.slice ()) catch return
+
+        ;; Write `.deps` index atomically
+        deps_path = local buildCacheFilePath R cache_dir @entry_hex ".deps"
+        defer deps_path.deinit ()
+        deps_buf = local (/mem/ArrayList R U8).empty
+        defer deps_buf.deinit ()
+        ds = dep_paths.slice ()
+        di = local USize 0
+        while di < ds.len.
+            deps_buf.appendSlice ds[di]
+            deps_buf.append (U8 '\n')
+            di <- di + 1
+        writeAtomicCacheBytes R (deps_path.slice ()) (deps_buf.slice ()) catch return
+
+;;; Stores compiled `.wasm` bytes and the sorted list of transitive dependency file paths in `cache_dir`.
+public storeWasm = fun
+    R: Region
+    cache_dir: ptr $Rcd slice U8
+    inputs: KeyInputs $Rk
+    dep_paths_unsorted: ptr $Rl slice (ptr $Rd slice U8)
+    wasm_bytes: ptr $Rw slice U8
+-> ()
+    with [
+        /mem/Read Rcd
+        /mem/Read Rk
+        /mem/Read Rl
+        /mem/Read Rd
+        /mem/Read Rw
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /ctrl/Err
+    ].
+        no_meta : opt ptr R (mm/ModuleMeta R) = null
+        storeArtifact R cache_dir inputs dep_paths_unsorted wasm_bytes no_meta
+
+;;; Collects all deduplicated disk-loaded source file paths from `cdb` (excluding synthetic/virtual modules).
+public collectLoadedFilePaths = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rdb2)
+-> /mem/ArrayList R (/mem/ArrayList R U8)
+    with [/mem/Read Rdb, /mem/Read Rdb2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        ok = local false
+        defer when not ok.
+            es = out.slice ()
+            ei = local USize 0
+            while ei < es.len.
+                es[ei].deinit ()
+                ei <- ei + 1
+            out.deinit ()
+
+        srcs = cdb.sources.slice ()
+        i = local USize 0
+        while i < srcs.len.
+            sf = srcs[i]
+            name = sf.nameSlice ()
+            when name.len > 0 and not /str/eql name "-" and not /str/startsWith name "<".
+                skip = local false
+                when cdb.interner.lookup name is val pid.
+                    when cdb.virtual_modules.contains pid.
+                        skip <- true
+                    when not skip, cdb.source_by_path.get pid is val latest_sid.
+                        when latest_sid.toUSize () != i.
+                            skip <- true
+                unless skip.
+                    entry = local (/mem/ArrayList R U8).empty
+                    unwind defer entry.deinit ()
+                    entry.appendSlice name
+                    out.append entry
+            i <- i + 1
+
+        embeds = cdb.embedded_files.slice ()
+        ei = local USize 0
+        while ei < embeds.len.
+            ep_id = embeds[ei]
+            unless cdb.source_by_path.contains ep_id.
+                ename = cdb.nameSlice ep_id
+                when ename.len > 0 and not /str/eql ename "-" and not /str/startsWith ename "<".
+                    entry = local (/mem/ArrayList R U8).empty
+                    unwind defer entry.deinit ()
+                    entry.appendSlice ename
+                    out.append entry
+            ei <- ei + 1
+
+        ok <- true
+        out
+
+private writeAtomicCacheBytes = fun
+    R: Region
+    dst_path: ptr $Rp slice U8
+    data: ptr $Rd slice U8
+-> () with [/mem/Read Rp, /mem/Read Rd, /mem/ReadWrite R, /mem/Alloc R, /fs/FsWrite R, /ctrl/Err].
+    tmp = local (/mem/ArrayList R U8).empty
+    defer tmp.deinit ()
+    tmp.appendSlice dst_path
+    tmp.appendSlice ".tmp."
+    tag_addr = /unsafe/eraseAction (/refl/bitCast USize @tmp)
+    nbuf = local [U8 0] ** 24
+    nsl = (/str/formatUInt (@nbuf)[0 ..< 24] (U64 tag_addr)) catch unreachable
+    tmp.appendSlice nsl
+    /fs/writeBytes R (tmp.slice ()) data
+    (/fs/rename R (tmp.slice ()) dst_path) catch do
+        (/fs/remove R (tmp.slice ())) catch ()
+        /ctrl/fail 'IoError "failed to atomically rename cache file"
+
+private removeTree = fun R: Region, path: ptr $Rp slice U8 -> ()
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /fs/FsWrite R, /ctrl/Err].
+        _ = /fs/removeTree R path
+
+test cache_hit_config_and_transitive_invalidation = fun () -> () with [/host/Interop, /ctrl/Err].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            (/fs/hostFsRead 'Test).run. fun ().
+                (/fs/hostFsWrite 'Test).run. fun ().
+                    root_dir = "/tmp/tessc_cache_test"
+                    cache_dir = "/tmp/tessc_cache_test/.tess-cache"
+                    dep_file = "/tmp/tessc_cache_test/helper.tess"
+
+                    removeTree 'Test root_dir
+                    /fs/mkdir 'Test root_dir
+                    defer (removeTree 'Test root_dir) catch ()
+
+                    /fs/writeBytes 'Test dep_file "public x = 1\n"
+
+                    inputs = local (KeyInputs 'Constant){
+                        .compiler_version = "0.0.0"
+                        .target_name = "wasm32"
+                        .mode = .debug
+                        .safety = .safe
+                        .stack_size_bytes = 65536
+                        .extra_heap_pages = 1
+                        .export_tags = true
+                        .root_source_bytes = "public main = fun () -> I32. ~/helper/x\n"
+                    }
+
+                    ;; Initial miss
+                    match lookupWasm 'Test cache_dir inputs.
+                        null => ()
+                        val unexpected => do
+                            u = local unexpected
+                            u.deinit ()
+                            /testing/expect false
+
+                    ;; Store & hit
+                    fake_wasm = local (array 8 U8) [0x00, U8 'a', U8 's', U8 'm', 0x01, 0x00, 0x00, 0x00]
+                    fake_sl = fake_wasm[0 ..< 8]
+                    dep_arr = local (array 1 (ptr 'Constant slice U8)) [dep_file]
+                    storeWasm 'Test cache_dir inputs dep_arr[0 ..< 1] fake_sl
+
+                    match lookupWasm 'Test cache_dir inputs.
+                        null => /testing/expect false
+                        val hit_val => do
+                            hit = local hit_val
+                            defer hit.deinit ()
+                            /testing/expect. /mem/eql (hit.slice ()) fake_sl
+
+                    ;; Config change (mode = release_fast) misses
+                    inputs.mode <- .release_fast
+                    match lookupWasm 'Test cache_dir inputs.
+                        null => ()
+                        val unexpected => do
+                            u = local unexpected
+                            u.deinit ()
+                            /testing/expect false
+                    inputs.mode <- .debug
+
+                    ;; Compiler binary fingerprint change misses cleanly
+                    fp = local compilerFingerprint 'Test "0.0.0"
+                    defer fp.deinit ()
+                    /testing/expect. /str/startsWith (fp.slice ()) "0.0.0:"
+                    inputs.compiler_fingerprint <- "0.0.0:/bin/tess:1234:5678"
+                    match lookupWasm 'Test cache_dir inputs.
+                        null => ()
+                        val unexpected => do
+                            u = local unexpected
+                            u.deinit ()
+                            /testing/expect false
+                    inputs.compiler_fingerprint <- null
+
+                    ;; Editing transitive dependency invalidates cache cleanly
+                    /fs/writeBytes 'Test dep_file "public x = 2\n"
+                    match lookupWasm 'Test cache_dir inputs.
+                        null => ()
+                        val unexpected => do
+                            u = local unexpected
+                            u.deinit ()
+                            /testing/expect false

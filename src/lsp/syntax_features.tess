@@ -1,0 +1,2098 @@
+;;; Syntax-driven LSP features:
+;;; - `textDocument/documentSymbol`
+;;; - `textDocument/semanticTokens/full`
+;;; - `textDocument/foldingRange`
+;;; - `textDocument/selectionRange`
+;;;
+;;; All features operate on `~/text/token` / `~/text/ast` (with optional `~/sema/semantic_index`
+;;; enrichment for semantic tokens) and degrade gracefully when parsing or elaboration fails.
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tk = ~/text/token
+lex = ~/text/lexer
+cst = ~/text/cst
+psr = ~/text/parser
+red = ~/text/reduce
+ast = ~/text/ast
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+sidx = ~/sema/semantic_index
+pos = ~/lsp/position
+proto = ~/lsp/protocol
+
+private makeOwnedStr = fun
+    R: Region
+    s: ptr $Rs slice U8
+-> /mem/ArrayList R U8
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        buf = local (/mem/ArrayList R U8).empty
+        unwind defer buf.deinit ()
+        buf.appendSlice s
+        buf
+
+private deinitDocSymList = fun
+    xs: ptr $Rl (/mem/ArrayList $R (proto/DocumentSymbol R))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    sl = xs.slice ()
+    i = local USize 0
+    while i < sl.len.
+        sl[i].deinit ()
+        i <- i + 1
+    xs.deinit ()
+
+private deinitFoldList = fun
+    xs: ptr $Rl (/mem/ArrayList $R (proto/FoldingRange R))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    sl = xs.slice ()
+    i = local USize 0
+    while i < sl.len.
+        sl[i].deinit ()
+        i <- i + 1
+    xs.deinit ()
+
+private deinitSelRangeList = fun
+    xs: ptr $Rl (/mem/ArrayList $R (proto/SelectionRange R))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    sl = xs.slice ()
+    i = local USize 0
+    while i < sl.len.
+        sl[i].deinit ()
+        i <- i + 1
+    xs.deinit ()
+
+private parseSourceToAstOpt = fun
+    R: Region
+    source_id: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile R)
+-> opt (ast/AstTree R)
+    with [/mem/Read Rsf, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        dg/suppressDiags R. fun ().
+            stream_opt : opt (tk/TokenStream R) = lex/scanSource R source_id sf catch null
+            stream_val = stream_opt orelse return null
+            stream = local stream_val
+            defer stream.deinit ()
+
+            cst_opt : opt (cst/CstTree R) = psr/parseTokenStream R source_id sf @stream catch null
+            cst_val = cst_opt orelse return null
+            cst_tree = local cst_val
+            defer cst_tree.deinit ()
+
+            red/reduceCst R source_id @stream @cst_tree catch null
+
+private cleanIdent = fun raw: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    if raw.len > 0 and raw[0] == '\\'.
+        raw[1 ..< raw.len]
+    else
+        raw
+
+private posLess = fun a: pos/Position, b: pos/Position -> Bool.
+    a.line < b.line or (a.line == b.line and a.character < b.character)
+
+private clampSelectionRange = fun outer: pos/Range, sel: pos/Range -> pos/Range.
+    if posLess sel.start outer.start or posLess outer.end sel.end.
+        outer
+    else
+        sel
+
+private rangesEqual = fun a: pos/Range, b: pos/Range -> Bool.
+    a.start.line == b.start.line and a.start.character == b.start.character and a.end.line == b.end.line and a.end.character == b.end.character
+
+private spanContainsOffset = fun s: sp/Span, offset: USize -> Bool.
+    when sp/isSentinelSpan s. return false
+    offset >= USize s.start and offset <= USize s.end
+
+public computeDocumentSymbols = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile R)
+    source_id: ids/SourceId
+    encoding: pos/Encoding
+-> /mem/ArrayList R (proto/DocumentSymbol R)
+    with [/mem/Read Rsf, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        ast_opt = parseSourceToAstOpt R source_id sf
+        match ast_opt.
+            null => (/mem/ArrayList R (proto/DocumentSymbol R)).empty
+            val tree_val => do
+                tree = local tree_val
+                defer tree.deinit ()
+                computeDocumentSymbolsFromAst R sf @tree encoding
+
+public computeDocumentSymbolsFromAst = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    encoding: pos/Encoding
+-> /mem/ArrayList R (proto/DocumentSymbol R)
+    with [
+        /mem/Read Rsf
+        /mem/Read Rsrc
+        /mem/Read Rat
+        /mem/Read Ra
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        out = local (/mem/ArrayList R (proto/DocumentSymbol R)).empty
+        unwind defer deinitDocSymList @out
+
+        rcount = tree.rootCount ()
+        i = local USize 0
+        while i < rcount.
+            collectTreeSymbols R sf tree (tree.rootAt i) false encoding @out
+            i <- i + 1
+        out
+
+private collectTreeSymbols = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    aid: ids/AstId
+    in_type_scope: Bool
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R (proto/DocumentSymbol R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    n = tree.nodeAt aid
+    match n.kind.
+        .public_vis inner | .private_vis inner | .protected_vis inner | .test_vis inner | .erase inner =>
+            collectTreeSymbolsWithOuter R sf tree aid inner in_type_scope encoding out
+        .def _ | .decl _ =>
+            collectTreeSymbolsWithOuter R sf tree aid aid in_type_scope encoding out
+        .iface_like iface => when iface.kind == .instance_def.
+            collectUnnamedInstanceSymbol R sf tree aid iface encoding out
+        _ => ()
+
+private collectUnnamedInstanceSymbol = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    outer_aid: ids/AstId
+    iface: ast/IfacePayload
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R (proto/DocumentSymbol R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    content = sf.contentSlice ()
+    full_range = pos/sourceSpanToLspRange sf (tree.nodeAt outer_aid).span encoding
+    hdr_sp = (tree.nodeAt iface.header_args).span
+    sel_range = if not sp/isSentinelSpan hdr_sp.
+        clampSelectionRange full_range (pos/sourceSpanToLspRange sf hdr_sp encoding)
+    else
+        full_range
+
+    children_vals = local (/mem/ArrayList R (proto/DocumentSymbol R)).empty
+    moved = local USize 0
+    unwind defer do
+        csl = children_vals.slice ()
+        k = local moved
+        while k < csl.len.
+            csl[k].deinit ()
+            k <- k + 1
+        children_vals.deinit ()
+    collectIfaceOperand R sf tree iface.body true encoding @children_vals
+
+    sym = local (proto/DocumentSymbol R){
+        .kind = proto/sym_class
+        .range = full_range
+        .selection_range = sel_range
+    }
+    unwind defer sym.deinit ()
+    sym.name.appendSlice "instance"
+    when not sp/isSentinelSpan hdr_sp and USize hdr_sp.end <= content.len.
+        raw_hdr = sp/sliceSpan content hdr_sp
+        end_nl = /str/indexOfByte raw_hdr '\n' orelse raw_hdr.len
+        hdr_line = /str/trim raw_hdr[0 ..< end_nl]
+        when hdr_line.len > 0.
+            sym.name.append (U8 ' ')
+            max_h = local /math/min hdr_line.len (USize 60)
+            while max_h > 0, max_h < hdr_line.len, hdr_line[max_h] band 0xC0 == 0x80.
+                max_h <- max_h - 1
+            sym.name.appendSlice hdr_line[0 ..< max_h]
+
+    csl = children_vals.slice ()
+    when csl.len > 0.
+        sym.children.ensureCapacity csl.len
+        ci = local USize 0
+        while ci < csl.len.
+            cp = /mem/create R (proto/DocumentSymbol R)
+            cp.* <- csl[ci]
+            moved <- ci + 1
+            sym.children.append cp
+            ci <- ci + 1
+    children_vals.deinit ()
+    out.append sym
+
+;;; Unwraps a generic type constructor `fun ... -> Type. <newtype/struct/union/enum/iface>` to its body AST node.
+private unwrapGenericTypeBody = fun
+    tree: ptr $Rat (ast/AstTree $Ra)
+    rhs_aid: ids/AstId
+-> ids/AstId with [/mem/Read Rat, /mem/Read Ra].
+    cur = local rhs_aid
+    guard = local USize 0
+    while guard < 4.
+        nd = tree.nodeAt cur
+        match nd.kind.
+            .callable cp => match cp.body.
+                val b => do
+                    bn = tree.nodeAt b
+                    is_type_body = match bn.kind.
+                        .newtype_expr _ | .struct_ty _ | .union_ty _ | .enum_ty _ | .iface_like _ => true
+                        _ => false
+                    if is_type_body.
+                        cur <- b
+                        guard <- guard + 1
+                    else
+                        break
+                null => break
+            _ => break
+    cur
+
+private collectTreeSymbolsWithOuter = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    outer_aid: ids/AstId
+    inner_aid: ids/AstId
+    in_type_scope: Bool
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R (proto/DocumentSymbol R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    inner = tree.nodeAt inner_aid
+    content = sf.contentSlice ()
+    match inner.kind.
+        .public_vis child | .private_vis child | .protected_vis child | .test_vis child | .erase child =>
+            collectTreeSymbolsWithOuter R sf tree outer_aid child in_type_scope encoding out
+        .def pair => do
+            name_aid = extractBindingName tree pair.lhs orelse return
+            name_node = tree.nodeAt name_aid
+            name_slice = cleanIdent (sp/sliceSpan content name_node.span)
+            when name_slice.len == 0. return
+
+            eff_rhs_aid = unwrapGenericTypeBody tree pair.rhs
+            rhs_node = tree.nodeAt eff_rhs_aid
+            raw_kind = classifyRhsSymbolKind tree rhs_node.kind
+            kind = if
+                in_type_scope
+                raw_kind == proto/sym_function
+            .
+                proto/sym_method else raw_kind
+            full_range = pos/sourceSpanToLspRange sf (tree.nodeAt outer_aid).span encoding
+            sel_range = clampSelectionRange full_range (pos/sourceSpanToLspRange sf name_node.span encoding)
+
+            children_vals = local (/mem/ArrayList R (proto/DocumentSymbol R)).empty
+            moved = local USize 0
+            unwind defer do
+                csl = children_vals.slice ()
+                k = local moved
+                while k < csl.len.
+                    csl[k].deinit ()
+                    k <- k + 1
+                children_vals.deinit ()
+
+            collectRhsChildren R sf tree eff_rhs_aid encoding @children_vals
+
+            sym = local (proto/DocumentSymbol R){
+                .kind = kind
+                .range = full_range
+                .selection_range = sel_range
+            }
+            unwind defer sym.deinit ()
+
+            sym.name.appendSlice name_slice
+            when detailForKind tree rhs_node.kind is val dstr.
+                sym.detail <- makeOwnedStr R dstr
+
+            csl = children_vals.slice ()
+            when csl.len > 0.
+                sym.children.ensureCapacity csl.len
+                ci = local USize 0
+                while ci < csl.len.
+                    cp = /mem/create R (proto/DocumentSymbol R)
+                    cp.* <- csl[ci]
+                    moved <- ci + 1
+                    sym.children.append cp
+                    ci <- ci + 1
+            children_vals.deinit ()
+
+            out.append sym
+        .decl pair => do
+            name_aid = extractBindingName tree pair.lhs orelse return
+            name_node = tree.nodeAt name_aid
+            name_slice = cleanIdent (sp/sliceSpan content name_node.span)
+            when name_slice.len == 0. return
+
+            full_range = pos/sourceSpanToLspRange sf (tree.nodeAt outer_aid).span encoding
+            sel_range = clampSelectionRange full_range (pos/sourceSpanToLspRange sf name_node.span encoding)
+
+            raw_kind : U8 = match (tree.nodeAt pair.rhs).kind.
+                .callable c =>
+                    if c.kind == .fun_type or c.kind == .patt_type. proto/sym_function
+                    else proto/sym_variable
+                _ => proto/sym_variable
+            kind = if
+                in_type_scope
+                raw_kind == proto/sym_function
+            .
+                proto/sym_method else raw_kind
+
+            sym = local (proto/DocumentSymbol R){
+                .kind = kind
+                .range = full_range
+                .selection_range = sel_range
+            }
+            unwind defer sym.deinit ()
+            sym.name.appendSlice name_slice
+            out.append sym
+        _ => ()
+
+private collectBlockOrTableSymbols = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    rng: ids/IdRange
+    in_type_scope: Bool
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R (proto/DocumentSymbol R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    items = tree.childSlice rng
+    i = local USize 0
+    while i < items.len.
+        collectTreeSymbols R sf tree items[i] in_type_scope encoding out
+        i <- i + 1
+
+private collectIfaceOperand = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    op_aid: ids/AstId
+    in_type_scope: Bool
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R (proto/DocumentSymbol R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    op = tree.nodeAt op_aid
+    match op.kind.
+        .block rng | .table rng =>
+            collectBlockOrTableSymbols R sf tree rng in_type_scope encoding out
+        .def _ | .decl _ | .public_vis _ | .private_vis _ | .protected_vis _ | .test_vis _ | .erase _ | .iface_like _ =>
+            collectTreeSymbols R sf tree op_aid in_type_scope encoding out
+        _ => ()
+
+private collectAggregateBody = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    body_aid: ids/AstId
+    member_kind: U8
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R (proto/DocumentSymbol R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    body = tree.nodeAt body_aid
+    match body.kind.
+        .table rng =>
+            collectTableMembers R sf tree rng member_kind encoding out
+        .app arng => do
+            ops = tree.childSlice arng
+            when ops.len >= 2.
+                when (tree.nodeAt ops[ops.len - 1]).kind is .table rng.
+                    collectTableMembers R sf tree rng member_kind encoding out
+        _ => ()
+
+private collectNewtypeOperand = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    op_aid: ids/AstId
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R (proto/DocumentSymbol R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    op = tree.nodeAt op_aid
+    match op.kind.
+        .struct_ty _ | .union_ty _ | .enum_ty _ =>
+            collectRhsChildren R sf tree op_aid encoding out
+        .block rng | .table rng =>
+            collectBlockOrTableSymbols R sf tree rng true encoding out
+        .def _ | .decl _ | .public_vis _ | .private_vis _ | .protected_vis _ | .test_vis _ | .erase _ | .iface_like _ =>
+            collectTreeSymbols R sf tree op_aid true encoding out
+        _ => ()
+
+private collectRhsChildren = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    rhs_aid: ids/AstId
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R (proto/DocumentSymbol R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    rhs = tree.nodeAt rhs_aid
+    match rhs.kind.
+        .struct_ty body =>
+            collectAggregateBody R sf tree body proto/sym_field encoding out
+        .union_ty body | .enum_ty body =>
+            collectAggregateBody R sf tree body proto/sym_enum_member encoding out
+        .newtype_expr nt => do
+            collectNewtypeOperand R sf tree nt.underlying encoding out
+            when nt.with_decls is val wd.
+                collectNewtypeOperand R sf tree wd encoding out
+        .iface_like iface => do
+            collectIfaceOperand R sf tree iface.body true encoding out
+            when iface.trailing_with is val tw.
+                collectIfaceOperand R sf tree tw true encoding out
+        _ => ()
+
+private extractTableMemberName = fun
+    tree: ptr $Rat (ast/AstTree $Ra)
+    aid: ids/AstId
+-> opt ids/AstId with [/mem/Read Rat, /mem/Read Ra].
+    n = tree.nodeAt aid
+    match n.kind.
+        .name _ => aid
+        .enumerant inner => inner
+        .decl p | .def p => extractTableMemberName tree p.lhs
+        .public_vis c | .private_vis c | .protected_vis c | .test_vis c | .shared_expr c | .local_expr c | .erase c =>
+            extractTableMemberName tree c
+        _ => null
+
+private collectTableMembers = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    table_rng: ids/IdRange
+    member_kind: U8
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R (proto/DocumentSymbol R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    content = sf.contentSlice ()
+    entries = tree.childSlice table_rng
+    i = local USize 0
+    while i < entries.len.
+        entry_aid = entries[i]
+        entry = tree.nodeAt entry_aid
+        when extractTableMemberName tree entry_aid is val nt_aid.
+            nt = tree.nodeAt nt_aid
+            name_slice = cleanIdent (sp/sliceSpan content nt.span)
+            when name_slice.len > 0.
+                full_range = pos/sourceSpanToLspRange sf entry.span encoding
+                sel_range = clampSelectionRange full_range (pos/sourceSpanToLspRange sf nt.span encoding)
+                sym = local (proto/DocumentSymbol R){
+                    .kind = member_kind
+                    .range = full_range
+                    .selection_range = sel_range
+                }
+                unwind defer sym.deinit ()
+                sym.name.appendSlice name_slice
+                out.append sym
+        i <- i + 1
+
+private extractBindingName = fun
+    tree: ptr $Rat (ast/AstTree $Ra)
+    aid: ids/AstId
+-> opt ids/AstId with [/mem/Read Rat, /mem/Read Ra].
+    n = tree.nodeAt aid
+    match n.kind.
+        .name _ => aid
+        .decl p => extractBindingName tree p.lhs
+        .public_vis c | .private_vis c | .protected_vis c | .test_vis c | .shared_expr c | .local_expr c | .erase c =>
+            extractBindingName tree c
+        _ => null
+
+private classifyRhsSymbolKind = fun tree: ptr $Rat (ast/AstTree $Ra), kind: ast/AstKind -> U8
+    with [/mem/Read Rat, /mem/Read Ra].
+        match kind.
+            .callable _ => proto/sym_function
+            .struct_ty _ | .newtype_expr _ => proto/sym_struct
+            .enum_ty _ | .union_ty _ => proto/sym_enum
+            .iface_like iface =>
+                match iface.kind.
+                    .interface_def | .effect_def => proto/sym_interface
+                    .instance_def => proto/sym_class
+            .shared_expr _ | .local_expr _ => proto/sym_variable
+            .external r => do
+                cs = tree.childSlice r
+                if cs.len == 2.
+                    match (tree.nodeAt cs[1]).kind.
+                        .callable _ => proto/sym_function
+                        .shared_expr _ => proto/sym_variable
+                        _ => proto/sym_constant
+                else
+                    proto/sym_constant
+            _ => proto/sym_constant
+
+private detailForKind = fun tree: ptr $Rat (ast/AstTree $Ra), kind: ast/AstKind -> opt ptr 'Constant slice U8
+    with [/mem/Read Rat, /mem/Read Ra].
+        match kind.
+            .callable c =>
+                match c.kind.
+                    .function => "fun"
+                    .pattern => "patt"
+                    _ => null
+            .struct_ty _ => "struct"
+            .union_ty _ => "union"
+            .enum_ty _ => "enum"
+            .newtype_expr _ => "newtype"
+            .iface_like iface =>
+                match iface.kind.
+                    .interface_def => "interface"
+                    .effect_def => "effect"
+                    .instance_def => "instance"
+            .shared_expr _ => "shared"
+            .local_expr _ => "local"
+            .external r => do
+                cs = tree.childSlice r
+                if cs.len == 2.
+                    match (tree.nodeAt cs[1]).kind.
+                        .callable _ => "external fun"
+                        .shared_expr _ => "external shared"
+                        _ => "external"
+                else
+                    "external"
+            _ => null
+
+private RawSemanticToken = struct {
+    .line: U32 = 0
+    .start_char: U32 = 0
+    .length: U32 = 0
+    .token_type: U32 = 0
+    .modifiers: U32 = 0
+}
+
+private TokenClass = struct {
+    .token_type: U32 = 0
+    .modifiers: U32 = 0
+}
+
+private FoundDef = struct {
+    .def: sidx/Def
+    .is_decl: Bool = false
+}
+
+private isSentinelTok = fun t: tk/Token -> Bool.
+    tk/eqlId t.semantic.id tk/identity_sentinel
+
+private isAdjacentTok = fun a: tk/Token, b: tk/Token -> Bool.
+    not isSentinelTok a and not isSentinelTok b and not sp/isSentinelSpan a.semantic.span and not sp/isSentinelSpan b.semantic.span and a.semantic.span.end == b.semantic.span.start
+
+private isPathRootTok = fun t: tk/Token -> Bool.
+    when t.semantic.id.style == .escaped. return false
+    tag = t.semantic.id.tag
+    tag == .op_slash or tag == .op_package_scope or tag == .op_parent_scope
+
+private isPathSegTok = fun t: tk/Token -> Bool.
+    when isSentinelTok t. return false
+    when t.semantic.id.style == .escaped. return true
+    tag = t.semantic.id.tag
+    tag == .name or tk/tagKind tag == .keyword
+
+private isBuiltinNamespaceName = fun name: ptr $R slice U8 -> Bool with [/mem/Read R].
+    /str/eql name "refl" or /str/eql name "instr" or /str/eql name "attr" or /str/eql name "ops" or /str/eql name "comptime"
+
+private isIntrinsicLeafPath = fun qname: ptr $R slice U8 -> Bool with [/mem/Read R].
+    /str/startsWith qname "/refl/" or /str/startsWith qname "/instr/" or /str/startsWith qname "/attr/" or /str/startsWith qname "/ops/" or /str/startsWith qname "/comptime/"
+
+private isLiteralConstantKeyword = fun tag: tk/TokenTag -> Bool.
+    match tag.
+        .kw_true | .kw_false | .kw_null | .kw_undefined | .kw_inf | .kw_nan => true
+        _ => false
+
+private isDelimiterOperator = fun tag: tk/TokenTag -> Bool.
+    match tag.
+        .op_lparen | .op_rparen | .op_lbracket | .op_rbracket | .op_lbrace | .op_rbrace | .op_comma | .op_semi => true
+        _ => false
+
+private isRegionType = fun
+    pool_opt: opt ptr $Rp (tir/TermPool $Rd)
+    ty: ids/TermId
+-> Bool with [/mem/Read Rp, /mem/Read Rd].
+    unless ty.isValid (). return false
+    pool = pool_opt orelse return false
+    match pool.getNode ty.
+        .builtin b => b == .region
+        _ => false
+
+private semanticTypeForDefKind = fun kind: sidx/DefKind -> U32.
+    match kind.
+        .function | .method | .interface_member => proto/tok_function
+        .parameter => proto/tok_parameter
+        .region_label => proto/tok_region
+        .type_def => proto/tok_type
+        .module => proto/tok_module
+        .field => proto/tok_property
+        .enum_variant => proto/tok_enum_member
+        .variable | .module_item | .associate => proto/tok_variable
+        .builtin => proto/tok_keyword
+
+private isInterfaceTermOrKind = fun
+    pool_opt: opt ptr $Rp (tir/TermPool $Rd)
+    def: sidx/Def
+-> Bool with [/mem/Read Rp, /mem/Read Rd].
+    pool = pool_opt orelse return false
+    when def.term.isValid (), pool.getNode def.term is .iface _. return true
+    when def.ty.isValid (), pool.getNode def.ty is .builtin b.
+        when b == .interface_kind or b == .effect_kind. return true
+    false
+
+private classifyFromDef = fun
+    def: sidx/Def
+    is_decl: Bool
+    interner_opt: opt ptr $Ri (/mem/StringInterner $Rd)
+    pool_opt: opt ptr $Rp (tir/TermPool Rd)
+-> TokenClass with [/mem/Read Ri, /mem/Read Rp, /mem/Read Rd].
+    decl_mod : U32 = if is_decl. proto/mod_declaration else 0
+    when def.is_builtin.
+        when interner_opt is val interner, def.name != tm/invalid_name.
+            dname = interner.get def.name
+            when /str/startsWith dname "/unsafe".
+                return TokenClass{
+                    .token_type = proto/tok_unsafe
+                    .modifiers = decl_mod bor proto/mod_default_library
+                }
+            when def.kind == .builtin or isIntrinsicLeafPath dname.
+                when isInterfaceTermOrKind pool_opt def.
+                    return TokenClass{
+                        .token_type = proto/tok_interface
+                        .modifiers = decl_mod bor proto/mod_default_library
+                    }
+                when def.kind == .type_def.
+                    return TokenClass{
+                        .token_type = proto/tok_type
+                        .modifiers = decl_mod bor proto/mod_default_library
+                    }
+                return TokenClass{
+                    .token_type = proto/tok_keyword
+                    .modifiers = decl_mod bor proto/mod_default_library
+                }
+        when def.kind == .builtin.
+            return TokenClass{
+                .token_type = proto/tok_keyword
+                .modifiers = decl_mod bor proto/mod_default_library
+            }
+    when isRegionType pool_opt def.ty.
+        return TokenClass{
+            .token_type = proto/tok_region
+            .modifiers = decl_mod
+        }
+    when def.kind == .type_def and isInterfaceTermOrKind pool_opt def.
+        return TokenClass{
+            .token_type = proto/tok_interface
+            .modifiers = decl_mod
+        }
+    ro_mod: U32 = if
+        def.mutability == .immutable
+        def.kind == .variable or def.kind == .associate
+    .
+        proto/mod_readonly
+    else
+        0
+    TokenClass{
+        .token_type = semanticTypeForDefKind def.kind
+        .modifiers = decl_mod bor ro_mod
+    }
+
+private lookupSpanDef = fun
+    source_id: ids/SourceId
+    span: sp/Span
+    si: ptr $Rs (sidx/SemanticIndex $Rd)
+-> opt FoundDef with [/mem/Read Rs, /mem/Read Rd].
+    orig = sp/SourceSpan{
+        .source = source_id
+        .span = span
+    }
+    when si.findDefExact orig is val d.
+        return FoundDef{ .def = d, .is_decl = true }
+    when si.findRefExact orig is val r.
+        when si.getDef r.def_id is val d.
+            return FoundDef{ .def = d, .is_decl = false }
+    null
+
+private lookupTokenDef = fun
+    source_id: ids/SourceId
+    tok: tk/Token
+    si: ptr $Rs (sidx/SemanticIndex $Rd)
+-> opt FoundDef with [/mem/Read Rs, /mem/Read Rd].
+    orig = sp/SourceSpan{
+        .source = source_id
+        .span = tok.semantic.span
+    }
+    when si.findDefExact orig is val d.
+        return FoundDef{ .def = d, .is_decl = true }
+    when si.findRefExact orig is val r.
+        when si.getDef r.def_id is val d.
+            return FoundDef{ .def = d, .is_decl = false }
+    null
+
+private emitTokenLeadingComments = fun
+    sf: ptr $Rsf (sp/SourceFile $R)
+    stream: ptr $Rt (tk/TokenStream R)
+    tok: tk/Token
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R RawSemanticToken)
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    li = local USize 0
+    while li < USize tok.leading.len.
+        lex_item = stream.triviaAt (USize tok.leading.start + li)
+        when lex_item.id.tag == .comment or lex_item.id.tag == .shebang.
+            emitLexemeTokens sf lex_item.span proto/tok_comment 0 encoding out
+        li <- li + 1
+
+private emitTokenTrailingComments = fun
+    sf: ptr $Rsf (sp/SourceFile $R)
+    stream: ptr $Rt (tk/TokenStream R)
+    tok: tk/Token
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R RawSemanticToken)
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ti = local USize 0
+    while ti < USize tok.trailing.len.
+        lex_item = stream.triviaAt (USize tok.trailing.start + ti)
+        when lex_item.id.tag == .comment or lex_item.id.tag == .shebang.
+            emitLexemeTokens sf lex_item.span proto/tok_comment 0 encoding out
+        ti <- ti + 1
+
+private fallbackPathLeafClass = fun
+    content: ptr $R slice U8
+    leaf_tok: tk/Token
+    is_builtin_ns: Bool
+-> TokenClass with [/mem/Read R].
+    text = cleanIdent (sp/sliceSpan content leaf_tok.semantic.span)
+    when is_builtin_ns.
+        when text.len > 0 and /str/isUpper text[0].
+            return TokenClass{
+                .token_type = proto/tok_type
+                .modifiers = proto/mod_default_library
+            }
+        return TokenClass{
+            .token_type = proto/tok_keyword
+            .modifiers = proto/mod_default_library
+        }
+    when text.len > 0 and /str/isUpper text[0].
+        return TokenClass{ .token_type = proto/tok_type, .modifiers = 0 }
+    TokenClass{ .token_type = proto/tok_variable, .modifiers = 0 }
+
+private classifyToken = fun
+    content: ptr $R slice U8
+    source_id: ids/SourceId
+    tok: tk/Token
+    prev_tok: opt tk/Token
+    sidx_opt: opt ptr $Rs (sidx/SemanticIndex $Rd)
+    interner_opt: opt ptr $Ri (/mem/StringInterner Rd)
+    pool_opt: opt ptr $Rp (tir/TermPool Rd)
+-> opt TokenClass with [/mem/Read R, /mem/Read Rs, /mem/Read Ri, /mem/Read Rp, /mem/Read Rd].
+    id = tok.semantic.id
+    is_adjacent_dot = match prev_tok.
+        val pt =>
+            pt.semantic.id.style != .escaped and pt.semantic.id.tag == .op_dot and not sp/isSentinelSpan pt.semantic.span and not sp/isSentinelSpan tok.semantic.span and pt.semantic.span.end == tok.semantic.span.start
+        null => false
+
+    when id.style == .escaped.
+        when sidx_opt is val si.
+            when lookupTokenDef source_id tok si is val found.
+                return classifyFromDef found.def found.is_decl interner_opt pool_opt
+        when is_adjacent_dot.
+            return TokenClass{ .token_type = proto/tok_property, .modifiers = 0 }
+        return TokenClass{ .token_type = proto/tok_variable, .modifiers = 0 }
+
+    match tk/tagKind id.tag.
+        .keyword => do
+            when is_adjacent_dot.
+                when sidx_opt is val si.
+                    when lookupTokenDef source_id tok si is val found.
+                        return classifyFromDef found.def found.is_decl interner_opt pool_opt
+                return TokenClass{ .token_type = proto/tok_property, .modifiers = 0 }
+            when isLiteralConstantKeyword id.tag.
+                return null
+            TokenClass{ .token_type = proto/tok_keyword, .modifiers = 0 }
+        .operator => do
+            when isDelimiterOperator id.tag.
+                return null
+            TokenClass{ .token_type = proto/tok_operator, .modifiers = 0 }
+        .trivia | .sentinel => null
+        .varying =>
+            match id.tag.
+                .bin_int | .dec_int | .hex_int | .dec_float | .sci_float =>
+                    TokenClass{ .token_type = proto/tok_number, .modifiers = 0 }
+                .string | .multiline_string_line | .codepoint =>
+                    TokenClass{ .token_type = proto/tok_string, .modifiers = 0 }
+                .name => do
+                    text = sp/sliceSpan content tok.semantic.span
+                    ;; let TextMate `variable.language.self.tess` highlight `self` without semantic-token override
+                    when not is_adjacent_dot and /str/eql text "self".
+                        return null
+                    when sidx_opt is val si.
+                        when lookupTokenDef source_id tok si is val found.
+                            return classifyFromDef found.def found.is_decl interner_opt pool_opt
+                    when is_adjacent_dot.
+                        return TokenClass{ .token_type = proto/tok_property, .modifiers = 0 }
+                    when text.len > 0 and /str/isUpper text[0].
+                        return TokenClass{ .token_type = proto/tok_type, .modifiers = 0 }
+                    TokenClass{ .token_type = proto/tok_variable, .modifiers = 0 }
+                _ => null
+
+;;; emits one or more single-line semantic tokens (splitting multi-line tokens per LSP spec)
+private emitLexemeTokens = fun
+    sf: ptr $Rsf (sp/SourceFile $R)
+    span: sp/Span
+    token_type: U32
+    modifiers: U32
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList R RawSemanticToken)
+-> () with [/mem/Read Rsf, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when sp/isSentinelSpan span or span.end <= span.start. return
+
+    content = sf.contentSlice ()
+    eff_end = local USize span.end
+    while
+        eff_end > USize span.start
+        content[eff_end - 1] == '\r' or content[eff_end - 1] == '\n'
+    .
+        eff_end <- eff_end - 1
+    when eff_end <= USize span.start. return
+
+    start_pos = pos/byteOffsetToPosition sf (USize span.start) encoding
+    end_pos = pos/byteOffsetToPosition sf eff_end encoding
+
+    when start_pos.line == end_pos.line.
+        when end_pos.character > start_pos.character.
+            out.append RawSemanticToken{
+                .line = start_pos.line
+                .start_char = start_pos.character
+                .length = end_pos.character - start_pos.character
+                .token_type = token_type
+                .modifiers = modifiers
+            }
+        return
+
+    line_count = sf.lineCount ()
+    line_idx = local start_pos.line
+    while line_idx <= end_pos.line and USize line_idx < line_count.
+        line_info = sf.lineAt (USize line_idx)
+        seg_start_off : USize = if line_idx == start_pos.line. USize span.start else USize line_info.start
+        seg_end_off = local (if line_idx == end_pos.line. eff_end else USize line_info.end)
+        while
+            seg_end_off > seg_start_off
+            content[seg_end_off - 1] == '\n' or content[seg_end_off - 1] == '\r'
+        .
+            seg_end_off <- seg_end_off - 1
+        when seg_end_off > seg_start_off.
+            seg_start_pos = pos/byteOffsetToPosition sf seg_start_off encoding
+            seg_end_pos = pos/byteOffsetToPosition sf seg_end_off encoding
+            when seg_end_pos.character > seg_start_pos.character.
+                out.append RawSemanticToken{
+                    .line = line_idx
+                    .start_char = seg_start_pos.character
+                    .length = seg_end_pos.character - seg_start_pos.character
+                    .token_type = token_type
+                    .modifiers = modifiers
+                }
+        line_idx <- line_idx + 1
+
+private computeSemanticTokensCore = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile R)
+    source_id: ids/SourceId
+    sidx_opt: opt ptr $Rs (sidx/SemanticIndex $Rd)
+    interner_opt: opt ptr $Ri (/mem/StringInterner Rd)
+    pool_opt: opt ptr $Rp (tir/TermPool Rd)
+    encoding: pos/Encoding
+-> /mem/ArrayList R U32
+    with [
+        /mem/Read Rsf
+        /mem/Read Rs
+        /mem/Read Ri
+        /mem/Read Rp
+        /mem/Read Rd
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        stream = local dg/suppressDiags R. fun ().
+            lex/scanSourceLenient R source_id sf
+        defer stream.deinit ()
+
+        toks = stream.tokenSlice ()
+        content = sf.contentSlice ()
+
+        raw_tokens = local (/mem/ArrayList R RawSemanticToken).empty
+        defer raw_tokens.deinit ()
+
+        idx = local USize 0
+        while idx < toks.len.
+            tok = toks[idx]
+            emitTokenLeadingComments sf @stream tok encoding @raw_tokens
+
+            when isSentinelTok tok.
+                emitTokenTrailingComments sf @stream tok encoding @raw_tokens
+                idx <- idx + 1
+                continue
+
+            prev_tok : opt tk/Token = if idx > 0. toks[idx - 1] else null
+            tag = tok.semantic.id.tag
+
+            ;; Region / loop label `:'Name` -> single merged `region` token
+            when
+                tok.semantic.id.style != .escaped
+                tag == .op_colon
+                idx + 2 < toks.len
+                toks[idx + 1].semantic.id.style != .escaped
+                toks[idx + 1].semantic.id.tag == .op_quote
+                isPathSegTok toks[idx + 2]
+                isAdjacentTok tok toks[idx + 1]
+                isAdjacentTok toks[idx + 1] toks[idx + 2]
+            .
+                merged = sp/Span{
+                    .start = tok.semantic.span.start
+                    .end = toks[idx + 2].semantic.span.end
+                }
+                mods : U32 = match sidx_opt.
+                    val si =>
+                        if si.findDefExact sp/SourceSpan{ .source = source_id, .span = toks[idx + 2].semantic.span } != null.
+                            proto/mod_declaration
+                        else
+                            0
+                    null => 0
+                emitLexemeTokens sf merged proto/tok_region mods encoding @raw_tokens
+                emitTokenTrailingComments sf @stream toks[idx + 2] encoding @raw_tokens
+                idx <- idx + 3
+                continue
+
+            ;; Symbol or region `'Name` -> single merged `region` or `symbol` token
+            when
+                tok.semantic.id.style != .escaped
+                tag == .op_quote
+                idx + 1 < toks.len
+                isPathSegTok toks[idx + 1]
+                isAdjacentTok tok toks[idx + 1]
+            .
+                name_tok = toks[idx + 1]
+                name_text = cleanIdent (sp/sliceSpan content name_tok.semantic.span)
+                merged = sp/Span{
+                    .start = tok.semantic.span.start
+                    .end = name_tok.semantic.span.end
+                }
+                is_region = local /str/eql name_text "C" or /str/eql name_text "Shared" or /str/eql name_text "Constant"
+                when sidx_opt is val si.
+                    found_opt = match lookupTokenDef source_id name_tok si.
+                        val f => (opt FoundDef) f
+                        null => lookupSpanDef source_id merged si
+                    when found_opt is val found.
+                        when found.def.kind == .region_label or isRegionType pool_opt found.def.ty.
+                            is_region <- true
+                ttype = if is_region. proto/tok_region else proto/tok_symbol
+                emitLexemeTokens sf merged ttype 0 encoding @raw_tokens
+                emitTokenTrailingComments sf @stream name_tok encoding @raw_tokens
+                idx <- idx + 2
+                continue
+
+            ;; Standalone enumerant `.foo` (not `x.foo` member select and not struct `.field`) -> single merged `enumMember` token
+            when
+                tok.semantic.id.style != .escaped
+                tag == .op_dot
+                idx + 1 < toks.len
+                isPathSegTok toks[idx + 1]
+                isAdjacentTok tok toks[idx + 1]
+            .
+                name_tok = toks[idx + 1]
+                attached_to_lhs = match prev_tok.
+                    val pt => isAdjacentTok pt tok
+                    null => false
+                is_field = local attached_to_lhs
+                is_enum_decl = local false
+                found_in_sidx = local false
+                unless attached_to_lhs.
+                    when sidx_opt is val si.
+                        when lookupTokenDef source_id name_tok si is val found.
+                            found_in_sidx <- true
+                            if found.def.kind == .field.
+                                is_field <- true
+                            else when found.def.kind == .enum_variant and found.is_decl.
+                                is_enum_decl <- true
+                    when not is_field and idx + 2 < toks.len.
+                        after_tag = toks[idx + 2].semantic.id.tag
+                        ;; struct field declaration `.x: T` or struct literal field `.x = v`
+                        ;; (enum variant decl `.a = 1` inside `enum { ... }` has `is_enum_decl = true` from `sidx`)
+                        when
+                            not is_enum_decl
+                            after_tag == .op_colon or ((sidx_opt == null or not found_in_sidx) and after_tag == .op_eq)
+                        .
+                            is_field <- true
+                unless is_field.
+                    merged = sp/Span{
+                        .start = tok.semantic.span.start
+                        .end = name_tok.semantic.span.end
+                    }
+                    mods : U32 = if is_enum_decl. proto/mod_declaration else 0
+                    emitLexemeTokens sf merged proto/tok_enum_member mods encoding @raw_tokens
+                    emitTokenTrailingComments sf @stream name_tok encoding @raw_tokens
+                    idx <- idx + 2
+                    continue
+                ;; member/field access: skip the `.` delimiter and let the next iteration classify the name
+                emitTokenTrailingComments sf @stream tok encoding @raw_tokens
+                idx <- idx + 1
+                continue
+
+            ;; Contiguous paths: `/a/b`, `~/a/b`, `../a/b`, `../../a`, `mod/item`
+            ;; (requires strict byte adjacency so spaced division `a / b / c` is untouched)
+            starts_rooted_path = isPathRootTok tok and idx + 1 < toks.len and isAdjacentTok tok toks[idx + 1] and (isPathSegTok toks[idx + 1] or isPathRootTok toks[idx + 1])
+            starts_rel_path = isPathSegTok tok and idx + 2 < toks.len and toks[idx + 1].semantic.id.style != .escaped and toks[idx + 1].semantic.id.tag == .op_slash and isAdjacentTok tok toks[idx + 1] and isAdjacentTok toks[idx + 1] toks[idx + 2] and isPathSegTok toks[idx + 2]
+
+            when starts_rooted_path or starts_rel_path.
+                path_end = local idx + 1
+                while path_end < toks.len and isAdjacentTok toks[path_end - 1] toks[path_end].
+                    cand = toks[path_end]
+                    if isPathSegTok cand or isPathRootTok cand.
+                        path_end <- path_end + 1
+                    else
+                        break
+
+                ;; detect root namespace for `/unsafe/*` and compiler builtin namespaces (`/refl/*`, `/instr/*`, etc.)
+                is_root_slash = tok.semantic.id.style != .escaped and tag == .op_slash
+                is_unsafe_path = local false
+                is_builtin_ns_path = local false
+                when is_root_slash and idx + 1 < path_end and isPathSegTok toks[idx + 1].
+                    first_seg_text = cleanIdent (sp/sliceSpan content toks[idx + 1].semantic.span)
+                    is_unsafe_path <- /str/eql first_seg_text "unsafe"
+                    is_builtin_ns_path <- isBuiltinNamespaceName first_seg_text
+
+                p = local idx
+                while p < path_end.
+                    seg_start = toks[p].semantic.span.start
+                    had_leading_root = isPathRootTok toks[p]
+                    while p < path_end and isPathRootTok toks[p].
+                        p <- p + 1
+                    when p >= path_end.
+                        cls = if is_unsafe_path.
+                            TokenClass{ .token_type = proto/tok_unsafe, .modifiers = proto/mod_default_library }
+                        else
+                            TokenClass{ .token_type = proto/tok_namespace, .modifiers = 0 }
+                        emitLexemeTokens sf sp/Span{ .start = seg_start, .end = toks[path_end - 1].semantic.span.end } cls.token_type cls.modifiers encoding @raw_tokens
+                        break
+
+                    seg_tok = toks[p]
+                    has_trailing_slash = p + 1 < path_end and toks[p + 1].semantic.id.style != .escaped and toks[p + 1].semantic.id.tag == .op_slash
+
+                    if has_trailing_slash.
+                        seg_span = sp/Span{ .start = seg_start, .end = toks[p + 1].semantic.span.end }
+                        seg_cls = local TokenClass{
+                            .token_type = if had_leading_root. proto/tok_namespace else proto/tok_module
+                            .modifiers = 0
+                        }
+                        if is_unsafe_path.
+                            seg_cls <- TokenClass{ .token_type = proto/tok_unsafe, .modifiers = proto/mod_default_library }
+                        else if is_builtin_ns_path and p == idx + 1.
+                            seg_cls <- TokenClass{ .token_type = proto/tok_namespace, .modifiers = 0 }
+                        else when sidx_opt is val si.
+                            when lookupTokenDef source_id seg_tok si is val found.
+                                seg_cls <- classifyFromDef found.def false interner_opt pool_opt
+
+                        emitLexemeTokens sf seg_span seg_cls.token_type seg_cls.modifiers encoding @raw_tokens
+                        p <- p + 2
+                    else
+                        ;; final leaf segment of the path
+                        leaf_cls = local fallbackPathLeafClass content seg_tok is_builtin_ns_path
+                        if is_unsafe_path.
+                            leaf_cls <- TokenClass{ .token_type = proto/tok_unsafe, .modifiers = proto/mod_default_library }
+                        else when sidx_opt is val si.
+                            when lookupTokenDef source_id seg_tok si is val found.
+                                leaf_cls <- classifyFromDef found.def found.is_decl interner_opt pool_opt
+
+                        if had_leading_root.
+                            attach_root = leaf_cls.token_type == proto/tok_module or leaf_cls.token_type == proto/tok_namespace or leaf_cls.token_type == proto/tok_unsafe
+                            if attach_root.
+                                emitLexemeTokens sf sp/Span{ .start = seg_start, .end = seg_tok.semantic.span.end } leaf_cls.token_type leaf_cls.modifiers encoding @raw_tokens
+                            else
+                                emitLexemeTokens sf sp/Span{ .start = seg_start, .end = seg_tok.semantic.span.start } proto/tok_namespace 0 encoding @raw_tokens
+                                emitLexemeTokens sf seg_tok.semantic.span leaf_cls.token_type leaf_cls.modifiers encoding @raw_tokens
+                        else
+                            emitLexemeTokens sf seg_tok.semantic.span leaf_cls.token_type leaf_cls.modifiers encoding @raw_tokens
+                        p <- p + 1
+
+                emitTokenTrailingComments sf @stream toks[path_end - 1] encoding @raw_tokens
+                idx <- path_end
+                continue
+
+            ;; Regular single token
+            when classifyToken content source_id tok prev_tok sidx_opt interner_opt pool_opt is val cls.
+                emitLexemeTokens sf tok.semantic.span cls.token_type cls.modifiers encoding @raw_tokens
+            emitTokenTrailingComments sf @stream tok encoding @raw_tokens
+            idx <- idx + 1
+
+        ;; delta-encode per LSP specification (5-tuples: deltaLine, deltaStart, length, tokenType, modifiers)
+        raw_sl = raw_tokens.slice ()
+        data = local (/mem/ArrayList R U32).empty
+        unwind defer data.deinit ()
+        data.ensureCapacity (raw_sl.len * 5)
+
+        prev_line = local U32 0
+        prev_char = local U32 0
+        has_prev = local false
+        ri = local USize 0
+        while ri < raw_sl.len.
+            rt = raw_sl[ri]
+            when rt.length > 0.
+                in_order = not has_prev or rt.line > prev_line or (rt.line == prev_line and rt.start_char >= prev_char)
+                when in_order.
+                    delta_line = rt.line - prev_line
+                    delta_start = if delta_line == 0. rt.start_char - prev_char else rt.start_char
+                    data.append delta_line
+                    data.append delta_start
+                    data.append rt.length
+                    data.append rt.token_type
+                    data.append rt.modifiers
+                    prev_line <- rt.line
+                    prev_char <- rt.start_char
+                    has_prev <- true
+            ri <- ri + 1
+        data
+
+public computeSemanticTokens = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile R)
+    source_id: ids/SourceId
+    sidx_opt: opt ptr $Rs (sidx/SemanticIndex $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    pool: ptr $Rp (tir/TermPool Rd)
+    encoding: pos/Encoding
+-> /mem/ArrayList R U32
+    with [
+        /mem/Read Rsf
+        /mem/Read Rs
+        /mem/Read Ri
+        /mem/Read Rp
+        /mem/Read Rd
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        computeSemanticTokensCore R sf source_id sidx_opt interner pool encoding
+
+public computeSemanticTokensSyntax = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile R)
+    source_id: ids/SourceId
+    encoding: pos/Encoding
+-> /mem/ArrayList R U32
+    with [/mem/Read Rsf, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        no_sidx : opt ptr R (sidx/SemanticIndex R) = null
+        no_int : opt ptr R (/mem/StringInterner R) = null
+        no_pool : opt ptr R (tir/TermPool R) = null
+        computeSemanticTokensCore R sf source_id no_sidx no_int no_pool encoding
+
+public computeFoldingRanges = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile R)
+    source_id: ids/SourceId
+-> /mem/ArrayList R (proto/FoldingRange R)
+    with [/mem/Read Rsf, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        ast_opt = parseSourceToAstOpt R source_id sf
+        match ast_opt.
+            null => do
+                no_tree : opt ptr R (ast/AstTree R) = null
+                computeFoldingRangesFromAst R sf source_id no_tree
+            val tree_val => do
+                tree = local tree_val
+                defer tree.deinit ()
+                computeFoldingRangesFromAst R sf source_id @tree
+
+public computeFoldingRangesFromAst = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile R)
+    source_id: ids/SourceId
+    tree_opt: opt ptr $Rat (ast/AstTree $Ra)
+-> /mem/ArrayList R (proto/FoldingRange R)
+    with [/mem/Read Rsf, /mem/Read Rat, /mem/Read Ra, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (/mem/ArrayList R (proto/FoldingRange R)).empty
+        unwind defer deinitFoldList @out
+
+        seen_starts = local (/mem/HashMap R U32 Bool).empty
+        defer seen_starts.deinit ()
+
+        ;; Contiguous comment blocks from token trivia (works even on lex/parse errors)
+        stream = local dg/suppressDiags R. fun ().
+            lex/scanSourceLenient R source_id sf
+        defer stream.deinit ()
+        when true.
+
+            comment_lines = local (/mem/ArrayList R U32).empty
+            defer comment_lines.deinit ()
+
+            ;; Only collect standalone full-line comments so inline trailing comments never corrupt folding or mask AST folds
+            content_f = sf.contentSlice ()
+            toks = stream.tokenSlice ()
+            ti = local USize 0
+            while ti < toks.len.
+                tok = toks[ti]
+                li = local USize 0
+                while li < USize tok.leading.len.
+                    lex_item = stream.triviaAt (USize tok.leading.start + li)
+                    when lex_item.id.tag == .comment and not sp/isSentinelSpan lex_item.span.
+                        pos_l = sf.lookupPos lex_item.span.start
+                        linfo = sf.lineAt (USize pos_l.line)
+                        standalone = local true
+                        k = local USize linfo.start
+                        while k < USize lex_item.span.start and k < content_f.len.
+                            when content_f[k] != ' ' and content_f[k] != '\t'.
+                                standalone <- false
+                                break
+                            k <- k + 1
+                        when standalone.
+                            comment_lines.append pos_l.line
+                    li <- li + 1
+                ti <- ti + 1
+
+            clines = comment_lines.slice ()
+            when clines.len >= 2.
+                run_start = local clines[0]
+                run_end = local clines[0]
+                ci = local USize 1
+                while ci < clines.len.
+                    ln = clines[ci]
+                    if ln == run_end or ln == run_end + 1.
+                        run_end <- ln
+                    else
+                        when run_end > run_start and seen_starts.get run_start == null.
+                            seen_starts.put run_start true
+                            fr = local (proto/FoldingRange R){
+                                .start_line = run_start
+                                .end_line = run_end
+                            }
+                            unwind defer fr.deinit ()
+                            fr.kind <- makeOwnedStr R "comment"
+                            out.append fr
+                        run_start <- ln
+                        run_end <- ln
+                    ci <- ci + 1
+                when run_end > run_start and seen_starts.get run_start == null.
+                    seen_starts.put run_start true
+                    fr = local (proto/FoldingRange R){
+                        .start_line = run_start
+                        .end_line = run_end
+                    }
+                    unwind defer fr.deinit ()
+                    fr.kind <- makeOwnedStr R "comment"
+                    out.append fr
+
+        ;; Multi-line AST constructs
+        when tree_opt is val tree.
+            rcount = tree.rootCount ()
+            ri = local USize 0
+            while ri < rcount.
+                collectTreeFolds R sf tree (tree.rootAt ri) @seen_starts @out
+                ri <- ri + 1
+
+        out
+
+private isFoldableKind = fun kind: ast/AstKind -> Bool.
+    match kind.
+        .def _ | .decl _ => true
+        .callable c => c.kind == .function or c.kind == .pattern
+        .block _ | .table _ | .hom_list _ | .het_list _ => true
+        .struct_ty _ | .union_ty _ | .enum_ty _ | .newtype_expr _ | .iface_like _ => true
+        .match_expr _ | .if_expr _ | .guard_expr _ | .while_expr _ | .loop_expr _ | .where_expr _ | .defer_expr _ | .label_expr _ => true
+        _ => false
+
+private collectRangeFolds = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    rng: ids/IdRange
+    seen_starts: ptr $Rseen (/mem/HashMap R U32 Bool)
+    out: ptr $Ro (/mem/ArrayList R (proto/FoldingRange R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    kids = tree.childSlice rng
+    i = local USize 0
+    while i < kids.len.
+        collectTreeFolds R sf tree kids[i] seen_starts out
+        i <- i + 1
+
+private collectTreeFolds = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    aid: ids/AstId
+    seen_starts: ptr $Rseen (/mem/HashMap R U32 Bool)
+    out: ptr $Ro (/mem/ArrayList R (proto/FoldingRange R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    node = tree.nodeAt aid
+    when isFoldableKind node.kind.
+        r = node.span
+        when not sp/isSentinelSpan r and r.end > r.start.
+            start_line = (sf.lookupPos r.start).line
+            end_line = local (sf.lookupPos (r.end - 1)).line
+            ;; Keep a standalone closing delimiter (`}` / `]` / `)`) visible on its own line when folded
+            content_t = sf.contentSlice ()
+            when end_line > start_line + 1 and USize (r.end - 1) < content_t.len.
+                last_b = content_t[USize (r.end - 1)]
+                when last_b == '}' or last_b == ']' or last_b == ')'.
+                    elinfo = sf.lineAt (USize end_line)
+                    only_close = local true
+                    k = local USize elinfo.start
+                    while k < USize (r.end - 1) and k < content_t.len.
+                        when content_t[k] != ' ' and content_t[k] != '\t'.
+                            only_close <- false
+                            break
+                        k <- k + 1
+                    when only_close.
+                        end_line <- end_line - 1
+            when end_line > start_line and seen_starts.get start_line == null.
+                seen_starts.put start_line true
+                out.append (proto/FoldingRange R){
+                    .start_line = start_line
+                    .end_line = end_line
+                    .kind = null
+                }
+
+    match node.kind.
+        .name _ | .builtin_con _ | .parent_scope _ | .package_scope _ | .root_scope _ => ()
+        .integer _ | .float_lit _ | .codepoint _ | .string_lit _ => ()
+        .unit _ | .undef _ | .null_lit _ | .bool_true _ | .bool_false _ | .trap _ | .unreachable_expr _ => ()
+
+        .symbol c | .enumerant c | .infer c | .erase c | .use_expr c =>
+            collectTreeFolds R sf tree c seen_starts out
+        .public_vis c | .private_vis c | .protected_vis c | .test_vis c =>
+            collectTreeFolds R sf tree c seen_starts out
+        .local_expr c | .shared_expr c | .impl_expr c | .val_expr c | .unwrap_expr c | .deref_expr c | .addr_expr c | .select_expr c =>
+            collectTreeFolds R sf tree c seen_starts out
+        .struct_ty c | .union_ty c | .enum_ty c | .opt_ty c | .ptr_ty c | .vec_ty c | .array_ty c | .slice_ty c | .buffer_ty c =>
+            collectTreeFolds R sf tree c seen_starts out
+        .splat_prefix c | .splat_postfix c =>
+            collectTreeFolds R sf tree c seen_starts out
+        .unary_op u =>
+            collectTreeFolds R sf tree u.operand seen_starts out
+
+        .decl p | .def p | .assign p | .arm p | .pat_or p | .type_inter p | .is_expr p | .in_expr p => do
+            collectTreeFolds R sf tree p.lhs seen_starts out
+            collectTreeFolds R sf tree p.rhs seen_starts out
+        .catch_expr p | .orelse_expr p | .path_select p | .member_select p | .sub_select p => do
+            collectTreeFolds R sf tree p.lhs seen_starts out
+            collectTreeFolds R sf tree p.rhs seen_starts out
+        .binary_op b => do
+            collectTreeFolds R sf tree b.lhs seen_starts out
+            collectTreeFolds R sf tree b.rhs seen_starts out
+
+        .het_list r | .hom_list r | .table r | .app r | .block r | .external r | .return_expr r | .unwind_expr r =>
+            collectRangeFolds R sf tree r seen_starts out
+
+        .label_expr l => do
+            collectTreeFolds R sf tree l.region_label seen_starts out
+            when l.body is val b.
+                collectTreeFolds R sf tree b seen_starts out
+        .jump_expr j => do
+            when j.label is val l.
+                collectTreeFolds R sf tree l seen_starts out
+            collectRangeFolds R sf tree j.args seen_starts out
+        .defer_expr d => do
+            when d.filter is val flt.
+                collectTreeFolds R sf tree flt seen_starts out
+            collectTreeFolds R sf tree d.body seen_starts out
+        .where_expr wh => do
+            collectTreeFolds R sf tree wh.body seen_starts out
+            collectRangeFolds R sf tree wh.arms seen_starts out
+        .if_expr ie => do
+            collectTreeFolds R sf tree ie.cond seen_starts out
+            collectTreeFolds R sf tree ie.then_body seen_starts out
+            collectTreeFolds R sf tree ie.else_body seen_starts out
+        .guard_expr g => do
+            collectTreeFolds R sf tree g.cond seen_starts out
+            collectTreeFolds R sf tree g.body seen_starts out
+        .match_expr m => do
+            collectTreeFolds R sf tree m.scrutinee seen_starts out
+            collectTreeFolds R sf tree m.body seen_starts out
+        .while_expr wh => do
+            collectTreeFolds R sf tree wh.cond seen_starts out
+            collectTreeFolds R sf tree wh.body seen_starts out
+            when wh.else_body is val eb.
+                collectTreeFolds R sf tree eb seen_starts out
+        .loop_expr lp => do
+            collectTreeFolds R sf tree lp.body seen_starts out
+            when lp.until_cond is val uc.
+                collectTreeFolds R sf tree uc seen_starts out
+            when lp.else_body is val eb.
+                collectTreeFolds R sf tree eb seen_starts out
+        .callable c => do
+            collectTreeFolds R sf tree c.params seen_starts out
+            when c.ret_ty is val rt.
+                collectTreeFolds R sf tree rt seen_starts out
+            when c.eff_row is val er.
+                collectTreeFolds R sf tree er seen_starts out
+            when c.body is val b.
+                collectTreeFolds R sf tree b seen_starts out
+        .newtype_expr nt => do
+            collectTreeFolds R sf tree nt.underlying seen_starts out
+            when nt.with_decls is val wd.
+                collectTreeFolds R sf tree wd seen_starts out
+        .iface_like iface => do
+            collectTreeFolds R sf tree iface.header_args seen_starts out
+            collectTreeFolds R sf tree iface.header_with seen_starts out
+            collectTreeFolds R sf tree iface.body seen_starts out
+            when iface.trailing_with is val tw.
+                collectTreeFolds R sf tree tw seen_starts out
+
+public computeSelectionRanges = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile R)
+    source_id: ids/SourceId
+    positions: ptr $Rp slice pos/Position
+    encoding: pos/Encoding
+-> /mem/ArrayList R (proto/SelectionRange R)
+    with [/mem/Read Rsf, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        ast_opt = parseSourceToAstOpt R source_id sf
+        match ast_opt.
+            null => do
+                no_tree : opt ptr R (ast/AstTree R) = null
+                computeSelectionRangesFromAstOpt R sf no_tree positions encoding
+            val tree_val => do
+                tree = local tree_val
+                defer tree.deinit ()
+                computeSelectionRangesFromAst R sf @tree positions encoding
+
+public computeSelectionRangesFromAst = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    positions: ptr $Rp slice pos/Position
+    encoding: pos/Encoding
+-> /mem/ArrayList R (proto/SelectionRange R)
+    with [
+        /mem/Read Rsf
+        /mem/Read Rsrc
+        /mem/Read Rat
+        /mem/Read Ra
+        /mem/Read Rp
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        computeSelectionRangesFromAstOpt R sf tree positions encoding
+
+private computeSelectionRangesFromAstOpt = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree_opt: opt ptr $Rat (ast/AstTree $Ra)
+    positions: ptr $Rp slice pos/Position
+    encoding: pos/Encoding
+-> /mem/ArrayList R (proto/SelectionRange R)
+    with [
+        /mem/Read Rsf
+        /mem/Read Rsrc
+        /mem/Read Rat
+        /mem/Read Ra
+        /mem/Read Rp
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        content = sf.contentSlice ()
+        doc_range = pos/Range{
+            .start = pos/Position{ .line = 0, .character = 0 }
+            .end = pos/byteOffsetToPosition sf content.len encoding
+        }
+
+        results = local (/mem/ArrayList R (proto/SelectionRange R)).empty
+        unwind defer deinitSelRangeList @results
+        results.ensureCapacity positions.len
+
+        pi = local USize 0
+        while pi < positions.len.
+            offset = pos/positionToByteOffset content positions[pi] encoding
+
+            ;; collect containing AST spans from outermost to innermost
+            chain = local (/mem/ArrayList R pos/Range).empty
+            defer chain.deinit ()
+            chain.append doc_range
+
+            when tree_opt is val tree.
+                rcount = tree.rootCount ()
+                ri = local USize 0
+                while ri < rcount.
+                    root_aid = tree.rootAt ri
+                    when spanContainsOffset (tree.nodeAt root_aid).span offset.
+                        collectContainingRanges sf tree root_aid offset encoding @chain
+                        break
+                    ri <- ri + 1
+
+            ;; build parent-linked list from outermost (index 0) down to innermost (last)
+            csl = chain.slice ()
+            cur = local (proto/SelectionRange R){
+                .range = csl[0]
+                .parent = null
+            }
+            unwind defer cur.deinit ()
+
+            ci = local USize 1
+            while ci < csl.len.
+                r = csl[ci]
+                unless rangesEqual cur.range r.
+                    parent_node = /mem/create R (proto/SelectionRange R)
+                    parent_node.* <- cur
+                    cur <- (proto/SelectionRange R){
+                        .range = r
+                        .parent = parent_node
+                    }
+                ci <- ci + 1
+
+            results.append cur
+            pi <- pi + 1
+
+        results
+
+private spanWidthU32 = fun s: sp/Span -> U32.
+    if sp/isSentinelSpan s or s.end < s.start. U32 0xFFFFFFFF else s.end - s.start
+
+private pickNarrowerChild = fun
+    tree: ptr $Rat (ast/AstTree $Ra)
+    cur_best: opt ids/AstId
+    cand: ids/AstId
+    offset: USize
+-> opt ids/AstId with [/mem/Read Rat, /mem/Read Ra].
+    c_sp = (tree.nodeAt cand).span
+    unless spanContainsOffset c_sp offset. return cur_best
+    match cur_best.
+        null => cand
+        val b => if spanWidthU32 c_sp < spanWidthU32 (tree.nodeAt b).span. cand else b
+
+private checkContainingChild = fun
+    tree: ptr $Rat (ast/AstTree $Ra)
+    cand: ids/AstId
+    offset: USize
+-> opt ids/AstId with [/mem/Read Rat, /mem/Read Ra].
+    if spanContainsOffset (tree.nodeAt cand).span offset. cand else null
+
+private findContainingInRange = fun
+    tree: ptr $Rat (ast/AstTree $Ra)
+    rng: ids/IdRange
+    offset: USize
+-> opt ids/AstId with [/mem/Read Rat, /mem/Read Ra].
+    kids = tree.childSlice rng
+    best = local (opt ids/AstId) null
+    i = local USize 0
+    while i < kids.len.
+        best <- pickNarrowerChild tree best kids[i] offset
+        i <- i + 1
+    best
+
+private findFirstContainingChild = fun
+    tree: ptr $Rat (ast/AstTree $Ra)
+    aid: ids/AstId
+    offset: USize
+-> opt ids/AstId with [/mem/Read Rat, /mem/Read Ra].
+    node = tree.nodeAt aid
+    match node.kind.
+        .name _ | .builtin_con _ | .parent_scope _ | .package_scope _ | .root_scope _ => null
+        .integer _ | .float_lit _ | .codepoint _ | .string_lit _ => null
+        .unit _ | .undef _ | .null_lit _ | .bool_true _ | .bool_false _ | .trap _ | .unreachable_expr _ => null
+
+        .symbol c | .enumerant c | .infer c | .erase c | .use_expr c =>
+            checkContainingChild tree c offset
+        .public_vis c | .private_vis c | .protected_vis c | .test_vis c =>
+            checkContainingChild tree c offset
+        .local_expr c | .shared_expr c | .impl_expr c | .val_expr c | .unwrap_expr c | .deref_expr c | .addr_expr c | .select_expr c =>
+            checkContainingChild tree c offset
+        .struct_ty c | .union_ty c | .enum_ty c | .opt_ty c | .ptr_ty c | .vec_ty c | .array_ty c | .slice_ty c | .buffer_ty c =>
+            checkContainingChild tree c offset
+        .splat_prefix c | .splat_postfix c =>
+            checkContainingChild tree c offset
+        .unary_op u =>
+            checkContainingChild tree u.operand offset
+
+        .decl p | .def p | .assign p | .arm p | .pat_or p | .type_inter p | .is_expr p | .in_expr p => do
+            when checkContainingChild tree p.lhs offset is val hit. return hit
+            checkContainingChild tree p.rhs offset
+        .catch_expr p | .orelse_expr p | .path_select p | .member_select p | .sub_select p => do
+            when checkContainingChild tree p.lhs offset is val hit. return hit
+            checkContainingChild tree p.rhs offset
+        .binary_op b => do
+            when checkContainingChild tree b.lhs offset is val hit. return hit
+            checkContainingChild tree b.rhs offset
+
+        .het_list r | .hom_list r | .table r | .app r | .block r | .external r | .return_expr r | .unwind_expr r =>
+            findContainingInRange tree r offset
+
+        .label_expr l => do
+            when checkContainingChild tree l.region_label offset is val hit. return hit
+            when l.body is val b.
+                return checkContainingChild tree b offset
+            null
+        .jump_expr j => do
+            when j.label is val l.
+                when checkContainingChild tree l offset is val hit. return hit
+            findContainingInRange tree j.args offset
+        .defer_expr d => do
+            best = local (opt ids/AstId) null
+            when d.filter is val flt. best <- pickNarrowerChild tree best flt offset
+            pickNarrowerChild tree best d.body offset
+        .where_expr wh => do
+            best = local pickNarrowerChild tree null wh.body offset
+            when findContainingInRange tree wh.arms offset is val hit.
+                return pickNarrowerChild tree best hit offset
+            best
+        .if_expr ie => do
+            best = local pickNarrowerChild tree null ie.cond offset
+            best <- pickNarrowerChild tree best ie.then_body offset
+            pickNarrowerChild tree best ie.else_body offset
+        .guard_expr g => do
+            best = local pickNarrowerChild tree null g.cond offset
+            pickNarrowerChild tree best g.body offset
+        .match_expr m => do
+            best = local pickNarrowerChild tree null m.scrutinee offset
+            pickNarrowerChild tree best m.body offset
+        .while_expr wh => do
+            best = local pickNarrowerChild tree null wh.cond offset
+            best <- pickNarrowerChild tree best wh.body offset
+            when wh.else_body is val eb.
+                return pickNarrowerChild tree best eb offset
+            best
+        .loop_expr lp => do
+            best = local pickNarrowerChild tree null lp.body offset
+            when lp.until_cond is val uc. best <- pickNarrowerChild tree best uc offset
+            when lp.else_body is val eb. best <- pickNarrowerChild tree best eb offset
+            best
+        .callable c => do
+            best = local pickNarrowerChild tree null c.params offset
+            when c.ret_ty is val rt. best <- pickNarrowerChild tree best rt offset
+            when c.eff_row is val er. best <- pickNarrowerChild tree best er offset
+            when c.body is val b. best <- pickNarrowerChild tree best b offset
+            best
+        .newtype_expr nt => do
+            best = local pickNarrowerChild tree null nt.underlying offset
+            when nt.with_decls is val wd. best <- pickNarrowerChild tree best wd offset
+            best
+        .iface_like iface => do
+            best = local pickNarrowerChild tree null iface.header_args offset
+            best <- pickNarrowerChild tree best iface.header_with offset
+            best <- pickNarrowerChild tree best iface.body offset
+            when iface.trailing_with is val tw. best <- pickNarrowerChild tree best tw offset
+            best
+
+private collectContainingRanges = fun
+    sf: ptr $Rsf (sp/SourceFile $Rsrc)
+    tree: ptr $Rat (ast/AstTree $Ra)
+    aid: ids/AstId
+    offset: USize
+    encoding: pos/Encoding
+    out: ptr $Ro (/mem/ArrayList $R pos/Range)
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rsrc
+    /mem/Read Rat
+    /mem/Read Ra
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    cur = local aid
+    loop do
+        node = tree.nodeAt cur
+        out.append (pos/sourceSpanToLspRange sf node.span encoding)
+        match findFirstContainingChild tree cur offset.
+            val next_aid => cur <- next_aid
+            null => break
+
+test syntax_features_document_symbols = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        src = "public Point = struct {\n    .x: I32\n    .y: I32\n}\nFlow = enum { .continue, .stop }\nBox = newtype struct { .val: I32 } with\n    get = fun self: Self -> I32. self.val\npublic add = fun a: I32, b: I32 -> I32. a + b\n"
+        sf = local (sp/SourceFile 'C).init "test.tess" src
+        defer sf.deinit ()
+        sid = ids/SourceId.fromUSize 0
+
+        syms = local computeDocumentSymbols 'C @sf sid .utf16
+        defer deinitDocSymList @syms
+
+        sl = syms.slice ()
+        /testing/expectEqual (USize 4) sl.len
+
+        ;; Point (struct with fields x, y)
+        /testing/expect. /str/eql (sl[0].name.slice ()) "Point"
+        /testing/expectEqual proto/sym_struct sl[0].kind
+        p_kids = sl[0].children.slice ()
+        /testing/expectEqual (USize 2) p_kids.len
+        /testing/expect. /str/eql (p_kids[0].name.slice ()) "x"
+        /testing/expectEqual proto/sym_field p_kids[0].kind
+        /testing/expect. /str/eql (p_kids[1].name.slice ()) "y"
+
+        ;; Flow (enum with variants continue, stop)
+        /testing/expect. /str/eql (sl[1].name.slice ()) "Flow"
+        /testing/expectEqual proto/sym_enum sl[1].kind
+        f_kids = sl[1].children.slice ()
+        /testing/expectEqual (USize 2) f_kids.len
+        /testing/expect. /str/eql (f_kids[0].name.slice ()) "continue"
+        /testing/expectEqual proto/sym_enum_member f_kids[0].kind
+
+        ;; Box (newtype with inner field val + method get)
+        /testing/expect. /str/eql (sl[2].name.slice ()) "Box"
+        /testing/expectEqual proto/sym_struct sl[2].kind
+        b_kids = sl[2].children.slice ()
+        /testing/expectEqual (USize 2) b_kids.len
+        /testing/expect. /str/eql (b_kids[0].name.slice ()) "val"
+        /testing/expect. /str/eql (b_kids[1].name.slice ()) "get"
+        /testing/expectEqual proto/sym_method b_kids[1].kind
+
+        ;; add (function)
+        /testing/expect. /str/eql (sl[3].name.slice ()) "add"
+        /testing/expectEqual proto/sym_function sl[3].kind
+
+test syntax_features_semantic_tokens = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        src = ";; header\npublic demo = fun a: I32, b: I32 -> I32.\n    x = /refl/convert (U32 4)\n    d = a / b\n    fl = .continue\n    sym = 'Tag\n    p: opt ptr 'C U8 = null\n    :'S do\n        v = /unsafe/eraseAction x\n        v + d\n"
+        sf = local (sp/SourceFile 'C).init "p2.tess" src
+        defer sf.deinit ()
+        sid = ids/SourceId.fromUSize 0
+
+        data = local computeSemanticTokensSyntax 'C @sf sid .utf16
+        defer data.deinit ()
+        ds = data.slice ()
+        /testing/expect. ds.len > 0
+        /testing/expectEqual (USize 0) (ds.len % 5)
+
+        line = local U32 0
+        col = local U32 0
+        saw_comment = local false
+        saw_refl_ns = local false
+        saw_convert_kw = local false
+        saw_div_op = local false
+        saw_enum_use = local false
+        saw_sym = local false
+        saw_reg_c = local false
+        saw_reg_lbl = local false
+        saw_unsafe_ns = local false
+        saw_unsafe_leaf = local false
+
+        i = local USize 0
+        while i + 4 < ds.len.
+            dl = ds[i]
+            dc = ds[i + 1]
+            tlen = ds[i + 2]
+            tt = ds[i + 3]
+            tmod = ds[i + 4]
+            line <- line + dl
+            col <- if dl == 0. col + dc else dc
+
+            if line == 0 and col == 0 and tlen == 9.
+                /testing/expectEqual proto/tok_comment tt
+                saw_comment <- true
+            else if line == 2 and col == 8 and tlen == 6.
+                /testing/expectEqual proto/tok_namespace tt
+                saw_refl_ns <- true
+            else if line == 2 and col == 14 and tlen == 7.
+                /testing/expectEqual proto/tok_keyword tt
+                /testing/expect. tmod band proto/mod_default_library != 0
+                saw_convert_kw <- true
+            else if line == 3 and col == 10 and tlen == 1.
+                /testing/expectEqual proto/tok_operator tt
+                saw_div_op <- true
+            else if line == 4 and col == 9 and tlen == 9.
+                /testing/expectEqual proto/tok_enum_member tt
+                saw_enum_use <- true
+            else if line == 5 and col == 10 and tlen == 4.
+                /testing/expectEqual proto/tok_symbol tt
+                saw_sym <- true
+            else if line == 6 and col == 15 and tlen == 2.
+                /testing/expectEqual proto/tok_region tt
+                saw_reg_c <- true
+            else if line == 7 and col == 4 and tlen == 3.
+                /testing/expectEqual proto/tok_region tt
+                saw_reg_lbl <- true
+            else if line == 8 and col == 12 and tlen == 8.
+                /testing/expectEqual proto/tok_unsafe tt
+                /testing/expect. tmod band proto/mod_default_library != 0
+                saw_unsafe_ns <- true
+            else when line == 8 and col == 20 and tlen == 11.
+                /testing/expectEqual proto/tok_unsafe tt
+                /testing/expect. tmod band proto/mod_default_library != 0
+                saw_unsafe_leaf <- true
+            i <- i + 5
+
+        /testing/expect saw_comment
+        /testing/expect saw_refl_ns
+        /testing/expect saw_convert_kw
+        /testing/expect saw_div_op
+        /testing/expect saw_enum_use
+        /testing/expect saw_sym
+        /testing/expect saw_reg_c
+        /testing/expect saw_reg_lbl
+        /testing/expect saw_unsafe_ns
+        /testing/expect saw_unsafe_leaf
+
+test syntax_features_folding_and_selection = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        src = ";; line 0\n;; line 1\nPoint = struct {\n    .x: I32\n    .y: I32\n}\nadd = fun a: I32, b: I32 -> I32.\n    a + b\n"
+        sf = local (sp/SourceFile 'C).init "fold.tess" src
+        defer sf.deinit ()
+        sid = ids/SourceId.fromUSize 0
+
+        folds = local computeFoldingRanges 'C @sf sid
+        defer deinitFoldList @folds
+        fsl = folds.slice ()
+        /testing/expect. fsl.len >= 3
+        ;; comment fold on lines 0..1
+        /testing/expectEqual (U32 0) fsl[0].start_line
+        /testing/expectEqual (U32 1) fsl[0].end_line
+        match fsl[0].kind.
+            val fk => do
+                fkl = local fk
+                /testing/expect. /str/eql (fkl.slice ()) "comment"
+            null => /testing/expect false
+
+        ;; selectionRange on `a` in `    a + b` (line 7, char 4)
+        qpos = local [pos/Position{ .line = 7, .character = 4 }]
+        sels = local computeSelectionRanges 'C @sf sid qpos[0 ..< 1] .utf16
+        defer deinitSelRangeList @sels
+        ssl = sels.slice ()
+        /testing/expectEqual (USize 1) ssl.len
+        ;; innermost selection should be `a` (7:4..7:5)
+        /testing/expectEqual (U32 7) ssl[0].range.start.line
+        /testing/expectEqual (U32 4) ssl[0].range.start.character
+        /testing/expectEqual (U32 5) ssl[0].range.end.character
+        ;; must have a parent chain reaching the document range
+        /testing/expect. ssl[0].parent != null
+
+test syntax_features_semantic_tokens_with_sidx = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        ;; line 0: "E = enum { .a = 1 }\n"        (.a -> bytes 11..13, `a` at 12..13)
+        ;; line 1: ":'S do\n"                     (`:'S` -> bytes 20..23, `S` at 22..23)
+        ;; line 2: "    p: ptr 'MyR U8 = null\n"   (`'MyR` -> bytes 38..42, `MyR` at 39..42)
+        ;; line 3: "    self.x\n"                 (`self` omitted, `x` at 57..58)
+        src = "E = enum { .a = 1 }\n:'S do\n    p: ptr 'MyR U8 = null\n    self.x\n"
+        sf = local (sp/SourceFile 'C).init "sidx.tess" src
+        defer sf.deinit ()
+        sid = ids/SourceId.fromUSize 0
+
+        interner = local (/mem/StringInterner 'C).empty
+        defer interner.deinit ()
+        pool = local (tir/TermPool 'C).init ()
+        defer pool.deinit ()
+        si = local (sidx/SemanticIndex 'C).empty
+        defer si.deinit ()
+
+        ;; Register `.a` as enum_variant decl at 12..13
+        _ = si.addDef sidx/Def{
+            .name = interner.intern "a"
+            .kind = .enum_variant
+            .origin = sp/SourceSpan{ .source = sid, .span = sp/makeSpan 12 13 }
+            .selection_origin = sp/SourceSpan{ .source = sid, .span = sp/makeSpan 12 13 }
+        }
+
+        ;; Register `S` as region_label decl at 22..23
+        _ = si.addDef sidx/Def{
+            .name = interner.intern "S"
+            .kind = .region_label
+            .origin = sp/SourceSpan{ .source = sid, .span = sp/makeSpan 22 23 }
+            .selection_origin = sp/SourceSpan{ .source = sid, .span = sp/makeSpan 22 23 }
+        }
+
+        ;; Register `MyR` with `ty = Region` (builtin) at 39..42
+        _ = si.addDef sidx/Def{
+            .name = interner.intern "MyR"
+            .kind = .variable
+            .ty = pool.builtinTerm .region
+            .origin = sp/SourceSpan{ .source = sid, .span = sp/makeSpan 39 42 }
+            .selection_origin = sp/SourceSpan{ .source = sid, .span = sp/makeSpan 39 42 }
+        }
+
+        data = local computeSemanticTokens 'C @sf sid @si @interner @pool .utf16
+        defer data.deinit ()
+        ds = data.slice ()
+        /testing/expect. ds.len > 0
+        /testing/expectEqual (USize 0) (ds.len % 5)
+
+        line = local U32 0
+        col = local U32 0
+        saw_enum_decl = local false
+        saw_label_decl = local false
+        saw_myr_region = local false
+        saw_self = local false
+        saw_field_x = local false
+
+        i = local USize 0
+        while i + 4 < ds.len.
+            dl = ds[i]
+            dc = ds[i + 1]
+            tlen = ds[i + 2]
+            tt = ds[i + 3]
+            tmod = ds[i + 4]
+            line <- line + dl
+            col <- if dl == 0. col + dc else dc
+
+            if line == 0 and col == 11 and tlen == 2.
+                /testing/expectEqual proto/tok_enum_member tt
+                /testing/expect. tmod band proto/mod_declaration != 0
+                saw_enum_decl <- true
+            else if line == 1 and col == 0 and tlen == 3.
+                /testing/expectEqual proto/tok_region tt
+                /testing/expect. tmod band proto/mod_declaration != 0
+                saw_label_decl <- true
+            else if line == 2 and col == 11 and tlen == 4.
+                /testing/expectEqual proto/tok_region tt
+                saw_myr_region <- true
+            else if line == 3 and col == 4 and tlen == 4.
+                saw_self <- true
+            else when line == 3 and col == 9 and tlen == 1.
+                /testing/expectEqual proto/tok_property tt
+                saw_field_x <- true
+            i <- i + 5
+
+        /testing/expect saw_enum_decl
+        /testing/expect saw_label_decl
+        /testing/expect saw_myr_region
+        /testing/expectFalse saw_self
+        /testing/expect saw_field_x
+
+test syntax_features_shebang_tokens_and_folding = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        src = "#!/usr/bin/env -S tess run\n;; header comment\npublic x : I32 = 1\n"
+        sf = local (sp/SourceFile 'C).init "script.tess" src
+        defer sf.deinit ()
+        sid = ids/SourceId.fromUSize 0
+
+        data = local computeSemanticTokensSyntax 'C @sf sid .utf16
+        defer data.deinit ()
+        ds = data.slice ()
+        /testing/expect. ds.len >= 10
+        ;; Token 0: shebang at line 0, col 0, len 26 -> tok_comment
+        /testing/expectEqual (U32 0) ds[0]
+        /testing/expectEqual (U32 0) ds[1]
+        /testing/expectEqual (U32 26) ds[2]
+        /testing/expectEqual proto/tok_comment ds[3]
+        ;; Token 1: `;; header comment` at line 1, col 0, len 17 -> tok_comment
+        /testing/expectEqual (U32 1) ds[5]
+        /testing/expectEqual (U32 0) ds[6]
+        /testing/expectEqual (U32 17) ds[7]
+        /testing/expectEqual proto/tok_comment ds[8]
+
+        ;; Shebang on line 0 must NOT merge with line 1's `;;` into a comment folding range
+        folds = local computeFoldingRanges 'C @sf sid
+        defer deinitFoldList @folds
+        /testing/expectEqual (USize 0) (folds.len ())

@@ -1,0 +1,1607 @@
+;;; Pattern elaboration (`is`, `match`, `patt`) and Maranget exhaustiveness checking
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+ast = ~/text/ast
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+sem = ~/sema/tc/sem
+tc = ~/sema/tc/tc
+ctx = ~/sema/elab/ctx
+types = ~/sema/elab/types
+fun_e = ~/sema/elab/fun
+expr_e = ~/sema/elab/expr
+ref = ~/sema/elab/refine
+
+private pushExPatList = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    items: ptr $Rs slice ctx/ExPatId
+-> ids/IdRange with [/mem/Read Rs, /mem/ReadWrite Re, /mem/ReadWrite Rx, /mem/Alloc Re, /ctrl/Err].
+    start = /instr/castWrap U32 (c.ex_pat_children.len ())
+    i = local USize 0
+    while i < items.len.
+        c.ex_pat_children.append items[i]
+        i <- i + 1
+    ids/IdRange{ .start = start, .len = /instr/castWrap U32 items.len }
+
+private pushFieldExPatList = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    items: ptr $Rs slice ctx/FieldExPat
+-> ids/IdRange with [/mem/Read Rs, /mem/ReadWrite Re, /mem/ReadWrite Rx, /mem/Alloc Re, /ctrl/Err].
+    start = /instr/castWrap U32 (c.ex_pat_fields.len ())
+    i = local USize 0
+    while i < items.len.
+        c.ex_pat_fields.append items[i]
+        i <- i + 1
+    ids/IdRange{ .start = start, .len = /instr/castWrap U32 items.len }
+
+private pushPatBindingList = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    items: ptr $Rs slice ctx/PatBinding
+-> ids/IdRange with [/mem/Read Rs, /mem/ReadWrite Re, /mem/ReadWrite Rx, /mem/Alloc Re, /ctrl/Err].
+    start = /instr/castWrap U32 (c.pat_bindings.len ())
+    i = local USize 0
+    while i < items.len.
+        c.pat_bindings.append items[i]
+        i <- i + 1
+    ids/IdRange{ .start = start, .len = /instr/castWrap U32 items.len }
+
+private pushSinglePatBinding = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    b: ctx/PatBinding
+-> ids/IdRange with [/mem/ReadWrite Re, /mem/ReadWrite Rx, /mem/Alloc Re, /ctrl/Err].
+    start = /instr/castWrap U32 (c.pat_bindings.len ())
+    c.pat_bindings.append b
+    ids/IdRange{ .start = start, .len = 1 }
+
+private tableIsClosed = fun p: ptr $Rdb (tir/TermPool $Rd), tbl: ids/TermId -> Bool
+    with [/mem/Read Rdb, /mem/Read Rd].
+        match p.getNode tbl.
+            .table td => td.splice_count == 0
+            _ => false
+
+private tableLen = fun p: ptr $Rdb (tir/TermPool $Rd), tbl: ids/TermId -> USize
+    with [/mem/Read Rdb, /mem/Read Rd].
+        match p.getNode tbl.
+            .table td => USize td.keys.len
+            _ => 0
+
+private tryInferComptimePattern = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+-> opt ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    snap = c.tc.saveSlots ()
+    res_opt : opt ctx/ElabResult = dg/suppressDiags Rd. fun ().
+        r_inner : opt ctx/ElabResult = (ctx/inferExpr c aid) catch null
+        r_inner
+    when res_opt is val r.
+        when ctx/isPatternValueType c r.ty.
+            return r
+    c.tc.restoreSlots snap
+    null
+
+private inferPatternPrefixInner = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    ops: ptr $Rs slice ids/AstId
+-> opt ctx/ElabResult with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    callee = ctx/inferExpr c ops[0]
+    callee_val = ctx/readPlaceResult c (ctx/spanOf c ops[0]) callee
+    callee_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth callee_val.ty)
+    ps_opt = tc/asPiSem c.tc callee_sem
+    if ps_opt is val ps.
+        prefix_args = ops[1 ..< (ops.len - 1)]
+        applied = expr_e/applyPi c span callee_val.term ps.env ps.term callee_val.effects null prefix_args
+        applied
+    else
+        null
+
+private tryInferComptimePatternPrefix = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    ops: ptr $Rs slice ids/AstId
+-> opt ctx/ElabResult with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    when ops.len < 2. return null
+    snap = c.tc.saveSlots ()
+    res_opt : opt ctx/ElabResult = dg/suppressDiags Rd. fun ().
+        (inferPatternPrefixInner c span ops) catch null
+    when res_opt is val r.
+        when ctx/isPatternValueType c r.ty.
+            return r
+    c.tc.restoreSlots snap
+    null
+
+private applyPattExtractor = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    ext_res: ctx/ElabResult
+    sub_pat_ast: opt ids/AstId
+    scrutinee_ty: ids/TermId
+-> ctx/ElaboratedPat with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    ctx/checkComptimeEffects c span ext_res.effects
+
+    ext_ty = tc/whnf c.tc c.sem_env c.depth ext_res.ty
+    in_ty = local ids/TermId.invalid
+    out_ty = local ids/TermId.invalid
+    patt_eff_val = local ctx/emptyRow c
+    imp_args = local (/mem/ArrayList Re ids/TermId).empty
+    defer imp_args.deinit ()
+
+    handled_ext = local false
+    when p.asBuiltinApp ext_ty is val ba.
+        when ba.builtin == .pattern and ba.args.len == 3.
+            in_ty <- ba.args[0]
+            out_ty <- ba.args[1]
+            patt_eff_val <- ba.args[2]
+            handled_ext <- true
+
+    unless handled_ext.
+        match p.getNode ext_ty.
+            .pi pd => do
+                ins = p.getArgs pd.inputs
+                intys = p.getArgs pd.input_types
+                eval_imp = local (/mem/ArrayList Re ids/SemId).empty
+                defer eval_imp.deinit ()
+                i = local USize 0
+                while i < ins.len.
+                    pv = ins[i]
+                    vd = p.asVar pv orelse ctx/failWithTerm c span "expected pattern extractor, got " ext_ty ""
+                    when not vd.has_config or vd.implicity != .implicit.
+                        ctx/failWithTerm c span "expected pattern extractor, got " ext_ty ""
+                    p_env = c.tc.sem_pool.pushFrame c.sem_env (eval_imp.slice ())
+                    p_ty = tc/quote c.tc p_env c.depth (tc/eval c.tc p_env c.depth intys[i])
+                    m = c.tc.freshMeta c.depth p_ty
+                    imp_args.append m
+                    eval_imp.append (tc/eval c.tc c.sem_env c.depth m)
+                    i <- i + 1
+                full_env = c.tc.sem_pool.pushFrame c.sem_env (eval_imp.slice ())
+                inst_res = tc/quote c.tc full_env c.depth (tc/eval c.tc full_env c.depth pd.result)
+                match p.asBuiltinApp inst_res.
+                    val ba => do
+                        when ba.builtin != .pattern or ba.args.len != 3.
+                            ctx/failWithTerm c span "expected pattern extractor, got " inst_res ""
+                        in_ty <- ba.args[0]
+                        out_ty <- ba.args[1]
+                        patt_eff_val <- ba.args[2]
+                        handled_ext <- true
+                    null => ctx/failWithTerm c span "expected pattern extractor, got " inst_res ""
+            _ => ctx/failWithTerm c span "expected pattern extractor of type 'patt In -> Out', got " ext_ty ""
+
+    st_in = tc/constrain c.tc c.sem_env c.depth scrutinee_ty in_ty
+    when st_in != .ok.
+        ctx/failUnify c span st_in in_ty scrutinee_ty
+
+    final_out_ty = tc/whnf c.tc c.sem_env c.depth (tc/finalizeMetas c.tc out_ty c.depth)
+    final_ext = tc/finalizeMetas c.tc ext_res.term c.depth
+    imp_slice = imp_args.slice ()
+    k = local USize 0
+    while k < imp_slice.len.
+        imp_slice[k] <- tc/finalizeMetas c.tc imp_slice[k] c.depth
+        k <- k + 1
+    imp_args_arr = p.makeArray (imp_args.slice ())
+
+    ;; Propagate all non-Reject effects declared in `Pattern(In, Out, Effects)` directly from the type
+    norm_patt_eff = tc/whnf c.tc c.sem_env c.depth (tc/finalizeMetas c.tc patt_eff_val c.depth)
+    eff_row_raw = match p.getNode norm_patt_eff.
+        .row _ => norm_patt_eff
+        _ => p.rowPutTail (ctx/emptyRow c) norm_patt_eff
+    ext_effects = ctx/stripRejectFromRow c eff_row_raw
+
+    ;; Inspect underlying `Function` (if statically known) to determine irrefutability
+    is_irrefutable = local false
+    resolved_ext = local ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth final_ext)
+    inspect_imp = local (/mem/ArrayList Re ids/TermId).empty
+    defer inspect_imp.deinit ()
+    ci = local USize 0
+    while ci < imp_args.len ().
+        inspect_imp.append (imp_args.slice ())[ci]
+        ci <- ci + 1
+
+    when p.asOpApp resolved_ext is val oa.
+        when oa.op == .patt_inst and oa.args.len == 3.
+            resolved_ext <- ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth oa.args[0])
+            arr_t = oa.args[1]
+            match p.getNode arr_t.
+                .array ar => do
+                    inspect_imp.clear ()
+                    ae = p.getArgs ar
+                    aj = local USize 0
+                    while aj < ae.len.
+                        inspect_imp.append ae[aj]
+                        aj <- aj + 1
+                _ => ()
+
+    match p.getNode resolved_ext.
+        .fix fx => do
+            match p.getNode fx.group.
+                .rec_group rg => do
+                    bs = p.getArgs rg.bodies
+                    when USize fx.index < bs.len.
+                        resolved_ext <- bs[USize fx.index]
+                _ => ()
+        _ => ()
+
+    match p.getNode resolved_ext.
+        .func fd => do
+            match p.getNode fd.ty.
+                .pi fpd => do
+                    n_in = (p.getArgs fpd.inputs).len
+                    sem_frame = local (/mem/ArrayList Re ids/SemId).empty
+                    defer sem_frame.deinit ()
+                    rigid_frame = local (/mem/ArrayList Re ids/SemId).empty
+                    defer rigid_frame.deinit ()
+                    imp_s = inspect_imp.slice ()
+                    fi = local USize 0
+                    while fi < n_in.
+                        r_sem = c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 fi)
+                        rigid_frame.append r_sem
+                        if fi < imp_s.len.
+                            sem_frame.append (tc/eval c.tc c.sem_env c.depth imp_s[fi])
+                        else
+                            sem_frame.append r_sem
+                        fi <- fi + 1
+                    fn_env = c.tc.sem_pool.pushFrame c.sem_env (sem_frame.slice ())
+                    fn_ctx_row = tc/quoteRow c.tc fn_env (c.depth + 1) fpd.context
+                    has_reject = local false
+                    has_tails = local false
+                    match p.getNode fn_ctx_row.
+                        .row rd => do
+                            elems = p.setSlice rd.elements
+                            ei = local USize 0
+                            while ei < elems.len.
+                                when ctx/isRejectEffect c elems[ei].
+                                    has_reject <- true
+                                    break
+                                ei <- ei + 1
+                            has_tails <- (p.setSlice rd.tails).len > 0
+                        _ => ()
+                    raw_ret = tc/whnf c.tc fn_env (c.depth + 1) (c.tc.deepZonk fpd.result)
+                    returns_opt = match p.asBuiltinApp raw_ret.
+                        val rb => rb.builtin == .optional and rb.args.len == 1
+                        null => false
+                    is_irrefutable <- not has_reject and not returns_opt and not has_tails
+                _ => ()
+        _ => ()
+
+    sub_pat = match sub_pat_ast.
+        val st => elabPatternTreeEx c st final_out_ty false
+        null => ctx/ElaboratedPat{
+            .ir = p.opTerm .pat_wildcard
+            .ex_pat = ctx/pushExPat c (.wildcard ())
+            .bindings = ids/empty_range
+            .effects = ctx/emptyRow c
+        }
+
+    ir_args = local (array 4 ids/TermId) [final_ext, imp_args_arr, sub_pat.ir, final_out_ty]
+    ir = p.makeOpApp .patt_apply ir_args[0 ..< 4]
+    combined_effects = p.rowUnion ext_effects sub_pat.effects
+    sub_is_wild = match ctx/exPatAt c sub_pat.ex_pat.
+        .wildcard _ => true
+        _ => false
+    ex_pat_id = if is_irrefutable and sub_is_wild.
+        ctx/pushExPat c (.wildcard ())
+    else
+        ctx/pushExPat c (.opaque_pat ())
+
+    ctx/ElaboratedPat{
+        .ir = ir
+        .ex_pat = ex_pat_id
+        .bindings = sub_pat.bindings
+        .effects = combined_effects
+    }
+
+private isU8Type = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    ty_in: ids/TermId
+-> Bool with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    ty = tc/whnf c.tc c.sem_env c.depth ty_in
+    ba = match p.asBuiltinApp ty.
+        val b => b
+        null => return false
+    when ba.builtin != .bit_int or ba.args.len != 2. return false
+    signed = match p.asBool ba.args[0].
+        val s => s
+        null => return false
+    bits = match p.asInt ba.args[1].
+        val b => b
+        null => return false
+    not signed and bits == I256 8
+
+private checkDuplicateBindings = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    existing: ptr $Rs slice ctx/PatBinding
+    added_range: ids/IdRange
+-> () with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    all_b = c.pat_bindings.slice ()
+    ai = local USize 0
+    while ai < USize added_range.len.
+        nb = all_b[USize added_range.start + ai]
+        ei = local USize 0
+        while ei < existing.len.
+            when existing[ei].name == nb.name.
+                ctx/fail c span "duplicate pattern binding"
+            ei <- ei + 1
+        ai <- ai + 1
+
+private appendPatBindings = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    dst: ptr $Rb (/mem/ArrayList Re ctx/PatBinding)
+    src_range: ids/IdRange
+-> () with [/mem/ReadWrite Rb, /mem/ReadWrite Re, /mem/ReadWrite Rx, /mem/Alloc Re, /ctrl/Err].
+    all_b = c.pat_bindings.slice ()
+    i = local USize 0
+    while i < USize src_range.len.
+        dst.append all_b[USize src_range.start + i]
+        i <- i + 1
+
+public elabPatternTree = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    pat_aid: ids/AstId
+    scrutinee_ty_in: ids/TermId
+-> ctx/ElaboratedPat with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    elabPatternTreeEx c pat_aid scrutinee_ty_in false
+
+public elabPatternTreeEx = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    pat_aid: ids/AstId
+    scrutinee_ty_in: ids/TermId
+    allow_untagged_union: Bool
+-> ctx/ElaboratedPat with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c pat_aid
+    span = nd.span
+    scrutinee_ty = tc/whnf c.tc c.sem_env c.depth scrutinee_ty_in
+    empty_eff = ctx/emptyRow c
+
+    match nd.kind.
+        .name => do
+            sl = ctx/cleanIdentSlice c pat_aid
+            when /str/eql sl "_".
+                return ctx/ElaboratedPat{
+                    .ir = p.opTerm .pat_wildcard
+                    .ex_pat = ctx/pushExPat c (.wildcard ())
+                    .bindings = ids/empty_range
+                    .effects = empty_eff
+                }
+            nm = c.db.intern sl
+            when ctx/lookup c nm is val b.
+                when ctx/isPatternValueType c b.ty.
+                    ext_res = expr_e/inferName c pat_aid
+                    return applyPattExtractor c span ext_res null scrutinee_ty
+            br = pushSinglePatBinding c ctx/PatBinding{ .name = nm, .ty = scrutinee_ty, .span = span }
+            ctx/ElaboratedPat{
+                .ir = p.makeIdent nm
+                .ex_pat = ctx/pushExPat c (.wildcard ())
+                .bindings = br
+                .effects = empty_eff
+            }
+
+        .unit => do
+            unwrapped = ctx/unwrapStructType c scrutinee_ty
+            unit_t = p.builtinTerm .unit
+            st = tc/constrain c.tc c.sem_env c.depth unit_t unwrapped
+            when st != .ok.
+                ctx/failUnify c span st scrutinee_ty unit_t
+            ctx/ElaboratedPat{
+                .ir = unit_t
+                .ex_pat = ctx/pushExPat c (.wildcard ())
+                .bindings = ids/empty_range
+                .effects = empty_eff
+            }
+
+        .het_list rng => do
+            ops = (ctx/astTree c).childSlice rng
+            when ops.len == 0.
+                unwrapped = ctx/unwrapStructType c scrutinee_ty
+                unit_t = p.builtinTerm .unit
+                st = tc/constrain c.tc c.sem_env c.depth unit_t unwrapped
+                when st != .ok.
+                    ctx/failUnify c span st scrutinee_ty unit_t
+                return ctx/ElaboratedPat{
+                    .ir = unit_t
+                    .ex_pat = ctx/pushExPat c (.wildcard ())
+                    .bindings = ids/empty_range
+                    .effects = empty_eff
+                }
+            ;; Tuple destructuring pattern: `(p0,)` or `(p0, p1, ...)`
+            ctx/checkNewtypeInnerVisibility c span scrutinee_ty
+            unwrapped = ctx/unwrapStructType c scrutinee_ty
+            fields_tid = match ctx/structFields c unwrapped.
+                val ft => ft
+                null => ctx/failWithTerm c span "tuple pattern requires tuple type, got " scrutinee_ty ""
+            when not tableIsClosed p fields_tid or tableLen p fields_tid != ops.len.
+                ctx/failWithTerm c span "tuple pattern arity mismatch for type " scrutinee_ty ""
+
+            binds = local (/mem/ArrayList Re ctx/PatBinding).empty
+            defer binds.deinit ()
+            field_ex = local (/mem/ArrayList Re ctx/FieldExPat).empty
+            defer field_ex.deinit ()
+            pat_tbl = local p.term_empty_table
+            pat_effects = local empty_eff
+
+            idx = local USize 0
+            while idx < ops.len.
+                key = p.makeInt (I256 idx)
+                fty = match p.tableGet fields_tid key.
+                    val t => t
+                    null => ctx/failWithTerm c span "tuple pattern requires tuple type, got " scrutinee_ty ""
+                sub = elabPatternTreeEx c ops[idx] fty false
+                checkDuplicateBindings c (ctx/spanOf c ops[idx]) (binds.slice ()) sub.bindings
+                pat_effects <- p.rowUnion pat_effects sub.effects
+                appendPatBindings c @binds sub.bindings
+                field_ex.append ctx/FieldExPat{ .key = key, .pat = sub.ex_pat }
+                pat_tbl <- p.tablePut pat_tbl key sub.ir catch ctx/fail c span "duplicate tuple pattern index"
+                idx <- idx + 1
+
+            fr = pushFieldExPatList c (field_ex.slice ())
+            br = pushPatBindingList c (binds.slice ())
+            ctx/ElaboratedPat{
+                .ir = pat_tbl
+                .ex_pat = ctx/pushExPat c (.record fr)
+                .bindings = br
+                .effects = pat_effects
+            }
+
+        .bool_true => do
+            bool_t = p.builtinTerm .bool_ty
+            st = tc/constrain c.tc c.sem_env c.depth bool_t scrutinee_ty
+            when st != .ok.
+                ctx/failUnify c span st scrutinee_ty bool_t
+            ctx/ElaboratedPat{
+                .ir = p.term_true
+                .ex_pat = ctx/pushExPat c (.bool_lit true)
+                .bindings = ids/empty_range
+                .effects = empty_eff
+            }
+
+        .bool_false => do
+            bool_t = p.builtinTerm .bool_ty
+            st = tc/constrain c.tc c.sem_env c.depth bool_t scrutinee_ty
+            when st != .ok.
+                ctx/failUnify c span st scrutinee_ty bool_t
+            ctx/ElaboratedPat{
+                .ir = p.term_false
+                .ex_pat = ctx/pushExPat c (.bool_lit false)
+                .bindings = ids/empty_range
+                .effects = empty_eff
+            }
+
+        .null_lit => do
+            unwrapped_opt = ctx/unwrapStructType c scrutinee_ty
+            is_opt = match p.asBuiltinApp unwrapped_opt.
+                val ba => ba.builtin == .optional
+                null => false
+            unless is_opt.
+                ctx/failWithTerm c span "'null' pattern requires optional type, got " scrutinee_ty ""
+            null_nm = p.makeIdent (c.db.intern "null")
+            en_args = local (array 1 ids/TermId) [null_nm]
+            null_en = p.makeBuiltinApp .enumerant en_args[0 ..< 1]
+            ctx/ElaboratedPat{
+                .ir = null_en
+                .ex_pat = ctx/pushExPat c (.null_lit ())
+                .bindings = ids/empty_range
+                .effects = empty_eff
+            }
+
+        .val_expr inner_aid => do
+            unwrapped_opt = ctx/unwrapStructType c scrutinee_ty
+            ba = match p.asBuiltinApp unwrapped_opt.
+                val b => b
+                null => ctx/failWithTerm c span "'val' pattern requires optional type, got " scrutinee_ty ""
+            when ba.builtin != .optional or ba.args.len != 1.
+                ctx/failWithTerm c span "'val' pattern requires optional type, got " scrutinee_ty ""
+            inner = elabPatternTreeEx c inner_aid ba.args[0] false
+            unw_args = local (array 1 ids/TermId) [inner.ir]
+            ir = p.makeOpApp .unwrap unw_args[0 ..< 1]
+            ctx/ElaboratedPat{
+                .ir = ir
+                .ex_pat = ctx/pushExPat c (.some_val inner.ex_pat)
+                .bindings = inner.bindings
+                .effects = inner.effects
+            }
+
+        .enumerant tag_aid => do
+            tag_name = ctx/nameFromAst c tag_aid
+            ctx/checkNewtypeInnerVisibility c span scrutinee_ty
+            unwrapped = ctx/unwrapStructType c scrutinee_ty
+            en_args = local (array 1 ids/TermId) [p.makeIdent tag_name]
+            en_val = p.makeBuiltinApp .enumerant en_args[0 ..< 1]
+
+            when p.asBuiltinApp unwrapped is val ba.
+                when ba.builtin == .enum_ty and ba.args.len == 2.
+                    tbl = ba.args[1]
+                    when tableIsClosed p tbl and p.tableGet tbl (p.makeIdent tag_name) is null.
+                        ctx/fail c span "enum has no such variant"
+                    return ctx/ElaboratedPat{
+                        .ir = en_val
+                        .ex_pat = ctx/pushExPat c (.enumerant tag_name)
+                        .bindings = ids/empty_range
+                        .effects = empty_eff
+                    }
+                when ba.builtin == .union_ty and ba.args.len == 2.
+                    when not allow_untagged_union and ctx/isUntaggedUnion c scrutinee_ty.
+                        ctx/failWithTerm c span "cannot match variant on untagged union unless its value is compile-time known: " scrutinee_ty ""
+                    tbl = ba.args[1]
+                    when tableIsClosed p tbl and p.tableGet tbl (p.makeIdent tag_name) is null.
+                        ctx/fail c span "union has no such variant"
+                    return ctx/ElaboratedPat{
+                        .ir = en_val
+                        .ex_pat = ctx/pushExPat c (.enumerant tag_name)
+                        .bindings = ids/empty_range
+                        .effects = empty_eff
+                    }
+                when ba.builtin == .enumerant and ba.args.len == 1.
+                    when p.asIdent ba.args[0] is val exp_nm.
+                        when exp_nm != tag_name.
+                            ctx/failWithTerm c span "enumerant pattern does not match singleton enumerant type " scrutinee_ty ""
+                    return ctx/ElaboratedPat{
+                        .ir = en_val
+                        .ex_pat = ctx/pushExPat c (.enumerant tag_name)
+                        .bindings = ids/empty_range
+                        .effects = empty_eff
+                    }
+            ctx/failWithTerm c span "enumerant pattern requires enum or union type, got " scrutinee_ty ""
+
+        .app rng => do
+            ops = (ctx/astTree c).childSlice rng
+            ;; Union variant pattern: `.ok x` or `.error err`
+            when ops.len == 2.
+                op0 = ctx/nodeAt c ops[0]
+                match op0.kind.
+                    .enumerant tag_aid => do
+                        tag_name = ctx/nameFromAst c tag_aid
+                        ctx/checkNewtypeInnerVisibility c span scrutinee_ty
+                        unwrapped = ctx/unwrapStructType c scrutinee_ty
+                        ba = match p.asBuiltinApp unwrapped.
+                            val b => b
+                            null => ctx/failWithTerm c span "variant pattern requires union type, got " scrutinee_ty ""
+                        when ba.builtin != .union_ty or ba.args.len != 2.
+                            ctx/failWithTerm c span "variant pattern requires union type, got " scrutinee_ty ""
+                        when not allow_untagged_union and ctx/isUntaggedUnion c scrutinee_ty.
+                            ctx/failWithTerm c span "cannot match variant on untagged union unless its value is compile-time known: " scrutinee_ty ""
+                        variants = ba.args[1]
+                        match p.getNode variants.
+                            .table _ => ()
+                            _ => ctx/fail c span "union variants table is not concrete"
+                        payload_ty = match p.tableGet variants (p.makeIdent tag_name).
+                            val pt => pt
+                            null => ctx/fail c span "union has no such variant"
+                        inner = elabPatternTreeEx c ops[1] payload_ty false
+                        var_args = local (array 3 ids/TermId) [scrutinee_ty, p.makeIdent tag_name, inner.ir]
+                        ir = p.makeOpApp .variant var_args[0 ..< 3]
+                        return ctx/ElaboratedPat{
+                            .ir = ir
+                            .ex_pat = ctx/pushExPat c (.variant ctx/VariantExPat{ .tag = tag_name, .payload = inner.ex_pat })
+                            .bindings = inner.bindings
+                            .effects = inner.effects
+                        }
+                    _ => ()
+
+            ;; Comptime / local `patt` extractor invocation: `P sub_pat`, `(DivBy 3) q`, `DivBy 3 q`, or bare `DivBy 3`
+            when ops.len == 2.
+                when tryInferComptimePattern c ops[0] is val ext_res.
+                    return applyPattExtractor c span ext_res ops[1] scrutinee_ty
+                when tryInferComptimePattern c pat_aid is val ext_res.
+                    return applyPattExtractor c span ext_res null scrutinee_ty
+            when ops.len >= 3.
+                when tryInferComptimePatternPrefix c span ops is val ext_res.
+                    return applyPattExtractor c span ext_res ops[ops.len - 1] scrutinee_ty
+                when tryInferComptimePattern c pat_aid is val ext_res.
+                    return applyPattExtractor c span ext_res null scrutinee_ty
+            ctx/fail c span "unsupported application pattern"
+
+        .path_select _ | .member_select _ => do
+            when tryInferComptimePattern c pat_aid is val ext_res.
+                return applyPattExtractor c span ext_res null scrutinee_ty
+            ctx/fail c span "expected pattern extractor of type 'patt In -> Out'"
+
+        .callable cp => do
+            when cp.kind == .pattern.
+                when tryInferComptimePattern c pat_aid is val ext_res.
+                    return applyPattExtractor c span ext_res null scrutinee_ty
+            ctx/fail c span "expected pattern extractor of type 'patt In -> Out'"
+
+        .integer => do
+            lit = expr_e/inferInteger c pat_aid
+            st = tc/constrain c.tc c.sem_env c.depth lit.ty scrutinee_ty
+            when st != .ok.
+                ctx/failUnify c span st scrutinee_ty lit.ty
+            ctx/ElaboratedPat{
+                .ir = lit.term
+                .ex_pat = match p.asInt lit.term.
+                    val iv => ctx/pushExPat c (.int_lit iv)
+                    null => ctx/pushExPat c (.opaque_pat ())
+                .bindings = ids/empty_range
+                .effects = empty_eff
+            }
+
+        .unary_op up => do
+            when up.op == .neg.
+                op0 = ctx/nodeAt c up.operand
+                match op0.kind.
+                    .integer => do
+                        pos_lit = expr_e/inferInteger c up.operand
+                        pos_v = match p.asInt pos_lit.term.
+                            val iv => iv
+                            null => ctx/fail c span "invalid negative integer pattern"
+                        neg_v = /instr/subChecked I256 (I256 0) pos_v catch ctx/fail c span "negative integer literal out of range"
+                        neg_term = p.makeInt neg_v
+                        rng_args = local (array 2 ids/TermId) [neg_term, neg_term]
+                        neg_ty = p.makeBuiltinApp .range_int rng_args[0 ..< 2]
+                        st = tc/constrain c.tc c.sem_env c.depth neg_ty scrutinee_ty
+                        when st != .ok.
+                            ctx/failUnify c span st scrutinee_ty neg_ty
+                        return ctx/ElaboratedPat{
+                            .ir = neg_term
+                            .ex_pat = ctx/pushExPat c (.int_lit neg_v)
+                            .bindings = ids/empty_range
+                            .effects = empty_eff
+                        }
+                    _ => ()
+            ctx/fail c span "unsupported unary pattern (expected negative integer literal)"
+
+        .codepoint => do
+            lit = expr_e/inferCodepoint c pat_aid
+            st = tc/constrain c.tc c.sem_env c.depth lit.ty scrutinee_ty
+            when st != .ok.
+                ctx/failUnify c span st scrutinee_ty lit.ty
+            ctx/ElaboratedPat{
+                .ir = lit.term
+                .ex_pat = match p.asInt lit.term.
+                    val iv => ctx/pushExPat c (.int_lit iv)
+                    null => ctx/pushExPat c (.opaque_pat ())
+                .bindings = ids/empty_range
+                .effects = empty_eff
+            }
+
+        .string_lit => do
+            lit = expr_e/inferString c pat_aid
+            unwrapped = ctx/unwrapStructType c scrutinee_ty
+            pat_effects = local empty_eff
+            valid = local false
+            when p.asBuiltinApp unwrapped is val ba.
+                if ba.builtin == .array and ba.args.len == 3.
+                    when isU8Type c ba.args[2].
+                        valid <- true
+                else
+                    when ba.builtin == .ptr and ba.args.len == 3.
+                        reg = ba.args[0]
+                        pt = tc/whnf c.tc c.sem_env c.depth ba.args[2]
+                        when p.asBuiltinApp pt is val pb.
+                            if pb.builtin == .slice and pb.args.len == 2 and isU8Type c pb.args[1].
+                                valid <- true
+                                unless c.tc.isConstantRegion (tc/whnf c.tc c.sem_env c.depth reg).
+                                    pat_effects <- p.rowPutElem pat_effects ((ctx/preludePtr c).makeReadEffect p reg)
+                            else
+                                when
+                                    pb.builtin == .array
+                                    pb.args.len == 3
+                                    isU8Type c pb.args[2]
+                                .
+                                    valid <- true
+                                    unless c.tc.isConstantRegion (tc/whnf c.tc c.sem_env c.depth reg).
+                                        pat_effects <- p.rowPutElem pat_effects ((ctx/preludePtr c).makeReadEffect p reg)
+            unless valid.
+                ctx/failWithTerm c span "string literal pattern requires byte slice ('ptr R (slice U8)') or byte array ('array N U8'), got " scrutinee_ty ""
+            ctx/ElaboratedPat{
+                .ir = lit.term
+                .ex_pat = ctx/pushExPat c (.opaque_pat ())
+                .bindings = ids/empty_range
+                .effects = pat_effects
+            }
+
+        .symbol _ => do
+            unwrapped = ctx/unwrapStructType c scrutinee_ty
+            sym_t = p.builtinTerm .symbol
+            reg_t = p.builtinTerm .region
+            when unwrapped != sym_t and unwrapped != reg_t.
+                ctx/failWithTerm c span "symbol literal pattern requires 'Symbol' or 'Region' type, got " scrutinee_ty ""
+            lit = expr_e/inferSymbol c pat_aid
+            ctx/ElaboratedPat{
+                .ir = lit.term
+                .ex_pat = match p.asInt lit.term.
+                    val iv => ctx/pushExPat c (.int_lit iv)
+                    null => ctx/pushExPat c (.opaque_pat ())
+                .bindings = ids/empty_range
+                .effects = empty_eff
+            }
+
+        .table rng => do
+            ;; Struct destructuring pattern: `{ .x = a, .y = b }`
+            ctx/checkNewtypeInnerVisibility c span scrutinee_ty
+            unwrapped = ctx/unwrapStructType c scrutinee_ty
+            fields_tid = match ctx/structFields c unwrapped.
+                val ft => ft
+                null => ctx/failWithTerm c span "struct pattern requires struct type, got " scrutinee_ty ""
+
+            ops = (ctx/astTree c).childSlice rng
+            binds = local (/mem/ArrayList Re ctx/PatBinding).empty
+            defer binds.deinit ()
+            field_ex = local (/mem/ArrayList Re ctx/FieldExPat).empty
+            defer field_ex.deinit ()
+            pat_tbl = local p.term_empty_table
+            pat_effects = local empty_eff
+
+            i = local USize 0
+            while i < ops.len.
+                en = ctx/nodeAt c ops[i]
+                dp = match en.kind.
+                    .def d => d
+                    _ => ctx/fail c en.span "expected '.field = pattern' in struct pattern"
+                key = types/extractTableKey c dp.lhs
+                fty = match p.tableGet fields_tid key.
+                    val t => t
+                    null => ctx/failWithTerm c en.span "struct has no field " key ""
+                sub = elabPatternTreeEx c dp.rhs fty false
+                checkDuplicateBindings c (ctx/spanOf c dp.rhs) (binds.slice ()) sub.bindings
+                pat_effects <- p.rowUnion pat_effects sub.effects
+                appendPatBindings c @binds sub.bindings
+                field_ex.append ctx/FieldExPat{ .key = key, .pat = sub.ex_pat }
+                pat_tbl <- p.tablePut pat_tbl key sub.ir catch ctx/fail c en.span "duplicate field in struct pattern"
+                i <- i + 1
+
+            fr = pushFieldExPatList c (field_ex.slice ())
+            br = pushPatBindingList c (binds.slice ())
+            ctx/ElaboratedPat{
+                .ir = pat_tbl
+                .ex_pat = ctx/pushExPat c (.record fr)
+                .bindings = br
+                .effects = pat_effects
+            }
+
+        .pat_or pp => do
+            lhs = elabPatternTreeEx c pp.lhs scrutinee_ty allow_untagged_union
+            rhs = elabPatternTreeEx c pp.rhs scrutinee_ty allow_untagged_union
+
+            when lhs.bindings.len != rhs.bindings.len.
+                ctx/fail c span "or-pattern alternatives must bind the exact same variable names"
+
+            merged = local (/mem/ArrayList Re ctx/PatBinding).empty
+            defer merged.deinit ()
+            perm = local (/mem/ArrayList Re ids/TermId).empty
+            defer perm.deinit ()
+            peer_tys = local (/mem/ArrayList Re ids/TermId).empty
+            defer peer_tys.deinit ()
+
+            all_b = c.pat_bindings.slice ()
+            li = local USize 0
+            while li < USize lhs.bindings.len.
+                lb = all_b[USize lhs.bindings.start + li]
+                found_ri_init : opt USize = null
+                found_ri = local found_ri_init
+                ri = local USize 0
+                while ri < USize rhs.bindings.len.
+                    rb = all_b[USize rhs.bindings.start + ri]
+                    when rb.name == lb.name.
+                        found_ri <- ri
+                        break
+                    ri <- ri + 1
+                rhs_idx = match found_ri.
+                    val idx => idx
+                    null => ctx/fail c (ctx/spanOf c pp.rhs) "or-pattern alternative is missing a binding"
+                rb_matched = all_b[USize rhs.bindings.start + rhs_idx]
+                pr = tc/peerResolve c.tc c.sem_env c.depth lb.ty rb_matched.ty
+                when pr.status != .ok.
+                    ctx/failUnify c span pr.status lb.ty rb_matched.ty
+                merged.append ctx/PatBinding{ .name = lb.name, .ty = pr.term, .span = lb.span }
+                perm.append (p.makeInt (I256 rhs_idx))
+                peer_tys.append pr.term
+                li <- li + 1
+
+            perm_arr = p.makeArray (perm.slice ())
+            peer_arr = p.makeArray (peer_tys.slice ())
+            or_ir_args = local (array 4 ids/TermId) [lhs.ir, rhs.ir, perm_arr, peer_arr]
+            ir = p.makeOpApp .pat_or or_ir_args[0 ..< 4]
+            or_ch = local (array 2 ctx/ExPatId) [lhs.ex_pat, rhs.ex_pat]
+            or_range = pushExPatList c or_ch[0 ..< 2]
+            br = pushPatBindingList c (merged.slice ())
+            ctx/ElaboratedPat{
+                .ir = ir
+                .ex_pat = ctx/pushExPat c (.or_pat or_range)
+                .bindings = br
+                .effects = p.rowUnion lhs.effects rhs.effects
+            }
+
+        _ => ctx/fail c span "unsupported pattern"
+
+public elabIs = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c aid
+    pp = match nd.kind.
+        .is_expr x => x
+        _ => ctx/fail c nd.span "'is' requires a scrutinee expression and a pattern"
+
+    scrut_raw = ctx/inferExpr c pp.lhs
+    scrut = ctx/readPlaceResult c (ctx/spanOf c pp.lhs) scrut_raw
+    known_untagged = if ctx/isUntaggedUnion c scrut.ty.
+        ctx/resolveComptimeUnionValue c scrut.term
+    else
+        null
+    allow_untagged = match known_untagged.
+        val _ => true
+        null => false
+    pat = elabPatternTreeEx c pp.rhs scrut.ty allow_untagged
+
+    scrut_term = match known_untagged.
+        val kt => kt
+        null => scrut.term
+    is_args = local (array 2 ids/TermId) [scrut_term, pat.ir]
+    term = p.makeOpApp .match_is is_args[0 ..< 2]
+    ctx/ElabResult{
+        .term = term
+        .ty = p.builtinTerm .bool_ty
+        .effects = p.rowUnion scrut.effects pat.effects
+    }
+
+public elabMatch = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    expected: opt ids/TermId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c aid
+    mp = match nd.kind.
+        .match_expr x => x
+        _ => ctx/fail c nd.span "'match' requires a scrutinee and match arms"
+
+    scrut_raw = ctx/inferExpr c mp.scrutinee
+    scrut = ctx/readPlaceResult c (ctx/spanOf c mp.scrutinee) scrut_raw
+    acc_effects = local scrut.effects
+
+    is_untagged = ctx/isUntaggedUnion c scrut.ty
+    known_untagged = if is_untagged.
+        ctx/resolveComptimeUnionValue c scrut.term
+    else
+        null
+    when is_untagged.
+        match known_untagged.
+            null => ctx/failWithTerm c nd.span "cannot 'match' on untagged union unless its value is compile-time known: " scrut.ty ""
+            val _ => ()
+    allow_untagged = match known_untagged.
+        val _ => true
+        null => false
+    match_scrut_term = match known_untagged.
+        val kt => kt
+        null => scrut.term
+
+    arms_cont = ctx/nodeAt c mp.body
+    arm_aids = local (/mem/ArrayList Re ids/AstId).empty
+    defer arm_aids.deinit ()
+    match arms_cont.kind.
+        .block rng => do
+            c_ops = (ctx/astTree c).childSlice rng
+            ci = local USize 0
+            while ci < c_ops.len.
+                arm_aids.append c_ops[ci]
+                ci <- ci + 1
+        _ => arm_aids.append mp.body
+
+    when arm_aids.len () == 0.
+        ctx/fail c nd.span "'match' requires at least one arm"
+
+    ex_pats = local (/mem/ArrayList Re ctx/ExPatId).empty
+    defer ex_pats.deinit ()
+    arm_entries = local (/mem/ArrayList Re ids/TermId).empty
+    defer arm_entries.deinit ()
+    result_ty = local expected
+
+    scrut_is_imm = ref/findImmutableBinding c scrut.term != null
+    scrut_is_bool = tc/whnf c.tc c.sem_env c.depth scrut.ty == p.builtinTerm .bool_ty
+    seen_bool_true = local false
+    seen_bool_false = local false
+
+    arm_sl = arm_aids.slice ()
+    ai = local USize 0
+    while ai < arm_sl.len.
+        arm_nd = ctx/nodeAt c arm_sl[ai]
+        ap = match arm_nd.kind.
+            .arm x => x
+            _ => ctx/fail c arm_nd.span "expected 'pattern => body' arm in 'match'"
+
+        pat = elabPatternTreeEx c ap.lhs scrut.ty allow_untagged
+        acc_effects <- p.rowUnion acc_effects pat.effects
+        ex_pats.append pat.ex_pat
+
+        bind_lvl = c.depth
+        saved_bindings = c.bindings.len ()
+        has_binds = pat.bindings.len > 0
+        when has_binds.
+            c.depth <- c.depth + 1
+
+        pb = local fun_e/makePiBuilder c
+        defer fun_e/deinitPiBuilder @pb
+        arm_rigids = local (/mem/ArrayList Re ids/TermId).empty
+        defer arm_rigids.deinit ()
+        pat_stage : iop/Stage = if c.in_comptime. .compilation else .runtime
+        bi = local USize 0
+        while bi < USize pat.bindings.len.
+            b = (c.pat_bindings.slice ())[USize pat.bindings.start + bi]
+            fun_e/piAddInput c @pb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } b.name true b.ty
+            rigid = c.tc.freshRigid bind_lvl (/instr/castWrap U32 bi) b.ty
+            arm_rigids.append rigid
+            ctx/bindStaged c b.name rigid b.ty pat_stage
+            ctx/indexLastBinding c .variable b.span b.span p.term_empty_row
+            bi <- bi + 1
+
+        arm_facts = local (ref/BranchFacts Re).empty
+        defer arm_facts.deinit ()
+        when scrut_is_imm.
+            if ref/extractPatternFact c scrut.term pat.ir (arm_rigids.slice ()) is val pf.
+                arm_facts.values.append pf
+                when p.asBool pf.val_term is val bv.
+                    if bv. seen_bool_true <- true else seen_bool_false <- true
+            else when scrut_is_bool and (pat.ir == p.opTerm .pat_wildcard or p.asIdent pat.ir != null).
+                if seen_bool_true and not seen_bool_false.
+                    arm_facts.values.append ref/ValueFact{ .var_term = scrut.term, .val_term = p.term_false, .is_ground = true }
+                else when seen_bool_false and not seen_bool_true.
+                    arm_facts.values.append ref/ValueFact{ .var_term = scrut.term, .val_term = p.term_true, .is_ground = true }
+
+        arm_scope = local (ref/PathScope Re).empty
+        defer do
+            ref/leavePathScope c (@arm_scope)
+            arm_scope.deinit ()
+        ref/enterPathScope c (@arm_facts) (@arm_scope)
+        arm_expected = ref/refineOptExpected c expected (@arm_facts)
+
+        expect_place = match arm_expected.
+            val exp => ctx/asPlaceType c exp != null
+            null => false
+        body_raw = match arm_expected.
+            val exp => ctx/checkExpr c ap.rhs exp
+            null => ctx/inferExpr c ap.rhs
+        body_res = if not expect_place and not c.in_comptime.
+            ctx/readPlaceResult c (ctx/spanOf c ap.rhs) body_raw
+        else
+            body_raw
+
+        ref/leavePathScope c (@arm_scope)
+        c.bindings.truncate saved_bindings
+        when has_binds.
+            z_arm_ty = c.tc.deepZonk (tc/finalizeMetas c.tc body_res.ty (bind_lvl + 1))
+            when tm/maskHasLevelAtOrAbove bind_lvl (p.getFlags z_arm_ty).level.
+                ctx/failWithTerm c (ctx/spanOf c ap.rhs) "pattern-bound variable cannot escape match arm in type " z_arm_ty ""
+            c.depth <- c.depth - 1
+
+        acc_effects <- p.rowUnion acc_effects body_res.effects
+
+        match expected.
+            val _ => ()
+            null => match result_ty.
+                val prev => do
+                    pr = tc/peerResolve c.tc c.sem_env c.depth prev body_res.ty
+                    when pr.status != .ok.
+                        ctx/failUnify c (ctx/spanOf c ap.rhs) pr.status prev body_res.ty
+                    result_ty <- pr.term
+                null => result_ty <- body_res.ty
+
+        arm_body_val = if has_binds.
+            pb.result <- tc/closeBinder c.tc body_res.ty bind_lvl
+            fin = fun_e/piFinalize c @pb
+            p.makeFunc fin.ty (tc/closeBinder c.tc body_res.term bind_lvl) fin.debug_names
+        else
+            body_res.term
+
+        pair_elems = local (array 3 ids/TermId) [pat.ir, arm_body_val, p.boolTerm has_binds]
+        arm_entries.append (p.makeArray pair_elems[0 ..< 3])
+        ai <- ai + 1
+
+    checkMatchExhaustiveness c nd.span scrut.ty (ex_pats.slice ())
+
+    final_ty = match result_ty.
+        val rt => rt
+        null => p.builtinTerm .unit
+    arms_arr = p.makeArray (arm_entries.slice ())
+    m_args = local (array 3 ids/TermId) [match_scrut_term, arms_arr, final_ty]
+    term = p.makeOpApp .match_expr m_args[0 ..< 3]
+
+    ctx/ElabResult{
+        .term = term
+        .ty = final_ty
+        .effects = acc_effects
+    }
+
+private ExMatrix = fun Re: Region -> Type.
+    struct {
+        .cells: /mem/ArrayList Re ctx/ExPatId = (/mem/ArrayList Re ctx/ExPatId).empty
+        .n_rows: USize = 0
+        .n_cols: USize = 0
+    }
+
+private matrixPushRow = fun
+    m: ptr $Rm (ExMatrix $Re)
+    row: ptr $Rs slice ctx/ExPatId
+-> () with [/mem/Read Rs, /mem/ReadWrite Rm, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+    i = local USize 0
+    while i < row.len.
+        m.cells.append row[i]
+        i <- i + 1
+    m.n_rows <- m.n_rows + 1
+
+private matrixPushPrependedRow = fun
+    m: ptr $Rm (ExMatrix $Re)
+    head: ctx/ExPatId
+    tail: ptr $Rs slice ctx/ExPatId
+-> () with [/mem/Read Rs, /mem/ReadWrite Rm, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+    m.cells.append head
+    i = local USize 0
+    while i < tail.len.
+        m.cells.append tail[i]
+        i <- i + 1
+    m.n_rows <- m.n_rows + 1
+
+private expandOrPatCol0 = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    pat_id: ctx/ExPatId
+    rest: ptr $Rs slice ctx/ExPatId
+    out: ptr $Rm (ExMatrix Re)
+-> () with [/mem/Read Rs, /mem/ReadWrite Rm, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    match ctx/exPatAt c pat_id.
+        .or_pat rng => do
+            i = local USize 0
+            while i < USize rng.len.
+                child_id = (c.ex_pat_children.slice ())[USize rng.start + i]
+                expandOrPatCol0 c child_id rest out
+                i <- i + 1
+        _ => matrixPushPrependedRow out pat_id rest
+
+private findMissingWitness = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    mat_in: ptr $Rm (ExMatrix Re)
+    col_tys: ptr $Rc slice ids/TermId
+    rec_depth: USize
+-> opt (ptr Re slice U8) with [/mem/Read Rm, /mem/Read Rc, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    when rec_depth > 64.
+        buf = local (/mem/ArrayList Re U8).empty
+        buf.appendSlice "<depth-limit>"
+        return buf.slice ()
+    when col_tys.len == 0.
+        if mat_in.n_rows == 0.
+            buf = local (/mem/ArrayList Re U8).empty
+            return buf.slice ()
+        else
+            return null
+
+    ;; Expand any `.or_pat` in column 0 into separate rows
+    has_or = local false
+    ri = local USize 0
+    while ri < mat_in.n_rows.
+        p0 = (mat_in.cells.slice ())[ri * mat_in.n_cols]
+        match ctx/exPatAt c p0.
+            .or_pat _ => do
+                has_or <- true
+                break
+            _ => ()
+        ri <- ri + 1
+
+    expanded = local (ExMatrix Re){ .n_cols = mat_in.n_cols }
+    defer expanded.cells.deinit ()
+    if has_or.
+        er = local USize 0
+        while er < mat_in.n_rows.
+            base_off = er * mat_in.n_cols
+            row_sl = (mat_in.cells.slice ())[base_off ..< (base_off + mat_in.n_cols)]
+            expandOrPatCol0 c row_sl[0] row_sl[1 ..< row_sl.len] @expanded
+            er <- er + 1
+    else
+        cells_s = mat_in.cells.slice ()
+        ci = local USize 0
+        while ci < cells_s.len.
+            expanded.cells.append cells_s[ci]
+            ci <- ci + 1
+        expanded.n_rows <- mat_in.n_rows
+
+    mat_cells = expanded.cells.slice ()
+    n_rows = expanded.n_rows
+    n_cols = expanded.n_cols
+
+    ;; Fast Maranget base case: any all-wildcard row makes the matrix immediately exhaustive
+    wr = local USize 0
+    while wr < n_rows.
+        all_wild = local true
+        wc = local USize 0
+        while wc < n_cols.
+            unless ctx/exPatAt c mat_cells[wr * n_cols + wc] is .wildcard.
+                all_wild <- false
+                break
+            wc <- wc + 1
+        when all_wild. return null
+        wr <- wr + 1
+
+    ty0 = ctx/unwrapStructType c (tc/whnf c.tc c.sem_env c.depth col_tys[0])
+    rest_tys = col_tys[1 ..< col_tys.len]
+
+    ;; `Never` has 0 inhabitants -> vacuously exhaustive
+    when ty0 == p.builtinTerm .never. return null
+
+    ;; `()` has 1 zero-ary constructor
+    when ty0 == p.builtinTerm .unit.
+        sub = local (ExMatrix Re){ .n_cols = rest_tys.len }
+        defer sub.cells.deinit ()
+        r = local USize 0
+        while r < n_rows.
+            off = r * n_cols
+            match ctx/exPatAt c mat_cells[off].
+                .wildcard _ => matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                _ => ()
+            r <- r + 1
+        when findMissingWitness c @sub rest_tys (rec_depth + 1) is val _.
+            buf = local (/mem/ArrayList Re U8).empty
+            buf.appendSlice "()"
+            return buf.slice ()
+        return null
+
+    ;; `Bool`: finite constructors { true, false }
+    when ty0 == p.builtinTerm .bool_ty.
+        bi = local U8 0
+        while bi < 2.
+            bval = bi == 0
+            sub = local (ExMatrix Re){ .n_cols = rest_tys.len }
+            defer sub.cells.deinit ()
+            r = local USize 0
+            while r < n_rows.
+                off = r * n_cols
+                match ctx/exPatAt c mat_cells[off].
+                    .wildcard _ => matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                    .bool_lit bv => when bv == bval. matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                    _ => ()
+                r <- r + 1
+            when findMissingWitness c @sub rest_tys (rec_depth + 1) is val _.
+                buf = local (/mem/ArrayList Re U8).empty
+                if bval. buf.appendSlice "true" else buf.appendSlice "false"
+                return buf.slice ()
+            bi <- bi + 1
+        return null
+
+    when p.asBuiltinApp ty0 is val ba.
+        ;; Finite `range_int(lo, hi)` with `0 <= hi - lo <= 256`
+        when ba.builtin == .range_int and ba.args.len == 2.
+            when
+                p.asInt (tc/whnf c.tc c.sem_env c.depth ba.args[0]) is val rlo
+                p.asInt (tc/whnf c.tc c.sem_env c.depth ba.args[1]) is val rhi
+            .
+                when rlo <= rhi and (/instr/subChecked I256 rhi rlo catch I256 1000) <= I256 256.
+                    v = local rlo
+                    while v <= rhi.
+                        sub = local (ExMatrix Re){ .n_cols = rest_tys.len }
+                        defer sub.cells.deinit ()
+                        r = local USize 0
+                        while r < n_rows.
+                            off = r * n_cols
+                            match ctx/exPatAt c mat_cells[off].
+                                .wildcard _ => matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                                .int_lit iv => when iv == v. matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                                .int_range ir => when
+                                    not ir.has_lo or v >= ir.lo
+                                    not ir.has_hi or v <= ir.hi
+                                .
+                                    matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                                _ => ()
+                            r <- r + 1
+                        when findMissingWitness c @sub rest_tys (rec_depth + 1) is val _.
+                            buf = local (/mem/ArrayList Re U8).empty
+                            nbuf = local (array 24 U8) undefined
+                            if v < I256 0.
+                                buf.append (U8 '-')
+                                buf.appendSlice ((/str/formatUInt nbuf[0 ..< 24] (/instr/castWrap U64 (-v))) catch nbuf[0 ..< 0])
+                            else
+                                buf.appendSlice ((/str/formatUInt nbuf[0 ..< 24] (/instr/castWrap U64 v)) catch nbuf[0 ..< 0])
+                            return buf.slice ()
+                        when v == rhi. break
+                        v <- v + I256 1
+                    return null
+
+        ;; `opt U`: finite constructors { null, val U }
+        when ba.builtin == .optional and ba.args.len == 1.
+            inner_ty = ba.args[0]
+            ;; Check `null`
+            null_sub = local (ExMatrix Re){ .n_cols = rest_tys.len }
+            defer null_sub.cells.deinit ()
+            r1 = local USize 0
+            while r1 < n_rows.
+                off = r1 * n_cols
+                match ctx/exPatAt c mat_cells[off].
+                    .wildcard _ | .null_lit _ => matrixPushRow @null_sub mat_cells[(off + 1) ..< (off + n_cols)]
+                    _ => ()
+                r1 <- r1 + 1
+            when findMissingWitness c @null_sub rest_tys (rec_depth + 1) is val _.
+                buf = local (/mem/ArrayList Re U8).empty
+                buf.appendSlice "null"
+                return buf.slice ()
+
+            ;; Check `val <inner>`
+            wild_id = ctx/pushExPat c (.wildcard ())
+            val_sub = local (ExMatrix Re){ .n_cols = 1 + rest_tys.len }
+            defer val_sub.cells.deinit ()
+            r2 = local USize 0
+            while r2 < n_rows.
+                off = r2 * n_cols
+                match ctx/exPatAt c mat_cells[off].
+                    .wildcard _ => matrixPushPrependedRow @val_sub wild_id mat_cells[(off + 1) ..< (off + n_cols)]
+                    .some_val inner_p => matrixPushPrependedRow @val_sub inner_p mat_cells[(off + 1) ..< (off + n_cols)]
+                    _ => ()
+                r2 <- r2 + 1
+            next_tys = local (/mem/ArrayList Re ids/TermId).empty
+            defer next_tys.deinit ()
+            next_tys.append inner_ty
+            ti = local USize 0
+            while ti < rest_tys.len.
+                next_tys.append rest_tys[ti]
+                ti <- ti + 1
+            when findMissingWitness c @val_sub (next_tys.slice ()) (rec_depth + 1) is val sub_w.
+                buf = local (/mem/ArrayList Re U8).empty
+                buf.appendSlice "val "
+                if sub_w.len == 0. buf.appendSlice "_" else buf.appendSlice sub_w
+                return buf.slice ()
+            return null
+
+        ;; singleton `.foo` enumerant type: finite 1-element domain
+        when ba.builtin == .enumerant and ba.args.len == 1.
+            when p.asIdent ba.args[0] is val key_name.
+                sub = local (ExMatrix Re){ .n_cols = rest_tys.len }
+                defer sub.cells.deinit ()
+                r = local USize 0
+                while r < n_rows.
+                    off = r * n_cols
+                    match ctx/exPatAt c mat_cells[off].
+                        .wildcard _ => matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                        .enumerant en => when en == key_name. matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                        _ => ()
+                    r <- r + 1
+                when findMissingWitness c @sub rest_tys (rec_depth + 1) is val _.
+                    buf = local (/mem/ArrayList Re U8).empty
+                    buf.append (U8 '.')
+                    buf.appendSlice ((ctx/internerPtr c).get key_name)
+                    return buf.slice ()
+                return null
+
+        ;; `enum`: finite iff variant table is closed
+        when ba.builtin == .enum_ty and ba.args.len == 2.
+            tbl_tid = ba.args[1]
+            when tableIsClosed p tbl_tid.
+                match p.getNode tbl_tid.
+                    .table td => do
+                        keys = p.getArgs td.keys
+                        ei = local USize 0
+                        while ei < keys.len.
+                            when p.asIdent keys[ei] is val key_name.
+                                sub = local (ExMatrix Re){ .n_cols = rest_tys.len }
+                                defer sub.cells.deinit ()
+                                r = local USize 0
+                                while r < n_rows.
+                                    off = r * n_cols
+                                    match ctx/exPatAt c mat_cells[off].
+                                        .wildcard _ => matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                                        .enumerant en => when en == key_name. matrixPushRow @sub mat_cells[(off + 1) ..< (off + n_cols)]
+                                        _ => ()
+                                    r <- r + 1
+                                when findMissingWitness c @sub rest_tys (rec_depth + 1) is val _.
+                                    buf = local (/mem/ArrayList Re U8).empty
+                                    buf.append (U8 '.')
+                                    buf.appendSlice ((ctx/internerPtr c).get key_name)
+                                    return buf.slice ()
+                            ei <- ei + 1
+                        return null
+                    _ => ()
+
+        ;; `union`: finite iff variant table is closed
+        when ba.builtin == .union_ty and ba.args.len == 2.
+            tbl_tid = ba.args[1]
+            when tableIsClosed p tbl_tid.
+                match p.getNode tbl_tid.
+                    .table td => do
+                        keys = p.getArgs td.keys
+                        vals = p.getArgs td.vals
+                        wild_id = ctx/pushExPat c (.wildcard ())
+                        ei = local USize 0
+                        while ei < keys.len.
+                            when p.asIdent keys[ei] is val key_name.
+                                sub = local (ExMatrix Re){ .n_cols = 1 + rest_tys.len }
+                                defer sub.cells.deinit ()
+                                r = local USize 0
+                                while r < n_rows.
+                                    off = r * n_cols
+                                    match ctx/exPatAt c mat_cells[off].
+                                        .wildcard _ => matrixPushPrependedRow @sub wild_id mat_cells[(off + 1) ..< (off + n_cols)]
+                                        .enumerant en => when en == key_name. matrixPushPrependedRow @sub wild_id mat_cells[(off + 1) ..< (off + n_cols)]
+                                        .variant vp => when vp.tag == key_name. matrixPushPrependedRow @sub vp.payload mat_cells[(off + 1) ..< (off + n_cols)]
+                                        _ => ()
+                                    r <- r + 1
+                                next_tys = local (/mem/ArrayList Re ids/TermId).empty
+                                defer next_tys.deinit ()
+                                next_tys.append vals[ei]
+                                ti = local USize 0
+                                while ti < rest_tys.len.
+                                    next_tys.append rest_tys[ti]
+                                    ti <- ti + 1
+                                when findMissingWitness c @sub (next_tys.slice ()) (rec_depth + 1) is val sub_w.
+                                    buf = local (/mem/ArrayList Re U8).empty
+                                    buf.append (U8 '.')
+                                    buf.appendSlice ((ctx/internerPtr c).get key_name)
+                                    when sub_w.len > 0.
+                                        buf.append (U8 ' ')
+                                        buf.appendSlice sub_w
+                                    return buf.slice ()
+                            ei <- ei + 1
+                        return null
+                    _ => ()
+
+        ;; `struct` / tuple: single N-ary product constructor iff field table is closed
+        when ba.builtin == .struct_ty and ba.args.len == 3.
+            fields_tid = ba.args[1]
+            when tableIsClosed p fields_tid.
+                match p.getNode fields_tid.
+                    .table td => do
+                        keys = p.getArgs td.keys
+                        vals = p.getArgs td.vals
+                        n_fields = keys.len
+                        next_tys = local (/mem/ArrayList Re ids/TermId).empty
+                        defer next_tys.deinit ()
+                        fi = local USize 0
+                        while fi < n_fields.
+                            next_tys.append vals[fi]
+                            fi <- fi + 1
+                        ti = local USize 0
+                        while ti < rest_tys.len.
+                            next_tys.append rest_tys[ti]
+                            ti <- ti + 1
+
+                        wild_id = ctx/pushExPat c (.wildcard ())
+                        sub = local (ExMatrix Re){ .n_cols = n_fields + rest_tys.len }
+                        defer sub.cells.deinit ()
+                        row_buf = local (/mem/ArrayList Re ctx/ExPatId).empty
+                        defer row_buf.deinit ()
+                        all_fp = c.ex_pat_fields.slice ()
+
+                        r = local USize 0
+                        while r < n_rows.
+                            off = r * n_cols
+                            match ctx/exPatAt c mat_cells[off].
+                                .wildcard _ => do
+                                    row_buf.clear ()
+                                    wi = local USize 0
+                                    while wi < n_fields.
+                                        row_buf.append wild_id
+                                        wi <- wi + 1
+                                    rj = local USize 1
+                                    while rj < n_cols.
+                                        row_buf.append mat_cells[off + rj]
+                                        rj <- rj + 1
+                                    matrixPushRow @sub (row_buf.slice ())
+                                .record fr => do
+                                    row_buf.clear ()
+                                    wi = local USize 0
+                                    while wi < n_fields.
+                                        row_buf.append wild_id
+                                        wi <- wi + 1
+                                    rb_mut = row_buf.slice ()
+                                    fpi = local USize 0
+                                    while fpi < USize fr.len.
+                                        fp = all_fp[USize fr.start + fpi]
+                                        ki = local USize 0
+                                        while ki < n_fields.
+                                            when keys[ki] == fp.key.
+                                                rb_mut[ki] <- fp.pat
+                                                break
+                                            ki <- ki + 1
+                                        fpi <- fpi + 1
+                                    rj = local USize 1
+                                    while rj < n_cols.
+                                        row_buf.append mat_cells[off + rj]
+                                        rj <- rj + 1
+                                    matrixPushRow @sub (row_buf.slice ())
+                                _ => ()
+                            r <- r + 1
+
+                        when findMissingWitness c @sub (next_tys.slice ()) (rec_depth + 1) is val _.
+                            buf = local (/mem/ArrayList Re U8).empty
+                            buf.appendSlice "_"
+                            return buf.slice ()
+                        return null
+                    _ => ()
+
+    ;; Infinite / open / opaque domain: keep only rows whose col 0 is wildcard
+    def_sub = local (ExMatrix Re){ .n_cols = rest_tys.len }
+    defer def_sub.cells.deinit ()
+    r = local USize 0
+    while r < n_rows.
+        off = r * n_cols
+        match ctx/exPatAt c mat_cells[off].
+            .wildcard _ => matrixPushRow @def_sub mat_cells[(off + 1) ..< (off + n_cols)]
+            _ => ()
+        r <- r + 1
+    when findMissingWitness c @def_sub rest_tys (rec_depth + 1) is val _.
+        buf = local (/mem/ArrayList Re U8).empty
+        buf.appendSlice "_"
+        return buf.slice ()
+    null
+
+private checkMatchExhaustiveness = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    scrutinee_ty: ids/TermId
+    pats: ptr $Rp slice ctx/ExPatId
+-> () with [/mem/Read Rp, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    mat = local (ExMatrix Re){ .n_cols = 1 }
+    defer mat.cells.deinit ()
+    i = local USize 0
+    while i < pats.len.
+        mat.cells.append pats[i]
+        mat.n_rows <- mat.n_rows + 1
+        i <- i + 1
+    col_tys = local (array 1 ids/TermId) [scrutinee_ty]
+    when findMissingWitness c @mat col_tys[0 ..< 1] 0 is val missing.
+        when /str/eql missing "<depth-limit>".
+            ctx/fail c span "match exhaustiveness check exceeded maximum nesting depth (add a '_' fallback arm)"
+        msg = local (/mem/ArrayList Rd U8).empty
+        msg.appendSlice "non-exhaustive 'match' (missing '"
+        msg.appendSlice missing
+        msg.appendSlice "')"
+        ctx/failBuf c span (msg.slice ())
+
+public elabPattern = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    expected_patt: opt ctx/ExpectedPatt
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c aid
+    cp = match nd.kind.
+        .callable x => x
+        _ => ctx/fail c nd.span "expected 'patt' expression"
+
+    exp_pi_init : opt fun_e/ExpectedPi = null
+    expected_pi = local exp_pi_init
+    when expected_patt is val ep.
+        params = local (/mem/ArrayList Re ctx/ParamSpec).empty
+        defer params.deinit ()
+        fun_e/collectParams c cp.params @params
+        when params.len () == 1.
+            ps0 = (params.slice ())[0]
+            when ps0.config.implicity == .explicit.
+                exp_pb = local fun_e/makePiBuilder c
+                defer fun_e/deinitPiBuilder @exp_pb
+                fun_e/piAddInput c @exp_pb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } ps0.name ps0.has_name ep.in_ty
+                exp_pb.result <- c.tc.freshMeta c.depth (p.builtinTerm .ty)
+                eff_meta = c.tc.freshMeta c.depth (p.builtinTerm .row)
+                exp_pb.context <- p.rowPutTail exp_pb.context eff_meta
+                fin_exp = fun_e/piFinalize c @exp_pb
+                expected_pi <- fun_e/ExpectedPi{ .env = c.sem_env, .pi_term = fin_exp.ty }
+
+    fn_res = fun_e/elabFunction c aid expected_pi
+    fn_d = match p.getNode fn_res.term.
+        .func fd => fd
+        _ => ctx/fail c nd.span "internal error: expected function from 'patt' elaboration"
+    fn_pi = match p.getNode fn_d.ty.
+        .pi pd => pd
+        _ => ctx/fail c nd.span "internal error: expected Pi type on 'patt' function"
+
+    ins = p.getArgs fn_pi.inputs
+    intys = p.getArgs fn_pi.input_types
+    num_implicit = local USize 0
+    while num_implicit < ins.len.
+        cfg_imp = match p.asVar ins[num_implicit].
+            val vd => vd.has_config and vd.implicity == .implicit
+            null => false
+        unless cfg_imp. break
+        num_implicit <- num_implicit + 1
+
+    num_explicit = ins.len - num_implicit
+    when num_explicit != 1.
+        ctx/fail c nd.span "'patt' extractor must take exactly 1 explicit scrutinee parameter"
+
+    rigids = local (/mem/ArrayList Re ids/SemId).empty
+    defer rigids.deinit ()
+    scrut_rigid = c.tc.freshRigid c.depth (/instr/castWrap U32 num_implicit) (p.builtinTerm .any)
+    ri = local USize 0
+    while ri < ins.len.
+        rigids.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 ri))
+        ri <- ri + 1
+    tmp_env = c.tc.sem_pool.pushFrame c.sem_env (rigids.slice ())
+
+    raw_in_ty = intys[num_implicit]
+    eval_in_ty = tc/quote c.tc tmp_env (c.depth + 1) (tc/eval c.tc tmp_env (c.depth + 1) (c.tc.deepZonk raw_in_ty))
+    in_ty = if num_implicit > 0. tc/closeBinder c.tc eval_in_ty c.depth else eval_in_ty
+
+    z_res = c.tc.deepZonk fn_pi.result
+    norm_res = tc/whnf c.tc tmp_env (c.depth + 1) z_res
+    unwrapped_out = match p.asBuiltinApp norm_res.
+        val rb => if rb.builtin == .optional and rb.args.len == 1. rb.args[0] else norm_res
+        null => norm_res
+    when p.hasVariable unwrapped_out scrut_rigid.
+        ctx/fail c nd.span "'patt' output type cannot depend on the scrutinee value"
+    out_ty = if num_implicit > 0. tc/closeBinder c.tc unwrapped_out c.depth else unwrapped_out
+
+    eval_ctx = tc/quoteRow c.tc tmp_env (c.depth + 1) fn_pi.context
+    clean_ctx = ctx/stripRejectFromRow c eval_ctx
+    when p.hasVariable clean_ctx scrut_rigid.
+        ctx/fail c nd.span "'patt' effect row cannot depend on the scrutinee value"
+    eff_val = if num_implicit > 0. tc/closeBinder c.tc clean_ctx c.depth else clean_ctx
+
+    patt_args = local (array 3 ids/TermId) [in_ty, out_ty, eff_val]
+    base_patt_ty = p.makeBuiltinApp .pattern patt_args[0 ..< 3]
+
+    final_ty = if num_implicit == 0.
+        base_patt_ty
+    else do
+        imp_pb = local fun_e/makePiBuilder c
+        defer fun_e/deinitPiBuilder @imp_pb
+        dbg_kvs = p.mapSlice fn_d.debug_names
+        ii = local USize 0
+        while ii < num_implicit.
+            pv = ins[ii]
+            cfg = match p.asVar pv.
+                val vd => iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity }
+                null => iop/BoundConfig{ .stage = .compilation, .implicity = .implicit }
+            pname = local tm/invalid_name
+            has_pname = local false
+            di = local USize 0
+            while di < dbg_kvs.len.
+                when dbg_kvs[di].key == pv.
+                    when p.asIdent dbg_kvs[di].val is val nm.
+                        pname <- nm
+                        has_pname <- true
+                    break
+                di <- di + 1
+            fun_e/piAddInput c @imp_pb cfg pname has_pname intys[ii]
+            ii <- ii + 1
+        imp_pb.result <- base_patt_ty
+        (fun_e/piFinalize c @imp_pb).ty
+
+    when expected_patt is val ep.
+        exp_args = local (array 3 ids/TermId) [ep.in_ty, ep.out_ty, ep.effects]
+        exp_patt_ty = p.makeBuiltinApp .pattern exp_args[0 ..< 3]
+        if num_implicit == 0.
+            st = tc/constrain c.tc c.sem_env c.depth base_patt_ty exp_patt_ty
+            when st != .ok.
+                ctx/failUnify c nd.span st exp_patt_ty base_patt_ty
+        else
+            match p.getNode final_ty.
+                .pi fpi => do
+                    fpi_intys = p.getArgs fpi.input_types
+                    imp_metas = local (/mem/ArrayList Re ids/TermId).empty
+                    defer imp_metas.deinit ()
+                    eval_imp = local (/mem/ArrayList Re ids/SemId).empty
+                    defer eval_imp.deinit ()
+                    mi = local USize 0
+                    while mi < num_implicit.
+                        p_env = c.tc.sem_pool.pushFrame c.sem_env (eval_imp.slice ())
+                        p_ty = tc/quote c.tc p_env c.depth (tc/eval c.tc p_env c.depth fpi_intys[mi])
+                        m = c.tc.freshMeta c.depth p_ty
+                        imp_metas.append m
+                        eval_imp.append (c.tc.sem_pool.makeMeta m)
+                        mi <- mi + 1
+                    inst_env = c.tc.sem_pool.pushFrame c.sem_env (eval_imp.slice ())
+                    inst_patt = tc/quote c.tc inst_env c.depth (tc/eval c.tc inst_env c.depth fpi.result)
+                    st = tc/constrain c.tc c.sem_env c.depth inst_patt exp_patt_ty
+                    when st != .ok.
+                        ctx/failUnify c nd.span st exp_patt_ty inst_patt
+                    m_mut = imp_metas.slice ()
+                    mj = local USize 0
+                    while mj < m_mut.len.
+                        m_mut[mj] <- tc/finalizeMetas c.tc m_mut[mj] c.depth
+                        mj <- mj + 1
+                    final_inst_ty = tc/whnf c.tc c.sem_env c.depth (tc/finalizeMetas c.tc inst_patt c.depth)
+                    imp_arr = p.makeArray (imp_metas.slice ())
+                    inst_args = local (array 3 ids/TermId) [fn_res.term, imp_arr, final_inst_ty]
+                    inst_term = p.makeOpApp .patt_inst inst_args[0 ..< 3]
+                    return ctx/ElabResult{
+                        .term = inst_term
+                        .ty = exp_patt_ty
+                        .effects = fn_res.effects
+                    }
+                _ => ()
+
+    ctx/ElabResult{
+        .term = fn_res.term
+        .ty = final_ty
+        .effects = fn_res.effects
+    }

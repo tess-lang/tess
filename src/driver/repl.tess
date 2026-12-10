@@ -1,0 +1,1476 @@
+;;; Interactive Tess REPL (see `../docs/spec.md#interactive-repl-tess-repl`).
+;;;
+;;; Provides:
+;;;   - Pure helpers: `needsContinuation`, `isDefinitionInput`, `computeCompletions`
+;;;   - `Session R` with definition accumulation, all 7 meta-commands
+;;;     (`:type`/`:t`, `:ir`, `:load`/`:l`, `:env`, `:reset`, `:help`/`:h`, `:quit`/`:q`),
+;;;     and two-pass expression evaluation (Wasmtime runtime + pure comptime fallback)
+;;;   - `runRepl` matching `~/driver/runtime_iface`'s `RuntimeBackend.runRepl`
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+proj = ~/core/project
+tk = ~/text/token
+lex = ~/text/lexer
+psr = ~/text/parser
+red = ~/text/reduce
+dmp = ~/text/dump
+ast = ~/text/ast
+tm = ~/ir/term
+intern = ~/ir/intern
+irmod = ~/ir/module
+pr = ~/ir/pretty
+elab = ~/sema/elab/elab
+mmod = ~/mir/module
+mfmt = ~/mir/format
+vgpu = ~/mir/verify_gpu
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+mopt = ~/mir/opt/pipeline
+cem = ~/c/emitter
+qem = ~/qbe/emitter
+spvem = ~/spv/emitter
+srb = ~/driver/soft_rt_build
+spvdis = ~/spv/dis
+wem = ~/wasm/emitter
+wabim = ~/wasm/abi_manifest
+cli = ~/driver/cli
+app = ~/driver/app
+le = ~/driver/line_edit
+wrt = ~/driver/wasm_rt
+hcb = ~/driver/host_callbacks
+hrun = ~/driver/host_runtime
+
+;;; Layout-aware auto-multiline detection (`../docs/spec.md#line-editing--terminal-ui`):
+;;; Returns true if `text` has unclosed delimiters `(`, `[`, `{`, an unclosed
+;;; string literal, or ends with a block opener `.` after trimming whitespace.
+public needsContinuation = fun text: ptr $Rt slice U8 -> Bool with [/mem/Read Rt].
+    depth = local I32 0
+    in_string = local false
+    i = local USize 0
+    while i < text.len.
+        c = text[i]
+        if in_string.
+            if c == '\\' and i + 1 < text.len.
+                i <- i + 2
+            else if c == '"'.
+                in_string <- false
+                i <- i + 1
+            else
+                i <- i + 1
+        else if c == ';' and i + 1 < text.len and text[i + 1] == ';'.
+            while i < text.len and text[i] != '\n'.
+                i <- i + 1
+            when i < text.len. i <- i + 1
+        else if c == '"'.
+            in_string <- true
+            i <- i + 1
+        else if c == '\'' and i + 2 < text.len.
+            ;; Skip character literals `'c'`, `'\n'`, `'\x41'`, `'\u{...}'` so `'('` doesn't skew bracket depth
+            if text[i + 1] == '\\'.
+                j = local i + 2
+                if j < text.len and text[j] == 'u' and j + 1 < text.len and text[j + 1] == '{'.
+                    j <- j + 2
+                    while j < text.len and text[j] != '}' and text[j] != '\n'.
+                        j <- j + 1
+                    when j < text.len and text[j] == '}'. j <- j + 1
+                else if j < text.len and text[j] == 'x' and j + 2 < text.len.
+                    j <- j + 3
+                else when j < text.len.
+                    j <- j + 1
+                if j < text.len and text[j] == '\''.
+                    i <- j + 1
+                else
+                    i <- i + 1
+            else if text[i + 1] != '\'' and text[i + 1] != '\n' and text[i + 2] == '\''.
+                i <- i + 3
+            else
+                i <- i + 1
+        else
+            if c == '(' or c == '[' or c == '{'.
+                depth <- depth + 1
+            else when c == ')' or c == ']' or c == '}'.
+                depth <- depth - 1
+            i <- i + 1
+
+    when depth > 0 or in_string. return true
+
+    trimmed = /str/trimEnd text
+    trimmed.len > 0 and trimmed[trimmed.len - 1] == '.'
+
+;;; Parses and reduces `code` in isolation and returns `true` iff it is non-empty
+;;; and every top-level AST node (unwrapping visibility and `erase` wrappers)
+;;; is a definition (`.def`), declaration (`.decl`), or `.use_expr`.
+public isDefinitionInput = fun R: Region, code: ptr $Rc slice U8 -> Bool
+    with [/mem/Read Rc, /mem/ReadWrite R, /mem/Alloc R].
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+
+        (dg/collectDiags R (@dlist). fun ().
+            sf = local (sp/SourceFile R).init "<repl>" code
+            defer sf.deinit ()
+            sid = ids/SourceId.fromUSize 0
+
+            stream = local lex/scanSource R sid @sf
+            defer stream.deinit ()
+            when dlist.hasErrors (). return false
+
+            cst_tree = local psr/parseTokenStream R sid @sf @stream
+            defer cst_tree.deinit ()
+            when dlist.hasErrors (). return false
+
+            ast_tree = local red/reduceCst R sid @stream @cst_tree
+            defer ast_tree.deinit ()
+            when dlist.hasErrors (). return false
+
+            rcount = ast_tree.rootCount ()
+            when rcount == 0. return false
+
+            i = local USize 0
+            while i < rcount.
+                cur = local ast_tree.rootAt i
+                match (ast_tree.nodeAt cur).kind.
+                    .public_vis inner | .private_vis inner | .protected_vis inner | .test_vis inner =>
+                        cur <- inner
+                    _ => ()
+                match (ast_tree.nodeAt cur).kind.
+                    .erase inner =>
+                        cur <- inner
+                    _ => ()
+                is_def = match (ast_tree.nodeAt cur).kind.
+                    .def _ | .decl _ | .use_expr _ => true
+                    _ => false
+                unless is_def. return false
+                i <- i + 1
+            true) catch false
+
+private appendPrefixedCandidate = fun
+    prefix: ptr $Rp slice U8
+    suffix: ptr $Rs slice U8
+    out_cands: ptr $Ro (/mem/ArrayList $R (/mem/ArrayList R U8))
+-> () with [
+    /mem/Read Rp
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    cand = local (/mem/ArrayList R U8).empty
+    ok = local false
+    defer when not ok. cand.deinit ()
+    when prefix.len > 0. cand.appendSlice prefix
+    when suffix.len > 0. cand.appendSlice suffix
+    out_cands.append cand
+    ok <- true
+
+private trimStartSpacesTabs = fun s: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    i = local USize 0
+    while i < s.len and (s[i] == ' ' or s[i] == '\t').
+        i <- i + 1
+    s[i ..< s.len]
+
+private trimSpacesTabsCr = fun s: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    lo = local USize 0
+    while lo < s.len and (s[lo] == ' ' or s[lo] == '\t' or s[lo] == '\r').
+        lo <- lo + 1
+    hi = local s.len
+    while hi > lo and (s[hi - 1] == ' ' or s[hi - 1] == '\t' or s[hi - 1] == '\r').
+        hi <- hi - 1
+    s[lo ..< hi]
+
+private trimEndCrLf = fun s: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    hi = local s.len
+    while hi > 0 and (s[hi - 1] == '\r' or s[hi - 1] == '\n').
+        hi <- hi - 1
+    s[0 ..< hi]
+
+private meta_cmds : array 7 (ptr 'Constant slice U8) = [
+    ":type "
+    ":ir "
+    ":load "
+    ":env"
+    ":reset"
+    ":help"
+    ":quit"
+]
+
+private ir_stages : array 10 (ptr 'Constant slice U8) = [
+    "tokens"
+    "cst"
+    "ast"
+    "core"
+    "mir"
+    "wat"
+    "qbe"
+    "c"
+    "spv"
+    "abi"
+]
+
+private builtin_namespaces : array 20 (ptr 'Constant slice U8) = [
+    "/ctrl/"
+    "/mem/"
+    "/math/"
+    "/str/"
+    "/io/"
+    "/fs/"
+    "/process/"
+    "/json/"
+    "/fmt/"
+    "/c/"
+    "/gpu/"
+    "/host/"
+    "/build/"
+    "/testing/"
+    "/ops/"
+    "/refl/"
+    "/instr/"
+    "/attr/"
+    "/unsafe/"
+    "/comptime/"
+]
+
+private prelude_types : array 37 (ptr 'Constant slice U8) = [
+    "Bool"
+    "I8"
+    "I16"
+    "I32"
+    "I64"
+    "I128"
+    "I256"
+    "U8"
+    "U16"
+    "U32"
+    "U64"
+    "U128"
+    "U256"
+    "ISize"
+    "USize"
+    "F16"
+    "F32"
+    "F64"
+    "F128"
+    "Type"
+    "Region"
+    "Row"
+    "Never"
+    "Opaque"
+    "ptr"
+    "opt"
+    "slice"
+    "array"
+    "buffer"
+    "vec"
+    "struct"
+    "enum"
+    "union"
+    "newtype"
+    "fun"
+    "effect"
+    "interface"
+]
+
+;;; Tab-completion candidate generator for bound names, commands, namespaces, and prelude types.
+public computeCompletions = fun
+    bound_names: ptr $Rb (/mem/ArrayList $R (/mem/ArrayList R U8))
+    line: ptr $Rl slice U8
+    out_cands: ptr $Ro (/mem/ArrayList R (/mem/ArrayList R U8))
+-> () with [
+    /mem/Read Rb
+    /mem/Read Rl
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    trimmed = trimStartSpacesTabs line
+    when trimmed.len > 0 and trimmed[0] == ':'.
+        when /str/startsWith trimmed ":ir ".
+            stage_prefix = trimmed[4 ..< trimmed.len]
+            when /str/indexOfByte stage_prefix ' ' == null.
+                si = local USize 0
+                while si < 10.
+                    st = ir_stages[si]
+                    when /str/startsWith st stage_prefix.
+                        appendPrefixedCandidate ":ir " st out_cands
+                    si <- si + 1
+                return
+        mi = local USize 0
+        while mi < 7.
+            mc = meta_cmds[mi]
+            when /str/startsWith mc trimmed.
+                appendPrefixedCandidate "" mc out_cands
+            mi <- mi + 1
+        return
+
+    ;; Extract last token for prefix completion
+    start = local line.len
+    while start > 0.
+        c = line[start - 1]
+        if /str/isAlphanumeric c or c == '_' or c == '/' or c == '~'.
+            start <- start - 1
+        else
+            break
+    prefix = line[0 ..< start]
+    tok = line[start ..< line.len]
+
+    when tok.len > 0 and tok[0] == '/'.
+        ni = local USize 0
+        while ni < 20.
+            ns = builtin_namespaces[ni]
+            when /str/startsWith ns tok.
+                appendPrefixedCandidate prefix ns out_cands
+            ni <- ni + 1
+        return
+
+    when tok.len == 0. return
+
+    ;; Session bound names
+    bsl = bound_names.slice ()
+    bi = local USize 0
+    while bi < bsl.len.
+        nm = bsl[bi].slice ()
+        when /str/startsWith nm tok.
+            appendPrefixedCandidate prefix nm out_cands
+        bi <- bi + 1
+
+    ;; Prelude types & constructors
+    pi = local USize 0
+    while pi < 37.
+        pt = prelude_types[pi]
+        when /str/startsWith pt tok.
+            appendPrefixedCandidate prefix pt out_cands
+        pi <- pi + 1
+
+    ;; All Tess keywords
+    ki = local USize 0
+    while ki < tk/keyword_tags.len.
+        kw = tk/canonicalName tk/keyword_tags[ki]
+        when /str/startsWith kw tok.
+            appendPrefixedCandidate prefix kw out_cands
+        ki <- ki + 1
+
+private isEmptyRow = fun pool: ptr $Rp (intern/TermPool $Rd), tid: ids/TermId -> Bool
+    with [/mem/Read Rd, /mem/Read Rp].
+        when tid == pool.term_empty_row. return true
+        match pool.getNode tid.
+            .row rd => (pool.setSlice rd.elements).len == 0 and (pool.setSlice rd.tails).len == 0
+            _ => false
+
+private hasDefinedMirFunc = fun
+    mir_m: ptr $Rm (mmod/MirModule $R)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    name: ptr 'Constant slice U8
+-> Bool with [/mem/Read Rm, /mem/Read Rd, /mem/Read Ri, /mem/Read R].
+    fs = mir_m.functions.slice ()
+    i = local USize 0
+    while i < fs.len.
+        when fs[i].body_kind == .defined and /str/eql (interner.get fs[i].name) name.
+            return true
+        i <- i + 1
+    false
+
+private parseIrStage = fun s: ptr $Rs slice U8 -> opt cli/DumpStage with [/mem/Read Rs].
+    if /str/eql s "tokens". .tokens
+    else if /str/eql s "cst". .cst
+    else if /str/eql s "ast". .ast
+    else if /str/eql s "core". .core
+    else if /str/eql s "mir". .mir
+    else if /str/eql s "wat". .wat
+    else if /str/eql s "spv". .spv
+    else if /str/eql s "c". .c
+    else if /str/eql s "qbe". .qbe
+    else if /str/eql s "abi". .abi
+    else null
+
+private SplitTok = fun R: Region -> Type.
+    struct {
+        .head: ptr R slice U8
+        .rest: ptr R slice U8
+    }
+
+private splitFirstWord = fun s: ptr $R slice U8 -> SplitTok R with [/mem/Read R].
+    trimmed = trimStartSpacesTabs s
+    i = local USize 0
+    while i < trimmed.len and trimmed[i] != ' ' and trimmed[i] != '\t'.
+        i <- i + 1
+    head = trimmed[0 ..< i]
+    tail = trimSpacesTabsCr trimmed[i ..< trimmed.len]
+    (SplitTok R){ .head = head, .rest = tail }
+
+private cloneStringList = fun src: ptr $Rs (/mem/ArrayList $R U8) -> /mem/ArrayList R U8
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        ok = local false
+        defer when not ok. out.deinit ()
+        out.appendSlice (src.slice ())
+        ok <- true
+        out
+
+private cloneManifest = fun src: ptr $Rm (proj/Manifest $R) -> ptr R (proj/Manifest R)
+    with [/mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        dst = /mem/create R (proj/Manifest R)
+        dst.* <- (proj/Manifest R){}
+        ok = local false
+        defer when not ok.
+            dst.deinit ()
+            /mem/destroy dst
+
+        dst.manifest_path <- cloneStringList @src.manifest_path
+        dst.root_dir <- cloneStringList @src.root_dir
+        dst.name <- cloneStringList @src.name
+        dst.version <- cloneStringList @src.version
+        dst.src_rel <- cloneStringList @src.src_rel
+        dst.src_dir <- cloneStringList @src.src_dir
+        dst.entry_path <- cloneStringList @src.entry_path
+        dst.build_script <- cloneStringList @src.build_script
+        dst.has_build_script <- src.has_build_script
+        dst.out_dir <- cloneStringList @src.out_dir
+        dst.target <- cloneStringList @src.target
+        dst.has_target <- src.has_target
+        dst.backend <- cloneStringList @src.backend
+        dst.has_backend <- src.has_backend
+        dst.mode <- cloneStringList @src.mode
+        dst.has_mode <- src.has_mode
+        dst.stack_size <- src.stack_size
+        dst.extra_heap_pages <- src.extra_heap_pages
+
+        ds = src.deps.slice ()
+        di = local USize 0
+        while di < ds.len.
+            dp = local (proj/DepPackage R){}
+            dp_ok = local false
+            defer when not dp_ok. dp.deinit ()
+            dp.name <- cloneStringList @ds[di].name
+            dp.root_dir <- cloneStringList @ds[di].root_dir
+            dp.src_dir <- cloneStringList @ds[di].src_dir
+            dp.package_name <- cloneStringList @ds[di].package_name
+            dst.deps.append dp
+            dp_ok <- true
+            di <- di + 1
+
+        ok <- true
+        dst
+
+private clearStringArrayList = fun list: ptr $Rl (/mem/ArrayList $R (/mem/ArrayList R U8)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        sl = list.slice ()
+        i = local USize 0
+        while i < sl.len.
+            sl[i].deinit ()
+            i <- i + 1
+        list.clear ()
+
+public Session = fun R: Region -> Type.
+    newtype struct {
+        .defs: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .bound_names: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .caps: hcb/Capabilities R = (hcb/Capabilities R).empty
+        .stdlib_root: opt ptr R slice U8 = null
+        .manifest: opt ptr R (proj/Manifest R) = null
+        .package_root_override: opt ptr 'Constant slice U8 = null
+        .package_name_override: opt ptr 'Constant slice U8 = null
+        .safety: tgt/SafetyMode = .safe
+        .mir_opt: tgt/OptLevel = .none
+        .export_tags: Bool = true
+        .stack_size_bytes: U32 = 65536
+        .extra_heap_pages: U32 = 1
+        .render_opts: dg/RenderOptions = dg/RenderOptions{}
+        .quiet: Bool = false
+        .should_exit: Bool = false
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $Rs Self -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+                dsl = self.defs.slice ()
+                di = local USize 0
+                while di < dsl.len.
+                    dsl[di].deinit ()
+                    di <- di + 1
+                self.defs.deinit ()
+
+                bsl = self.bound_names.slice ()
+                bi = local USize 0
+                while bi < bsl.len.
+                    bsl[bi].deinit ()
+                    bi <- bi + 1
+                self.bound_names.deinit ()
+
+                self.caps.deinit ()
+                when self.manifest is val mp.
+                    mp.deinit ()
+                    /mem/destroy mp
+                    self.manifest <- null
+
+        configureDb = fun self: ptr $Rs Self, cdb: ptr $Rdb (db/CompilerDb R) -> ()
+            with [
+                /mem/Read Rs
+                /mem/Read R
+                /mem/ReadWrite Rdb
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                match self.manifest.
+                    val m => m.applyToDb cdb
+                    null => cdb.setPackageRoot "."
+                when self.package_root_override is val pr.
+                    cdb.setPackageRoot pr
+                when self.stdlib_root is val sr.
+                    cdb.setStdlibRoot sr
+                when self.package_name_override is val pn.
+                    cdb.setPackageName pn
+
+        syncBoundNames = fun
+            self: ptr $Rs Self
+            cdb: ptr $Rdb (db/CompilerDb R)
+            ir_m: ptr $Rm (irmod/IrModule R)
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rdb
+            /mem/Read Rm
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            bsl = self.bound_names.slice ()
+            bi = local USize 0
+            while bi < bsl.len.
+                bsl[bi].deinit ()
+                bi <- bi + 1
+            self.bound_names.clear ()
+
+            items = ir_m.itemsSlice ()
+            i = local USize 0
+            while i < items.len.
+                nm = cdb.nameSlice items[i].name
+                copy = local (/mem/ArrayList R U8).empty
+                ok = local false
+                defer when not ok. copy.deinit ()
+                copy.appendSlice nm
+                self.bound_names.append copy
+                ok <- true
+                i <- i + 1
+
+        buildSessionSource = fun
+            self: ptr $Rs Self
+            extra: opt ptr $Re slice U8
+        -> /mem/ArrayList R U8 with [
+            /mem/Read Rs
+            /mem/Read Re
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            buf = local (/mem/ArrayList R U8).empty
+            ok = local false
+            defer when not ok. buf.deinit ()
+
+            dsl = self.defs.slice ()
+            i = local USize 0
+            while i < dsl.len.
+                d = dsl[i].slice ()
+                buf.appendSlice d
+                when d.len == 0 or d[d.len - 1] != '\n'.
+                    buf.append '\n'
+                i <- i + 1
+
+            when extra is val e.
+                buf.appendSlice e
+                when e.len == 0 or e[e.len - 1] != '\n'.
+                    buf.append '\n'
+
+            ok <- true
+            buf
+
+private reportSessionDiags = fun
+    sess: ptr $Rs (Session $R)
+    cdb: ptr $Rdb (db/CompilerDb R)
+    dlist: ptr $Rd (dg/DiagList R)
+    stage: ptr 'Constant slice U8
+-> () with [/mem/Read Rs, /mem/Read Rdb, /mem/Read Rd, /mem/Read R, /host/Interop].
+    if dlist.len () > 0.
+        _ = app/renderCollectedDiags cdb dlist stage sess.render_opts
+    else
+        dg/renderPlainErrorWithOpts stage "evaluation failed" sess.render_opts
+
+private resolvePkgName = fun cdb: ptr $Rdb (db/CompilerDb $R) -> ids/NameId
+    with [/mem/ReadWrite Rdb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        if cdb.package_name != tm/invalid_name. cdb.package_name else cdb.intern "main"
+
+private sessionLoadFile = fun sess: ptr $Rs (Session $R), path: ptr $Rp slice U8 -> Bool
+    with [
+        /mem/ReadWrite Rs
+        /mem/Read Rp
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /host/Interop
+        /ctrl/Err
+    ].
+        content_opt : opt ptr R slice U8 = (/fs/readFile R path) catch null
+        content = content_opt orelse do
+            /io/stderr.writeAll "error: failed to read '"
+            /io/stderr.writeAll path
+            /io/stderr.writeAll "'\n"
+            return false
+        defer /mem/free content
+
+        combined = local sess.buildSessionSource content
+        defer combined.deinit ()
+
+        cdb = local (db/CompilerDb R).init tgt/target_wasm32
+        defer cdb.deinit ()
+        sess.configureDb @cdb
+
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+
+        db/runDiskLoader R. fun ().
+            dg/collectDiags R (@dlist). fun ().
+                sid_opt : opt ids/SourceId = do
+                    cdb.addSource path (combined.slice ())
+                where
+                    /ctrl/Unwind e => do
+                        if /str/contains e.msg "tab" or /str/contains e.msg "UTF-8".
+                            le = if sp/validateSourceBytes content is val ve.
+                                dg/SourceLoadError{
+                                    .kind = if ve.kind == .tab_character. .tab_character else .invalid_utf8
+                                    .line = ve.line + 1
+                                    .column = ve.column + 1
+                                }
+                            else
+                                dg/SourceLoadError{
+                                    .kind = if /str/contains e.msg "tab". .tab_character else .invalid_utf8
+                                }
+                            dg/renderSourceLoadErrorWithOpts R "io" "source file" path le sess.render_opts false
+                            null
+                        else
+                            unwind e
+                sid = sid_opt orelse return false
+                pkg_name = resolvePkgName @cdb
+                mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid tm/invalid_name pkg_name true) catch null
+                ir_m = local (mod_opt orelse do
+                    reportSessionDiags sess @cdb @dlist "elaboration"
+                    return false)
+                defer ir_m.deinit ()
+                when dlist.hasErrors ().
+                    reportSessionDiags sess @cdb @dlist "elaboration"
+                    return false
+
+                copy = local (/mem/ArrayList R U8).empty
+                ok = local false
+                defer when not ok. copy.deinit ()
+                copy.appendSlice content
+                sess.defs.append copy
+                ok <- true
+
+                sess.syncBoundNames @cdb @ir_m
+                /io/stdout.writeAll "Loaded '"
+                /io/stdout.writeAll path
+                /io/stdout.writeAll "'.\n"
+                true
+
+private sessionCmdEnv = fun sess: ptr $Rs (Session $R) -> ()
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err].
+        when sess.defs.len () == 0.
+            /io/stdout.writeAll "(no bindings in session)\n"
+            return
+
+        no_extra : opt ptr 'Constant slice U8 = null
+        combined = local sess.buildSessionSource no_extra
+        defer combined.deinit ()
+
+        cdb = local (db/CompilerDb R).init tgt/target_wasm32
+        defer cdb.deinit ()
+        sess.configureDb @cdb
+
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+
+        db/runDiskLoader R. fun ().
+            dg/collectDiags R (@dlist). fun ().
+                sid = cdb.addSource "<repl>" (combined.slice ())
+                pkg_name = resolvePkgName @cdb
+                mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid tm/invalid_name pkg_name true) catch null
+                ir_m = local mod_opt orelse return ()
+                defer ir_m.deinit ()
+                when dlist.hasErrors (). return
+
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                items = ir_m.itemsSlice ()
+                i = local USize 0
+                while i < items.len.
+                    out.clear ()
+                    out.appendSlice (cdb.nameSlice items[i].name)
+                    out.appendSlice " : "
+                    formatReplTerm @cdb items[i].ty @out
+                    out.append '\n'
+                    /io/stdout.writeAll (out.slice ())
+                    i <- i + 1
+
+private repl_pretty_config : pr/PrettyConfig = pr/PrettyConfig{
+    .max_depth = 32
+    .expand_newtypes = false
+    .clean_frame_regions = true
+    .max_width = 80
+}
+
+private formatReplTerm = fun
+    cdb: ptr $Rdb (db/CompilerDb $R)
+    term: ids/TermId
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> () with [/mem/ReadWrite Rdb, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    nmap = local (pr/NameMap R).empty
+    defer nmap.deinit ()
+    (cdb.ensurePrelude ()).populateNameMap @nmap
+    pr/formatTermWithNameMap @cdb.pool @cdb.interner term repl_pretty_config @nmap out
+
+private formatReplRow = fun
+    cdb: ptr $Rdb (db/CompilerDb $R)
+    row_term: ids/TermId
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> () with [/mem/ReadWrite Rdb, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    nmap = local (pr/NameMap R).empty
+    defer nmap.deinit ()
+    (cdb.ensurePrelude ()).populateNameMap @nmap
+    pr/formatRowWithNameMap @cdb.pool @cdb.interner row_term repl_pretty_config @nmap out
+
+private sessionCmdType = fun sess: ptr $Rs (Session $R), expr_str: ptr $Re slice U8 -> ()
+    with [
+        /mem/Read Rs
+        /mem/Read Re
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /host/Interop
+        /ctrl/Err
+    ].
+        snippet = local (/mem/ArrayList R U8).empty
+        defer snippet.deinit ()
+        snippet.appendSlice "__repl_type = "
+        snippet.appendSlice expr_str
+        snippet.append '\n'
+
+        combined = local sess.buildSessionSource (snippet.slice ())
+        defer combined.deinit ()
+
+        cdb = local (db/CompilerDb R).init tgt/target_wasm32
+        defer cdb.deinit ()
+        sess.configureDb @cdb
+
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+
+        db/runDiskLoader R. fun ().
+            dg/collectDiags R (@dlist). fun ().
+                sid = cdb.addSource "<repl>" (combined.slice ())
+                pkg_name = resolvePkgName @cdb
+                mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid tm/invalid_name pkg_name true) catch null
+                ir_m = local (mod_opt orelse do
+                    reportSessionDiags sess @cdb @dlist "elaboration"
+                    return ())
+                defer ir_m.deinit ()
+                when dlist.hasErrors ().
+                    reportSessionDiags sess @cdb @dlist "elaboration"
+                    return
+
+                nm_id = cdb.intern "__repl_type"
+                item = ir_m.getItem nm_id orelse return
+
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                formatReplTerm @cdb item.ty @out
+                when item.effects.isValid () and not isEmptyRow @cdb.pool item.effects.
+                    out.appendSlice " with "
+                    formatReplRow @cdb item.effects @out
+                out.append '\n'
+                /io/stdout.writeAll (out.slice ())
+
+private sessionCmdIr = fun
+    sess: ptr $Rs (Session $R)
+    stage_str: ptr $Rst slice U8
+    expr_str: ptr $Re slice U8
+-> () with [
+    /mem/Read Rs
+    /mem/Read Rst
+    /mem/Read Re
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    stage = parseIrStage stage_str orelse do
+        /io/stderr.writeAll "error: unknown IR stage `"
+        /io/stderr.writeAll stage_str
+        /io/stderr.writeAll "` (expected `tokens`, `cst`, `ast`, `core`, `mir`, `wat`, `spv`, `c`, `qbe`, or `abi`)\n"
+        return
+
+    snippet = local (/mem/ArrayList R U8).empty
+    defer snippet.deinit ()
+    snippet.appendSlice "public __repl_eval = "
+    snippet.appendSlice expr_str
+    snippet.append '\n'
+
+    combined = local sess.buildSessionSource (snippet.slice ())
+    defer combined.deinit ()
+
+    ir_target = if stage == .spv. tgt/target_spirv32
+        else if stage == .c or stage == .qbe. tgt/resolveHostTarget (tgt/hostNative ())
+        else tgt/target_wasm32
+
+    cdb = local (db/CompilerDb R).init ir_target
+    defer cdb.deinit ()
+    sess.configureDb @cdb
+
+    dlist = local (dg/DiagList R).empty
+    defer dlist.deinit ()
+
+    db/runDiskLoader R. fun ().
+        dg/collectDiags R (@dlist). fun ().
+            sid = cdb.addSource "<repl>" (combined.slice ())
+            sf = cdb.sourcePtr sid
+
+            when stage == .tokens or stage == .cst or stage == .ast.
+                toks_opt : opt (tk/TokenStream R) = (lex/scanSource R sid sf) catch null
+                stream = local (toks_opt orelse do
+                    reportSessionDiags sess @cdb @dlist "lex"
+                    return ())
+                defer stream.deinit ()
+                when dlist.hasErrors ().
+                    reportSessionDiags sess @cdb @dlist "lex"
+                    return
+
+                when stage == .tokens.
+                    /io/withStdout 'Dump. fun ().
+                        dmp/dumpTokens sf @stream false false
+                    return
+
+                cst_opt : opt (~/text/cst/CstTree R) = (psr/parseTokenStream R sid sf @stream) catch null
+                cst_tree = local (cst_opt orelse do
+                    reportSessionDiags sess @cdb @dlist "parse"
+                    return ())
+                defer cst_tree.deinit ()
+                when dlist.hasErrors ().
+                    reportSessionDiags sess @cdb @dlist "parse"
+                    return
+
+                when stage == .cst.
+                    /io/withStdout 'Dump. fun ().
+                        dmp/dumpCst sf @stream @cst_tree false
+                    return
+
+                ast_opt : opt (ast/AstTree R) = (red/reduceCst R sid @stream @cst_tree) catch null
+                ast_tree = local (ast_opt orelse do
+                    reportSessionDiags sess @cdb @dlist "parse"
+                    return ())
+                defer ast_tree.deinit ()
+                when dlist.hasErrors ().
+                    reportSessionDiags sess @cdb @dlist "parse"
+                    return
+
+                /io/withStdout 'Dump. fun ().
+                    dmp/dumpAst sf @ast_tree
+                return
+
+            pkg_name = resolvePkgName @cdb
+            mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid tm/invalid_name pkg_name true) catch null
+            ir_m = local (mod_opt orelse do
+                reportSessionDiags sess @cdb @dlist "elaboration"
+                return ())
+            defer ir_m.deinit ()
+            when dlist.hasErrors ().
+                reportSessionDiags sess @cdb @dlist "elaboration"
+                return
+
+            when stage == .core.
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                pr/formatModule @cdb.pool @cdb.interner @ir_m @out
+                out.append '\n'
+                /io/stdout.writeAll (out.slice ())
+                return
+
+            lopts = lctx/LowerOptions{
+                .target = ir_target
+                .safety = sess.safety
+                .include_tests = false
+                .source_id = sid
+            }
+            mir_opt_res : opt (mmod/MirModule R) = (mlow/lowerModule R R @cdb @ir_m lopts) catch null
+            mir_m = local (mir_opt_res orelse do
+                reportSessionDiags sess @cdb @dlist "lowering"
+                return ())
+            defer mir_m.deinit ()
+            when dlist.hasErrors ().
+                reportSessionDiags sess @cdb @dlist "lowering"
+                return
+
+            match stage.
+                .mir => do
+                    out = local (/mem/ArrayList R U8).empty
+                    defer out.deinit ()
+                    mfmt/formatModule @mir_m @cdb.interner @out
+                    /io/stdout.writeAll (out.slice ())
+                .c => do
+                    soft_c = local (srb/compileSoftRtToC R cdb.target) catch (/mem/ArrayList R U8).empty
+                    defer soft_c.deinit ()
+                    cout_opt : opt (/mem/ArrayList R U8) = (cem/emitModule R @mir_m @cdb.interner (cem/CEmitOptions R){
+                        .soft_rt_c = soft_c.slice ()
+                    }) catch null
+                    match cout_opt.
+                        val c_v => do
+                            c_buf = local c_v
+                            defer c_buf.deinit ()
+                            /io/stdout.writeAll (c_buf.slice ())
+                        null => /io/stderr.writeAll "error: C emission failed\n"
+                .qbe => do
+                    out = local (/mem/ArrayList R U8).empty
+                    defer out.deinit ()
+                    ok = local true
+                    (qem/emitQbeInto R @mir_m @cdb.interner @out) catch do
+                        ok <- false
+                    if ok. /io/stdout.writeAll (out.slice ())
+                    else /io/stderr.writeAll "error: QBE emission failed\n"
+                .abi => do
+                    abi_json = local (wabim/emitJson R @mir_m @cdb.interner wabim/ManifestOptions{
+                        .export_tags = sess.export_tags
+                        .pretty = true
+                    })
+                    defer abi_json.deinit ()
+                    /io/stdout.writeAll (abi_json.slice ())
+                .spv => do
+                    gopt_ok = local true
+                    (mopt/optimizeForGpu R @mir_m sess.mir_opt false) catch do
+                        gopt_ok <- false
+                    unless gopt_ok.
+                        /io/stderr.writeAll "error: GPU optimization failed\n"
+                        return
+                    vrep = vgpu/check R @mir_m
+                    unless vrep.ok.
+                        /io/stderr.writeAll "error: "
+                        if vrep.message.len > 0. /io/stderr.writeAll vrep.message
+                        else /io/stderr.writeAll "module violates GPU shader legality rules"
+                        /io/stderr.writeAll "\n"
+                        return
+                    spv_opt : opt (/mem/ArrayList R U8) = (spvem/emitModule R @mir_m @cdb.interner spvem/EmitOptions{}) catch null
+                    spv_bytes = local (spv_opt orelse do
+                        /io/stderr.writeAll "error: SPIR-V emission failed\n"
+                        return ())
+                    defer spv_bytes.deinit ()
+                    dis_buf = local (/mem/ArrayList R U8).empty
+                    defer dis_buf.deinit ()
+                    dis_ok = local true
+                    (spvdis/disassembleInto (spv_bytes.slice ()) @dis_buf) catch do
+                        dis_ok <- false
+                    if dis_ok. /io/stdout.writeAll (dis_buf.slice ())
+                    else /io/stderr.writeAll "error: SPIR-V disassembly failed\n"
+                .wat => do
+                    wasm_opt_buf : opt (/mem/ArrayList R U8) = (wem/emit R @mir_m @cdb.interner wem/EmitOptions{}) catch null
+                    wasm_buf = local (wasm_opt_buf orelse do
+                        /io/stderr.writeAll "error: Wasm32 emission failed\n"
+                        return ())
+                    defer wasm_buf.deinit ()
+                    wat_out = local (/mem/ArrayList R U8).empty
+                    defer wat_out.deinit ()
+                    wat_err = local (/mem/ArrayList R U8).empty
+                    defer wat_err.deinit ()
+                    if wrt/printWat (wasm_buf.slice ()) @wat_out (@wat_err).
+                        /io/stdout.writeAll (wat_out.slice ())
+                    else
+                        /io/stderr.writeAll "error: WAT disassembly failed"
+                        when wat_err.len () > 0.
+                            /io/stderr.writeAll ": "
+                            /io/stderr.writeAll (wat_err.slice ())
+                        /io/stderr.writeAll "\n"
+                _ => ()
+
+public handleMetaCommand = fun sess: ptr $Rs (Session $R), line: ptr $Rl slice U8 -> Bool
+    with [
+        /mem/ReadWrite Rs
+        /mem/Read Rl
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /mem/ReadWrite 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        sp1 = splitFirstWord line
+        cmd = sp1.head
+        rest = sp1.rest
+        when cmd.len == 0. return false
+
+        when /str/eql cmd ":quit" or /str/eql cmd ":q".
+            sess.should_exit <- true
+            return true
+
+        when /str/eql cmd ":help" or /str/eql cmd ":h".
+            /io/stdout.writeAll "REPL commands:\n"
+            /io/stdout.writeAll "  :type <expr>, :t <expr>   Show inferred type and effects without executing\n"
+            /io/stdout.writeAll "  :ir <stage> <expr>        Dump `tokens`, `cst`, `ast`, `core`, `mir`, `wat`, `qbe`, `c`, `spv`, or `abi`\n"
+            /io/stdout.writeAll "  :load <file>, :l <file>   Load definitions from a `.tess` file into session\n"
+            /io/stdout.writeAll "  :env                      List all bindings currently in the REPL session\n"
+            /io/stdout.writeAll "  :reset                    Clear all session definitions\n"
+            /io/stdout.writeAll "  :help, :h                 Show this help message\n"
+            /io/stdout.writeAll "  :quit, :q                 Exit the REPL (also Ctrl-D)\n"
+            return false
+
+        when /str/eql cmd ":reset".
+            clearStringArrayList @sess.defs
+            clearStringArrayList @sess.bound_names
+            /io/stdout.writeAll "Session cleared.\n"
+            return false
+
+        when /str/eql cmd ":env".
+            sessionCmdEnv sess
+            return false
+
+        when /str/eql cmd ":load" or /str/eql cmd ":l".
+            when rest.len == 0.
+                /io/stderr.writeAll "error: `:load` requires a file path\n"
+                return false
+            sessionLoadFile sess rest
+            return false
+
+        when /str/eql cmd ":type" or /str/eql cmd ":t".
+            when rest.len == 0.
+                /io/stderr.writeAll "error: `:type` requires an expression\n"
+                return false
+            sessionCmdType sess rest
+            return false
+
+        when /str/eql cmd ":ir".
+            sp2 = splitFirstWord rest
+            stage_str = sp2.head
+            expr_str = sp2.rest
+            when stage_str.len == 0 or expr_str.len == 0.
+                /io/stderr.writeAll "error: `:ir` expects `<stage> <expr>`\n"
+                return false
+            sessionCmdIr sess stage_str expr_str
+            return false
+
+        /io/stderr.writeAll "error: unknown REPL command `"
+        /io/stderr.writeAll cmd
+        /io/stderr.writeAll "` (type `:help` for commands)\n"
+        false
+
+private buildRuntimeWrapperSnippet = fun R: Region, code: ptr $Rc slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        sb = local (/mem/ArrayList R U8).empty
+        ok = local false
+        defer when not ok. sb.deinit ()
+        sb.appendSlice "public __repl_eval = fun () -> () with /ctrl/BuiltinEffects.\n"
+        start = local USize 0
+        i = local USize 0
+        while i <= code.len.
+            when i == code.len or code[i] == '\n'.
+                sb.appendSlice "    "
+                when i > start.
+                    sb.appendSlice code[start ..< i]
+                sb.append '\n'
+                start <- i + 1
+            i <- i + 1
+        ok <- true
+        sb
+
+private tryEvalPass1Runtime = fun sess: ptr $Rs (Session $R), code: ptr $Rc slice U8 -> Bool
+    with [
+        /mem/Read Rs
+        /mem/Read Rc
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /mem/ReadWrite 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        fn_snippet = local buildRuntimeWrapperSnippet R code
+        defer fn_snippet.deinit ()
+        fn_combined = local sess.buildSessionSource (fn_snippet.slice ())
+        defer fn_combined.deinit ()
+
+        cdb = local (db/CompilerDb R).init tgt/target_wasm32
+        defer cdb.deinit ()
+        sess.configureDb @cdb
+
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+
+        db/runDiskLoader R. fun ().
+            dg/collectDiags R (@dlist). fun ().
+                sid = cdb.addSource "<repl>" (fn_combined.slice ())
+                pkg_name = resolvePkgName @cdb
+                mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid tm/invalid_name pkg_name true) catch null
+                ir_m = local mod_opt orelse return false
+                defer ir_m.deinit ()
+                when dlist.hasErrors (). return false
+
+                nm_id = cdb.intern "__repl_eval"
+                item = ir_m.getItem nm_id orelse return false
+
+                lopts = lctx/LowerOptions{
+                    .target = tgt/target_wasm32
+                    .safety = sess.safety
+                    .include_tests = false
+                    .source_id = sid
+                }
+                mir_opt_res : opt (mmod/MirModule R) = (mlow/lowerModule R R @cdb @ir_m lopts) catch null
+                mir_m = local mir_opt_res orelse return false
+                defer mir_m.deinit ()
+                when dlist.hasErrors (). return false
+
+                unless hasDefinedMirFunc @mir_m @cdb.interner "__repl_eval".
+                    return false
+
+                wasm_opt_buf : opt (/mem/ArrayList R U8) = (wem/emit R @mir_m @cdb.interner wem/EmitOptions{
+                    .stack_size_bytes = sess.stack_size_bytes
+                    .extra_heap_pages = sess.extra_heap_pages
+                    .export_tags = true
+                    .optimize = false
+                }) catch null
+                wasm_buf = local wasm_opt_buf orelse return false
+                defer wasm_buf.deinit ()
+
+                empty_args = /mem/emptySlice 'Constant (ptr 'Constant slice U8)
+                empty_ovs = /mem/emptySlice 'Constant (ptr 'Constant slice U8)
+                rres = local (hrun/runModuleCaptured R
+                    @mir_m
+                    @cdb.interner
+                    (wasm_buf.slice ())
+                    "__repl_eval"
+                    empty_args
+                    empty_ovs
+                    @sess.caps
+                    true
+                    false
+                    false
+                    true)
+                defer rres.deinit ()
+
+                when rres.exit_code == 0.
+                    printed = trimEndCrLf (rres.result_buf.slice ())
+                    when printed.len > 0.
+                        res_ty = match cdb.pool.getNode item.ty.
+                            .pi pd => pd.result
+                            _ => item.ty
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        out.appendSlice printed
+                        out.appendSlice " : "
+                        formatReplTerm @cdb res_ty @out
+                        out.append '\n'
+                        /io/stdout.writeAll (out.slice ())
+                true
+
+public evalInput = fun sess: ptr $Rs (Session $R), code: ptr $Rc slice U8 -> Bool
+    with [
+        /mem/ReadWrite Rs
+        /mem/Read Rc
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /mem/ReadWrite 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        ;; Definition / declaration / `use` input -> commit to session if valid
+        when isDefinitionInput R code.
+            prev_count = sess.bound_names.len ()
+            combined = local sess.buildSessionSource code
+            defer combined.deinit ()
+
+            cdb = local (db/CompilerDb R).init tgt/target_wasm32
+            defer cdb.deinit ()
+            sess.configureDb @cdb
+
+            dlist = local (dg/DiagList R).empty
+            defer dlist.deinit ()
+
+            db/runDiskLoader R. fun ().
+                dg/collectDiags R (@dlist). fun ().
+                    sid = cdb.addSource "<repl>" (combined.slice ())
+                    pkg_name = resolvePkgName @cdb
+                    mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid tm/invalid_name pkg_name true) catch null
+                    ir_m = local (mod_opt orelse do
+                        reportSessionDiags sess @cdb @dlist "elaboration"
+                        return false)
+                    defer ir_m.deinit ()
+                    when dlist.hasErrors ().
+                        reportSessionDiags sess @cdb @dlist "elaboration"
+                        return false
+
+                    copy = local (/mem/ArrayList R U8).empty
+                    ok = local false
+                    defer when not ok. copy.deinit ()
+                    copy.appendSlice code
+                    sess.defs.append copy
+                    ok <- true
+
+                    sess.syncBoundNames @cdb @ir_m
+
+                    items = ir_m.itemsSlice ()
+                    if items.len > prev_count.
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        i = local prev_count
+                        while i < items.len.
+                            out.clear ()
+                            out.appendSlice (cdb.nameSlice items[i].name)
+                            out.appendSlice " : "
+                            formatReplTerm @cdb items[i].ty @out
+                            out.append '\n'
+                            /io/stdout.writeAll (out.slice ())
+                            i <- i + 1
+                    else
+                        /io/stdout.writeAll "(ok)\n"
+                    false
+            return false
+
+        ;; Expression input — Pass 1: runtime effectful wrapper (`fun () -> () with /ctrl/BuiltinEffects`)
+        when tryEvalPass1Runtime sess code.
+            return false
+
+        ;; Expression input — Pass 2: fallback `public __repl_eval = <code>`
+        snippet = local (/mem/ArrayList R U8).empty
+        defer snippet.deinit ()
+        snippet.appendSlice "public __repl_eval = "
+        snippet.appendSlice code
+        snippet.append '\n'
+
+        combined = local sess.buildSessionSource (snippet.slice ())
+        defer combined.deinit ()
+
+        cdb = local (db/CompilerDb R).init tgt/target_wasm32
+        defer cdb.deinit ()
+        sess.configureDb @cdb
+
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+
+        db/runDiskLoader R. fun ().
+            dg/collectDiags R (@dlist). fun ().
+                sid = cdb.addSource "<repl>" (combined.slice ())
+                pkg_name = resolvePkgName @cdb
+                mod_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb sid tm/invalid_name pkg_name true) catch null
+                ir_m = local (mod_opt orelse do
+                    reportSessionDiags sess @cdb @dlist "elaboration"
+                    return false)
+                defer ir_m.deinit ()
+                when dlist.hasErrors ().
+                    reportSessionDiags sess @cdb @dlist "elaboration"
+                    return false
+
+                nm_id = cdb.intern "__repl_eval"
+                item = ir_m.getItem nm_id orelse return false
+
+                lopts = lctx/LowerOptions{
+                    .target = tgt/target_wasm32
+                    .safety = sess.safety
+                    .include_tests = false
+                    .source_id = sid
+                }
+                mir_opt_res : opt (mmod/MirModule R) = (mlow/lowerModule R R @cdb @ir_m lopts) catch null
+                mir_m = local (mir_opt_res orelse do
+                    reportSessionDiags sess @cdb @dlist "lowering"
+                    return false)
+                defer mir_m.deinit ()
+                when dlist.hasErrors ().
+                    reportSessionDiags sess @cdb @dlist "lowering"
+                    return false
+
+                ;; If `__repl_eval` did not lower to a defined runtime Wasm function, it is a pure comptime value
+                unless hasDefinedMirFunc @mir_m @cdb.interner "__repl_eval".
+                    out = local (/mem/ArrayList R U8).empty
+                    defer out.deinit ()
+                    formatReplTerm @cdb item.term @out
+                    out.appendSlice " : "
+                    formatReplTerm @cdb item.ty @out
+                    out.append '\n'
+                    /io/stdout.writeAll (out.slice ())
+                    return false
+
+                wasm_opt_buf : opt (/mem/ArrayList R U8) = (wem/emit R @mir_m @cdb.interner wem/EmitOptions{
+                    .stack_size_bytes = sess.stack_size_bytes
+                    .extra_heap_pages = sess.extra_heap_pages
+                    .export_tags = true
+                    .optimize = false
+                }) catch null
+                wasm_buf = local (wasm_opt_buf orelse do
+                    dg/renderPlainErrorWithOpts "codegen" "Wasm32 code generation failed" sess.render_opts
+                    return false)
+                defer wasm_buf.deinit ()
+
+                empty_args = /mem/emptySlice 'Constant (ptr 'Constant slice U8)
+                empty_ovs = /mem/emptySlice 'Constant (ptr 'Constant slice U8)
+                rres = local (hrun/runModuleCaptured R
+                    @mir_m
+                    @cdb.interner
+                    (wasm_buf.slice ())
+                    "__repl_eval"
+                    empty_args
+                    empty_ovs
+                    @sess.caps
+                    true
+                    false
+                    false
+                    true)
+                defer rres.deinit ()
+
+                when rres.exit_code == 0.
+                    printed = trimEndCrLf (rres.result_buf.slice ())
+                    when printed.len > 0.
+                        out = local (/mem/ArrayList R U8).empty
+                        defer out.deinit ()
+                        out.appendSlice printed
+                        out.appendSlice " : "
+                        formatReplTerm @cdb item.ty @out
+                        out.append '\n'
+                        /io/stdout.writeAll (out.slice ())
+                false
+
+public runRepl = fun
+    man: opt ptr $Rm (proj/Manifest $R)
+    opts: ptr $Ro (cli/CliOpts R)
+    stdlib_root: opt ptr R slice U8
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Rm
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    do
+        ed = local (le/LineEditor R).init ()
+        defer ed.deinit ()
+
+        hist_path = local (/mem/ArrayList R U8).empty
+        defer hist_path.deinit ()
+        has_hist = local false
+        when not opts.repl_no_history and ed.is_tty.
+            when le/resolveHistoryPath R is val hp.
+                hist_path <- hp
+                has_hist <- true
+                ed.loadHistory (hist_path.slice ())
+        defer when has_hist.
+            ed.saveHistory (hist_path.slice ())
+
+        mode = local opts.explicit_mode orelse .debug
+        when opts.explicit_mode == null, man is val mp, mp.has_mode.
+            when tgt/parseBuildMode (mp.mode.slice ()) is val mm_mode.
+                mode <- mm_mode
+        safety = opts.explicit_safety orelse tgt/modeDefaultSafety mode
+        mir_opt = opts.explicit_mir_opt orelse tgt/modeDefaultMirOpt mode
+        export_tags = opts.explicit_export_tags orelse tgt/modeDefaultExportTags mode
+        stack_size : U32 = opts.explicit_stack_size orelse (if man is val mp. mp.stack_size orelse U32 65536 else U32 65536)
+        extra_heap_pages : U32 = opts.explicit_extra_heap_pages orelse (if man is val mp. mp.extra_heap_pages orelse U32 1 else U32 1)
+
+        sess = /mem/create R (Session R)
+        sess.* <- (Session R).empty
+        defer do
+            sess.deinit ()
+            /mem/destroy sess
+
+        sess.caps <- (hcb/Capabilities R).fromCliOpts opts
+        sess.stdlib_root <- stdlib_root
+        when man is val mp.
+            sess.manifest <- cloneManifest mp
+        sess.package_root_override <- opts.package_root_flag
+        sess.package_name_override <- opts.package_name_flag
+        sess.safety <- safety
+        sess.mir_opt <- mir_opt
+        sess.export_tags <- export_tags
+        sess.stack_size_bytes <- stack_size
+        sess.extra_heap_pages <- extra_heap_pages
+        sess.render_opts <- render_opts
+        sess.quiet <- opts.quiet
+
+        ;; Pre-load any `--load <file.tess>` files on startup
+        loads = opts.repl_loads.slice ()
+        li = local USize 0
+        while li < loads.len.
+            sessionLoadFile sess loads[li]
+            li <- li + 1
+
+        when ed.is_tty and not opts.quiet.
+            /io/stdout.writeAll "Tess "
+            /io/stdout.writeAll app/compiler_version
+            /io/stdout.writeAll " REPL — type `:help` for commands, `:quit` or Ctrl-D to exit.\n"
+
+        accum = local (/mem/ArrayList R U8).empty
+        defer accum.deinit ()
+
+        loop do
+            prompt : ptr 'Constant slice U8 = if accum.len () == 0. "tess> " else "  ..> "
+            rl = local (ed.readLine prompt. fun buf_sl, out_cands.
+                computeCompletions @sess.bound_names buf_sl out_cands)
+            defer rl.deinit ()
+
+            match rl.status.
+                .interrupted => do
+                    accum.clear ()
+                    continue
+                .eof => do
+                    when accum.len () > 0.
+                        submitted = /str/trim (accum.slice ())
+                        when submitted.len > 0.
+                            _ = evalInput sess submitted
+                        accum.clear ()
+                    break
+                .line => ()
+
+            raw_line = rl.text.slice ()
+            trimmed = trimSpacesTabsCr raw_line
+
+            ;; Empty line submits accumulated multiline input (or skips when idle)
+            when trimmed.len == 0.
+                when accum.len () > 0.
+                    submitted = /str/trim (accum.slice ())
+                    when submitted.len > 0.
+                        when ed.is_tty. ed.addHistory submitted catch ()
+                        should_exit = evalInput sess submitted
+                        when should_exit or sess.should_exit. break
+                    accum.clear ()
+                continue
+
+            ;; Meta-commands on fresh line execute immediately
+            when accum.len () == 0 and trimmed[0] == ':'.
+                when ed.is_tty. ed.addHistory trimmed catch ()
+                should_exit = handleMetaCommand sess trimmed
+                when should_exit or sess.should_exit. break
+                continue
+
+            was_multiline = accum.len () > 0
+            when was_multiline.
+                accum.append '\n'
+            accum.appendSlice raw_line
+
+            line_is_indented = raw_line.len > 0 and (raw_line[0] == ' ' or raw_line[0] == '\t')
+            when needsContinuation (accum.slice ()) or (was_multiline and line_is_indented).
+                continue
+
+            submitted = /str/trim (accum.slice ())
+            when submitted.len > 0.
+                when ed.is_tty. ed.addHistory submitted catch ()
+                should_exit = evalInput sess submitted
+                when should_exit or sess.should_exit. break
+            accum.clear ()
+
+        I32 0
+    where
+        /ctrl/Err => fun e: /ctrl/Error -> I32.
+            dg/renderPlainErrorWithOpts "repl" e.msg render_opts
+            I32 1

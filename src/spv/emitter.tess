@@ -1,0 +1,452 @@
+;;; Direct SPIR-V 1.6 module emitter
+;;; Compiles a verified GPU-legal `MirModule` into a spec-compliant SPIR-V binary.
+
+mids = ~/mir/ids
+mty = ~/mir/types
+minst = ~/mir/inst
+mmod = ~/mir/module
+eha = ~/mir/opt/eh_analysis
+vgpu = ~/mir/verify_gpu
+enc = ~/spv/enc
+fe = ~/spv/func_emit
+
+public EmitOptions = struct {
+    .emit_debug_names: Bool = true
+}
+
+private mapStorageClass = fun sc: mmod/GpuStorageClass -> enc/StorageClass.
+    match sc.
+        .uniform => .uniform
+        .uniform_constant => .uniform_constant
+        .storage_buffer => .storage_buffer
+        .push_constant => .push_constant
+        .workgroup => .workgroup
+        .input => .input
+        .output => .output
+
+private mapBuiltIn = fun bi: mmod/GpuBuiltin -> enc/BuiltIn.
+    match bi.
+        .position => .position
+        .frag_coord => .frag_coord
+        .vertex_index => .vertex_index
+        .instance_index => .instance_index
+        .global_invocation_id => .global_invocation_id
+        .local_invocation_id => .local_invocation_id
+        .workgroup_id => .workgroup_id
+        .num_workgroups => .num_workgroups
+        .local_invocation_index => .local_invocation_index
+
+private emitGlobal = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    st: ptr $Rs (fe/EmitState R)
+    opts: EmitOptions
+    g: mmod/MirGlobal
+-> fe/GlobalInfo with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    sc : enc/StorageClass = match g.gpu.
+        val gm => mapStorageClass gm.storage_class
+        null => .private_sc
+
+    needs_block = sc == .uniform or sc == .storage_buffer or sc == .push_constant
+    g_entry = mod.getType g.ty
+    inner_spv = st.tc.lowerType mod @st.mb g.ty needs_block
+
+    is_struct = match g_entry.kind.
+        .struct_ty _ => true
+        _ => false
+    wrapped = needs_block and not is_struct
+    pointee_spv = if wrapped. st.tc.wrapInBlockStruct @st.mb inner_spv else inner_spv
+
+    ptr_spv = st.tc.ptrType @st.mb sc pointee_spv
+    var_id = st.mb.freshId ()
+    st.mb.types_consts_globals.emit3 .variable ptr_spv var_id (U32 sc)
+
+    when opts.emit_debug_names.
+        st.mb.addName var_id (interner.get g.name)
+
+    when g.gpu is val gm.
+        when gm.set is val s. st.mb.addDecorate1 var_id .descriptor_set s
+        when gm.binding is val b. st.mb.addDecorate1 var_id .binding b
+        when gm.location is val loc. st.mb.addDecorate1 var_id .location loc
+        when gm.flat. st.mb.addDecorate0 var_id .flat
+        when gm.builtin is val bi.
+            st.mb.addDecorate1 var_id .builtin (U32 (mapBuiltIn bi))
+        when gm.non_writable and sc == .storage_buffer.
+            st.mb.addDecorate0 var_id .non_writable
+
+    fe/GlobalInfo{
+        .var_id = var_id
+        .storage_class = sc
+        .pointee_spv_ty = pointee_spv
+        .mir_ty = g.ty
+        .wrapped_in_block = wrapped
+    }
+
+private markGlobalsAndEhInFunc = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (fe/EmitState R)
+    fi: USize
+    visited_fn: ptr $Rv slice U8
+    seen_global: ptr $Rg slice U8
+    seen_tag: ptr $Rt slice U8
+    uses_eh_out: ptr $Re Bool
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rs
+    /mem/Read R
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Rg
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Re
+].
+    when fi >= visited_fn.len or visited_fn[fi] != 0. return
+    visited_fn[fi] <- 1
+    fp = mod.getFuncPtr (mids/FuncId.fromUSize fi)
+    when fp.body_kind != .defined. return
+    bp = fp.defined_body orelse return
+    insts = bp.insts.slice ()
+    ii = local USize 0
+    while ii < insts.len.
+        match insts[ii].op.
+            .global_get gid => when gid.toUSize () < seen_global.len. seen_global[gid.toUSize ()] <- 1
+            .global_set gs => when gs.global.toUSize () < seen_global.len. seen_global[gs.global.toUSize ()] <- 1
+            .global_addr gid => when gid.toUSize () < seen_global.len. seen_global[gid.toUSize ()] <- 1
+            .throw th => do
+                uses_eh_out.* <- true
+                ti = th.tag.toUSize ()
+                when ti < seen_tag.len. seen_tag[ti] <- 1
+            .throw_ref _ => do
+                uses_eh_out.* <- true
+            .try_table tt => do
+                uses_eh_out.* <- true
+                cs = bp.getCatchClauses tt.catches
+                ci = local USize 0
+                while ci < cs.len.
+                    match cs[ci].
+                        .catch_tag c | .catch_tag_ref c => do
+                            ti = c.tag.toUSize ()
+                            when ti < seen_tag.len. seen_tag[ti] <- 1
+                        _ => ()
+                    ci <- ci + 1
+            .unary u => when u.kind == .neg_checked.
+                uses_eh_out.* <- true
+                ti = mod.reject_tag.toUSize ()
+                when ti < seen_tag.len. seen_tag[ti] <- 1
+            .binary b => when minst/binaryIsChecked b.kind.
+                uses_eh_out.* <- true
+                ti = mod.reject_tag.toUSize ()
+                when ti < seen_tag.len. seen_tag[ti] <- 1
+            .cast c => when c.kind == .int_cast_checked or c.kind == .float_to_int_checked.
+                uses_eh_out.* <- true
+                ti = mod.reject_tag.toUSize ()
+                when ti < seen_tag.len. seen_tag[ti] <- 1
+            .call_direct cd => do
+                cidx = cd.func.toUSize ()
+                when cidx < st.fn_can_unwind.len () and st.fn_can_unwind[cidx].
+                    uses_eh_out.* <- true
+                markGlobalsAndEhInFunc R mod st cidx visited_fn seen_global seen_tag uses_eh_out
+            _ => ()
+        ii <- ii + 1
+
+private collectReferencedGlobalIds = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    st: ptr $Rs (fe/EmitState R)
+    entry_fi: USize
+-> /mem/ArrayList R U32 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    nf = mod.functions.len ()
+    ng = mod.globals.len ()
+    nt = mod.tags.len ()
+    out = local (/mem/ArrayList R U32).empty
+    unwind defer out.deinit ()
+    when ng == 0 and not st.module_uses_eh. return out
+
+    visited_fn = /mem/alloc R U8 nf
+    defer /mem/free visited_fn
+    /mem/fill visited_fn 0
+    seen_global = /mem/alloc R U8 (if ng > 0. ng else 1)
+    defer /mem/free seen_global
+    /mem/fill seen_global 0
+    seen_tag = /mem/alloc R U8 (if nt > 0. nt else 1)
+    defer /mem/free seen_tag
+    /mem/fill seen_tag 0
+    uses_eh = local false
+
+    markGlobalsAndEhInFunc R mod st entry_fi visited_fn seen_global[0 ..< ng] seen_tag[0 ..< nt] @uses_eh
+
+    gi = local USize 0
+    while gi < ng.
+        when seen_global[gi] != 0.
+            out.append st.globals[gi].var_id
+        gi <- gi + 1
+
+    when uses_eh and st.module_uses_eh.
+        when entry_fi < st.entry_uses_eh.len ().
+            st.entry_uses_eh[entry_fi] <- true
+        out.append st.eh_active_var
+        out.append st.eh_tag_var
+        ti = local USize 0
+        while ti < nt.
+            when
+                seen_tag[ti] != 0
+                ti < st.eh_payload_vars.len ()
+                st.eh_payload_vars[ti] != 0
+            .
+                out.append st.eh_payload_vars[ti]
+            ti <- ti + 1
+    out
+
+public emitModule = fun
+    Ro: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    opts: EmitOptions
+-> /mem/ArrayList Ro U8 with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Ro
+    /mem/Alloc Ro
+    /ctrl/Err
+].
+    ;; Run GPU legality verification first
+    vrep = vgpu/check Ro mod
+    unless vrep.ok.
+        /ctrl/fail 'GpuIllegal vrep.message
+
+    st = local (fe/EmitState Ro).init ()
+    defer st.deinit ()
+
+    st.mb.addCapability .shader
+    st.glsl_ext_id <- st.mb.addExtInstImport "GLSL.std.450"
+
+    ;; Compute module-wide unwind info and emit Private EH state variables if needed
+    eh_info = local eha/computeUnwindInfo Ro mod
+    defer eh_info.deinit ()
+    ng = mod.globals.len ()
+    nf = mod.functions.len ()
+    nt = mod.tags.len ()
+
+    st.module_uses_eh <- eh_info.module_uses_eh
+    ei0 = local USize 0
+    while ei0 < nf.
+        st.fn_can_unwind.append eh_info.can_unwind[ei0]
+        st.entry_uses_eh.append false
+        ei0 <- ei0 + 1
+    ti0 = local USize 0
+    while ti0 < nt.
+        st.eh_payload_vars.append 0
+        ti0 <- ti0 + 1
+
+    when st.module_uses_eh.
+        bty = st.tc.boolType @st.mb
+        bptr = st.tc.ptrType @st.mb .private_sc bty
+        act_id = st.mb.freshId ()
+        st.mb.types_consts_globals.emit3 .variable bptr act_id (U32 (enc/StorageClass .private_sc))
+        when opts.emit_debug_names. st.mb.addName act_id "__spv_eh_active"
+        st.eh_active_var <- act_id
+
+        u32_ty = st.tc.intType @st.mb 32 false
+        u32_ptr = st.tc.ptrType @st.mb .private_sc u32_ty
+        tag_id = st.mb.freshId ()
+        st.mb.types_consts_globals.emit3 .variable u32_ptr tag_id (U32 (enc/StorageClass .private_sc))
+        when opts.emit_debug_names. st.mb.addName tag_id "__spv_eh_tag"
+        st.eh_tag_var <- tag_id
+
+        when nt > 0.
+            used_tags = /mem/alloc Ro U8 nt
+            defer /mem/free used_tags
+            /mem/fill used_tags 0
+            fiu = local USize 0
+            while fiu < nf.
+                fp = mod.getFuncPtr (mids/FuncId.fromUSize fiu)
+                when fp.body_kind == .defined, fp.defined_body is val bp.
+                    insts = bp.insts.slice ()
+                    ii = local USize 0
+                    while ii < insts.len.
+                        match insts[ii].op.
+                            .throw th => used_tags[th.tag.toUSize ()] <- 1
+                            .try_table tt => do
+                                cs = bp.getCatchClauses tt.catches
+                                ci = local USize 0
+                                while ci < cs.len.
+                                    match cs[ci].
+                                        .catch_tag c | .catch_tag_ref c => used_tags[c.tag.toUSize ()] <- 1
+                                        _ => ()
+                                    ci <- ci + 1
+                            .unary u => when u.kind == .neg_checked. used_tags[mod.reject_tag.toUSize ()] <- 1
+                            .binary b => when minst/binaryIsChecked b.kind. used_tags[mod.reject_tag.toUSize ()] <- 1
+                            .cast c => when c.kind == .int_cast_checked or c.kind == .float_to_int_checked. used_tags[mod.reject_tag.toUSize ()] <- 1
+                            _ => ()
+                        ii <- ii + 1
+                fiu <- fiu + 1
+
+            ti1 = local USize 0
+            while ti1 < nt.
+                when used_tags[ti1] != 0.
+                    pay_ty = (mod.getTag (mids/TagId.fromUSize ti1)).payload_ty
+                    unless mty/entryIsZeroSized (mod.getType pay_ty).
+                        pay_spv = st.tc.lowerType mod @st.mb pay_ty false
+                        pay_ptr = st.tc.ptrType @st.mb .private_sc pay_spv
+                        pvar = st.mb.freshId ()
+                        st.mb.types_consts_globals.emit3 .variable pay_ptr pvar (U32 (enc/StorageClass .private_sc))
+                        st.eh_payload_vars[ti1] <- pvar
+                ti1 <- ti1 + 1
+
+    ;; Emit only module-scope globals actually referenced by at least one defined function
+    when ng > 0.
+        used_globals = /mem/alloc Ro U8 ng
+        defer /mem/free used_globals
+        /mem/fill used_globals 0
+
+        fi0 = local USize 0
+        while fi0 < nf.
+            fp = mod.getFuncPtr (mids/FuncId.fromUSize fi0)
+            when fp.body_kind == .defined.
+                when fp.defined_body is val bp.
+                    insts = bp.insts.slice ()
+                    ii = local USize 0
+                    while ii < insts.len.
+                        match insts[ii].op.
+                            .global_get gid => used_globals[gid.toUSize ()] <- 1
+                            .global_set gs => used_globals[gs.global.toUSize ()] <- 1
+                            .global_addr gid => used_globals[gid.toUSize ()] <- 1
+                            _ => ()
+                        ii <- ii + 1
+            fi0 <- fi0 + 1
+
+        gs = mod.globals.slice ()
+        gi = local USize 0
+        while gi < ng.
+            if used_globals[gi] != 0.
+                info = emitGlobal Ro mod interner @st opts gs[gi]
+                st.globals.append info
+            else
+                st.globals.append fe/GlobalInfo{
+                    .var_id = 0
+                    .storage_class = .private_sc
+                    .pointee_spv_ty = 0
+                    .mir_ty = gs[gi].ty
+                    .wrapped_in_block = false
+                }
+            gi <- gi + 1
+
+    ;; Pre-assign SPIR-V IDs and types for all defined functions
+    fi1 = local USize 0
+    while fi1 < nf.
+        fp = mod.getFuncPtr (mids/FuncId.fromUSize fi1)
+        ret_spv = st.tc.lowerType mod @st.mb fp.sig.result false
+        params = mod.types.getTypeList fp.sig.params
+        param_spvs = local (/mem/ArrayList Ro U32).empty
+        defer param_spvs.deinit ()
+        pi = local USize 0
+        while pi < params.len.
+            unless mty/entryIsZeroSized (mod.getType params[pi]).
+                param_spvs.append (st.tc.lowerType mod @st.mb params[pi] false)
+            pi <- pi + 1
+        fn_ty = st.tc.funcType @st.mb ret_spv (param_spvs.slice ())
+        fid = st.mb.freshId ()
+        when opts.emit_debug_names.
+            st.mb.addName fid (interner.get fp.name)
+        st.funcs.append fe/FuncInfo{
+            .func_id = fid
+            .fn_ty_id = fn_ty
+            .ret_spv_ty = ret_spv
+        }
+        fi1 <- fi1 + 1
+
+    ;; Emit entry point declarations & execution modes
+    fi2 = local USize 0
+    while fi2 < nf.
+        fp = mod.getFuncPtr (mids/FuncId.fromUSize fi2)
+        when fp.gpu is val gpu.
+            exec_model : enc/ExecutionModel = match gpu.stage.
+                .vertex => .vertex
+                .fragment => .fragment
+                .compute => .gl_compute
+            iface_vars = local collectReferencedGlobalIds Ro mod @st fi2
+            defer iface_vars.deinit ()
+            pfx = local (array 2 U32) [U32 exec_model, st.funcs[fi2].func_id]
+            st.mb.entry_points.emitStr .entry_point pfx[0 ..< 2] (interner.get fp.name) (iface_vars.slice ())
+            match gpu.stage.
+                .fragment =>
+                    st.mb.execution_modes.emit2 .execution_mode st.funcs[fi2].func_id (U32 (enc/ExecutionMode .origin_upper_left))
+                .compute => do
+                    wx : U32 = if gpu.has_workgroup_size. gpu.wg_x else 1
+                    wy : U32 = if gpu.has_workgroup_size. gpu.wg_y else 1
+                    wz : U32 = if gpu.has_workgroup_size. gpu.wg_z else 1
+                    st.mb.execution_modes.emit5 .execution_mode st.funcs[fi2].func_id (U32 (enc/ExecutionMode .local_size)) wx wy wz
+                .vertex => ()
+        fi2 <- fi2 + 1
+
+    ;; Pre-scan `ShaderNonUniform` deterministically across all functions before emission (`D-19`)
+    fi_nu = local USize 0
+    while fi_nu < nf.
+        fp_nu = mod.getFuncPtr (mids/FuncId.fromUSize fi_nu)
+        when fp_nu.body_kind == .defined, fp_nu.defined_body is val bp_nu.
+            insts_nu = bp_nu.insts.slice ()
+            ii_nu = local USize 0
+            while ii_nu < insts_nu.len.
+                when insts_nu[ii_nu].op is .ptr_index pi_nu.
+                    idx_is_const = match insts_nu[pi_nu.index.toUSize ()].op.
+                        .const_i64 _ => true
+                        _ => false
+                    unless idx_is_const.
+                        base_op = insts_nu[pi_nu.base.toUSize ()].op
+                        is_uc = match base_op.
+                            .global_addr gid => st.globals[gid.toUSize ()].storage_class == .uniform_constant
+                            _ => false
+                        when is_uc.
+                            st.mb.addCapability .shader_non_uniform
+                            st.mb.addCapability .sampled_image_array_non_uniform_indexing
+                ii_nu <- ii_nu + 1
+        fi_nu <- fi_nu + 1
+
+    ;; Emit function bodies (with per-function reachable EH tags so `.catch_all_ref` obeys `OpEntryPoint` interfaces)
+    seen_fn_g = /mem/alloc Ro U8 (if ng > 0. ng else 1)
+    defer /mem/free seen_fn_g
+    seen_fn_t = /mem/alloc Ro U8 (if nt > 0. nt else 1)
+    defer /mem/free seen_fn_t
+    vis_fn_e = /mem/alloc Ro U8 (if nf > 0. nf else 1)
+    defer /mem/free vis_fn_e
+    fi3 = local USize 0
+    while fi3 < nf.
+        fp = mod.getFuncPtr (mids/FuncId.fromUSize fi3)
+        when fp.body_kind == .defined.
+            when fp.defined_body is val bp.
+                /mem/fill vis_fn_e 0
+                /mem/fill seen_fn_g 0
+                /mem/fill seen_fn_t 0
+                dummy_eh = local false
+                when st.module_uses_eh and nt > 0.
+                    markGlobalsAndEhInFunc Ro mod @st fi3 vis_fn_e[0 ..< nf] seen_fn_g[0 ..< ng] seen_fn_t[0 ..< nt] @dummy_eh
+                fe/emitFunction Ro mod @st fi3 fp bp seen_fn_t[0 ..< nt]
+        fi3 <- fi3 + 1
+
+    ;; Finalize memory model (PhysicalStorageBuffer64 if capability was requested, else Logical)
+    if st.mb.hasCapability .physical_storage_buffer_addresses.
+        st.mb.setMemoryModel .physical_storage_buffer_64 .glsl450
+    else
+        st.mb.setMemoryModel .logical .glsl450
+
+    st.mb.finalizeBytes Ro

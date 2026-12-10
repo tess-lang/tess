@@ -1,0 +1,2560 @@
+;;; Precedence-aware, binder-resolving Core IR pretty printer
+
+ids = ~/core/ids
+iop = ~/ir/op
+tm = ~/ir/term
+intern = ~/ir/intern
+irmod = ~/ir/module
+pp = ~/text/pretty
+
+public PrettyConfig = struct {
+    .max_depth: U32 = 32
+    .expand_newtypes: Bool = false
+    .explicit_comptime: Bool = false
+    .clean_frame_regions: Bool = false
+    ;; `0` enforces strictly single-line flat output (required by signatureHelp, completion detail,
+    ;; inlay hints, docgen Markdown tables, `/refl/typeName`, and inline diagnostics).
+    ;; Positive values opt into Wadler/Leijen multi-line wrapping for fenced signature blocks.
+    .max_width: U32 = 0
+    .initial_col: U32 = 0
+}
+
+public default_config : PrettyConfig = PrettyConfig{}
+
+;;; Map from canonical `TermId` to preferred display name in scope (interned `NameId` or static literal),
+;;; used for hover, inlay hints, completions, and signature help.
+public NameMap = fun R: Region -> Type.
+    newtype struct {
+        .map: /mem/HashMap R U32 ids/NameId = (/mem/HashMap R U32 ids/NameId).empty
+        .lits: /mem/HashMap R U32 (ptr 'Constant slice U8) = (/mem/HashMap R U32 (ptr 'Constant slice U8)).empty
+        .keys: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/Alloc R].
+                self.map.deinit ()
+                self.lits.deinit ()
+                self.keys.deinit ()
+
+        clear = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/Write R].
+                self.map.clear ()
+                self.lits.clear ()
+                self.keys.clear ()
+
+        len = fun self: ptr $R2 Self -> USize with [/mem/Read R2].
+            self.map.len () + self.lits.len ()
+
+        isEmpty = fun self: ptr $R2 Self -> Bool with [/mem/Read R2].
+            self.map.len () == 0 and self.lits.len () == 0
+
+        contains = fun self: ptr $R2 Self, term: ids/TermId -> Bool
+            with [/mem/Read R2, /mem/Read R].
+                k = term.raw ()
+                self.map.contains k or self.lits.contains k
+
+        get = fun self: ptr $R2 Self, term: ids/TermId -> opt ids/NameId
+            with [/mem/Read R2, /mem/Read R].
+                self.map.get (term.raw ())
+
+        getLit = fun self: ptr $R2 Self, term: ids/TermId -> opt (ptr 'Constant slice U8)
+            with [/mem/Read R2, /mem/Read R].
+                self.lits.get (term.raw ())
+
+        put = fun self: ptr $R2 Self, term: ids/TermId, name: ids/NameId -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                k = term.raw ()
+                existed = self.map.contains k or self.lits.contains k
+                self.lits.remove k
+                self.map.put k name
+                unless existed. self.keys.append k
+
+        putLit = fun self: ptr $R2 Self, term: ids/TermId, lit: ptr 'Constant slice U8 -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                k = term.raw ()
+                existed = self.map.contains k or self.lits.contains k
+                self.map.remove k
+                self.lits.put k lit
+                unless existed. self.keys.append k
+
+        clone = fun self: ptr $R2 Self -> Self
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                dst = local Self{}
+                ks = self.keys.slice ()
+                i = local USize 0
+                while i < ks.len.
+                    k = ks[i]
+                    tid = ids/TermId k
+                    when self.map.get k is val nm.
+                        dst.put tid nm
+                    when self.lits.get k is val lit.
+                        dst.putLit tid lit
+                    i <- i + 1
+                dst
+
+;;; Optional bundled pretty-printing context carrying config + scope/local name maps
+public PrettyCtx = fun Rn: Region, Rm: Region, Rl: Region, Rlm: Region -> Type.
+    struct {
+        .cfg: PrettyConfig = default_config
+        .name_map: opt ptr Rn (NameMap Rm) = null
+        .local_name_map: opt ptr Rl (NameMap Rlm) = null
+    }
+
+;;; Single formatted parameter entry returned by `formatPiSignature*` (LSP signatureHelp)
+public PiParamInfo = fun R: Region -> Type.
+    struct {
+        .label: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .is_implicit: Bool = false
+    }
+
+;;; Formatted signature components for a `Pi` with consistent binder names across
+;;; all parameters, return type, and effect/constraint row
+public PiSigResult = fun R: Region -> Type.
+    newtype struct {
+        .params: /mem/ArrayList R (PiParamInfo R) = (/mem/ArrayList R (PiParamInfo R)).empty
+        .ret_str: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .effects_str: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_effects: Bool = false
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                ps = self.params.slice ()
+                i = local USize 0
+                while i < ps.len.
+                    ps[i].label.deinit ()
+                    i <- i + 1
+                self.params.deinit ()
+                self.ret_str.deinit ()
+                self.effects_str.deinit ()
+
+private prec_top : U8 = 0
+private prec_union : U8 = 1
+private prec_inter : U8 = 2
+private prec_not : U8 = 3
+private prec_cmp : U8 = 4
+private prec_range : U8 = 5
+private prec_bor : U8 = 6
+private prec_bxor : U8 = 7
+private prec_band : U8 = 8
+private prec_bnot : U8 = 9
+private prec_shift : U8 = 10
+private prec_add : U8 = 11
+private prec_mul : U8 = 12
+private prec_pow : U8 = 13
+private prec_app : U8 = 14
+private prec_type_ctor : U8 = 15
+private prec_prefix : U8 = 16
+private prec_postfix : U8 = 17
+private prec_atom : U8 = 18
+
+private max_i256 : I256 = (I256 1 bshl 254) - I256 1 + (I256 1 bshl 254)
+private min_i256 : I256 = -max_i256 - I256 1
+
+private hexDigit = fun nibble: U8 -> U8.
+    if nibble < 10. 48 + nibble else 87 + nibble
+
+private writeU64Dec = fun out: ptr $Ro (/mem/ArrayList $Ra U8), v_in: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        when v_in == 0.
+            out.append (U8 48)
+            return
+        buf = local (array 24 U8) ([U8 0] ** 24)
+        len = local USize 0
+        v = local v_in
+        while v > 0.
+            buf[len] <- /instr/castWrap U8 (48 + (v % 10))
+            v <- v / 10
+            len <- len + 1
+        i = local len
+        while i > 0.
+            i <- i - 1
+            out.append buf[i]
+
+private writeI256Dec = fun out: ptr $Ro (/mem/ArrayList $Ra U8), v_in: I256 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        when v_in == 0.
+            out.append (U8 48)
+            return
+        neg = v_in < 0
+        when neg. out.append (U8 45)
+        buf = local (array 80 U8) ([U8 0] ** 80)
+        len = local USize 0
+        v = local v_in
+        while v != 0.
+            rem = v % 10
+            d = if rem < 0. -rem else rem
+            buf[len] <- 48 + /instr/castWrap U8 d
+            v <- v / 10
+            len <- len + 1
+        i = local len
+        while i > 0.
+            i <- i - 1
+            out.append buf[i]
+
+private f128BitsEql = fun a: F128, b: F128 -> Bool.
+    /refl/bitCast U128 a == /refl/bitCast U128 b
+
+private isF128PosInf = fun v: F128 -> Bool.
+    f128BitsEql v (F128 (F64 1.0 / F64 0.0))
+
+private isF128NegInf = fun v: F128 -> Bool.
+    f128BitsEql v (F128 (F64 -1.0 / F64 0.0))
+
+private writeF64Simple = fun out: ptr $Ro (/mem/ArrayList $Ra U8), v: F64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        buf = local (array 64 U8) ([U8 0] ** 64)
+        s = /str/formatF64 buf[0 ..< 64] v catch do
+            out.appendSlice "<float>"
+            return
+        out.appendSlice s
+        has_float_marker = local false
+        i = local USize 0
+        while i < s.len.
+            ch = s[i]
+            when ch == '.' or ch == 'e' or ch == 'E' or ch == 'n' or ch == 'i'.
+                has_float_marker <- true
+                break
+            i <- i + 1
+        unless has_float_marker.
+            out.appendSlice ".0"
+
+private writeEscapedString = fun out: ptr $Ro (/mem/ArrayList $Ra U8), s: ptr $Rs slice U8 -> ()
+    with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        out.append (U8 34)
+        i = local USize 0
+        while i < s.len.
+            b = s[i]
+            match b.
+                10 => out.appendSlice "\\n"
+                13 => out.appendSlice "\\r"
+                9 => out.appendSlice "\\t"
+                34 => out.appendSlice "\\\""
+                92 => out.appendSlice "\\\\"
+                _ => if b >= 0x20 and b <= 0x7e.
+                    out.append b
+                else
+                    out.appendSlice "\\x"
+                    out.append (hexDigit (b bshr 4))
+                    out.append (hexDigit (b band 0x0F))
+            i <- i + 1
+        out.append (U8 34)
+
+private bareBuiltinName = fun b: iop/Builtin -> ptr 'Constant slice U8.
+    match b.
+        .undef => "undefined"
+        .unit => "()"
+        .never => "Never"
+        .any => "Any"
+        .comp_err => "<error>"
+        .ty => "Type"
+        .region => "Region"
+        .constraint => "Constraint"
+        .interface_kind => "Interface"
+        .instance_kind => "Instance"
+        .effect_kind => "Effect"
+        .handler => "Handler"
+        .attr => "Attr"
+        .row => "Row"
+        .table => "Table"
+        .module_kind => "Module"
+        .bool_ty => "Bool"
+        .alignment => "Alignment"
+        .layout => "Layout"
+        .source => "Source"
+        .diagnostic => "Diagnostic"
+        .image2d => "Image2D"
+        .sampler => "Sampler"
+        .range => "Range"
+        .symbol => "Symbol"
+        .enumerant => "Enumerant"
+        .bit_int => "BitInt"
+        .range_int => "RangeInt"
+        .bit_float => "BitFloat"
+        .range_float => "RangeFloat"
+        .ptr => "ptr"
+        .place => "Place"
+        .slice => "slice"
+        .buffer => "buffer"
+        .opaque_ty => "Opaque"
+        .vec => "vec"
+        .array => "array"
+        .optional => "opt"
+        .enum_ty => "enum"
+        .struct_ty => "struct"
+        .union_ty => "union"
+        .fun_ty => "fun"
+        .pattern => "patt"
+        .variadic => "..."
+        .pack => "Pack"
+        .type_union => "Union"
+        .type_inter => "Inter"
+        .cont => "/ctrl/Cont"
+
+private NameSpan = struct {
+    .start: U32 = 0
+    .len: U32 = 0
+}
+
+private FrameEntry = struct {
+    .span_start: U32 = 0
+    .count: U32 = 0
+    .byte_start: U32 = 0
+}
+
+private FrameStack = fun R: Region -> Type.
+    struct {
+        .bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .spans: /mem/ArrayList R NameSpan = (/mem/ArrayList R NameSpan).empty
+        .frames: /mem/ArrayList R FrameEntry = (/mem/ArrayList R FrameEntry).empty
+    }
+
+private deinitFrames = fun fs: ptr $Rf (FrameStack $Ra) -> ()
+    with [/mem/ReadWrite Rf, /mem/Alloc Ra].
+        fs.bytes.deinit ()
+        fs.spans.deinit ()
+        fs.frames.deinit ()
+
+private frameAppendName = fun fs: ptr $Rf (FrameStack $Ra), name: ptr $Rs slice U8 -> ()
+    with [/mem/Read Rs, /mem/ReadWrite Rf, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        st = /instr/castWrap U32 (fs.bytes.len ())
+        fs.bytes.appendSlice name
+        fs.spans.append NameSpan{ .start = st, .len = /instr/castWrap U32 name.len }
+
+private frameStackContains = fun fs: ptr $Rf (FrameStack $Ra), cand: ptr $Rs slice U8 -> Bool
+    with [/mem/Read Rs, /mem/Read Rf, /mem/Read Ra].
+        bs = fs.bytes.slice ()
+        sps = fs.spans.slice ()
+        i = local USize 0
+        while i < sps.len.
+            sp = sps[i]
+            when USize sp.len == cand.len.
+                st = USize sp.start
+                when /str/eql bs[st ..< st + USize sp.len] cand. return true
+            i <- i + 1
+        false
+
+private popFrame = fun fs: ptr $Rf (FrameStack $Ra) -> ()
+    with [/mem/ReadWrite Rf, /mem/ReadWrite Ra].
+        n = fs.frames.len ()
+        when n == 0. return
+        fe = fs.frames[n - 1]
+        fs.frames.truncate (n - 1)
+        fs.spans.truncate (USize fe.span_start)
+        fs.bytes.truncate (USize fe.byte_start)
+
+private pushRepeatedFrame = fun fs: ptr $Rf (FrameStack $Ra), name: ptr $Rs slice U8, count: USize -> ()
+    with [/mem/Read Rs, /mem/ReadWrite Rf, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        span_start = /instr/castWrap U32 (fs.spans.len ())
+        byte_start = /instr/castWrap U32 (fs.bytes.len ())
+        i = local USize 0
+        while i < count.
+            frameAppendName fs name
+            i <- i + 1
+        fs.frames.append FrameEntry{
+            .span_start = span_start
+            .count = /instr/castWrap U32 count
+            .byte_start = byte_start
+        }
+
+private writeFrameSlot = fun fs: ptr $Rf (FrameStack $Ra), level: U32, slot: U32, out: ptr $Ro (/mem/ArrayList Ra U8) -> Bool
+    with [/mem/Read Rf, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        n = fs.frames.len ()
+        when USize level >= n. return false
+        fe = fs.frames[n - 1 - USize level]
+        when slot >= fe.count. return false
+        sp = fs.spans[USize fe.span_start + USize slot]
+        bs = fs.bytes.slice ()
+        st = USize sp.start
+        out.appendSlice bs[st ..< st + USize sp.len]
+        true
+
+private frameSlotIsUnderscore = fun fs: ptr $Rf (FrameStack $Ra), level: U32, slot: U32 -> Bool
+    with [/mem/Read Rf, /mem/Read Ra].
+        n = fs.frames.len ()
+        when USize level >= n. return false
+        fe = fs.frames[n - 1 - USize level]
+        when slot >= fe.count. return false
+        sp = fs.spans[USize fe.span_start + USize slot]
+        when sp.len != 1. return false
+        bs = fs.bytes.slice ()
+        bs[USize sp.start] == U8 95
+
+private isEmptyRow = fun pool: ptr $Rp (intern/TermPool $Rd), tid: ids/TermId -> Bool
+    with [/mem/Read Rd, /mem/Read Rp].
+        when tid == pool.term_empty_row. return true
+        match pool.getNode tid.
+            .row rd => (pool.setSlice rd.elements).len == 0 and (pool.setSlice rd.tails).len == 0
+            _ => false
+
+private tableLen = fun pool: ptr $Rp (intern/TermPool $Rd), tid: ids/TermId -> USize
+    with [/mem/Read Rd, /mem/Read Rp].
+        match pool.getNode tid.
+            .table td => USize td.keys.len
+            _ => 0
+
+private isKindType = fun pool: ptr $Rp (intern/TermPool $Rd), tid: ids/TermId -> Bool
+    with [/mem/Read Rd, /mem/Read Rp].
+        match pool.getNode tid.
+            .builtin b => match b.
+                .ty | .region | .constraint | .interface_kind | .instance_kind | .effect_kind | .handler | .attr | .row | .table | .pack | .module_kind => true
+                _ => false
+            _ => false
+
+private isNatOrIntType = fun pool: ptr $Rp (intern/TermPool $Rd), tid: ids/TermId -> Bool
+    with [/mem/Read Rd, /mem/Read Rp].
+        match pool.getNode tid.
+            .app ad => match pool.getNode ad.callee.
+                .builtin b => match b.
+                    .range_int | .bit_int => true
+                    _ => false
+                _ => false
+            _ => false
+
+private isTupleTable = fun pool: ptr $Rp (intern/TermPool $Rd), td: tm/TableData -> Bool
+    with [/mem/Read Rd, /mem/Read Rp].
+        when td.keys.len == 0 or td.splice_count != 0. return false
+        ks = pool.getArgs td.keys
+        i = local USize 0
+        while i < ks.len.
+            match pool.asInt ks[i].
+                val k => when k != I256 i. return false
+                null => return false
+            i <- i + 1
+        true
+
+private lookupMapSlotName = fun pool: ptr $Rp (intern/TermPool $Rd), dmap: ids/TermId, slot: U32 -> opt ids/NameId
+    with [/mem/Read Rd, /mem/Read Rp].
+        when not dmap.isValid () or dmap == pool.term_empty_map. return null
+        kvs = pool.mapSlice dmap
+        i = local USize 0
+        while i < kvs.len.
+            when pool.asInt kvs[i].key is val iv, iv == I256 slot.
+                return pool.asIdent kvs[i].val
+            match pool.getNode kvs[i].key.
+                .variable v => do
+                    when v.scope == .index and v.level == 0 and v.slot == slot.
+                        return pool.asIdent kvs[i].val
+                _ => ()
+            i <- i + 1
+        null
+
+private lookupDebugName = fun pool: ptr $Rp (intern/TermPool $Rd), interner: ptr $Ri (/mem/StringInterner Rd), debug_names: opt ids/TermId, pval: ids/TermId, slot: U32 -> opt ids/NameId
+    with [/mem/Read Rd, /mem/Read Rp, /mem/Read Ri].
+        dmap = debug_names orelse return null
+        when not dmap.isValid () or dmap == pool.term_empty_map. return null
+        when pool.mapGet dmap pval is val nv.
+            when pool.asIdent nv is val nm.
+                when (interner.get nm).len > 0. return nm
+        when lookupMapSlotName pool dmap slot is val nm2.
+            when (interner.get nm2).len > 0. return nm2
+        null
+
+;;; Append a fresh synthetic binder name for `param_ty` into `fs` without colliding with outer/current slots.
+private pushFreshSyntheticName = fun pool: ptr $Rp (intern/TermPool $Rd), fs: ptr $Rf (FrameStack $Ra), param_ty: ids/TermId -> ()
+    with [
+        /mem/Read Rd
+        /mem/Read Rp
+        /mem/ReadWrite Rf
+        /mem/ReadWrite Ra
+        /mem/Alloc Ra
+        /ctrl/Err
+    ].
+        kind = local U8 4
+        match pool.getNode param_ty.
+            .builtin b => match b.
+                .ty => kind <- 0
+                .region => kind <- 1
+                .row => kind <- 2
+                _ => ()
+            _ => when isNatOrIntType pool param_ty. kind <- 3
+
+        when kind == 0.
+            cands = local (array 7 (ptr 'Constant slice U8)) ["T", "U", "V", "W", "A", "B", "C"]
+            i = local USize 0
+            while i < 7.
+                unless frameStackContains fs cands[i].
+                    frameAppendName fs cands[i]
+                    return
+                i <- i + 1
+        when kind == 1.
+            cands = local (array 4 (ptr 'Constant slice U8)) ["R", "R1", "R2", "R3"]
+            i = local USize 0
+            while i < 4.
+                unless frameStackContains fs cands[i].
+                    frameAppendName fs cands[i]
+                    return
+                i <- i + 1
+        when kind == 2.
+            cands = local (array 4 (ptr 'Constant slice U8)) ["E", "E1", "E2", "E3"]
+            i = local USize 0
+            while i < 4.
+                unless frameStackContains fs cands[i].
+                    frameAppendName fs cands[i]
+                    return
+                i <- i + 1
+        when kind == 3.
+            cands = local (array 4 (ptr 'Constant slice U8)) ["N", "M", "K", "L"]
+            i = local USize 0
+            while i < 4.
+                unless frameStackContains fs cands[i].
+                    frameAppendName fs cands[i]
+                    return
+                i <- i + 1
+        when kind == 4.
+            cands = local (array 7 (ptr 'Constant slice U8)) ["a", "b", "c", "d", "x", "y", "z"]
+            i = local USize 0
+            while i < 7.
+                unless frameStackContains fs cands[i].
+                    frameAppendName fs cands[i]
+                    return
+                i <- i + 1
+
+        prefix = match kind.
+            0 => "T"
+            1 => "R"
+            2 => "E"
+            3 => "N"
+            _ => "a"
+        tmp = local (/mem/ArrayList Ra U8).empty
+        defer tmp.deinit ()
+        idx = local U64 0
+        while idx < 1000.
+            tmp.clear ()
+            tmp.appendSlice prefix
+            writeU64Dec @tmp idx
+            unless frameStackContains fs (tmp.slice ()).
+                frameAppendName fs (tmp.slice ())
+                return
+            idx <- idx + 1
+        frameAppendName fs "_"
+
+private pushParamFrame = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    params_rng: ids/IdRange
+    param_types_rng: ids/IdRange
+    debug_names: opt ids/TermId
+    fs: ptr $Rf (FrameStack $Ra)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    span_start = /instr/castWrap U32 (fs.spans.len ())
+    byte_start = /instr/castWrap U32 (fs.bytes.len ())
+    ps = pool.getArgs params_rng
+    pts = pool.getArgs param_types_rng
+    i = local USize 0
+    while i < ps.len.
+        slot = /instr/castWrap U32 i
+        if lookupDebugName pool interner debug_names ps[i] slot is val nm.
+            frameAppendName fs (interner.get nm)
+        else
+            pty = if i < pts.len. pts[i] else pool.term_undef
+            pushFreshSyntheticName pool fs pty
+        i <- i + 1
+    fs.frames.append FrameEntry{
+        .span_start = span_start
+        .count = /instr/castWrap U32 ps.len
+        .byte_start = byte_start
+    }
+
+private pushSeqFrame = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    count: USize
+    debug_names: ids/TermId
+    fs: ptr $Rf (FrameStack $Ra)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    span_start = /instr/castWrap U32 (fs.spans.len ())
+    byte_start = /instr/castWrap U32 (fs.bytes.len ())
+    tmp = local (/mem/ArrayList Ra U8).empty
+    defer tmp.deinit ()
+    i = local USize 0
+    while i < count.
+        slot = /instr/castWrap U32 i
+        handled = local false
+        when lookupMapSlotName pool debug_names slot is val nm.
+            s = interner.get nm
+            when s.len > 0.
+                frameAppendName fs s
+                handled <- true
+        unless handled.
+            tmp.clear ()
+            tmp.append (U8 95)
+            writeU64Dec @tmp (U64 i)
+            frameAppendName fs (tmp.slice ())
+        i <- i + 1
+    fs.frames.append FrameEntry{
+        .span_start = span_start
+        .count = /instr/castWrap U32 count
+        .byte_start = byte_start
+    }
+
+;;; Check whether a `Pi`'s bound parameter at `slot` (index 0) is referenced by any
+;;; subsequent `input_types`, `context`, or `result`, tracking nested binders accurately.
+private piSlotReferenced = fun pool: ptr $Rp (intern/TermPool $Rd), pd: tm/PiData, slot: U32 -> Bool
+    with [/mem/Read Rd, /mem/Read Rp].
+        when usesBoundSlot pool pd.context 0 slot. return true
+        when usesBoundSlot pool pd.result 0 slot. return true
+        tys = pool.getArgs pd.input_types
+        i = local USize slot + 1
+        while i < tys.len.
+            when usesBoundSlot pool tys[i] 0 slot. return true
+            i <- i + 1
+        false
+
+private usesBoundSlotSlice = fun pool: ptr $Rp (intern/TermPool $Rd), rng: ids/IdRange, depth: U32, slot: U32 -> Bool
+    with [/mem/Read Rd, /mem/Read Rp].
+        xs = pool.getArgs rng
+        i = local USize 0
+        while i < xs.len.
+            when usesBoundSlot pool xs[i] depth slot. return true
+            i <- i + 1
+        false
+
+private usesBoundSlot = fun pool: ptr $Rp (intern/TermPool $Rd), term: ids/TermId, depth: U32, slot: U32 -> Bool
+    with [/mem/Read Rd, /mem/Read Rp].
+        unless term.isValid (). return false
+        fl = pool.getFlags term
+        unless tm/flagsContainsLevel fl .index depth. return false
+        next_d = if depth < 0xFFFFFFFF. depth + 1 else depth
+        match pool.getNode term.
+            .variable v => v.scope == .index and v.level == depth and v.slot == slot
+            .app ad => usesBoundSlot pool ad.callee depth slot or usesBoundSlotSlice pool ad.args depth slot
+            .array rng | .set rng => usesBoundSlotSlice pool rng depth slot
+            .map rng => do
+                kvs = pool.getKvs rng
+                i = local USize 0
+                while i < kvs.len.
+                    when usesBoundSlot pool kvs[i].key depth slot or usesBoundSlot pool kvs[i].val depth slot.
+                        return true
+                    i <- i + 1
+                false
+            .row rd => usesBoundSlot pool rd.elements depth slot or usesBoundSlot pool rd.tails depth slot
+            .table td => usesBoundSlotSlice pool td.keys depth slot or usesBoundSlotSlice pool td.vals depth slot
+            .pack pd => usesBoundSlotSlice pool pd.elems depth slot
+            .newtype_val idx => do
+                nd = pool.getNewtype idx
+                usesBoundSlotSlice pool nd.type_args depth slot or usesBoundSlotSlice pool nd.scope_args depth slot or usesBoundSlot pool nd.body depth slot
+            .branch br => usesBoundSlot pool br.cond depth slot or usesBoundSlot pool br.then_br depth slot or usesBoundSlot pool br.else_br depth slot or usesBoundSlot pool br.result_ty depth slot
+            .block bl => usesBoundSlot pool bl.body depth slot or usesBoundSlot pool bl.context depth slot or usesBoundSlot pool bl.handlers depth slot or usesBoundSlot pool bl.result_ty depth slot
+            .pi pd => usesBoundSlotSlice pool pd.input_types next_d slot or usesBoundSlot pool pd.context next_d slot or usesBoundSlot pool pd.result next_d slot
+            .func fd => usesBoundSlot pool fd.ty depth slot or usesBoundSlot pool fd.body next_d slot
+            .rec_group rg => usesBoundSlotSlice pool rg.types next_d slot or usesBoundSlotSlice pool rg.bodies next_d slot
+            .fix fx => usesBoundSlot pool fx.group depth slot
+            .sequence sd => usesBoundSlotSlice pool sd.types next_d slot or usesBoundSlotSlice pool sd.exprs next_d slot or usesBoundSlot pool sd.result next_d slot
+            .iface idx => do
+                d = pool.getIface idx
+                inner_d = if d.params.len > 0. next_d else depth
+                usesBoundSlotSlice pool d.param_types inner_d slot or usesBoundSlot pool d.context inner_d slot or usesBoundSlot pool d.decls inner_d slot or usesBoundSlot pool d.defaults inner_d slot or usesBoundSlot pool d.scope inner_d slot or usesBoundSlot pool d.structural_body inner_d slot
+            .inst idx => do
+                d = pool.getInst idx
+                inner_d = if d.params.len > 0. next_d else depth
+                usesBoundSlotSlice pool d.param_types inner_d slot or usesBoundSlot pool d.context inner_d slot or usesBoundSlot pool d.target inner_d slot or usesBoundSlot pool d.members inner_d slot or usesBoundSlot pool d.scope inner_d slot
+            _ => false
+
+private writeMappedName = fun
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    term: ids/TermId
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> Bool with [
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    when local_name_map is val lm.
+        when lm.get term is val nm.
+            out.appendSlice (interner.get nm)
+            return true
+        when lm.getLit term is val lit.
+            out.appendSlice lit
+            return true
+    when name_map is val gm.
+        when gm.get term is val nm.
+            out.appendSlice (interner.get nm)
+            return true
+        when gm.getLit term is val lit.
+            out.appendSlice lit
+            return true
+    false
+
+private hasMappedName = fun
+    term: ids/TermId
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+-> Bool with [/mem/Read Rn, /mem/Read Rm, /mem/Read Rl, /mem/Read Rlm].
+    when local_name_map is val lm.
+        when lm.get term != null or lm.getLit term != null. return true
+    when name_map is val gm.
+        when gm.get term != null or gm.getLit term != null. return true
+    false
+
+private isTypeLevelPi = fun pool: ptr $Rp (intern/TermPool $Rd), ty: ids/TermId -> Bool
+    with [/mem/Read Rd, /mem/Read Rp].
+        cur = local ty
+        guard = local USize 0
+        while guard < 8.
+            match pool.getNode cur.
+                .pi pd => do
+                    cur <- pd.result
+                    guard <- guard + 1
+                _ => break
+        isKindType pool cur
+
+private formatRowRec = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    row_term: ids/TermId
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    when depth >= cfg.max_depth.
+        out.appendSlice "..."
+        return
+    when writeMappedName interner row_term name_map local_name_map out. return
+    match pool.getNode row_term.
+        .row rd => do
+            es = pool.setSlice rd.elements
+            ts = pool.setSlice rd.tails
+            when es.len == 0 and ts.len == 0.
+                out.appendSlice "[]"
+                return
+            out.append (U8 91)
+            first = local true
+            i = local USize 0
+            while i < es.len.
+                unless first. out.appendSlice ", "
+                first <- false
+                formatRec pool interner es[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                i <- i + 1
+            j = local USize 0
+            while j < ts.len.
+                unless first. out.appendSlice ", "
+                first <- false
+                out.appendSlice "..."
+                formatRec pool interner ts[j] prec_prefix (depth + 1) cfg name_map local_name_map frames out
+                j <- j + 1
+            out.append (U8 93)
+        _ => formatRec pool interner row_term prec_top depth cfg name_map local_name_map frames out
+
+private formatNamedNewtype = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    nt: tm/NewtypeData
+    parent_prec: U8
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    tas = pool.getArgs nt.type_args
+    when tas.len == 0.
+        out.appendSlice (interner.get nt.name)
+        return
+    need_paren = parent_prec > prec_app
+    when need_paren. out.append (U8 40)
+    out.appendSlice (interner.get nt.name)
+    i = local USize 0
+    while i < tas.len.
+        out.append (U8 32)
+        formatRec pool interner tas[i] prec_atom (depth + 1) cfg name_map local_name_map frames out
+        i <- i + 1
+    when need_paren. out.append (U8 41)
+
+private formatPiParam = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    pd: tm/PiData
+    idx: U32
+    debug_names: opt ids/TermId
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    ins = pool.getArgs pd.inputs
+    tys = pool.getArgs pd.input_types
+    pval = ins[USize idx]
+    pty = tys[USize idx]
+
+    is_implicit = local false
+    is_comptime = local false
+    when pool.asVar pval is val v.
+        when v.has_config.
+            is_implicit <- v.implicity == .implicit
+            is_comptime <- v.stage == .compilation
+
+    has_debug_name = lookupDebugName pool interner debug_names pval idx != null
+    is_referenced = piSlotReferenced pool pd idx
+    show_name = has_debug_name or is_referenced or is_implicit
+
+    if is_implicit.
+        out.append (U8 36)
+    else when is_comptime and (cfg.explicit_comptime or not isKindType pool pty).
+        out.appendSlice "erase "
+
+    when show_name.
+        when writeFrameSlot frames 0 idx out.
+            out.appendSlice ": "
+
+    formatRec pool interner pty prec_union (depth + 1) cfg name_map local_name_map frames out
+
+private formatPiNode = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    pd: tm/PiData
+    debug_names: opt ids/TermId
+    parent_prec: U8
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    pushParamFrame pool interner pd.inputs pd.input_types debug_names frames
+    need_paren = parent_prec > prec_top
+    when need_paren. out.append (U8 40)
+    out.appendSlice "fun "
+    ins = pool.getArgs pd.inputs
+    if ins.len == 0.
+        out.appendSlice "()"
+    else
+        i = local USize 0
+        while i < ins.len.
+            when i > 0. out.appendSlice ", "
+            formatPiParam pool interner pd (/instr/castWrap U32 i) debug_names depth cfg name_map local_name_map frames out
+            i <- i + 1
+    out.appendSlice " -> "
+    formatRec pool interner pd.result prec_top (depth + 1) cfg name_map local_name_map frames out
+    unless isEmptyRow pool pd.context.
+        out.appendSlice " with "
+        formatRowRec pool interner pd.context (depth + 1) cfg name_map local_name_map frames out
+    when need_paren. out.append (U8 41)
+    popFrame frames
+
+private formatTableKey = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    key_tid: ids/TermId
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    match pool.asIdent key_tid.
+        val nm => do
+            out.append (U8 46)
+            out.appendSlice (interner.get nm)
+        null => formatRec pool interner key_tid prec_top (depth + 1) cfg name_map local_name_map frames out
+
+private formatStructType = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    attrs: ids/TermId
+    fields_td: tm/TableData
+    defaults_opt: opt ids/TermId
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    out.appendSlice "struct "
+    unless isEmptyRow pool attrs.
+        formatRec pool interner attrs prec_atom (depth + 1) cfg name_map local_name_map frames out
+        out.append (U8 32)
+    ks = pool.getArgs fields_td.keys
+    vs = pool.getArgs fields_td.vals
+    when ks.len == 0.
+        out.appendSlice "{}"
+        return
+    out.appendSlice "{ "
+    i = local USize 0
+    while i < ks.len.
+        when i > 0. out.appendSlice ", "
+        if ks[i] == pool.term_undef.
+            out.appendSlice "..."
+            formatRec pool interner vs[i] prec_prefix (depth + 1) cfg name_map local_name_map frames out
+        else
+            formatTableKey pool interner ks[i] depth cfg name_map local_name_map frames out
+            out.appendSlice ": "
+            formatRec pool interner vs[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+            when defaults_opt is val dtid.
+                when pool.tableGet dtid ks[i] is val def_val.
+                    out.appendSlice " = "
+                    formatRec pool interner def_val prec_top (depth + 1) cfg name_map local_name_map frames out
+        i <- i + 1
+    out.appendSlice " }"
+
+private formatEnumType = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    attrs: ids/TermId
+    variants_td: tm/TableData
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    out.appendSlice "enum "
+    unless isEmptyRow pool attrs.
+        formatRec pool interner attrs prec_atom (depth + 1) cfg name_map local_name_map frames out
+        out.append (U8 32)
+    ks = pool.getArgs variants_td.keys
+    vs = pool.getArgs variants_td.vals
+    when ks.len == 0.
+        out.appendSlice "{}"
+        return
+    out.appendSlice "{ "
+    i = local USize 0
+    while i < ks.len.
+        when i > 0. out.appendSlice ", "
+        if ks[i] == pool.term_undef.
+            out.appendSlice "..."
+            formatRec pool interner vs[i] prec_prefix (depth + 1) cfg name_map local_name_map frames out
+        else
+            formatTableKey pool interner ks[i] depth cfg name_map local_name_map frames out
+            when vs[i] != pool.term_undef and vs[i] != pool.builtinTerm .unit.
+                out.appendSlice " = "
+                formatRec pool interner vs[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+        i <- i + 1
+    out.appendSlice " }"
+
+private formatUnionType = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    attrs: ids/TermId
+    variants_td: tm/TableData
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    out.appendSlice "union "
+    unless isEmptyRow pool attrs.
+        formatRec pool interner attrs prec_atom (depth + 1) cfg name_map local_name_map frames out
+        out.append (U8 32)
+    ks = pool.getArgs variants_td.keys
+    vs = pool.getArgs variants_td.vals
+    when ks.len == 0.
+        out.appendSlice "{}"
+        return
+    out.appendSlice "{ "
+    i = local USize 0
+    while i < ks.len.
+        when i > 0. out.appendSlice ", "
+        if ks[i] == pool.term_undef.
+            out.appendSlice "..."
+            formatRec pool interner vs[i] prec_prefix (depth + 1) cfg name_map local_name_map frames out
+        else
+            formatTableKey pool interner ks[i] depth cfg name_map local_name_map frames out
+            out.appendSlice ": "
+            formatRec pool interner vs[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+        i <- i + 1
+    out.appendSlice " }"
+
+private formatAttrPrefixType = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    kw: ptr 'Constant slice U8
+    attrs: ids/TermId
+    elem: ids/TermId
+    parent_prec: U8
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    need_paren = parent_prec > prec_type_ctor
+    when need_paren. out.append (U8 40)
+    out.appendSlice kw
+    out.append (U8 32)
+    unless isEmptyRow pool attrs.
+        formatRec pool interner attrs prec_atom (depth + 1) cfg name_map local_name_map frames out
+        out.append (U8 32)
+    formatRec pool interner elem prec_type_ctor (depth + 1) cfg name_map local_name_map frames out
+    when need_paren. out.append (U8 41)
+
+private formatSizedContainerType = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    kw: ptr 'Constant slice U8
+    len_v: ids/TermId
+    attrs: ids/TermId
+    elem: ids/TermId
+    parent_prec: U8
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    need_paren = parent_prec > prec_type_ctor
+    when need_paren. out.append (U8 40)
+    out.appendSlice kw
+    out.append (U8 32)
+    formatRec pool interner len_v prec_atom (depth + 1) cfg name_map local_name_map frames out
+    out.append (U8 32)
+    unless isEmptyRow pool attrs.
+        formatRec pool interner attrs prec_atom (depth + 1) cfg name_map local_name_map frames out
+        out.append (U8 32)
+    formatRec pool interner elem prec_type_ctor (depth + 1) cfg name_map local_name_map frames out
+    when need_paren. out.append (U8 41)
+
+private formatBuiltinApp = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    b: iop/Builtin
+    args: ptr Rd slice ids/TermId
+    parent_prec: U8
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> Bool with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    match b.
+        .bit_int => when args.len >= 2.
+            when pool.asBool args[0] is val signed.
+                is_size = args.len >= 3 and (pool.asBool args[2] orelse false)
+                when is_size.
+                    out.appendSlice (if signed. "ISize" else "USize")
+                    return true
+                when pool.asInt args[1] is val bits.
+                    out.append (if signed. U8 73 else U8 85)
+                    writeI256Dec out bits
+                    return true
+        .bit_float => when args.len == 1.
+            when pool.asInt args[0] is val bits.
+                out.append (U8 70)
+                writeI256Dec out bits
+                return true
+        .range_int => when args.len == 2.
+            when pool.asInt args[0] is val lo.
+                when pool.asInt args[1] is val hi.
+                    when lo == hi.
+                        writeI256Dec out lo
+                        return true
+                    when lo == 0 and hi == max_i256.
+                        out.appendSlice "Nat"
+                        return true
+                    when lo == min_i256 and hi == max_i256.
+                        out.appendSlice "Int"
+                        return true
+                    need_paren = parent_prec > prec_range
+                    when need_paren. out.append (U8 40)
+                    writeI256Dec out lo
+                    out.appendSlice " ..= "
+                    writeI256Dec out hi
+                    when need_paren. out.append (U8 41)
+                    return true
+            need_paren = parent_prec > prec_range
+            when need_paren. out.append (U8 40)
+            formatRec pool interner args[0] (prec_range + 1) (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice " ..= "
+            formatRec pool interner args[1] (prec_range + 1) (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .range_float => when args.len == 2.
+            when pool.asFloat args[0] is val lo.
+                when pool.asFloat args[1] is val hi.
+                    when isF128NegInf lo and isF128PosInf hi.
+                        out.appendSlice "Float"
+                        return true
+                    when f128BitsEql lo hi.
+                        writeF64Simple out (/refl/convert F64 lo)
+                        return true
+            need_paren = parent_prec > prec_range
+            when need_paren. out.append (U8 40)
+            formatRec pool interner args[0] (prec_range + 1) (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice " ..= "
+            formatRec pool interner args[1] (prec_range + 1) (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .symbol => when args.len == 1.
+            when pool.asIdent args[0] is val nm.
+                s = interner.get nm
+                when cfg.clean_frame_regions and /str/startsWith s "Frame#".
+                    out.appendSlice "'local"
+                    return true
+                out.append (U8 39)
+                out.appendSlice s
+                return true
+        .enumerant => when args.len == 1.
+            when pool.asIdent args[0] is val nm.
+                s = interner.get nm
+                when /str/eql s "null".
+                    out.appendSlice "null"
+                    return true
+                out.append (U8 46)
+                out.appendSlice s
+                return true
+        .optional => when args.len == 1.
+            need_paren = parent_prec > prec_type_ctor
+            when need_paren. out.append (U8 40)
+            out.appendSlice "opt "
+            formatRec pool interner args[0] prec_type_ctor (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .variadic => when args.len == 1.
+            need_paren = parent_prec > prec_prefix
+            when need_paren. out.append (U8 40)
+            out.appendSlice "..."
+            formatRec pool interner args[0] prec_prefix (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .place => when args.len == 2.
+            need_paren = parent_prec > prec_app
+            when need_paren. out.append (U8 40)
+            out.appendSlice "Place "
+            formatRec pool interner args[0] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 32)
+            formatRec pool interner args[1] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .cont => when args.len == 2.
+            need_paren = parent_prec > prec_app
+            when need_paren. out.append (U8 40)
+            out.appendSlice "/ctrl/Cont "
+            formatRec pool interner args[0] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 32)
+            formatRec pool interner args[1] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .ptr => when args.len == 3.
+            need_paren = parent_prec > prec_type_ctor
+            when need_paren. out.append (U8 40)
+            out.appendSlice "ptr "
+            formatRec pool interner args[0] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            unless isEmptyRow pool args[1].
+                out.append (U8 32)
+                formatRec pool interner args[1] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 32)
+            formatRec pool interner args[2] prec_type_ctor (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .slice => when args.len == 2.
+            formatAttrPrefixType pool interner "slice" args[0] args[1] parent_prec depth cfg name_map local_name_map frames out
+            return true
+        .buffer => when args.len == 2.
+            formatAttrPrefixType pool interner "buffer" args[0] args[1] parent_prec depth cfg name_map local_name_map frames out
+            return true
+        .array => when args.len == 3.
+            formatSizedContainerType pool interner "array" args[0] args[1] args[2] parent_prec depth cfg name_map local_name_map frames out
+            return true
+        .vec => when args.len == 3.
+            formatSizedContainerType pool interner "vec" args[0] args[1] args[2] parent_prec depth cfg name_map local_name_map frames out
+            return true
+        .struct_ty => when args.len >= 2.
+            match pool.getNode args[1].
+                .table fields_td => do
+                    defaults_opt: opt ids/TermId = if args.len >= 3. args[2] else null
+                    no_defaults = match defaults_opt.
+                        val dtid => tableLen pool dtid == 0
+                        null => true
+                    when isEmptyRow pool args[0] and no_defaults and isTupleTable pool fields_td.
+                        vs = pool.getArgs fields_td.vals
+                        out.append (U8 40)
+                        if vs.len == 1.
+                            formatRec pool interner vs[0] prec_top (depth + 1) cfg name_map local_name_map frames out
+                            out.append (U8 44)
+                        else
+                            i = local USize 0
+                            while i < vs.len.
+                                when i > 0. out.appendSlice ", "
+                                formatRec pool interner vs[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                                i <- i + 1
+                        out.append (U8 41)
+                        return true
+                    formatStructType pool interner args[0] fields_td defaults_opt depth cfg name_map local_name_map frames out
+                    return true
+                _ => ()
+        .enum_ty => when args.len == 2.
+            match pool.getNode args[1].
+                .table variants_td => do
+                    formatEnumType pool interner args[0] variants_td depth cfg name_map local_name_map frames out
+                    return true
+                _ => ()
+        .union_ty => when args.len == 2.
+            match pool.getNode args[1].
+                .table variants_td => do
+                    formatUnionType pool interner args[0] variants_td depth cfg name_map local_name_map frames out
+                    return true
+                _ => ()
+        .fun_ty => when args.len == 3.
+            need_paren = parent_prec > prec_top
+            when need_paren. out.append (U8 40)
+            out.appendSlice "fun "
+            match pool.getNode args[0].
+                .array rng => do
+                    ps = pool.getArgs rng
+                    if ps.len == 0.
+                        out.appendSlice "()"
+                    else
+                        i = local USize 0
+                        while i < ps.len.
+                            when i > 0. out.appendSlice ", "
+                            formatRec pool interner ps[i] prec_union (depth + 1) cfg name_map local_name_map frames out
+                            i <- i + 1
+                _ => formatRec pool interner args[0] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice " -> "
+            formatRec pool interner args[1] prec_top (depth + 1) cfg name_map local_name_map frames out
+            unless isEmptyRow pool args[2].
+                out.appendSlice " with "
+                formatRowRec pool interner args[2] (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .pattern => when args.len == 3.
+            need_paren = parent_prec > prec_top
+            when need_paren. out.append (U8 40)
+            out.appendSlice "patt "
+            formatRec pool interner args[0] prec_app (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice " -> "
+            formatRec pool interner args[1] prec_top (depth + 1) cfg name_map local_name_map frames out
+            unless isEmptyRow pool args[2].
+                out.appendSlice " with "
+                formatRowRec pool interner args[2] (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .type_union => when args.len == 1.
+            match pool.getNode args[0].
+                .set rng => do
+                    xs = pool.getArgs rng
+                    when xs.len == 0.
+                        out.appendSlice "Never"
+                        return true
+                    need_paren = parent_prec > prec_union
+                    when need_paren. out.append (U8 40)
+                    i = local USize 0
+                    while i < xs.len.
+                        when i > 0. out.appendSlice " | "
+                        formatRec pool interner xs[i] (prec_union + 1) (depth + 1) cfg name_map local_name_map frames out
+                        i <- i + 1
+                    when need_paren. out.append (U8 41)
+                    return true
+                _ => ()
+        .type_inter => when args.len == 1.
+            match pool.getNode args[0].
+                .set rng => do
+                    xs = pool.getArgs rng
+                    when xs.len == 0.
+                        out.appendSlice "Any"
+                        return true
+                    need_paren = parent_prec > prec_inter
+                    when need_paren. out.append (U8 40)
+                    i = local USize 0
+                    while i < xs.len.
+                        when i > 0. out.appendSlice " & "
+                        formatRec pool interner xs[i] (prec_inter + 1) (depth + 1) cfg name_map local_name_map frames out
+                        i <- i + 1
+                    when need_paren. out.append (U8 41)
+                    return true
+                _ => ()
+        _ => ()
+    false
+
+private BinOpInfo = struct {
+    .sym: ptr 'Constant slice U8 = ""
+    .prec: U8 = 0
+}
+
+private lookupBinOp = fun op: iop/Op -> opt BinOpInfo.
+    match op.
+        .add => BinOpInfo{ .sym = " + ", .prec = prec_add }
+        .sub => BinOpInfo{ .sym = " - ", .prec = prec_add }
+        .cat => BinOpInfo{ .sym = " ++ ", .prec = prec_add }
+        .drop => BinOpInfo{ .sym = " -- ", .prec = prec_add }
+        .mul => BinOpInfo{ .sym = " * ", .prec = prec_mul }
+        .div => BinOpInfo{ .sym = " / ", .prec = prec_mul }
+        .rem => BinOpInfo{ .sym = " % ", .prec = prec_mul }
+        .repeat => BinOpInfo{ .sym = " ** ", .prec = prec_mul }
+        .pow => BinOpInfo{ .sym = " ^ ", .prec = prec_pow }
+        .shl => BinOpInfo{ .sym = " bshl ", .prec = prec_shift }
+        .shr => BinOpInfo{ .sym = " bshr ", .prec = prec_shift }
+        .bit_and => BinOpInfo{ .sym = " band ", .prec = prec_band }
+        .bit_xor => BinOpInfo{ .sym = " bxor ", .prec = prec_bxor }
+        .bit_or => BinOpInfo{ .sym = " bor ", .prec = prec_bor }
+        .eq => BinOpInfo{ .sym = " == ", .prec = prec_cmp }
+        .ne => BinOpInfo{ .sym = " != ", .prec = prec_cmp }
+        .lt => BinOpInfo{ .sym = " < ", .prec = prec_cmp }
+        .le => BinOpInfo{ .sym = " <= ", .prec = prec_cmp }
+        .gt => BinOpInfo{ .sym = " > ", .prec = prec_cmp }
+        .ge => BinOpInfo{ .sym = " >= ", .prec = prec_cmp }
+        .range_excl => BinOpInfo{ .sym = " ..< ", .prec = prec_range }
+        .range_incl => BinOpInfo{ .sym = " ..= ", .prec = prec_range }
+        .assign => BinOpInfo{ .sym = " <- ", .prec = prec_top }
+        _ => null
+
+private lookupUnaryOp = fun op: iop/Op -> opt BinOpInfo.
+    match op.
+        .neg => BinOpInfo{ .sym = "-", .prec = prec_prefix }
+        .not => BinOpInfo{ .sym = "not ", .prec = prec_not }
+        .bit_not => BinOpInfo{ .sym = "bnot ", .prec = prec_bnot }
+        .splat => BinOpInfo{ .sym = "...", .prec = prec_prefix }
+        .addr => BinOpInfo{ .sym = "@", .prec = prec_prefix }
+        .alloc_local => BinOpInfo{ .sym = "local ", .prec = prec_top }
+        .alloc_shared => BinOpInfo{ .sym = "shared ", .prec = prec_top }
+        .unwind => BinOpInfo{ .sym = "unwind ", .prec = prec_top }
+        .ret => BinOpInfo{ .sym = "return ", .prec = prec_top }
+        _ => null
+
+private formatOpApp = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    op: iop/Op
+    args: ptr Rd slice ids/TermId
+    parent_prec: U8
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> Bool with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    when op == .orelse_op and args.len == 3.
+        need_paren = parent_prec > prec_top
+        when need_paren. out.append (U8 40)
+        formatRec pool interner args[0] prec_top (depth + 1) cfg name_map local_name_map frames out
+        out.appendSlice " orelse "
+        formatRec pool interner args[1] prec_top (depth + 1) cfg name_map local_name_map frames out
+        when need_paren. out.append (U8 41)
+        return true
+
+    when args.len == 2.
+        when lookupBinOp op is val info.
+            need_paren = parent_prec > info.prec
+            when need_paren. out.append (U8 40)
+            formatRec pool interner args[0] info.prec (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice info.sym
+            formatRec pool interner args[1] (info.prec + 1) (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+
+    when args.len == 1.
+        when lookupUnaryOp op is val uinfo.
+            need_paren = parent_prec > uinfo.prec
+            when need_paren. out.append (U8 40)
+            out.appendSlice uinfo.sym
+            formatRec pool interner args[0] uinfo.prec (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+
+    match op.
+        .deref => when args.len == 1.
+            need_paren = parent_prec > prec_postfix
+            when need_paren. out.append (U8 40)
+            formatRec pool interner args[0] prec_postfix (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice ".*"
+            when need_paren. out.append (U8 41)
+            return true
+        .unwrap => when args.len == 1.
+            need_paren = parent_prec > prec_postfix
+            when need_paren. out.append (U8 40)
+            formatRec pool interner args[0] prec_postfix (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice ".?"
+            when need_paren. out.append (U8 41)
+            return true
+        .opt_some => when args.len == 2.
+            need_paren = parent_prec > prec_app
+            when need_paren. out.append (U8 40)
+            out.appendSlice "val "
+            formatRec pool interner args[1] prec_app (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .read_place => when args.len == 1.
+            formatRec pool interner args[0] parent_prec (depth + 1) cfg name_map local_name_map frames out
+            return true
+        .select_member => when args.len == 2.
+            need_paren = parent_prec > prec_postfix
+            when need_paren. out.append (U8 40)
+            formatRec pool interner args[0] prec_postfix (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 46)
+            formatRec pool interner args[1] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .select_expr => when args.len == 2.
+            need_paren = parent_prec > prec_postfix
+            when need_paren. out.append (U8 40)
+            formatRec pool interner args[0] prec_postfix (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 91)
+            formatRec pool interner args[1] prec_top (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 93)
+            when need_paren. out.append (U8 41)
+            return true
+        .slice_range => when args.len == 3.
+            need_paren = parent_prec > prec_postfix
+            when need_paren. out.append (U8 40)
+            formatRec pool interner args[0] prec_postfix (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 91)
+            formatRec pool interner args[1] prec_top (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice " ..< "
+            formatRec pool interner args[2] prec_top (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 93)
+            when need_paren. out.append (U8 41)
+            return true
+        .construct => when args.len == 2.
+            need_paren = parent_prec > prec_app
+            when need_paren. out.append (U8 40)
+            formatRec pool interner args[0] prec_app (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 32)
+            formatRec pool interner args[1] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            return true
+        .trap => when args.len == 0.
+            out.appendSlice "trap"
+            return true
+        .unreach => when args.len == 0.
+            out.appendSlice "unreachable"
+            return true
+        .constrain_eq => when args.len == 2.
+            formatRec pool interner args[0] prec_top (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice " == "
+            formatRec pool interner args[1] prec_top (depth + 1) cfg name_map local_name_map frames out
+            return true
+        .constrain_sub_row => when args.len == 2.
+            formatRec pool interner args[0] prec_top (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice " <= "
+            formatRec pool interner args[1] prec_top (depth + 1) cfg name_map local_name_map frames out
+            return true
+        .map_row => when args.len == 2.
+            out.appendSlice "/refl/mapRow "
+            formatRec pool interner args[0] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            out.append (U8 32)
+            formatRec pool interner args[1] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            return true
+        .with_instances => when args.len >= 1.
+            formatRec pool interner args[0] parent_prec (depth + 1) cfg name_map local_name_map frames out
+            return true
+        _ => ()
+    false
+
+private formatApp = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    ad: tm/AppData
+    parent_prec: U8
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    args = pool.getArgs ad.args
+    match pool.getNode ad.callee.
+        .builtin b => when formatBuiltinApp pool interner b args parent_prec depth cfg name_map local_name_map frames out. return
+        .op o => when formatOpApp pool interner o args parent_prec depth cfg name_map local_name_map frames out. return
+        _ => ()
+
+    ;; Unwrap `.with_instances` around callees (e.g. generic newtypes with interface constraints)
+    callee_u = local ad.callee
+    uw_guard = local USize 0
+    while uw_guard < 8.
+        match pool.getNode callee_u.
+            .app inner_ad => match pool.getNode inner_ad.callee.
+                .op o => if o == .with_instances and (pool.getArgs inner_ad.args).len >= 1.
+                    callee_u <- (pool.getArgs inner_ad.args)[0]
+                    uw_guard <- uw_guard + 1
+                else break
+                _ => break
+            _ => break
+
+    ;; Beta-reduce unmapped applied type-level lambdas (e.g. `(fun R -> Type. ArrayList R U8) R`)
+    when
+        not hasMappedName callee_u name_map local_name_map
+        args.len > 0
+        depth < cfg.max_depth
+    .
+        when
+            pool.getNode callee_u is .func fd
+            pool.getNode fd.ty is .pi pd
+            USize pd.inputs.len == args.len
+            isTypeLevelPi pool fd.ty
+        .
+            ;; Format each argument in the caller's outer frame before pushing the substituted frame
+            arg_buf = local (/mem/ArrayList Ra U8).empty
+            defer arg_buf.deinit ()
+            arg_spans = local (/mem/ArrayList Ra NameSpan).empty
+            defer arg_spans.deinit ()
+            body_is_var = match pool.getNode fd.body.
+                .variable _ => true
+                _ => false
+            arg_prec = if body_is_var. parent_prec else prec_atom
+            ai = local USize 0
+            while ai < args.len.
+                st = /instr/castWrap U32 (arg_buf.len ())
+                formatRec pool interner args[ai] arg_prec (depth + 1) cfg name_map local_name_map frames @arg_buf
+                ln = /instr/castWrap U32 (arg_buf.len ()) - st
+                arg_spans.append NameSpan{ .start = st, .len = ln }
+                ai <- ai + 1
+            span_start = /instr/castWrap U32 (frames.spans.len ())
+            byte_start = /instr/castWrap U32 (frames.bytes.len ())
+            ab_sl = arg_buf.slice ()
+            sp_sl = arg_spans.slice ()
+            aj = local USize 0
+            while aj < sp_sl.len.
+                s0 = USize sp_sl[aj].start
+                l0 = USize sp_sl[aj].len
+                frameAppendName frames ab_sl[s0 ..< s0 + l0]
+                aj <- aj + 1
+            frames.frames.append FrameEntry{
+                .span_start = span_start
+                .count = /instr/castWrap U32 sp_sl.len
+                .byte_start = byte_start
+            }
+            formatRec pool interner fd.body parent_prec (depth + 1) cfg name_map local_name_map frames out
+            popFrame frames
+            return
+
+    need_paren = parent_prec > prec_app
+    when need_paren. out.append (U8 40)
+    formatRec pool interner callee_u prec_app (depth + 1) cfg name_map local_name_map frames out
+    if args.len == 0.
+        out.appendSlice " ()"
+    else
+        i = local USize 0
+        while i < args.len.
+            out.append (U8 32)
+            formatRec pool interner args[i] prec_atom (depth + 1) cfg name_map local_name_map frames out
+            i <- i + 1
+    when need_paren. out.append (U8 41)
+
+private formatRec = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    parent_prec: U8
+    depth: U32
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    frames: ptr $Rf (FrameStack $Ra)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    when depth >= cfg.max_depth.
+        out.appendSlice "..."
+        return
+
+    unless term.isValid ().
+        out.appendSlice "<invalid>"
+        return
+
+    when writeMappedName interner term name_map local_name_map out. return
+
+    node = pool.getNode term
+    match node.
+        .undef () => out.appendSlice "undefined"
+        .comp_err () => out.appendSlice "<error>"
+        .bool_val b => out.appendSlice (if b. "true" else "false")
+        .alignment a => do
+            out.appendSlice "align("
+            writeU64Dec out (a.toByteUnits ())
+            out.append (U8 41)
+        .visibility v => match v.
+            .protected => out.appendSlice "protected"
+            .public => out.appendSlice "public"
+            .private => out.appendSlice "private"
+            .test_vis => out.appendSlice "test"
+        .op o => do
+            out.appendSlice "/op/"
+            out.appendSlice (iop/opName o)
+        .builtin b => out.appendSlice (bareBuiltinName b)
+        .layout l => do
+            out.appendSlice "Layout(size="
+            writeU64Dec out (l.size_bits / 8)
+            out.appendSlice ", align="
+            writeU64Dec out (l.align.toByteUnits ())
+            out.append (U8 41)
+        .int_val idx => writeI256Dec out (pool.getInt idx)
+        .float_val idx => do
+            f128 = pool.getFloat idx
+            writeF64Simple out (/refl/convert F64 f128)
+        .ident n => out.appendSlice (interner.get n)
+        .str_val n => writeEscapedString out (interner.get n)
+        .source sid => do
+            out.appendSlice "<source#"
+            writeU64Dec out (U64 (sid.raw ()))
+            out.append (U8 62)
+        .diag d => do
+            out.appendSlice "<diag#"
+            writeU64Dec out (U64 d)
+            out.append (U8 62)
+        .variable v => match v.scope.
+            .index => do
+                when writeFrameSlot frames v.level v.slot out. return
+                out.append (U8 64)
+                writeU64Dec out (U64 v.level)
+                out.append (U8 46)
+                writeU64Dec out (U64 v.slot)
+            .level => do
+                out.append (U8 35)
+                writeU64Dec out (U64 v.level)
+                out.append (U8 46)
+                writeU64Dec out (U64 v.slot)
+            .meta => do
+                out.append (U8 63)
+                writeU64Dec out (U64 v.slot)
+        .array rng => do
+            xs = pool.getArgs rng
+            out.append (U8 91)
+            i = local USize 0
+            while i < xs.len.
+                when i > 0. out.appendSlice ", "
+                formatRec pool interner xs[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                i <- i + 1
+            out.append (U8 93)
+        .set rng => do
+            xs = pool.getArgs rng
+            when xs.len == 0.
+                out.appendSlice "{}"
+                return
+            out.append (U8 123)
+            i = local USize 0
+            while i < xs.len.
+                when i > 0. out.appendSlice ", "
+                formatRec pool interner xs[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                i <- i + 1
+            out.append (U8 125)
+        .map rng => do
+            kvs = pool.getKvs rng
+            when kvs.len == 0.
+                out.appendSlice "{}"
+                return
+            out.append (U8 123)
+            i = local USize 0
+            while i < kvs.len.
+                when i > 0. out.appendSlice ", "
+                formatRec pool interner kvs[i].key prec_top (depth + 1) cfg name_map local_name_map frames out
+                out.appendSlice ": "
+                formatRec pool interner kvs[i].val prec_top (depth + 1) cfg name_map local_name_map frames out
+                i <- i + 1
+            out.append (U8 125)
+        .row rd => do
+            es = pool.setSlice rd.elements
+            ts = pool.setSlice rd.tails
+            when es.len == 0 and ts.len == 0.
+                out.appendSlice "[]"
+                return
+            out.append (U8 91)
+            first = local true
+            i = local USize 0
+            while i < es.len.
+                unless first. out.appendSlice ", "
+                first <- false
+                formatRec pool interner es[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                i <- i + 1
+            j = local USize 0
+            while j < ts.len.
+                unless first. out.appendSlice ", "
+                first <- false
+                out.appendSlice "..."
+                formatRec pool interner ts[j] prec_prefix (depth + 1) cfg name_map local_name_map frames out
+                j <- j + 1
+            out.append (U8 93)
+        .table td => do
+            ks = pool.getArgs td.keys
+            vs = pool.getArgs td.vals
+            when ks.len == 0.
+                out.appendSlice "{}"
+                return
+            out.appendSlice "{ "
+            i = local USize 0
+            while i < ks.len.
+                when i > 0. out.appendSlice ", "
+                if ks[i] == pool.term_undef.
+                    out.appendSlice "..."
+                    formatRec pool interner vs[i] prec_prefix (depth + 1) cfg name_map local_name_map frames out
+                else
+                    formatTableKey pool interner ks[i] depth cfg name_map local_name_map frames out
+                    out.appendSlice ": "
+                    formatRec pool interner vs[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                i <- i + 1
+            out.appendSlice " }"
+        .pack pd => do
+            es = pool.getArgs pd.elems
+            when es.len == 0.
+                out.appendSlice "[]"
+                return
+            out.append (U8 91)
+            i = local USize 0
+            while i < es.len.
+                when i > 0. out.appendSlice ", "
+                match pool.asPackSplat es[i].
+                    val inner => do
+                        out.appendSlice "..."
+                        formatRec pool interner inner prec_prefix (depth + 1) cfg name_map local_name_map frames out
+                    null => formatRec pool interner es[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                i <- i + 1
+            out.append (U8 93)
+        .app ad => formatApp pool interner ad parent_prec depth cfg name_map local_name_map frames out
+        .pi pd => formatPiNode pool interner pd null parent_prec depth cfg name_map local_name_map frames out
+        .func fd => do
+            need_paren = parent_prec > prec_top
+            when need_paren. out.append (U8 40)
+            match pool.getNode fd.ty.
+                .pi pd => do
+                    formatPiNode pool interner pd fd.debug_names prec_top depth cfg name_map local_name_map frames out
+                    pushParamFrame pool interner pd.inputs pd.input_types fd.debug_names frames
+                    out.appendSlice ". "
+                    formatRec pool interner fd.body prec_top (depth + 1) cfg name_map local_name_map frames out
+                    popFrame frames
+                _ => do
+                    formatRec pool interner fd.ty prec_top (depth + 1) cfg name_map local_name_map frames out
+                    out.appendSlice ". "
+                    formatRec pool interner fd.body prec_top (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+        .rec_group rg => do
+            out.appendSlice "rec("
+            writeU64Dec out (U64 rg.bodies.len)
+            out.append (U8 41)
+        .fix fx => do
+            match pool.getNode fx.group.
+                .rec_group rg => do
+                    bodies = pool.getArgs rg.bodies
+                    when USize fx.index < bodies.len.
+                        match pool.getNode bodies[USize fx.index].
+                            .newtype_val nt_idx => do
+                                nt = pool.getNewtype nt_idx
+                                when nt.name != tm/invalid_name.
+                                    nstr = interner.get nt.name
+                                    when nstr.len > 0.
+                                        tas = pool.getArgs nt.type_args
+                                        if tas.len > 0.
+                                            pushRepeatedFrame frames nstr bodies.len
+                                            formatNamedNewtype pool interner nt parent_prec depth cfg name_map local_name_map frames out
+                                            popFrame frames
+                                        else
+                                            out.appendSlice nstr
+                                        return
+                            _ => ()
+                    when lookupMapSlotName pool rg.debug_names fx.index is val nm.
+                        s = interner.get nm
+                        when s.len > 0.
+                            out.appendSlice s
+                            return
+                _ => ()
+            out.appendSlice "fix#"
+            writeU64Dec out (U64 fx.index)
+        .sequence sd => do
+            exs = pool.getArgs sd.exprs
+            pushSeqFrame pool interner exs.len sd.debug_names frames
+            when exs.len == 0.
+                formatRec pool interner sd.result parent_prec (depth + 1) cfg name_map local_name_map frames out
+                popFrame frames
+                return
+            need_paren = parent_prec > prec_top
+            when need_paren. out.append (U8 40)
+            out.appendSlice "do "
+            i = local USize 0
+            while i < exs.len.
+                slot = /instr/castWrap U32 i
+                unless frameSlotIsUnderscore frames 0 slot.
+                    when writeFrameSlot frames 0 slot out.
+                        out.appendSlice " = "
+                formatRec pool interner exs[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                out.appendSlice "; "
+                i <- i + 1
+            formatRec pool interner sd.result prec_top (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            popFrame frames
+        .branch br => do
+            need_paren = parent_prec > prec_top
+            when need_paren. out.append (U8 40)
+            out.appendSlice "if "
+            formatRec pool interner br.cond prec_top (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice ". "
+            formatRec pool interner br.then_br prec_top (depth + 1) cfg name_map local_name_map frames out
+            out.appendSlice " else "
+            formatRec pool interner br.else_br prec_top (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+        .block bl => do
+            need_paren = parent_prec > prec_top
+            when need_paren. out.append (U8 40)
+            out.appendSlice "do "
+            formatRec pool interner bl.body prec_top (depth + 1) cfg name_map local_name_map frames out
+            match pool.getNode bl.handlers.
+                .table htd => do
+                    ks = pool.getArgs htd.keys
+                    vs = pool.getArgs htd.vals
+                    when ks.len > 0.
+                        out.appendSlice " where "
+                        i = local USize 0
+                        while i < ks.len.
+                            when i > 0. out.appendSlice "; "
+                            formatRec pool interner ks[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                            out.appendSlice " => "
+                            formatRec pool interner vs[i] prec_top (depth + 1) cfg name_map local_name_map frames out
+                            i <- i + 1
+                _ => ()
+            when need_paren. out.append (U8 41)
+        .newtype_val idx => do
+            nd = pool.getNewtype idx
+            has_name = nd.name != tm/invalid_name and (interner.get nd.name).len > 0
+            if not cfg.expand_newtypes and has_name.
+                formatNamedNewtype pool interner nd parent_prec depth cfg name_map local_name_map frames out
+            else
+                need_paren = parent_prec > prec_app
+                when need_paren. out.append (U8 40)
+                out.appendSlice "newtype "
+                formatRec pool interner nd.body prec_app (depth + 1) cfg name_map local_name_map frames out
+                when need_paren. out.append (U8 41)
+        .iface idx => do
+            d = pool.getIface idx
+            match d.structural.
+                .scope_only => out.appendSlice "impl { ... }"
+                .newtype_any => do
+                    if tableLen pool d.decls > 0.
+                        out.appendSlice "impl newtype _ with { ... }"
+                    else
+                        out.appendSlice "impl newtype _"
+                .newtype_body => do
+                    pushRepeatedFrame frames "Self" 1
+                    out.appendSlice "impl newtype "
+                    formatRec pool interner d.structural_body prec_app (depth + 1) cfg name_map local_name_map frames out
+                    when tableLen pool d.decls > 0.
+                        out.appendSlice " with { ... }"
+                    popFrame frames
+                .none => do
+                    if d.name != tm/invalid_name and (interner.get d.name).len > 0.
+                        out.appendSlice (interner.get d.name)
+                    else
+                        kw = match d.kind.
+                            .effect_kind => "effect"
+                            _ => "interface"
+                        out.appendSlice kw
+                        out.appendSlice " { ... }"
+        .inst idx => do
+            d = pool.getInst idx
+            pushParamFrame pool interner d.params d.param_types null frames
+            need_paren = parent_prec > prec_top
+            when need_paren. out.append (U8 40)
+            out.appendSlice "instance "
+            formatRec pool interner d.target prec_top (depth + 1) cfg name_map local_name_map frames out
+            when need_paren. out.append (U8 41)
+            popFrame frames
+
+;;; Pretty-print a Core IR `TermId` into `out` using `pool`, `interner`, and optional scope/local `NameMap`s.
+public formatTermWithNames = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    when cfg.max_width > 0.
+        when tryFormatWrappedPi Ra pool interner term null cfg name_map local_name_map out. return
+    frames = local (FrameStack Ra){}
+    defer deinitFrames @frames
+    formatRec pool interner term prec_top 0 cfg name_map local_name_map @frames out
+
+;;; Pretty-print a Core IR `TermId` with optional `Pi` parameter `debug_names` (e.g. from `FuncData.debug_names`).
+public formatTermWithNamesAndDebug = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    debug_names: opt ids/TermId
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    when cfg.max_width > 0.
+        when tryFormatWrappedPi Ra pool interner term debug_names cfg name_map local_name_map out. return
+    frames = local (FrameStack Ra){}
+    defer deinitFrames @frames
+    when debug_names is val dmap, pool.getNode term is .pi pd.
+        formatPiNode pool interner pd dmap prec_top 0 cfg name_map local_name_map @frames out
+        return
+    when
+        debug_names is val dmap
+        pool.asBuiltinApp term is val ba
+        ba.builtin == .fun_ty
+        ba.args.len == 3
+    .
+        out.appendSlice "fun "
+        match pool.getNode ba.args[0].
+            .array rng => do
+                ps = pool.getArgs rng
+                if ps.len == 0.
+                    out.appendSlice "()"
+                else
+                    i = local USize 0
+                    while i < ps.len.
+                        when i > 0. out.appendSlice ", "
+                        when lookupMapSlotName pool dmap (/instr/castWrap U32 i) is val nm.
+                            s = interner.get nm
+                            when s.len > 0.
+                                out.appendSlice s
+                                out.appendSlice ": "
+                        formatRec pool interner ps[i] prec_top 0 cfg name_map local_name_map @frames out
+                        i <- i + 1
+            _ => formatRec pool interner ba.args[0] prec_top 0 cfg name_map local_name_map @frames out
+        out.appendSlice " -> "
+        formatRec pool interner ba.args[1] prec_top 0 cfg name_map local_name_map @frames out
+        unless isEmptyRow pool ba.args[2].
+            out.appendSlice " with "
+            formatRowRec pool interner ba.args[2] 0 cfg name_map local_name_map @frames out
+        return
+    formatRec pool interner term prec_top 0 cfg name_map local_name_map @frames out
+
+private splitTopLevelCommaItems = fun
+    Ra: Region
+    s: ptr $Rs slice U8
+    out: ptr $Ro (/mem/ArrayList Ra (ptr Rs slice U8))
+-> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+    start = local USize 0
+    depth = local U32 0
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        if c == '(' or c == '[' or c == '{'.
+            depth <- depth + 1
+        else if (c == ')' or c == ']' or c == '}') and depth > 0.
+            depth <- depth - 1
+        else when c == ',' and depth == 0.
+            item = /str/trim s[start ..< i]
+            when item.len > 0. out.append item
+            start <- i + 1
+        i <- i + 1
+    tail = /str/trim s[start ..< s.len]
+    when tail.len > 0. out.append tail
+
+private tryFormatWrappedPi = fun
+    Ra: Region
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    debug_names: opt ids/TermId
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> Bool with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    when cfg.max_width == 0 or not term.isValid (). return false
+    is_pi = match pool.getNode term.
+        .pi _ => true
+        .func _ => true
+        .app ad => match pool.getNode ad.callee.
+            .builtin b => b == .fun_ty
+            _ => false
+        _ => false
+    unless is_pi. return false
+
+    flat_cfg = PrettyConfig{
+        .max_depth = cfg.max_depth
+        .expand_newtypes = cfg.expand_newtypes
+        .explicit_comptime = cfg.explicit_comptime
+        .clean_frame_regions = cfg.clean_frame_regions
+        .max_width = 0
+        .initial_col = 0
+    }
+    sig = local formatPiSignatureWithNames Ra pool interner term debug_names flat_cfg name_map local_name_map
+    defer sig.deinit ()
+
+    dp = local (pp/DocPool Ra).init ()
+    defer dp.deinit ()
+
+    ps = sig.params.slice ()
+    params_doc = if ps.len == 0.
+        dp.text "()"
+    else do
+        pdocs = local (/mem/ArrayList Ra pp/DocId).empty
+        defer pdocs.deinit ()
+        pi = local USize 0
+        while pi < ps.len.
+            pdocs.append (dp.text (ps[pi].label.slice ()))
+            pi <- pi + 1
+        psep = dp.concat (dp.ifFlat (dp.text ",") (dp.empty ())) (dp.line ())
+        dp.nest 4 (dp.concat (dp.softline ()) (dp.join psep (pdocs.slice ())))
+
+    head_doc = dp.group (dp.concat (dp.text "fun") (dp.concat (if ps.len == 0. dp.text " ()" else dp.concat (dp.ifFlat (dp.text " ") (dp.empty ())) params_doc) (dp.concat (dp.line ()) (dp.concat (dp.text "-> ") (dp.text (sig.ret_str.slice ()))))))
+
+    full_doc = if sig.has_effects. do
+        eff_s = sig.effects_str.slice ()
+        eff_doc = if eff_s.len >= 2 and eff_s[0] == '[' and eff_s[eff_s.len - 1] == ']'. do
+            eitems = local (/mem/ArrayList Ra (ptr Ra slice U8)).empty
+            defer eitems.deinit ()
+            splitTopLevelCommaItems Ra eff_s[1 ..< eff_s.len - 1] @eitems
+            if eitems.len () >= 2. do
+                edocs = local (/mem/ArrayList Ra pp/DocId).empty
+                defer edocs.deinit ()
+                ei = local USize 0
+                while ei < eitems.len ().
+                    edocs.append (dp.text eitems[ei])
+                    ei <- ei + 1
+                esep = dp.concat (dp.ifFlat (dp.text ",") (dp.empty ())) (dp.line ())
+                ebody = dp.nest 4 (dp.concat (dp.softline ()) (dp.join esep (edocs.slice ())))
+                dp.group (dp.concat (dp.text "with [") (dp.concat ebody (dp.concat (dp.softline ()) (dp.text "]"))))
+            else
+                dp.concat (dp.text "with ") (dp.text eff_s)
+        else
+            dp.concat (dp.text "with ") (dp.text eff_s)
+        dp.group (dp.concat head_doc (dp.nest 4 (dp.concat (dp.line ()) eff_doc)))
+    else
+        head_doc
+
+    dp.render full_doc cfg.max_width cfg.initial_col 0 out
+    true
+
+;;; Pretty-print a Core IR `TermId` with a single `NameMap` (convenience wrapper avoiding null-region inference).
+public formatTermWithNameMap = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    cfg: PrettyConfig
+    name_map: ptr $Rn (NameMap $Rm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    no_local: opt ptr 'Constant (NameMap 'Constant) = null
+    formatTermWithNames pool interner term cfg name_map no_local out
+
+;;; Pretty-print a Core IR `TermId` into `out` using `pool` and `interner` (backward-compatible entrypoint).
+public formatTerm = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    term: ids/TermId
+    cfg: PrettyConfig
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    no_map: opt ptr 'Constant (NameMap 'Constant) = null
+    formatTermWithNames pool interner term cfg no_map no_map out
+
+;;; Pretty-print an effect/attribute `Row` term with optional scope/local `NameMap`s.
+public formatRowWithNames = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    row_term: ids/TermId
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    frames = local (FrameStack Ra){}
+    defer deinitFrames @frames
+    formatRowRec pool interner row_term 0 cfg name_map local_name_map @frames out
+
+;;; Pretty-print an effect/attribute `Row` term with a single `NameMap`.
+public formatRowWithNameMap = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    row_term: ids/TermId
+    cfg: PrettyConfig
+    name_map: ptr $Rn (NameMap $Rm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    no_local: opt ptr 'Constant (NameMap 'Constant) = null
+    formatRowWithNames pool interner row_term cfg name_map no_local out
+
+;;; Pretty-print an effect/attribute `Row` term without name maps.
+public formatRow = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    row_term: ids/TermId
+    cfg: PrettyConfig
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    no_map: opt ptr 'Constant (NameMap 'Constant) = null
+    formatRowWithNames pool interner row_term cfg no_map no_map out
+
+;;; Format a `Pi` (or `Func` / `fun` builtin app) signature into structured `PiSigResult Ra`
+;;; with consistent synthetic/debug binder names across params, return type, and effect row.
+public formatPiSignatureWithNames = fun
+    Ra: Region
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    pi_term: ids/TermId
+    debug_names_in: opt ids/TermId
+    cfg: PrettyConfig
+    name_map: opt ptr $Rn (NameMap $Rm)
+    local_name_map: opt ptr $Rl (NameMap $Rlm)
+-> PiSigResult Ra with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rl
+    /mem/Read Rlm
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    res = local (PiSigResult Ra).empty
+    unless pi_term.isValid (). return res
+
+    frames = local (FrameStack Ra){}
+    defer deinitFrames @frames
+
+    target_tid = local pi_term
+    dbg_names = local debug_names_in
+    when pool.getNode pi_term is .func fd.
+        target_tid <- fd.ty
+        when dbg_names == null. dbg_names <- fd.debug_names
+
+    match pool.getNode target_tid.
+        .pi pd => do
+            pushParamFrame pool interner pd.inputs pd.input_types dbg_names @frames
+            ins = pool.getArgs pd.inputs
+            i = local USize 0
+            while i < ins.len.
+                is_imp = local false
+                when pool.asVar ins[i] is val v.
+                    when v.has_config and v.implicity == .implicit.
+                        is_imp <- true
+                lbl = local (/mem/ArrayList Ra U8).empty
+                formatPiParam pool interner pd (/instr/castWrap U32 i) dbg_names 0 cfg name_map local_name_map @frames @lbl
+                res.params.append (PiParamInfo Ra){ .label = lbl, .is_implicit = is_imp }
+                i <- i + 1
+            formatRec pool interner pd.result prec_top 0 cfg name_map local_name_map @frames @res.ret_str
+            unless isEmptyRow pool pd.context.
+                res.has_effects <- true
+                formatRowRec pool interner pd.context 0 cfg name_map local_name_map @frames @res.effects_str
+            popFrame @frames
+        .app ad => do
+            when pool.getNode ad.callee is .builtin b.
+                args = pool.getArgs ad.args
+                when b == .fun_ty and args.len == 3.
+                    when pool.getNode args[0] is .array rng.
+                        ps = pool.getArgs rng
+                        i = local USize 0
+                        while i < ps.len.
+                            lbl = local (/mem/ArrayList Ra U8).empty
+                            when
+                                dbg_names is val dmap
+                                lookupMapSlotName pool dmap (/instr/castWrap U32 i) is val nm
+                            .
+                                s = interner.get nm
+                                when s.len > 0.
+                                    lbl.appendSlice s
+                                    lbl.appendSlice ": "
+                            formatRec pool interner ps[i] prec_top 0 cfg name_map local_name_map @frames @lbl
+                            res.params.append (PiParamInfo Ra){ .label = lbl, .is_implicit = false }
+                            i <- i + 1
+                    formatRec pool interner args[1] prec_top 0 cfg name_map local_name_map @frames @res.ret_str
+                    unless isEmptyRow pool args[2].
+                        res.has_effects <- true
+                        formatRowRec pool interner args[2] 0 cfg name_map local_name_map @frames @res.effects_str
+        _ => ()
+    res
+
+;;; Format a `Pi` signature with a single `NameMap`.
+public formatPiSignatureWithNameMap = fun
+    Ra: Region
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    pi_term: ids/TermId
+    debug_names: opt ids/TermId
+    cfg: PrettyConfig
+    name_map: ptr $Rn (NameMap $Rm)
+-> PiSigResult Ra with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    no_local: opt ptr 'Constant (NameMap 'Constant) = null
+    formatPiSignatureWithNames Ra pool interner pi_term debug_names cfg name_map no_local
+
+;;; Format a `Pi` signature without name maps.
+public formatPiSignature = fun
+    Ra: Region
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    pi_term: ids/TermId
+    debug_names: opt ids/TermId
+    cfg: PrettyConfig
+-> PiSigResult Ra with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    no_map: opt ptr 'Constant (NameMap 'Constant) = null
+    formatPiSignatureWithNames Ra pool interner pi_term debug_names cfg no_map no_map
+
+public formatModule = fun
+    pool: ptr $Rp (intern/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    mod: ptr $Rm (irmod/IrModule Rd)
+    out: ptr $Ro (/mem/ArrayList $Rb U8)
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rm
+    /mem/Read Rd
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rb
+    /mem/Alloc Rb
+    /ctrl/Err
+].
+    out.appendSlice "module "
+    if mod.name != tm/invalid_name.
+        out.appendSlice (interner.get mod.name)
+    else
+        out.appendSlice "<anon>"
+    when mod.package_name != tm/invalid_name.
+        out.appendSlice " (package="
+        out.appendSlice (interner.get mod.package_name)
+        out.append (U8 41)
+
+    itms = mod.itemsSlice ()
+    cfg = default_config
+    i = local USize 0
+    while i < itms.len.
+        out.append (U8 10)
+        it = itms[i]
+        vis_s = match it.visibility.
+            .public => "public"
+            .protected => "protected"
+            .private => "private"
+            .test_vis => "test"
+        out.appendSlice vis_s
+        out.append (U8 32)
+        when it.is_shared. out.appendSlice "shared "
+        out.appendSlice (interner.get it.name)
+        out.appendSlice " : "
+        formatTerm pool interner it.ty cfg out
+        when it.effects.isValid () and not isEmptyRow pool it.effects.
+            out.appendSlice " with "
+            formatRow pool interner it.effects cfg out
+        match it.external_spec.
+            val ext => do
+                out.appendSlice " = external \""
+                out.appendSlice (interner.get ext.module_name)
+                out.appendSlice "\"/\""
+                out.appendSlice (interner.get ext.symbol_name)
+                out.append (U8 34)
+            null => match it.export_spec.
+                val exp => do
+                    out.appendSlice " = external "
+                    match exp.abi.
+                        .c => out.appendSlice "\"c\"/"
+                        .wasm => out.appendSlice "\"wasm\"/"
+                        .any => ()
+                    out.append (U8 34)
+                    out.appendSlice (interner.get exp.symbol_name)
+                    out.appendSlice "\" "
+                    formatTerm pool interner it.term cfg out
+                null => do
+                    out.appendSlice " = "
+                    formatTerm pool interner it.term cfg out
+        i <- i + 1

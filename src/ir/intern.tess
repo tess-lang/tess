@@ -1,0 +1,2554 @@
+;;; Hash-consed Core IR arena (`TermPool`) with deterministic collections
+;;; Every semantically identical IR node shares a canonical `TermId`, so structural equality is `a == b`.
+
+ids = ~/core/ids
+iop = ~/ir/op
+tm = ~/ir/term
+
+;;; hash mixing helpers (splitmix64 / FNV style, deterministic across platforms)
+private mixU64 = fun h: U64, v: U64 -> U64.
+    x = /instr/mulWrap U64 (h bxor v) 0x9e3779b97f4a7c15
+    x bxor (x bshr 30)
+
+private mixU32 = fun h: U64, v: U32 -> U64.
+    mixU64 h (U64 v)
+
+private mixTerm = fun h: U64, t: ids/TermId -> U64.
+    mixU32 h (t.raw ())
+
+private mixSlice = fun h_in: U64, xs: ptr $R slice ids/TermId -> U64 with [/mem/Read R].
+    h = local mixU64 h_in (U64 xs.len)
+    i = local USize 0
+    while i < xs.len.
+        h <- mixTerm h xs[i]
+        i <- i + 1
+    h
+
+private mixKvs = fun h_in: U64, xs: ptr $R slice tm/KeyVal -> U64 with [/mem/Read R].
+    h = local mixU64 h_in (U64 xs.len)
+    i = local USize 0
+    while i < xs.len.
+        h <- mixTerm h xs[i].key
+        h <- mixTerm h xs[i].val
+        i <- i + 1
+    h
+
+private hashI256 = fun v: I256 -> U64.
+    u = /refl/bitCast U256 v
+    h0 = mixU64 0x1010101010101010 (/instr/castWrap U64 u)
+    h1 = mixU64 h0 (/instr/castWrap U64 (u bshr 64))
+    h2 = mixU64 h1 (/instr/castWrap U64 (u bshr 128))
+    mixU64 h2 (/instr/castWrap U64 (u bshr 192))
+
+private hashF128 = fun v: F128 -> U64.
+    u = /refl/bitCast U128 v
+    h0 = mixU64 0x2020202020202020 (/instr/castWrap U64 u)
+    mixU64 h0 (/instr/castWrap U64 (u bshr 64))
+
+private f128BitsEql = fun a: F128, b: F128 -> Bool.
+    /refl/bitCast U128 a == /refl/bitCast U128 b
+
+private hashVar = fun v: tm/VarData -> U64.
+    h0 = mixU32 0x3030303030303030 (U32 (U8 v.scope))
+    h1 = mixU32 h0 (if v.has_config. U32 1 else U32 0)
+    h2 = mixU32 h1 (U32 (U8 v.stage))
+    h3 = mixU32 h2 (U32 (U8 v.implicity))
+    h4 = mixU32 h3 v.level
+    mixU32 h4 v.slot
+
+;;; sort a mutable slice of `TermId` ascending and deduplicate in-place, returning new length
+private sortDedupTerms = fun buf: ptr $R slice ids/TermId -> USize with [/mem/ReadWrite R].
+    n = buf.len
+    when n <= 1. return n
+    ;; insertion sort for small slices, Shell sort gap sequence for larger sets (fast, zero alloc, deterministic)
+    gap = local n bshr 1
+    while gap > 0.
+        i = local gap
+        while i < n.
+            tmp = buf[i]
+            j = local i
+            while j >= gap and buf[j - gap] > tmp.
+                buf[j] <- buf[j - gap]
+                j <- j - gap
+            buf[j] <- tmp
+            i <- i + 1
+        gap <- gap bshr 1
+    ;; deduplicate adjacent equal IDs
+    w = local USize 1
+    r = local USize 1
+    while r < n.
+        when buf[r] != buf[w - 1].
+            buf[w] <- buf[r]
+            w <- w + 1
+        r <- r + 1
+    w
+
+;;; sort a mutable slice of `KeyVal` ascending by `key`, keeping the LAST value for duplicate keys
+private sortDedupKvs = fun buf: ptr $R slice tm/KeyVal -> USize with [/mem/ReadWrite R].
+    n = buf.len
+    when n <= 1. return n
+    ;; insertion sort (stable, so later entries overwrite earlier ones on duplicate keys)
+    i = local USize 1
+    while i < n.
+        tmp = buf[i]
+        j = local i
+        while j > 0 and buf[j - 1].key > tmp.key.
+            buf[j] <- buf[j - 1]
+            j <- j - 1
+        buf[j] <- tmp
+        i <- i + 1
+    ;; deduplicate keeping last entry per key
+    w = local USize 0
+    r = local USize 0
+    while r < n.
+        while r + 1 < n and buf[r + 1].key == buf[r].key.
+            r <- r + 1
+        buf[w] <- buf[r]
+        w <- w + 1
+        r <- r + 1
+    w
+
+private sliceEqlTerms = fun a: ptr $Ra slice ids/TermId, b: ptr $Rb slice ids/TermId -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i] != b[i]. return false
+            i <- i + 1
+        true
+
+private sliceEqlKvs = fun a: ptr $Ra slice tm/KeyVal, b: ptr $Rb slice tm/KeyVal -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i].key != b[i].key or a[i].val != b[i].val.
+                return false
+            i <- i + 1
+        true
+
+public BuiltinAppView = fun R: Region -> Type.
+    struct {
+        .builtin: iop/Builtin
+        .args: ptr R slice ids/TermId
+    }
+
+public OpAppView = fun R: Region -> Type.
+    struct {
+        .op: iop/Op
+        .args: ptr R slice ids/TermId
+    }
+
+private MapMemoSlot = struct {
+    .key: U64 = 0
+    .gen: U32 = 0
+    .res: ids/TermId = ids/TermId.invalid
+}
+
+;;; Internal scratch/memo state shared across a single `mapTerm`/`mapTermWithCache` traversal.
+private MapTermState = fun R: Region -> Type.
+    newtype struct {
+        .memo: opt ptr R slice MapMemoSlot = null
+        .memo_count: USize = 0
+        .gen: U32 = 0
+        .scratch: /mem/ArrayList R ids/TermId = (/mem/ArrayList R ids/TermId).empty
+        .kv_scratch: /mem/ArrayList R tm/KeyVal = (/mem/ArrayList R tm/KeyVal).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                when self.memo is val ms.
+                    /mem/free ms
+                    self.memo <- null
+                self.memo_count <- 0
+                self.scratch.deinit ()
+                self.kv_scratch.deinit ()
+
+        growMemo = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                old_cap = match self.memo. val sl => sl.len; null => USize 0
+                new_cap = if old_cap == 0. USize 1024 else old_cap * 2
+                new_sl = /mem/allocZeroed R MapMemoSlot new_cap
+                mask = new_cap - 1
+                gen = self.gen
+                when self.memo is val old_sl.
+                    i = local USize 0
+                    while i < old_sl.len.
+                        e = old_sl[i]
+                        when e.gen == gen.
+                            slot = local (/instr/castWrap USize (/instr/mulWrap U64 e.key 0x9e3779b97f4a7c15 bshr 32)) band mask
+                            while new_sl[slot].gen == gen.
+                                slot <- (slot + 1) band mask
+                            new_sl[slot] <- e
+                        i <- i + 1
+                    /mem/free old_sl
+                self.memo <- new_sl
+
+        putMemo = fun self: ptr $R2 Self, mkey: U64, res: ids/TermId -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                cap0 = match self.memo. val sl => sl.len; null => USize 0
+                when cap0 == 0 or (self.memo_count + 1) * 2 >= cap0.
+                    /ctrl/branchHint .unlikely
+                    self.growMemo ()
+                ms = self.memo orelse unreachable
+                mask = ms.len - 1
+                gen = self.gen
+                slot = local (/instr/castWrap USize (/instr/mulWrap U64 mkey 0x9e3779b97f4a7c15 bshr 32)) band mask
+                while true.
+                    me = @ms[slot]
+                    when me.gen != gen.
+                        me.key <- mkey
+                        me.gen <- gen
+                        me.res <- res
+                        self.memo_count <- self.memo_count + 1
+                        return
+                    when me.key == mkey.
+                        me.res <- res
+                        return
+                    slot <- (slot + 1) band mask
+
+;;; Persistent hash-consed Core IR pool living in region `R` (`'Db`)
+public TermPool = fun R: Region -> Type.
+    newtype struct {
+        .nodes: /mem/ArrayList R tm/TermNode = (/mem/ArrayList R tm/TermNode).empty
+        .flags: /mem/ArrayList R tm/VarFlags = (/mem/ArrayList R tm/VarFlags).empty
+        .hashes: /mem/ArrayList R U64 = (/mem/ArrayList R U64).empty
+        .buckets: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+
+        ;; side pools for variable-length and heavy payloads
+        .args: ids/StableSlicePool R ids/TermId = (ids/StableSlicePool R ids/TermId).empty
+        .kvs: ids/StableSlicePool R tm/KeyVal = (ids/StableSlicePool R tm/KeyVal).empty
+        .i256_pool: /mem/ArrayList R I256 = (/mem/ArrayList R I256).empty
+        .f128_pool: /mem/ArrayList R F128 = (/mem/ArrayList R F128).empty
+        .newtypes: /mem/ArrayList R tm/NewtypeData = (/mem/ArrayList R tm/NewtypeData).empty
+        .ifaces: /mem/ArrayList R tm/IfaceData = (/mem/ArrayList R tm/IfaceData).empty
+        .insts: /mem/ArrayList R tm/InstData = (/mem/ArrayList R tm/InstData).empty
+        .func_origins: /mem/ArrayList R tm/FuncOrigin = (/mem/ArrayList R tm/FuncOrigin).empty
+
+        ;; generative registries
+        .next_newtype_id: U32 = 1
+        .next_iface_id: U32 = 1
+        .newtype_scopes: /mem/HashMap R ids/NewtypeId tm/NewtypeScopeTemplate = (/mem/HashMap R ids/NewtypeId tm/NewtypeScopeTemplate).empty
+
+        ;; pre-interned canonical singletons
+        .term_undef: ids/TermId = ids/TermId.invalid
+        .term_err: ids/TermId = ids/TermId.invalid
+        .term_true: ids/TermId = ids/TermId.invalid
+        .term_false: ids/TermId = ids/TermId.invalid
+        .term_zero: ids/TermId = ids/TermId.invalid
+        .term_empty_array: ids/TermId = ids/TermId.invalid
+        .term_empty_set: ids/TermId = ids/TermId.invalid
+        .term_empty_map: ids/TermId = ids/TermId.invalid
+        .term_empty_row: ids/TermId = ids/TermId.invalid
+        .term_empty_table: ids/TermId = ids/TermId.invalid
+        .term_empty_pack: ids/TermId = ids/TermId.invalid
+        .builtin_terms: /mem/ArrayList R ids/TermId = (/mem/ArrayList R ids/TermId).empty
+        .op_terms: /mem/ArrayList R ids/TermId = (/mem/ArrayList R ids/TermId).empty
+        .map_state_pool: /mem/ArrayList R (MapTermState R) = (/mem/ArrayList R (MapTermState R)).empty
+    } with
+        init = fun () -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            pool = local Self{}
+            ;; pre-allocate 256 hash buckets
+            i = local USize 0
+            while i < 256.
+                pool.buckets.append 0
+                i <- i + 1
+
+            ;; pre-intern core singletons
+            pool.term_undef <- pool.internSimple (.undef ()) tm/flags_none 0x0001
+            pool.term_err <- pool.internSimple (.comp_err ()) tm/flags_none 0x0002
+            pool.term_true <- pool.internSimple (.bool_val true) tm/flags_none 0x0003
+            pool.term_false <- pool.internSimple (.bool_val false) tm/flags_none 0x0004
+            pool.term_zero <- pool.makeInt (I256 0)
+            pool.term_empty_array <- pool.internSimple (.array ids/empty_range) tm/flags_none 0x0005
+            pool.term_empty_set <- pool.internSimple (.set ids/empty_range) tm/flags_none 0x0006
+            pool.term_empty_map <- pool.internSimple (.map ids/empty_range) tm/flags_none 0x0007
+            pool.term_empty_row <- pool.internSimple (.row tm/RowData{
+                .elements = pool.term_empty_set
+                .tails = pool.term_empty_set
+            }) tm/flags_none 0x0008
+            pool.term_empty_table <- pool.internSimple (.table tm/TableData{
+                .keys = ids/empty_range
+                .vals = ids/empty_range
+                .splice_count = 0
+            }) tm/flags_none 0x0009
+            pool.term_empty_pack <- pool.internSimple (.pack tm/PackData{
+                .elems = ids/empty_range
+                .splice_count = 0
+            }) tm/flags_none 0x000A
+
+            ;; pre-intern all Builtin terms (0..46)
+            bi = local USize 0
+            while bi < iop/builtin_total.
+                b: iop/Builtin = /unsafe/eraseAction (/refl/bitCast iop/Builtin (/instr/castWrap U8 bi))
+                h = mixU32 0x40000001 (/instr/castWrap U32 bi)
+                tid = pool.internSimple (.builtin b) tm/flags_none h
+                pool.builtin_terms.append tid
+                bi <- bi + 1
+
+            ;; pre-intern all Op terms (0..123)
+            oi = local USize 0
+            while oi < iop/op_total.
+                o: iop/Op = /unsafe/eraseAction (/refl/bitCast iop/Op (/instr/castWrap U8 oi))
+                h = mixU32 0x50000001 (/instr/castWrap U32 oi)
+                tid = pool.internSimple (.op o) tm/flags_none h
+                pool.op_terms.append tid
+                oi <- oi + 1
+
+            pool
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.nodes.deinit ()
+            self.flags.deinit ()
+            self.hashes.deinit ()
+            self.buckets.deinit ()
+            self.args.deinit ()
+            self.kvs.deinit ()
+            self.i256_pool.deinit ()
+            self.f128_pool.deinit ()
+            self.newtypes.deinit ()
+            self.ifaces.deinit ()
+            self.insts.deinit ()
+            self.func_origins.deinit ()
+            self.newtype_scopes.deinit ()
+            self.builtin_terms.deinit ()
+            self.op_terms.deinit ()
+            ms_sl = self.map_state_pool.slice ()
+            msi = local USize 0
+            while msi < ms_sl.len.
+                ms_sl[msi].deinit ()
+                msi <- msi + 1
+            self.map_state_pool.deinit ()
+
+        len = fun self: ptr $R2 Self -> USize with [/mem/Read R2, /mem/Read R].
+            self.nodes.len ()
+
+        getNode = fun self: ptr $R2 Self, id: ids/TermId -> tm/TermNode with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.nodes[id.toUSize ()]
+
+        getFlags = fun self: ptr $R2 Self, id: ids/TermId -> tm/VarFlags with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.flags[id.toUSize ()]
+
+        hasMetaFlag = fun self: ptr $R2 Self, id: ids/TermId -> Bool with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.flags[id.toUSize ()].meta != 0
+
+        getHash = fun self: ptr $R2 Self, id: ids/TermId -> U64 with [/mem/Read R2, /mem/Read R].
+            self.hashes[id.toUSize ()]
+
+        getArgs = fun self: ptr $R2 Self, rng: ids/IdRange -> ptr R slice ids/TermId with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.args.getSlice rng
+
+        getKvs = fun self: ptr $R2 Self, rng: ids/IdRange -> ptr R slice tm/KeyVal with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.kvs.getSlice rng
+
+        getInt = fun self: ptr $R2 Self, idx: U32 -> I256 with [/mem/Read R2, /mem/Read R].
+            self.i256_pool[USize idx]
+
+        getFloat = fun self: ptr $R2 Self, idx: U32 -> F128 with [/mem/Read R2, /mem/Read R].
+            self.f128_pool[USize idx]
+
+        getNewtype = fun self: ptr $R2 Self, idx: U32 -> tm/NewtypeData with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.newtypes[USize idx]
+
+        getIface = fun self: ptr $R2 Self, idx: U32 -> tm/IfaceData with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.ifaces[USize idx]
+
+        getInst = fun self: ptr $R2 Self, idx: U32 -> tm/InstData with [/mem/Read R2, /mem/Read R].
+            self.insts[USize idx]
+
+        builtinTerm = fun self: ptr $R2 Self, b: iop/Builtin -> ids/TermId with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.builtin_terms[USize (U8 b)]
+
+        opTerm = fun self: ptr $R2 Self, o: iop/Op -> ids/TermId with [/mem/Read R2, /mem/Read R].
+            self.op_terms[USize (U8 o)]
+
+        boolTerm = fun self: ptr $R2 Self, v: Bool -> ids/TermId with [/mem/Read R2, /mem/Read R].
+            if v. self.term_true else self.term_false
+
+        freshNewtypeId = fun self: ptr $R2 Self -> ids/NewtypeId with [/mem/ReadWrite R2].
+            id = ids/NewtypeId self.next_newtype_id
+            self.next_newtype_id <- self.next_newtype_id + 1
+            id
+
+        freshIfaceId = fun self: ptr $R2 Self -> ids/IfaceId with [/mem/ReadWrite R2].
+            id = ids/IfaceId self.next_iface_id
+            self.next_iface_id <- self.next_iface_id + 1
+            id
+
+        registerNewtypeScope = fun self: ptr $R2 Self, nid: ids/NewtypeId, tmpl: tm/NewtypeScopeTemplate -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.newtype_scopes.put nid tmpl
+
+        getNewtypeScope = fun self: ptr $R2 Self, nid: ids/NewtypeId -> opt tm/NewtypeScopeTemplate
+            with [/mem/Read R2, /mem/Read R].
+                self.newtype_scopes.get nid
+
+        ;;; grow open-addressed hash table when load exceeds ~55%
+        ensureBucketCap = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            cap = self.buckets.len ()
+            cnt = self.nodes.len ()
+            when (cnt + 1) * 100 <= cap * 55. return
+            new_cap = if cap == 0. USize 256 else cap * 2
+            self.buckets.clear ()
+            i = local USize 0
+            while i < new_cap.
+                self.buckets.append 0
+                i <- i + 1
+            mask = U64 (new_cap - 1)
+            bs = self.buckets.slice ()
+            hs = self.hashes.slice ()
+            k = local USize 0
+            while k < cnt.
+                slot = local /instr/castWrap USize (hs[k] band mask)
+                while bs[slot] != 0.
+                    slot <- (slot + 1) band (new_cap - 1)
+                bs[slot] <- /instr/castWrap U32 (k + 1)
+                k <- k + 1
+
+        ;;; insert a freshly created node at index `self.nodes.len()` into `buckets`
+        commitNode = fun self: ptr $R2 Self, node: tm/TermNode, fl: tm/VarFlags, h: U64 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.ensureBucketCap ()
+                idx = self.nodes.len ()
+                self.nodes.append node
+                self.flags.append fl
+                self.hashes.append h
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    slot <- (slot + 1) band mask
+                bs[slot] <- /instr/castWrap U32 (idx + 1)
+                ids/TermId.fromUSize idx
+
+        ;;; compare an existing interned node against a candidate simple (non-range) node
+        simpleNodeEql = fun self: ptr $R2 Self, existing: tm/TermNode, cand: tm/TermNode -> Bool
+            with [/mem/Read R2, /mem/Read R].
+                match existing.
+                    .undef () => match cand.
+                        .undef () => true
+                        _ => false
+                    .comp_err () => match cand.
+                        .comp_err () => true
+                        _ => false
+                    .bool_val a => match cand.
+                        .bool_val b => a == b
+                        _ => false
+                    .alignment a => match cand.
+                        .alignment b => a == b
+                        _ => false
+                    .visibility a => match cand.
+                        .visibility b => a == b
+                        _ => false
+                    .op a => match cand.
+                        .op b => a == b
+                        _ => false
+                    .builtin a => match cand.
+                        .builtin b => a == b
+                        _ => false
+                    .layout a => match cand.
+                        .layout b => a.size_bits == b.size_bits and a.align == b.align
+                        _ => false
+                    .ident a => match cand.
+                        .ident b => a == b
+                        _ => false
+                    .str_val a => match cand.
+                        .str_val b => a == b
+                        _ => false
+                    .source a => match cand.
+                        .source b => a == b
+                        _ => false
+                    .diag a => match cand.
+                        .diag b => a == b
+                        _ => false
+                    .row a => match cand.
+                        .row b => a.elements == b.elements and a.tails == b.tails
+                        _ => false
+                    .variable a => match cand.
+                        .variable b => tm/varEql a b
+                        _ => false
+                    .func a => match cand.
+                        .func b => a.ty == b.ty and a.body == b.body and a.debug_names == b.debug_names and a.origin == b.origin
+                        _ => false
+                    .fix a => match cand.
+                        .fix b => a.group == b.group and a.index == b.index
+                        _ => false
+                    .branch a => match cand.
+                        .branch b => a.cond == b.cond and a.then_br == b.then_br and a.else_br == b.else_br and a.result_ty == b.result_ty
+                        _ => false
+                    .block a => match cand.
+                        .block b => a.body == b.body and a.context == b.context and a.handlers == b.handlers and a.result_ty == b.result_ty
+                        _ => false
+                    .array a => match cand.
+                        .array b => a.len == 0 and b.len == 0
+                        _ => false
+                    .set a => match cand.
+                        .set b => a.len == 0 and b.len == 0
+                        _ => false
+                    .map a => match cand.
+                        .map b => a.len == 0 and b.len == 0
+                        _ => false
+                    .table a => match cand.
+                        .table b => a.keys.len == 0 and b.keys.len == 0 and a.splice_count == b.splice_count
+                        _ => false
+                    .pack a => match cand.
+                        .pack b => a.elems.len == 0 and b.elems.len == 0 and a.splice_count == b.splice_count
+                        _ => false
+                    _ => false
+
+        internSimple = fun self: ptr $R2 Self, cand: tm/TermNode, fl: tm/VarFlags, h: U64 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                nodes = self.nodes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h and self.simpleNodeEql nodes[cid] cand.
+                        return ids/TermId.fromUSize cid
+                    slot <- (slot + 1) band mask
+                self.commitNode cand fl h
+
+        makeAlignment = fun self: ptr $R2 Self, a: iop/Alignment -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.internSimple (.alignment a) tm/flags_none (mixU32 0x11000001 (U32 (a.log2 ())))
+
+        makeVisibility = fun self: ptr $R2 Self, v: iop/Visibility -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.internSimple (.visibility v) tm/flags_none (mixU32 0x11000002 (U32 (U8 v)))
+
+        makeLayout = fun self: ptr $R2 Self, l: iop/Layout -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                h = mixU32 (mixU64 0x11000003 l.size_bits) (U32 (l.align.log2 ()))
+                self.internSimple (.layout l) tm/flags_none h
+
+        makeIdent = fun self: ptr $R2 Self, name: ids/NameId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.internSimple (.ident name) tm/flags_none (mixU32 0x11000004 (U32 name))
+
+        makeString = fun self: ptr $R2 Self, s: ids/NameId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.internSimple (.str_val s) tm/flags_none (mixU32 0x11000005 (U32 s))
+
+        makeSource = fun self: ptr $R2 Self, sid: ids/SourceId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.internSimple (.source sid) tm/flags_none (mixU32 0x11000006 (sid.raw ()))
+
+        makeDiag = fun self: ptr $R2 Self, d: U32 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.internSimple (.diag d) tm/flags_none (mixU32 0x11000007 d)
+
+        makeInt = fun self: ptr $R2 Self, v: I256 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                h = hashI256 v
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match self.nodes[cid].
+                            .int_val idx => do
+                                when self.i256_pool[USize idx] == v.
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                pool_idx = /instr/castWrap U32 (self.i256_pool.len ())
+                self.i256_pool.append v
+                self.commitNode (.int_val pool_idx) tm/flags_none h
+
+        makeIntI64 = fun self: ptr $R2 Self, v: I64 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.makeInt (I256 v)
+
+        makeFloat = fun self: ptr $R2 Self, v: F128 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                h = hashF128 v
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match self.nodes[cid].
+                            .float_val idx => do
+                                when f128BitsEql self.f128_pool[USize idx] v.
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                pool_idx = /instr/castWrap U32 (self.f128_pool.len ())
+                self.f128_pool.append v
+                self.commitNode (.float_val pool_idx) tm/flags_none h
+
+        makeVar = fun self: ptr $R2 Self, v: tm/VarData -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.internSimple (.variable v) (tm/varFlags v) (hashVar v)
+
+        makeIndexVar = fun self: ptr $R2 Self, cfg: iop/BoundConfig, idx: U32, slot: U32 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.makeVar tm/VarData{
+                    .scope = .index
+                    .has_config = true
+                    .stage = cfg.stage
+                    .implicity = cfg.implicity
+                    .level = idx
+                    .slot = slot
+                }
+
+        makeLocalIndex = fun self: ptr $R2 Self, idx: U32, slot: U32 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.makeVar tm/VarData{
+                    .scope = .index
+                    .has_config = false
+                    .level = idx
+                    .slot = slot
+                }
+
+        makeLevelVar = fun self: ptr $R2 Self, lvl: U32, slot: U32 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.makeVar tm/VarData{
+                    .scope = .level
+                    .has_config = false
+                    .level = lvl
+                    .slot = slot
+                }
+
+        makeMetaVar = fun self: ptr $R2 Self, lvl: U32, slot: U32 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.makeVar tm/VarData{
+                    .scope = .meta
+                    .has_config = false
+                    .level = lvl
+                    .slot = slot
+                }
+
+        computeSliceFlags = fun self: ptr $R2 Self, items: ptr $Rs slice ids/TermId -> tm/VarFlags
+            with [/mem/Read Rs, /mem/Read R2, /mem/Read R].
+                fl = local tm/flags_none
+                i = local USize 0
+                while i < items.len.
+                    fl <- tm/flagsUnify fl (self.flags[items[i].toUSize ()])
+                    i <- i + 1
+                fl
+
+        appendArgs = fun self: ptr $R2 Self, items: ptr $Rs slice ids/TermId -> ids/IdRange
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.args.appendSlice items
+
+        appendKvs = fun self: ptr $R2 Self, items: ptr $Rs slice tm/KeyVal -> ids/IdRange
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.kvs.appendSlice items
+
+        makeArray = fun self: ptr $R2 Self, items: ptr $Rs slice ids/TermId -> ids/TermId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when items.len == 0. return self.term_empty_array
+                h = mixSlice 0x60000001 items
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                nodes = self.nodes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match nodes[cid].
+                            .array rng => do
+                                when
+                                    USize rng.len == items.len
+                                    sliceEqlTerms (self.getArgs rng) items
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                fl = self.computeSliceFlags items
+                rng = self.appendArgs items
+                self.commitNode (.array rng) fl h
+
+        arrayAppend = fun self: ptr $R2 Self, arr: ids/TermId, item: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                old = match self.nodes[arr.toUSize ()].
+                    .array rng => self.getArgs rng
+                    _ => self.getArgs ids/empty_range
+                when old.len < 16.
+                    sb = local (array 16 ids/TermId) undefined
+                    i = local USize 0
+                    while i < old.len.
+                        sb[i] <- old[i]
+                        i <- i + 1
+                    sb[old.len] <- item
+                    return self.makeArray sb[0 ..< old.len + 1]
+                do
+                    buf = local (/mem/ArrayList R ids/TermId).empty
+                    defer buf.deinit ()
+                    buf.appendSlice old
+                    buf.append item
+                    self.makeArray (buf.slice ())
+
+        arraySlice = fun self: ptr $R2 Self, arr: ids/TermId -> ptr R slice ids/TermId
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[arr.toUSize ()].
+                    .array rng => self.getArgs rng
+                    _ => self.getArgs ids/empty_range
+
+        internSortedSet = fun self: ptr $R2 Self, sorted: ptr $Rs slice ids/TermId -> ids/TermId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when sorted.len == 0. return self.term_empty_set
+                h = mixSlice 0x60000002 sorted
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                nodes = self.nodes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match nodes[cid].
+                            .set rng => do
+                                when
+                                    USize rng.len == sorted.len
+                                    sliceEqlTerms (self.getArgs rng) sorted
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                fl = self.computeSliceFlags sorted
+                rng = self.appendArgs sorted
+                self.commitNode (.set rng) fl h
+
+        ;;; build a canonically sorted, deduplicated `Set`
+        makeSet = fun self: ptr $R2 Self, items: ptr $Rs slice ids/TermId -> ids/TermId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when items.len == 0. return self.term_empty_set
+                when items.len == 1. return self.internSortedSet items
+                when items.len <= 16.
+                    sbuf = local (array 16 ids/TermId) undefined
+                    i = local USize 0
+                    while i < items.len.
+                        sbuf[i] <- items[i]
+                        i <- i + 1
+                    sl = sbuf[0 ..< items.len]
+                    ulen = sortDedupTerms sl
+                    return self.internSortedSet sl[0 ..< ulen]
+                do
+                    tmp = local (/mem/ArrayList R ids/TermId).empty
+                    defer tmp.deinit ()
+                    tmp.appendSlice items
+                    s = tmp.slice ()
+                    unique_len = sortDedupTerms s
+                    self.internSortedSet s[0 ..< unique_len]
+
+        setSlice = fun self: ptr $R2 Self, set_id: ids/TermId -> ptr R slice ids/TermId
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[set_id.toUSize ()].
+                    .set rng => self.getArgs rng
+                    _ => self.getArgs ids/empty_range
+
+        setContains = fun self: ptr $R2 Self, set_id: ids/TermId, item: ids/TermId -> Bool
+            with [/mem/Read R2, /mem/Read R].
+                xs = self.setSlice set_id
+                target = item.raw ()
+                lo = local USize 0
+                hi = local xs.len
+                while lo < hi.
+                    mid = lo + ((hi - lo) bshr 1)
+                    mv = xs[mid].raw ()
+                    if mv == target.
+                        return true
+                    else if mv < target.
+                        lo <- mid + 1
+                    else
+                        hi <- mid
+                false
+
+        setPut = fun self: ptr $R2 Self, set_id: ids/TermId, item: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.setContains set_id item. return set_id
+                old = self.setSlice set_id
+                when old.len < 16.
+                    sb = local (array 16 ids/TermId) undefined
+                    i = local USize 0
+                    while i < old.len.
+                        sb[i] <- old[i]
+                        i <- i + 1
+                    sb[old.len] <- item
+                    return self.makeSet sb[0 ..< old.len + 1]
+                do
+                    buf = local (/mem/ArrayList R ids/TermId).empty
+                    defer buf.deinit ()
+                    buf.appendSlice old
+                    buf.append item
+                    self.makeSet (buf.slice ())
+
+        setUnion = fun self: ptr $R2 Self, a: ids/TermId, b: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when a == b. return a
+                sa = self.setSlice a
+                sb = self.setSlice b
+                when sa.len == 0. return b
+                when sb.len == 0. return a
+                when sa.len + sb.len <= 16.
+                    sbuf = local (array 16 ids/TermId) undefined
+                    n = local USize 0
+                    ia = local USize 0
+                    ib = local USize 0
+                    while ia < sa.len and ib < sb.len.
+                        va = sa[ia].raw ()
+                        vb = sb[ib].raw ()
+                        if va < vb.
+                            sbuf[n] <- sa[ia]
+                            n <- n + 1
+                            ia <- ia + 1
+                        else if vb < va.
+                            sbuf[n] <- sb[ib]
+                            n <- n + 1
+                            ib <- ib + 1
+                        else
+                            sbuf[n] <- sa[ia]
+                            n <- n + 1
+                            ia <- ia + 1
+                            ib <- ib + 1
+                    while ia < sa.len.
+                        sbuf[n] <- sa[ia]
+                        n <- n + 1
+                        ia <- ia + 1
+                    while ib < sb.len.
+                        sbuf[n] <- sb[ib]
+                        n <- n + 1
+                        ib <- ib + 1
+                    return self.internSortedSet sbuf[0 ..< n]
+                do
+                    buf = local (/mem/ArrayList R ids/TermId).empty
+                    defer buf.deinit ()
+                    ia = local USize 0
+                    ib = local USize 0
+                    while ia < sa.len and ib < sb.len.
+                        va = sa[ia].raw ()
+                        vb = sb[ib].raw ()
+                        if va < vb.
+                            buf.append sa[ia]
+                            ia <- ia + 1
+                        else if vb < va.
+                            buf.append sb[ib]
+                            ib <- ib + 1
+                        else
+                            buf.append sa[ia]
+                            ia <- ia + 1
+                            ib <- ib + 1
+                    while ia < sa.len.
+                        buf.append sa[ia]
+                        ia <- ia + 1
+                    while ib < sb.len.
+                        buf.append sb[ib]
+                        ib <- ib + 1
+                    self.internSortedSet (buf.slice ())
+
+        setDiff = fun self: ptr $R2 Self, a: ids/TermId, b: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when a == b. return self.term_empty_set
+                sa = self.setSlice a
+                sb = self.setSlice b
+                when sa.len == 0 or sb.len == 0. return a
+                when sa.len <= 16.
+                    sbuf = local (array 16 ids/TermId) undefined
+                    n = local USize 0
+                    ia = local USize 0
+                    ib = local USize 0
+                    while ia < sa.len and ib < sb.len.
+                        va = sa[ia].raw ()
+                        vb = sb[ib].raw ()
+                        if va < vb.
+                            sbuf[n] <- sa[ia]
+                            n <- n + 1
+                            ia <- ia + 1
+                        else if vb < va.
+                            ib <- ib + 1
+                        else
+                            ia <- ia + 1
+                            ib <- ib + 1
+                    while ia < sa.len.
+                        sbuf[n] <- sa[ia]
+                        n <- n + 1
+                        ia <- ia + 1
+                    return self.internSortedSet sbuf[0 ..< n]
+                do
+                    buf = local (/mem/ArrayList R ids/TermId).empty
+                    defer buf.deinit ()
+                    ia = local USize 0
+                    ib = local USize 0
+                    while ia < sa.len and ib < sb.len.
+                        va = sa[ia].raw ()
+                        vb = sb[ib].raw ()
+                        if va < vb.
+                            buf.append sa[ia]
+                            ia <- ia + 1
+                        else if vb < va.
+                            ib <- ib + 1
+                        else
+                            ia <- ia + 1
+                            ib <- ib + 1
+                    while ia < sa.len.
+                        buf.append sa[ia]
+                        ia <- ia + 1
+                    self.internSortedSet (buf.slice ())
+
+        internSortedMap = fun self: ptr $R2 Self, sorted: ptr $Rs slice tm/KeyVal -> ids/TermId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when sorted.len == 0. return self.term_empty_map
+                h = mixKvs 0x60000003 sorted
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                nodes = self.nodes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match nodes[cid].
+                            .map rng => do
+                                when
+                                    USize rng.len == sorted.len
+                                    sliceEqlKvs (self.getKvs rng) sorted
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                fl = local tm/flags_none
+                k = local USize 0
+                while k < sorted.len.
+                    fl <- tm/flagsUnify fl (self.flags[sorted[k].key.toUSize ()])
+                    fl <- tm/flagsUnify fl (self.flags[sorted[k].val.toUSize ()])
+                    k <- k + 1
+                rng = self.appendKvs sorted
+                self.commitNode (.map rng) fl h
+
+        ;;; build a canonically sorted `Map` (`KeyVal` sorted by `key.raw()`)
+        makeMap = fun self: ptr $R2 Self, items: ptr $Rs slice tm/KeyVal -> ids/TermId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when items.len == 0. return self.term_empty_map
+                when items.len == 1. return self.internSortedMap items
+                when items.len <= 16.
+                    sbuf = local (array 16 tm/KeyVal) undefined
+                    i = local USize 0
+                    while i < items.len.
+                        sbuf[i] <- items[i]
+                        i <- i + 1
+                    sl = sbuf[0 ..< items.len]
+                    ulen = sortDedupKvs sl
+                    return self.internSortedMap sl[0 ..< ulen]
+                do
+                    tmp = local (/mem/ArrayList R tm/KeyVal).empty
+                    defer tmp.deinit ()
+                    tmp.appendSlice items
+                    s = tmp.slice ()
+                    unique_len = sortDedupKvs s
+                    self.internSortedMap s[0 ..< unique_len]
+
+        mapSlice = fun self: ptr $R2 Self, map_id: ids/TermId -> ptr R slice tm/KeyVal
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[map_id.toUSize ()].
+                    .map rng => self.getKvs rng
+                    _ => self.getKvs ids/empty_range
+
+        mapGet = fun self: ptr $R2 Self, map_id: ids/TermId, key: ids/TermId -> opt ids/TermId
+            with [/mem/Read R2, /mem/Read R].
+                xs = self.mapSlice map_id
+                target = key.raw ()
+                lo = local USize 0
+                hi = local xs.len
+                while lo < hi.
+                    mid = lo + ((hi - lo) bshr 1)
+                    mv = xs[mid].key.raw ()
+                    if mv == target.
+                        return xs[mid].val
+                    else if mv < target.
+                        lo <- mid + 1
+                    else
+                        hi <- mid
+                null
+
+        mapPut = fun self: ptr $R2 Self, map_id: ids/TermId, key: ids/TermId, v: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                do
+                    buf = local (/mem/ArrayList R tm/KeyVal).empty
+                    defer buf.deinit ()
+                    buf.appendSlice (self.mapSlice map_id)
+                    buf.append tm/KeyVal{ .key = key, .val = v }
+                    self.makeMap (buf.slice ())
+
+        ;;; Auto-flattening `Row` (`elements: Set`, `tails: Set`)
+        makeRow = fun self: ptr $R2 Self, elements: ids/TermId, tails: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when elements == self.term_empty_set and tails == self.term_empty_set.
+                    return self.term_empty_row
+                ts = self.setSlice tails
+                has_nested = local false
+                i = local USize 0
+                while i < ts.len.
+                    match self.nodes[ts[i].toUSize ()].
+                        .row _ => has_nested <- true
+                        _ => ()
+                    i <- i + 1
+                flat_elems = local elements
+                flat_tails = local tails
+                when has_nested.
+                    do
+                        ebuf = local (/mem/ArrayList R ids/TermId).empty
+                        defer ebuf.deinit ()
+                        tbuf = local (/mem/ArrayList R ids/TermId).empty
+                        defer tbuf.deinit ()
+                        ebuf.appendSlice (self.setSlice elements)
+                        k = local USize 0
+                        while k < ts.len.
+                            t = ts[k]
+                            match self.nodes[t.toUSize ()].
+                                .row nested => do
+                                    ebuf.appendSlice (self.setSlice nested.elements)
+                                    tbuf.appendSlice (self.setSlice nested.tails)
+                                _ => tbuf.append t
+                            k <- k + 1
+                        flat_elems <- self.makeSet (ebuf.slice ())
+                        flat_tails <- self.makeSet (tbuf.slice ())
+                when flat_elems == self.term_empty_set and flat_tails == self.term_empty_set.
+                    return self.term_empty_row
+                fl = tm/flagsUnify (self.flags[flat_elems.toUSize ()]) (self.flags[flat_tails.toUSize ()])
+                h = mixTerm (mixTerm 0x60000004 flat_elems) flat_tails
+                self.internSimple (.row tm/RowData{ .elements = flat_elems, .tails = flat_tails }) fl h
+
+        makeRowFromSlice = fun self: ptr $R2 Self, items: ptr $Rs slice ids/TermId -> ids/TermId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                elems = self.makeSet items
+                self.makeRow elems self.term_empty_set
+
+        rowUnion = fun self: ptr $R2 Self, a: ids/TermId, b: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when a == b. return a
+                when a == self.term_empty_row. return b
+                when b == self.term_empty_row. return a
+                match self.nodes[a.toUSize ()].
+                    .row ra => match self.nodes[b.toUSize ()].
+                        .row rb => do
+                            ne = self.setUnion ra.elements rb.elements
+                            nt = self.setUnion ra.tails rb.tails
+                            self.makeRow ne nt
+                        _ => a
+                    _ => b
+
+        rowPutElem = fun self: ptr $R2 Self, r: ids/TermId, elem: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                match self.nodes[r.toUSize ()].
+                    .row rd => do
+                        ne = self.setPut rd.elements elem
+                        when ne == rd.elements. return r
+                        self.makeRow ne rd.tails
+                    _ => r
+
+        rowPutTail = fun self: ptr $R2 Self, r: ids/TermId, tail: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                match self.nodes[tail.toUSize ()].
+                    .row _ => return self.rowUnion r tail
+                    _ => ()
+                match self.nodes[r.toUSize ()].
+                    .row rd => do
+                        nt = self.setPut rd.tails tail
+                        when nt == rd.tails. return r
+                        self.makeRow rd.elements nt
+                    _ => r
+
+        rowDiffElems = fun self: ptr $R2 Self, r: ids/TermId, removed_set: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                match self.nodes[r.toUSize ()].
+                    .row rd => do
+                        ne = self.setDiff rd.elements removed_set
+                        when ne == rd.elements. return r
+                        self.makeRow ne rd.tails
+                    _ => r
+
+        internTableSlices = fun self: ptr $R2 Self, ks: ptr $Rk slice ids/TermId, vs: ptr $Rv slice ids/TermId, splices: U32 -> ids/TermId
+            with [
+                /mem/Read Rk
+                /mem/Read Rv
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                when ks.len == 0. return self.term_empty_table
+                h0 = mixSlice 0x60000005 ks
+                h1 = mixSlice h0 vs
+                h = mixU32 h1 splices
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                nodes = self.nodes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match nodes[cid].
+                            .table td => do
+                                when
+                                    td.splice_count == splices
+                                    USize td.keys.len == ks.len
+                                    USize td.vals.len == vs.len
+                                    sliceEqlTerms (self.getArgs td.keys) ks
+                                    sliceEqlTerms (self.getArgs td.vals) vs
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                fl = tm/flagsUnify (self.computeSliceFlags ks) (self.computeSliceFlags vs)
+                kr = self.appendArgs ks
+                vr = self.appendArgs vs
+                self.commitNode (.table tm/TableData{ .keys = kr, .vals = vr, .splice_count = splices }) fl h
+
+        ;;; Ordered `Table` with splice flattening and duplicate-key rejection (`/ctrl/fail 'DuplicateKey`)
+        makeTable = fun self: ptr $R2 Self, keys: ptr $Rk slice ids/TermId, vals: ptr $Rv slice ids/TermId -> ids/TermId
+            with [
+                /mem/Read Rk
+                /mem/Read Rv
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                when keys.len == 0. return self.term_empty_table
+                ;; zero-allocation fast path for small tables (<= 16 entries) with no splice keys
+                when keys.len <= 16.
+                    has_splice = local false
+                    si = local USize 0
+                    while si < keys.len.
+                        when keys[si] == self.term_undef.
+                            has_splice <- true
+                            break
+                        si <- si + 1
+                    unless has_splice.
+                        di = local USize 0
+                        while di < keys.len.
+                            k = keys[di]
+                            dj = local di + 1
+                            while dj < keys.len.
+                                when keys[dj] == k.
+                                    /ctrl/fail 'DuplicateKey "duplicate key in table"
+                                dj <- dj + 1
+                            di <- di + 1
+                        return self.internTableSlices keys vals 0
+                do
+                    fk = local (/mem/ArrayList R ids/TermId).empty
+                    defer fk.deinit ()
+                    fv = local (/mem/ArrayList R ids/TermId).empty
+                    defer fv.deinit ()
+                    seen = local (/mem/HashMap R ids/TermId U32).empty
+                    defer seen.deinit ()
+                    splices = local U32 0
+
+                    i = local USize 0
+                    while i < keys.len.
+                        k = keys[i]
+                        v = vals[i]
+                        if k == self.term_undef.
+                            match self.nodes[v.toUSize ()].
+                                .table nested => do
+                                    nks = self.getArgs nested.keys
+                                    nvs = self.getArgs nested.vals
+                                    j = local USize 0
+                                    while j < nks.len.
+                                        nk = nks[j]
+                                        nv = nvs[j]
+                                        if nk == self.term_undef.
+                                            fk.append self.term_undef
+                                            fv.append nv
+                                            splices <- splices + 1
+                                        else
+                                            when seen.get nk is val _.
+                                                /ctrl/fail 'DuplicateKey "duplicate key in table"
+                                            seen.put nk (/instr/castWrap U32 (fk.len ()))
+                                            fk.append nk
+                                            fv.append nv
+                                        j <- j + 1
+                                _ => do
+                                    fk.append self.term_undef
+                                    fv.append v
+                                    splices <- splices + 1
+                        else
+                            when seen.get k is val _.
+                                /ctrl/fail 'DuplicateKey "duplicate key in table"
+                            seen.put k (/instr/castWrap U32 (fk.len ()))
+                            fk.append k
+                            fv.append v
+                        i <- i + 1
+
+                    self.internTableSlices (fk.slice ()) (fv.slice ()) splices
+
+        tableGet = fun self: ptr $R2 Self, tbl: ids/TermId, key: ids/TermId -> opt ids/TermId
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[tbl.toUSize ()].
+                    .table td => do
+                        ks = self.getArgs td.keys
+                        vs = self.getArgs td.vals
+                        i = local USize 0
+                        while i < ks.len.
+                            when ks[i] == key. return vs[i]
+                            i <- i + 1
+                        null
+                    _ => null
+
+        tableGetIndex = fun self: ptr $R2 Self, tbl: ids/TermId, key: ids/TermId -> opt USize
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[tbl.toUSize ()].
+                    .table td => do
+                        ks = self.getArgs td.keys
+                        i = local USize 0
+                        while i < ks.len.
+                            when ks[i] == key. return i
+                            i <- i + 1
+                        null
+                    _ => null
+
+        tablePut = fun self: ptr $R2 Self, tbl: ids/TermId, key: ids/TermId, v: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                do
+                    ks = local (/mem/ArrayList R ids/TermId).empty
+                    defer ks.deinit ()
+                    vs = local (/mem/ArrayList R ids/TermId).empty
+                    defer vs.deinit ()
+                    match self.nodes[tbl.toUSize ()].
+                        .table td => do
+                            ks.appendSlice (self.getArgs td.keys)
+                            vs.appendSlice (self.getArgs td.vals)
+                        _ => ()
+                    ks.append key
+                    vs.append v
+                    self.makeTable (ks.slice ()) (vs.slice ())
+
+        tablePutOverride = fun self: ptr $R2 Self, tbl: ids/TermId, key: ids/TermId, v: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                do
+                    ks = local (/mem/ArrayList R ids/TermId).empty
+                    defer ks.deinit ()
+                    vs = local (/mem/ArrayList R ids/TermId).empty
+                    defer vs.deinit ()
+                    found = local false
+                    match self.nodes[tbl.toUSize ()].
+                        .table td => do
+                            oks = self.getArgs td.keys
+                            ovs = self.getArgs td.vals
+                            i = local USize 0
+                            while i < oks.len.
+                                ks.append oks[i]
+                                if oks[i] == key.
+                                    vs.append v
+                                    found <- true
+                                else
+                                    vs.append ovs[i]
+                                i <- i + 1
+                        _ => ()
+                    unless found.
+                        ks.append key
+                        vs.append v
+                    self.makeTable (ks.slice ()) (vs.slice ())
+
+        tableConcat = fun self: ptr $R2 Self, a: ids/TermId, b: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when a == self.term_empty_table. return b
+                when b == self.term_empty_table. return a
+                do
+                    ks = local (/mem/ArrayList R ids/TermId).empty
+                    defer ks.deinit ()
+                    vs = local (/mem/ArrayList R ids/TermId).empty
+                    defer vs.deinit ()
+                    match self.nodes[a.toUSize ()].
+                        .table td => do
+                            ks.appendSlice (self.getArgs td.keys)
+                            vs.appendSlice (self.getArgs td.vals)
+                        _ => ()
+                    match self.nodes[b.toUSize ()].
+                        .table td => do
+                            ks.appendSlice (self.getArgs td.keys)
+                            vs.appendSlice (self.getArgs td.vals)
+                        _ => ()
+                    self.makeTable (ks.slice ()) (vs.slice ())
+
+        asPackSplat = fun self: ptr $R2 Self, elem: ids/TermId -> opt ids/TermId with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            match self.nodes[elem.toUSize ()].
+                .app ad => do
+                    when ad.callee == self.opTerm .splat and ad.args.len == 1.
+                        return (self.getArgs ad.args)[0]
+                    null
+                _ => null
+
+        closedPackSlice = fun self: ptr $R2 Self, tid: ids/TermId -> opt ptr R slice ids/TermId with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            match self.nodes[tid.toUSize ()].
+                .pack pd => if pd.splice_count == 0. self.getArgs pd.elems else null
+                _ => null
+
+        internPackSlice = fun self: ptr $R2 Self, elems: ptr $Re slice ids/TermId, splices: U32 -> ids/TermId
+            with [/mem/Read Re, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when elems.len == 0. return self.term_empty_pack
+                h = mixU32 (mixSlice 0x60000006 elems) splices
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                nodes = self.nodes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match nodes[cid].
+                            .pack pd => do
+                                when
+                                    pd.splice_count == splices
+                                    USize pd.elems.len == elems.len
+                                    sliceEqlTerms (self.getArgs pd.elems) elems
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                fl = self.computeSliceFlags elems
+                er = self.appendArgs elems
+                self.commitNode (.pack tm/PackData{ .elems = er, .splice_count = splices }) fl h
+
+        ;;; Closed positional `Pack` (no splice scanning)
+        makeClosedPack = fun self: ptr $R2 Self, elems: ptr $Re slice ids/TermId -> ids/TermId
+            with [/mem/Read Re, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.internPackSlice elems 0
+
+        ;;; Ordered positional `Pack` with `Op.splat(...)` auto-flattening and duplicate preservation
+        makePack = fun self: ptr $R2 Self, elems: ptr $Re slice ids/TermId -> ids/TermId
+            with [/mem/Read Re, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when elems.len == 0. return self.term_empty_pack
+                has_splat = local false
+                si = local USize 0
+                while si < elems.len.
+                    when self.asPackSplat elems[si] != null.
+                        has_splat <- true
+                        break
+                    si <- si + 1
+                unless has_splat.
+                    return self.internPackSlice elems 0
+                do
+                    fe = local (/mem/ArrayList R ids/TermId).empty
+                    defer fe.deinit ()
+                    splices = local U32 0
+                    i = local USize 0
+                    while i < elems.len.
+                        e = elems[i]
+                        match self.asPackSplat e.
+                            val inner => match self.nodes[inner.toUSize ()].
+                                .pack nested => do
+                                    fe.appendSlice (self.getArgs nested.elems)
+                                    splices <- splices + nested.splice_count
+                                .array rng => fe.appendSlice (self.getArgs rng)
+                                _ => do
+                                    fe.append e
+                                    splices <- splices + 1
+                            null => fe.append e
+                        i <- i + 1
+                    self.internPackSlice (fe.slice ()) splices
+
+        makeApp = fun self: ptr $R2 Self, callee: ids/TermId, args: ptr $Rs slice ids/TermId -> ids/TermId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                nargs = args.len
+                hc = mixTerm 0x70000001 callee
+                h = if nargs == 1.
+                    mixTerm (mixU64 hc 1) args[0]
+                else if nargs == 2.
+                    mixTerm (mixTerm (mixU64 hc 2) args[0]) args[1]
+                else
+                    mixSlice hc args
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                nodes = self.nodes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match nodes[cid].
+                            .app ad => do
+                                when ad.callee == callee and USize ad.args.len == nargs.
+                                    if nargs == 0.
+                                        return ids/TermId.fromUSize cid
+                                    else if nargs == 1.
+                                        existing = self.getArgs ad.args
+                                        when existing[0] == args[0].
+                                            return ids/TermId.fromUSize cid
+                                    else if nargs == 2.
+                                        existing = self.getArgs ad.args
+                                        when existing[0] == args[0] and existing[1] == args[1].
+                                            return ids/TermId.fromUSize cid
+                                    else
+                                        when sliceEqlTerms (self.getArgs ad.args) args.
+                                            return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                fl = tm/flagsUnify (self.flags[callee.toUSize ()]) (self.computeSliceFlags args)
+                ar = self.appendArgs args
+                self.commitNode (.app tm/AppData{ .callee = callee, .args = ar }) fl h
+
+        makeBuiltinApp = fun self: ptr $R2 Self, b: iop/Builtin, args: ptr $Rs slice ids/TermId -> ids/TermId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.makeApp (self.builtinTerm b) args
+
+        makeOpApp = fun self: ptr $R2 Self, o: iop/Op, args: ptr $Rs slice ids/TermId -> ids/TermId
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.makeApp (self.opTerm o) args
+
+        makePi = fun self: ptr $R2 Self, inputs: ptr $Ri slice ids/TermId, input_types: ptr $Rt slice ids/TermId, context: ids/TermId, result: ids/TermId -> ids/TermId
+            with [
+                /mem/Read Ri
+                /mem/Read Rt
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                h0 = mixSlice 0x70000002 inputs
+                h1 = mixSlice h0 input_types
+                h = mixTerm (mixTerm h1 context) result
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                nodes = self.nodes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match nodes[cid].
+                            .pi pd => do
+                                when
+                                    pd.context == context
+                                    pd.result == result
+                                    USize pd.inputs.len == inputs.len
+                                    USize pd.input_types.len == input_types.len
+                                    sliceEqlTerms (self.getArgs pd.inputs) inputs
+                                    sliceEqlTerms (self.getArgs pd.input_types) input_types
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                inner_fl = tm/flagsUnify (tm/flagsUnify (self.computeSliceFlags input_types) (self.flags[context.toUSize ()])) (self.flags[result.toUSize ()])
+                fl = tm/flagsPopIndexFrame inner_fl
+                ir = self.appendArgs inputs
+                tr = self.appendArgs input_types
+                self.commitNode (.pi tm/PiData{ .inputs = ir, .input_types = tr, .context = context, .result = result }) fl h
+
+        registerFuncOrigin = fun self: ptr $R2 Self, origin: tm/FuncOrigin -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.func_origins.append origin
+                /instr/castWrap U32 (self.func_origins.len ())
+
+        getFuncOrigin = fun self: ptr $R2 Self, origin_id: U32 -> opt tm/FuncOrigin
+            with [/mem/Read R2, /mem/Read R].
+                when origin_id == 0. return null
+                idx = USize (origin_id - 1)
+                when idx >= self.func_origins.len (). return null
+                self.func_origins[idx]
+
+        makeFuncWithOrigin = fun self: ptr $R2 Self, ty: ids/TermId, body: ids/TermId, debug_names: ids/TermId, origin: U32 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                body_fl = tm/flagsPopIndexFrame (self.flags[body.toUSize ()])
+                fl = tm/flagsUnify (self.flags[ty.toUSize ()]) body_fl
+                h = mixU32 (mixTerm (mixTerm (mixTerm 0x70000003 ty) body) debug_names) origin
+                self.internSimple (.func tm/FuncData{ .ty = ty, .body = body, .debug_names = debug_names, .origin = origin }) fl h
+
+        makeFunc = fun self: ptr $R2 Self, ty: ids/TermId, body: ids/TermId, debug_names: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.makeFuncWithOrigin ty body debug_names 0
+
+        makeRecGroup = fun self: ptr $R2 Self, types: ptr $Rt slice ids/TermId, bodies: ptr $Rb slice ids/TermId, debug_names: ids/TermId -> ids/TermId
+            with [
+                /mem/Read Rt
+                /mem/Read Rb
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                h0 = mixSlice 0x70000004 types
+                h1 = mixSlice h0 bodies
+                h = mixTerm h1 debug_names
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match self.nodes[cid].
+                            .rec_group rg => do
+                                when
+                                    rg.debug_names == debug_names
+                                    sliceEqlTerms (self.getArgs rg.types) types
+                                    sliceEqlTerms (self.getArgs rg.bodies) bodies
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                inner_fl = tm/flagsUnify (self.computeSliceFlags types) (self.computeSliceFlags bodies)
+                fl = tm/flagsPopIndexFrame inner_fl
+                tr = self.appendArgs types
+                br = self.appendArgs bodies
+                self.commitNode (.rec_group tm/RecGroupData{ .types = tr, .bodies = br, .debug_names = debug_names }) fl h
+
+        makeFix = fun self: ptr $R2 Self, group: ids/TermId, index: U32 -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                fl = self.flags[group.toUSize ()]
+                h = mixU32 (mixTerm 0x70000005 group) index
+                self.internSimple (.fix tm/FixData{ .group = group, .index = index }) fl h
+
+        makeSeq = fun self: ptr $R2 Self, types: ptr $Rt slice ids/TermId, exprs: ptr $Re slice ids/TermId, result: ids/TermId, debug_names: ids/TermId -> ids/TermId
+            with [
+                /mem/Read Rt
+                /mem/Read Re
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                h0 = mixSlice 0x70000006 types
+                h1 = mixSlice h0 exprs
+                h = mixTerm (mixTerm h1 result) debug_names
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                nodes = self.nodes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match nodes[cid].
+                            .sequence sd => do
+                                when
+                                    sd.result == result
+                                    sd.debug_names == debug_names
+                                    USize sd.types.len == types.len
+                                    USize sd.exprs.len == exprs.len
+                                    sliceEqlTerms (self.getArgs sd.types) types
+                                    sliceEqlTerms (self.getArgs sd.exprs) exprs
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                inner_fl = tm/flagsUnify (tm/flagsUnify (self.computeSliceFlags types) (self.computeSliceFlags exprs)) (self.flags[result.toUSize ()])
+                fl = tm/flagsPopIndexFrame inner_fl
+                tr = self.appendArgs types
+                er = self.appendArgs exprs
+                self.commitNode (.sequence tm/SeqData{ .types = tr, .exprs = er, .result = result, .debug_names = debug_names }) fl h
+
+        makeBranch = fun self: ptr $R2 Self, cond: ids/TermId, then_br: ids/TermId, else_br: ids/TermId, result_ty: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                fl = tm/flagsUnify (tm/flagsUnify (self.flags[cond.toUSize ()]) (self.flags[then_br.toUSize ()])) (tm/flagsUnify (self.flags[else_br.toUSize ()]) (self.flags[result_ty.toUSize ()]))
+                h = mixTerm (mixTerm (mixTerm (mixTerm 0x70000007 cond) then_br) else_br) result_ty
+                self.internSimple (.branch tm/BranchData{ .cond = cond, .then_br = then_br, .else_br = else_br, .result_ty = result_ty }) fl h
+
+        makeBlock = fun self: ptr $R2 Self, body: ids/TermId, context: ids/TermId, handlers: ids/TermId, result_ty: ids/TermId -> ids/TermId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                fl = tm/flagsUnify (tm/flagsUnify (self.flags[body.toUSize ()]) (self.flags[context.toUSize ()])) (tm/flagsUnify (self.flags[handlers.toUSize ()]) (self.flags[result_ty.toUSize ()]))
+                h = mixTerm (mixTerm (mixTerm (mixTerm 0x70000008 body) context) handlers) result_ty
+                self.internSimple (.block tm/BlockData{ .body = body, .context = context, .handlers = handlers, .result_ty = result_ty }) fl h
+
+        makeNewtype = fun self: ptr $R2 Self, nid: ids/NewtypeId, name: ids/NameId, type_args: ptr $Rt slice ids/TermId, scope_args: ptr $Rs slice ids/TermId, body: ids/TermId, has_instances: Bool, type_args_complete: Bool -> ids/TermId
+            with [
+                /mem/Read Rt
+                /mem/Read Rs
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                h0 = mixU32 (mixU32 0x70000009 (nid.raw ())) (U32 name)
+                h1 = mixSlice (mixSlice h0 type_args) scope_args
+                flags_bits = (if has_instances. U32 1 else U32 0) bor (if type_args_complete. U32 2 else U32 0)
+                h = mixU32 (mixTerm h1 body) flags_bits
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match self.nodes[cid].
+                            .newtype_val idx => do
+                                nd = self.newtypes[USize idx]
+                                when
+                                    nd.id == nid
+                                    nd.name == name
+                                    nd.body == body
+                                    nd.has_instances == has_instances
+                                    nd.type_args_complete == type_args_complete
+                                    sliceEqlTerms (self.getArgs nd.type_args) type_args
+                                    sliceEqlTerms (self.getArgs nd.scope_args) scope_args
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                fl = tm/flagsUnify (tm/flagsUnify (self.computeSliceFlags type_args) (self.computeSliceFlags scope_args)) (self.flags[body.toUSize ()])
+                tar = self.appendArgs type_args
+                sar = self.appendArgs scope_args
+                idx = /instr/castWrap U32 (self.newtypes.len ())
+                self.newtypes.append tm/NewtypeData{
+                    .id = nid
+                    .name = name
+                    .type_args = tar
+                    .scope_args = sar
+                    .body = body
+                    .has_instances = has_instances
+                    .type_args_complete = type_args_complete
+                }
+                self.commitNode (.newtype_val idx) fl h
+
+        makeIface = fun self: ptr $R2 Self, iid: ids/IfaceId, name: ids/NameId, kind: iop/IfaceKind, structural: iop/StructuralKind, params: ptr $Rp slice ids/TermId, param_types: ptr $Rt slice ids/TermId, context: ids/TermId, decls: ids/TermId, defaults: ids/TermId, scope: ids/TermId, resumptive: ids/TermId, structural_body: ids/TermId -> ids/TermId
+            with [
+                /mem/Read Rp
+                /mem/Read Rt
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                h0 = mixU32 (mixU32 0x7000000A (iid.raw ())) (U32 name)
+                h1 = mixU32 (mixU32 h0 (U32 (U8 kind))) (U32 (U8 structural))
+                h2 = mixSlice (mixSlice h1 params) param_types
+                h3 = mixTerm (mixTerm (mixTerm h2 context) decls) defaults
+                h = mixTerm (mixTerm (mixTerm h3 scope) resumptive) structural_body
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match self.nodes[cid].
+                            .iface idx => do
+                                d = self.ifaces[USize idx]
+                                when
+                                    d.id == iid
+                                    d.name == name
+                                    d.kind == kind
+                                    d.structural == structural
+                                    d.context == context
+                                    d.decls == decls
+                                    d.defaults == defaults
+                                    d.scope == scope
+                                    d.resumptive == resumptive
+                                    d.structural_body == structural_body
+                                    sliceEqlTerms (self.getArgs d.params) params
+                                    sliceEqlTerms (self.getArgs d.param_types) param_types
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                inner_fl = tm/flagsUnify (tm/flagsUnify (self.computeSliceFlags param_types) (self.flags[context.toUSize ()])) (tm/flagsUnify (tm/flagsUnify (self.flags[decls.toUSize ()]) (self.flags[defaults.toUSize ()])) (tm/flagsUnify (self.flags[scope.toUSize ()]) (self.flags[structural_body.toUSize ()])))
+                fl = if params.len > 0. tm/flagsPopIndexFrame inner_fl else inner_fl
+                pr = self.appendArgs params
+                ptr_r = self.appendArgs param_types
+                idx = /instr/castWrap U32 (self.ifaces.len ())
+                self.ifaces.append tm/IfaceData{
+                    .id = iid
+                    .name = name
+                    .kind = kind
+                    .structural = structural
+                    .params = pr
+                    .param_types = ptr_r
+                    .context = context
+                    .decls = decls
+                    .defaults = defaults
+                    .scope = scope
+                    .resumptive = resumptive
+                    .structural_body = structural_body
+                }
+                self.commitNode (.iface idx) fl h
+
+        makeInst = fun self: ptr $R2 Self, params: ptr $Rp slice ids/TermId, param_types: ptr $Rt slice ids/TermId, context: ids/TermId, target: ids/TermId, members: ids/TermId, scope: ids/TermId -> ids/TermId
+            with [
+                /mem/Read Rp
+                /mem/Read Rt
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                h0 = mixSlice (mixSlice 0x7000000B params) param_types
+                h1 = mixTerm (mixTerm h0 context) target
+                h = mixTerm (mixTerm h1 members) scope
+                cap = self.buckets.len ()
+                mask = cap - 1
+                bs = self.buckets.slice ()
+                hs = self.hashes.slice ()
+                slot = local /instr/castWrap USize (h band U64 mask)
+                while bs[slot] != 0.
+                    cid = USize (bs[slot] - 1)
+                    when hs[cid] == h.
+                        match self.nodes[cid].
+                            .inst idx => do
+                                d = self.insts[USize idx]
+                                when
+                                    d.context == context
+                                    d.target == target
+                                    d.members == members
+                                    d.scope == scope
+                                    sliceEqlTerms (self.getArgs d.params) params
+                                    sliceEqlTerms (self.getArgs d.param_types) param_types
+                                .
+                                    return ids/TermId.fromUSize cid
+                            _ => ()
+                    slot <- (slot + 1) band mask
+                inner_fl = tm/flagsUnify (tm/flagsUnify (self.computeSliceFlags param_types) (self.flags[context.toUSize ()])) (tm/flagsUnify (tm/flagsUnify (self.flags[target.toUSize ()]) (self.flags[members.toUSize ()])) (self.flags[scope.toUSize ()]))
+                fl = if params.len > 0. tm/flagsPopIndexFrame inner_fl else inner_fl
+                pr = self.appendArgs params
+                ptr_r = self.appendArgs param_types
+                idx = /instr/castWrap U32 (self.insts.len ())
+                self.insts.append tm/InstData{
+                    .params = pr
+                    .param_types = ptr_r
+                    .context = context
+                    .target = target
+                    .members = members
+                    .scope = scope
+                }
+                self.commitNode (.inst idx) fl h
+
+        asBuiltinApp = fun self: ptr $R2 Self, term: ids/TermId -> opt (BuiltinAppView R)
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[term.toUSize ()].
+                    .builtin b => (BuiltinAppView R){ .builtin = b, .args = self.getArgs ids/empty_range }
+                    .app ad => match self.nodes[ad.callee.toUSize ()].
+                        .builtin b => (BuiltinAppView R){ .builtin = b, .args = self.getArgs ad.args }
+                        _ => null
+                    _ => null
+
+        asOpApp = fun self: ptr $R2 Self, term: ids/TermId -> opt (OpAppView R)
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[term.toUSize ()].
+                    .app ad => match self.nodes[ad.callee.toUSize ()].
+                        .op o => (OpAppView R){ .op = o, .args = self.getArgs ad.args }
+                        _ => null
+                    _ => null
+
+        asVar = fun self: ptr $R2 Self, term: ids/TermId -> opt tm/VarData
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[term.toUSize ()].
+                    .variable v => v
+                    _ => null
+
+        asInt = fun self: ptr $R2 Self, term: ids/TermId -> opt I256
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[term.toUSize ()].
+                    .int_val idx => self.i256_pool[USize idx]
+                    _ => null
+
+        asFloat = fun self: ptr $R2 Self, term: ids/TermId -> opt F128
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[term.toUSize ()].
+                    .float_val idx => self.f128_pool[USize idx]
+                    _ => null
+
+        asBool = fun self: ptr $R2 Self, term: ids/TermId -> opt Bool
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[term.toUSize ()].
+                    .bool_val b => b
+                    _ => null
+
+        asIdent = fun self: ptr $R2 Self, term: ids/TermId -> opt ids/NameId
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[term.toUSize ()].
+                    .ident n => n
+                    _ => null
+
+        asString = fun self: ptr $R2 Self, term: ids/TermId -> opt ids/NameId
+            with [/mem/Read R2, /mem/Read R].
+                match self.nodes[term.toUSize ()].
+                    .str_val n => n
+                    _ => null
+
+        ;;; Rewrites every subterm of `term` using `on_node(pool, depth, id) -> opt TermId`:
+        ;;; - return `val replacement` to stop descending and substitute `replacement`
+        ;;; - return `null` to descend structurally into children (incrementing `depth` across binders)
+        ;;; `should_visit(flags, depth) -> Bool` allows O(1) subtree skipping via `VarFlags`.
+        acquireMapState = fun self: ptr $R2 Self -> MapTermState R
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                st = local (if self.map_state_pool.pop () is val pooled. pooled else (MapTermState R){})
+                if st.gen == 0xFFFF_FFFF.
+                    when st.memo is val ms.
+                        /mem/free ms
+                        st.memo <- null
+                    st.gen <- 1
+                else
+                    st.gen <- st.gen + 1
+                st.memo_count <- 0
+                st.scratch.clear ()
+                st.kv_scratch.clear ()
+                st
+
+        releaseMapState = fun self: ptr $R2 Self, st: ptr $Rs (MapTermState R) -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+                if self.map_state_pool.len () < 8.
+                    res : opt () = (self.map_state_pool.append st.*) catch null
+                    if res != null.
+                        st.* <- (MapTermState R){}
+                    else
+                        st.deinit ()
+                else
+                    st.deinit ()
+
+        mapTerm = fun
+            self: ptr $R2 Self
+            term: ids/TermId
+            should_visit: fun tm/VarFlags, U32 -> Bool
+            on_node: fun ptr R2 Self, U32, ids/TermId -> opt ids/TermId with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...$Eff
+            ]
+        -> ids/TermId with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Eff].
+            fl = self.flags[term.toUSize ()]
+            unless should_visit fl 0. return term
+            st = local self.acquireMapState ()
+            defer self.releaseMapState @st
+            no_get = fun _p: ptr R2 Self, _d: U32, _t: ids/TermId -> opt ids/TermId. null
+            no_put = fun _p: ptr R2 Self, _d: U32, _t: ids/TermId, _r: ids/TermId -> Bool. false
+            self.mapTermRec term 0 should_visit on_node false no_get no_put @st
+
+        mapTermWithCache = fun
+            self: ptr $R2 Self
+            term: ids/TermId
+            should_visit: fun tm/VarFlags, U32 -> Bool
+            on_node: fun ptr R2 Self, U32, ids/TermId -> opt ids/TermId with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...$Eff
+            ]
+            cache_get: fun ptr R2 Self, U32, ids/TermId -> opt ids/TermId with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...$CEff
+            ]
+            cache_put: fun ptr R2 Self, U32, ids/TermId, ids/TermId -> Bool with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...CEff
+            ]
+        -> ids/TermId with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+            ...Eff
+            ...CEff
+        ].
+            fl = self.flags[term.toUSize ()]
+            unless should_visit fl 0. return term
+            st = local self.acquireMapState ()
+            defer self.releaseMapState @st
+            self.mapTermRec term 0 should_visit on_node true cache_get cache_put @st
+
+        mapTermRange = fun
+            self: ptr $R2 Self
+            rng: ids/IdRange
+            depth: U32
+            should_visit: fun tm/VarFlags, U32 -> Bool
+            on_node: fun ptr R2 Self, U32, ids/TermId -> opt ids/TermId with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...$Eff
+            ]
+            has_cache: Bool
+            cache_get: fun ptr R2 Self, U32, ids/TermId -> opt ids/TermId with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...$CEff
+            ]
+            cache_put: fun ptr R2 Self, U32, ids/TermId, ids/TermId -> Bool with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...CEff
+            ]
+            st: ptr $Rst (MapTermState R)
+        -> Bool with [
+            /mem/ReadWrite Rst
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+            ...Eff
+            ...CEff
+        ].
+            changed = local false
+            xs = self.getArgs rng
+            n = xs.len
+            i = local USize 0
+            while i < n.
+                old = xs[i]
+                nw = self.mapTermRec old depth should_visit on_node has_cache cache_get cache_put st
+                if changed.
+                    st.scratch.append nw
+                else when nw != old.
+                    changed <- true
+                    st.scratch.ensureCapacity (st.scratch.len () + n)
+                    when i > 0. st.scratch.appendSlice xs[0 ..< i]
+                    st.scratch.append nw
+                i <- i + 1
+            changed
+
+        mapTermRec = fun
+            self: ptr $R2 Self
+            term: ids/TermId
+            depth: U32
+            should_visit: fun tm/VarFlags, U32 -> Bool
+            on_node: fun ptr R2 Self, U32, ids/TermId -> opt ids/TermId with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...$Eff
+            ]
+            has_cache: Bool
+            cache_get: fun ptr R2 Self, U32, ids/TermId -> opt ids/TermId with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...$CEff
+            ]
+            cache_put: fun ptr R2 Self, U32, ids/TermId, ids/TermId -> Bool with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+                ...CEff
+            ]
+            st: ptr $Rst (MapTermState R)
+        -> ids/TermId with [
+            /mem/ReadWrite Rst
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+            ...Eff
+            ...CEff
+        ].
+            fl = self.flags[term.toUSize ()]
+            unless should_visit fl depth. return term
+            when has_cache.
+                when cache_get self depth term is val pcached. return pcached
+            mkey = (U64 depth bshl 32) bor U64 (term.raw ())
+            when st.memo_count > 0, st.memo is val ms.
+                mask = ms.len - 1
+                slot = local (/instr/castWrap USize (/instr/mulWrap U64 mkey 0x9e3779b97f4a7c15 bshr 32)) band mask
+                while true.
+                    me = @ms[slot]
+                    when me.gen != st.gen. break
+                    when me.key == mkey. return me.res
+                    slot <- (slot + 1) band mask
+            when on_node self depth term is val replaced.
+                persisted = if has_cache. cache_put self depth term replaced else false
+                unless persisted. st.putMemo mkey replaced
+                return replaced
+
+            out = local term
+            node = self.nodes[term.toUSize ()]
+            match node.
+                .array rng => do
+                    base = st.scratch.len ()
+                    changed = self.mapTermRange rng depth should_visit on_node has_cache cache_get cache_put st
+                    when changed.
+                        end = st.scratch.len ()
+                        sl = st.scratch.slice ()
+                        out <- self.makeArray sl[base ..< end]
+                        st.scratch.truncate base
+                .set rng => do
+                    base = st.scratch.len ()
+                    changed = self.mapTermRange rng depth should_visit on_node has_cache cache_get cache_put st
+                    when changed.
+                        end = st.scratch.len ()
+                        sl = st.scratch.slice ()
+                        out <- self.makeSet sl[base ..< end]
+                        st.scratch.truncate base
+                .map rng => do
+                    base = st.kv_scratch.len ()
+                    changed = local false
+                    kvs = self.getKvs rng
+                    n = kvs.len
+                    i = local USize 0
+                    while i < n.
+                        kv = kvs[i]
+                        nk = self.mapTermRec kv.key depth should_visit on_node has_cache cache_get cache_put st
+                        nv = self.mapTermRec kv.val depth should_visit on_node has_cache cache_get cache_put st
+                        if changed.
+                            st.kv_scratch.append tm/KeyVal{ .key = nk, .val = nv }
+                        else when nk != kv.key or nv != kv.val.
+                            changed <- true
+                            st.kv_scratch.ensureCapacity (base + n)
+                            when i > 0. st.kv_scratch.appendSlice kvs[0 ..< i]
+                            st.kv_scratch.append tm/KeyVal{ .key = nk, .val = nv }
+                        i <- i + 1
+                    when changed.
+                        end = st.kv_scratch.len ()
+                        ksl = st.kv_scratch.slice ()
+                        out <- self.makeMap ksl[base ..< end]
+                        st.kv_scratch.truncate base
+                .row rd => do
+                    ne = self.mapTermRec rd.elements depth should_visit on_node has_cache cache_get cache_put st
+                    nt = self.mapTermRec rd.tails depth should_visit on_node has_cache cache_get cache_put st
+                    when ne != rd.elements or nt != rd.tails.
+                        out <- self.makeRow ne nt
+                .table td => do
+                    base = st.scratch.len ()
+                    ck = self.mapTermRange td.keys depth should_visit on_node has_cache cache_get cache_put st
+                    mid = st.scratch.len ()
+                    cv = self.mapTermRange td.vals depth should_visit on_node has_cache cache_get cache_put st
+                    when ck or cv.
+                        end = st.scratch.len ()
+                        sl = st.scratch.slice ()
+                        ks = if ck. sl[base ..< mid] else self.getArgs td.keys
+                        vs = if cv. sl[mid ..< end] else self.getArgs td.vals
+                        out <- self.makeTable ks vs
+                        st.scratch.truncate base
+                .pack pd => do
+                    base = st.scratch.len ()
+                    changed = self.mapTermRange pd.elems depth should_visit on_node has_cache cache_get cache_put st
+                    when changed.
+                        end = st.scratch.len ()
+                        sl = st.scratch.slice ()
+                        out <- self.makePack sl[base ..< end]
+                        st.scratch.truncate base
+                .app ad => do
+                    nc = self.mapTermRec ad.callee depth should_visit on_node has_cache cache_get cache_put st
+                    base = st.scratch.len ()
+                    changed = self.mapTermRange ad.args depth should_visit on_node has_cache cache_get cache_put st
+                    when nc != ad.callee or changed.
+                        end = st.scratch.len ()
+                        args_sl = if changed. (st.scratch.slice ())[base ..< end] else self.getArgs ad.args
+                        out <- self.makeApp nc args_sl
+                    when changed. st.scratch.truncate base
+                .pi pd => do
+                    inner_d = depth + 1
+                    base = st.scratch.len ()
+                    changed = self.mapTermRange pd.input_types inner_d should_visit on_node has_cache cache_get cache_put st
+                    nc = self.mapTermRec pd.context inner_d should_visit on_node has_cache cache_get cache_put st
+                    nr = self.mapTermRec pd.result inner_d should_visit on_node has_cache cache_get cache_put st
+                    when changed or nc != pd.context or nr != pd.result.
+                        end = st.scratch.len ()
+                        it_sl = if changed. (st.scratch.slice ())[base ..< end] else self.getArgs pd.input_types
+                        out <- self.makePi (self.getArgs pd.inputs) it_sl nc nr
+                    when changed. st.scratch.truncate base
+                .func fd => do
+                    nt = self.mapTermRec fd.ty depth should_visit on_node has_cache cache_get cache_put st
+                    nb = self.mapTermRec fd.body (depth + 1) should_visit on_node has_cache cache_get cache_put st
+                    when nt != fd.ty or nb != fd.body.
+                        out <- self.makeFuncWithOrigin nt nb fd.debug_names fd.origin
+                .rec_group rg => do
+                    inner_d = depth + 1
+                    base = st.scratch.len ()
+                    ct = self.mapTermRange rg.types inner_d should_visit on_node has_cache cache_get cache_put st
+                    mid = st.scratch.len ()
+                    cb = self.mapTermRange rg.bodies inner_d should_visit on_node has_cache cache_get cache_put st
+                    when ct or cb.
+                        end = st.scratch.len ()
+                        sl = st.scratch.slice ()
+                        ts = if ct. sl[base ..< mid] else self.getArgs rg.types
+                        bs = if cb. sl[mid ..< end] else self.getArgs rg.bodies
+                        out <- self.makeRecGroup ts bs rg.debug_names
+                        st.scratch.truncate base
+                .fix fx => do
+                    ng = self.mapTermRec fx.group depth should_visit on_node has_cache cache_get cache_put st
+                    when ng != fx.group. out <- self.makeFix ng fx.index
+                .sequence sd => do
+                    inner_d = depth + 1
+                    base = st.scratch.len ()
+                    ct = self.mapTermRange sd.types inner_d should_visit on_node has_cache cache_get cache_put st
+                    mid = st.scratch.len ()
+                    ce = self.mapTermRange sd.exprs inner_d should_visit on_node has_cache cache_get cache_put st
+                    end = st.scratch.len ()
+                    nr = self.mapTermRec sd.result inner_d should_visit on_node has_cache cache_get cache_put st
+                    when ct or ce or nr != sd.result.
+                        sl = st.scratch.slice ()
+                        ts = if ct. sl[base ..< mid] else self.getArgs sd.types
+                        es = if ce. sl[mid ..< end] else self.getArgs sd.exprs
+                        out <- self.makeSeq ts es nr sd.debug_names
+                    when ct or ce. st.scratch.truncate base
+                .branch br => do
+                    nc = self.mapTermRec br.cond depth should_visit on_node has_cache cache_get cache_put st
+                    nt = self.mapTermRec br.then_br depth should_visit on_node has_cache cache_get cache_put st
+                    ne = self.mapTermRec br.else_br depth should_visit on_node has_cache cache_get cache_put st
+                    nr = self.mapTermRec br.result_ty depth should_visit on_node has_cache cache_get cache_put st
+                    when nc != br.cond or nt != br.then_br or ne != br.else_br or nr != br.result_ty.
+                        out <- self.makeBranch nc nt ne nr
+                .block bl => do
+                    nb = self.mapTermRec bl.body depth should_visit on_node has_cache cache_get cache_put st
+                    nc = self.mapTermRec bl.context depth should_visit on_node has_cache cache_get cache_put st
+                    nh = self.mapTermRec bl.handlers depth should_visit on_node has_cache cache_get cache_put st
+                    nr = self.mapTermRec bl.result_ty depth should_visit on_node has_cache cache_get cache_put st
+                    when nb != bl.body or nc != bl.context or nh != bl.handlers or nr != bl.result_ty.
+                        out <- self.makeBlock nb nc nh nr
+                .newtype_val idx => do
+                    nd = self.newtypes[USize idx]
+                    base = st.scratch.len ()
+                    ct = self.mapTermRange nd.type_args depth should_visit on_node has_cache cache_get cache_put st
+                    mid = st.scratch.len ()
+                    cs = self.mapTermRange nd.scope_args depth should_visit on_node has_cache cache_get cache_put st
+                    end = st.scratch.len ()
+                    nb = self.mapTermRec nd.body depth should_visit on_node has_cache cache_get cache_put st
+                    when ct or cs or nb != nd.body.
+                        sl = st.scratch.slice ()
+                        ts = if ct. sl[base ..< mid] else self.getArgs nd.type_args
+                        ss = if cs. sl[mid ..< end] else self.getArgs nd.scope_args
+                        out <- self.makeNewtype nd.id nd.name ts ss nb nd.has_instances nd.type_args_complete
+                    when ct or cs. st.scratch.truncate base
+                .iface idx => do
+                    d = self.ifaces[USize idx]
+                    inner_d = if d.params.len > 0. depth + 1 else depth
+                    base = st.scratch.len ()
+                    changed = self.mapTermRange d.param_types inner_d should_visit on_node has_cache cache_get cache_put st
+                    nc = self.mapTermRec d.context inner_d should_visit on_node has_cache cache_get cache_put st
+                    ndec = self.mapTermRec d.decls inner_d should_visit on_node has_cache cache_get cache_put st
+                    ndef = self.mapTermRec d.defaults inner_d should_visit on_node has_cache cache_get cache_put st
+                    nsc = self.mapTermRec d.scope inner_d should_visit on_node has_cache cache_get cache_put st
+                    nsb = self.mapTermRec d.structural_body inner_d should_visit on_node has_cache cache_get cache_put st
+                    when changed or nc != d.context or ndec != d.decls or ndef != d.defaults or nsc != d.scope or nsb != d.structural_body.
+                        end = st.scratch.len ()
+                        pt_sl = if changed. (st.scratch.slice ())[base ..< end] else self.getArgs d.param_types
+                        out <- self.makeIface d.id d.name d.kind d.structural (self.getArgs d.params) pt_sl nc ndec ndef nsc d.resumptive nsb
+                    when changed. st.scratch.truncate base
+                .inst idx => do
+                    d = self.insts[USize idx]
+                    inner_d = if d.params.len > 0. depth + 1 else depth
+                    base = st.scratch.len ()
+                    changed = self.mapTermRange d.param_types inner_d should_visit on_node has_cache cache_get cache_put st
+                    nc = self.mapTermRec d.context inner_d should_visit on_node has_cache cache_get cache_put st
+                    ntgt = self.mapTermRec d.target inner_d should_visit on_node has_cache cache_get cache_put st
+                    nm = self.mapTermRec d.members inner_d should_visit on_node has_cache cache_get cache_put st
+                    nsc = self.mapTermRec d.scope inner_d should_visit on_node has_cache cache_get cache_put st
+                    when changed or nc != d.context or ntgt != d.target or nm != d.members or nsc != d.scope.
+                        end = st.scratch.len ()
+                        pt_sl = if changed. (st.scratch.slice ())[base ..< end] else self.getArgs d.param_types
+                        out <- self.makeInst (self.getArgs d.params) pt_sl nc ntgt nm nsc
+                    when changed. st.scratch.truncate base
+                _ => ()
+            persisted = if has_cache. cache_put self depth term out else false
+            unless persisted. st.putMemo mkey out
+            out
+
+        hasVariable = fun self: ptr $R2 Self, tid: ids/TermId, target: ids/TermId -> Bool
+            with [/mem/Read R2, /mem/Read R].
+                when tid == target. return true
+                tvd = match self.nodes[target.toUSize ()].
+                    .variable v => v
+                    _ => return false
+                fl = self.flags[tid.toUSize ()]
+                match tvd.scope.
+                    .index => when fl.index == 0. return false
+                    .level => when fl.level band tm/levelMask tvd.level == 0. return false
+                    .meta => when fl.meta == 0. return false
+                self.hasVariableRec tid target tvd
+
+        hasVariableRec = fun self: ptr $R2 Self, tid: ids/TermId, target: ids/TermId, tvd: tm/VarData -> Bool
+            with [/mem/Read R2, /mem/Read R].
+                when tvd.scope != .index and tid == target. return true
+                fl = self.flags[tid.toUSize ()]
+                match tvd.scope.
+                    .index => when fl.index band tm/levelMask tvd.level == 0. return false
+                    .level => when fl.level band tm/levelMask tvd.level == 0. return false
+                    .meta => when fl.meta == 0. return false
+                shift_tvd = if tvd.scope == .index.
+                    tm/VarData{
+                        .scope = tvd.scope
+                        .has_config = tvd.has_config
+                        .stage = tvd.stage
+                        .implicity = tvd.implicity
+                        .level = tvd.level + 1
+                        .slot = tvd.slot
+                    }
+                else tvd
+                match self.nodes[tid.toUSize ()].
+                    .variable vd => tm/varEql vd tvd
+                    .array rng | .set rng => do
+                        es = self.getArgs rng
+                        i = local USize 0
+                        while i < es.len.
+                            when self.hasVariableRec es[i] target tvd. return true
+                            i <- i + 1
+                        false
+                    .map rng => do
+                        kvs = self.getKvs rng
+                        i = local USize 0
+                        while i < kvs.len.
+                            when self.hasVariableRec kvs[i].key target tvd or self.hasVariableRec kvs[i].val target tvd. return true
+                            i <- i + 1
+                        false
+                    .row rd => self.hasVariableRec rd.elements target tvd or self.hasVariableRec rd.tails target tvd
+                    .table td => do
+                        ks = self.getArgs td.keys
+                        vs = self.getArgs td.vals
+                        i = local USize 0
+                        while i < ks.len.
+                            when self.hasVariableRec ks[i] target tvd or self.hasVariableRec vs[i] target tvd. return true
+                            i <- i + 1
+                        false
+                    .pack pd => do
+                        es = self.getArgs pd.elems
+                        i = local USize 0
+                        while i < es.len.
+                            when self.hasVariableRec es[i] target tvd. return true
+                            i <- i + 1
+                        false
+                    .app ap => do
+                        when self.hasVariableRec ap.callee target tvd. return true
+                        args = self.getArgs ap.args
+                        i = local USize 0
+                        while i < args.len.
+                            when self.hasVariableRec args[i] target tvd. return true
+                            i <- i + 1
+                        false
+                    .pi pd => do
+                        pts = self.getArgs pd.input_types
+                        i = local USize 0
+                        while i < pts.len.
+                            when self.hasVariableRec pts[i] target tvd. return true
+                            i <- i + 1
+                        self.hasVariableRec pd.context target shift_tvd or self.hasVariableRec pd.result target shift_tvd
+                    .func fd => self.hasVariableRec fd.ty target tvd or self.hasVariableRec fd.body target shift_tvd
+                    .rec_group rg => do
+                        ts = self.getArgs rg.types
+                        bs = self.getArgs rg.bodies
+                        i = local USize 0
+                        while i < ts.len.
+                            when self.hasVariableRec ts[i] target tvd or self.hasVariableRec bs[i] target shift_tvd. return true
+                            i <- i + 1
+                        false
+                    .fix fx => self.hasVariableRec fx.group target tvd
+                    .sequence sq => do
+                        ts = self.getArgs sq.types
+                        es = self.getArgs sq.exprs
+                        i = local USize 0
+                        while i < ts.len.
+                            when self.hasVariableRec ts[i] target tvd or self.hasVariableRec es[i] target tvd. return true
+                            i <- i + 1
+                        self.hasVariableRec sq.result target shift_tvd
+                    .branch br => self.hasVariableRec br.cond target tvd or self.hasVariableRec br.then_br target tvd or self.hasVariableRec br.else_br target tvd or self.hasVariableRec br.result_ty target tvd
+                    .block bl => self.hasVariableRec bl.body target tvd or self.hasVariableRec bl.context target tvd or self.hasVariableRec bl.result_ty target tvd or self.hasVariableRec bl.handlers target tvd
+                    .newtype_val idx => do
+                        nd = self.newtypes[USize idx]
+                        tas = self.getArgs nd.type_args
+                        i = local USize 0
+                        while i < tas.len.
+                            when self.hasVariableRec tas[i] target tvd. return true
+                            i <- i + 1
+                        sas = self.getArgs nd.scope_args
+                        j = local USize 0
+                        while j < sas.len.
+                            when self.hasVariableRec sas[j] target tvd. return true
+                            j <- j + 1
+                        self.hasVariableRec nd.body target tvd
+                    .iface idx => do
+                        d = self.ifaces[USize idx]
+                        pts = self.getArgs d.param_types
+                        i = local USize 0
+                        while i < pts.len.
+                            when self.hasVariableRec pts[i] target tvd. return true
+                            i <- i + 1
+                        self.hasVariableRec d.context target tvd or self.hasVariableRec d.decls target tvd or self.hasVariableRec d.defaults target tvd or self.hasVariableRec d.scope target tvd or self.hasVariableRec d.structural_body target tvd
+                    .inst idx => do
+                        d = self.insts[USize idx]
+                        pts = self.getArgs d.param_types
+                        i = local USize 0
+                        while i < pts.len.
+                            when self.hasVariableRec pts[i] target tvd. return true
+                            i <- i + 1
+                        self.hasVariableRec d.context target tvd or self.hasVariableRec d.target target tvd or self.hasVariableRec d.members target tvd or self.hasVariableRec d.scope target tvd
+                    _ => false
+
+        hasTerm = fun self: ptr $R2 Self, tid: ids/TermId, target: ids/TermId -> Bool
+            with [/mem/Read R2, /mem/Read R].
+                when tid == target. return true
+                when not tid.isValid () or not target.isValid (). return false
+                when tid.raw () < target.raw (). return false
+                match self.nodes[tid.toUSize ()].
+                    .array rng | .set rng => do
+                        es = self.getArgs rng
+                        i = local USize 0
+                        while i < es.len.
+                            when self.hasTerm es[i] target. return true
+                            i <- i + 1
+                        false
+                    .map rng => do
+                        kvs = self.getKvs rng
+                        i = local USize 0
+                        while i < kvs.len.
+                            when self.hasTerm kvs[i].key target or self.hasTerm kvs[i].val target. return true
+                            i <- i + 1
+                        false
+                    .row rd => self.hasTerm rd.elements target or self.hasTerm rd.tails target
+                    .table td => do
+                        ks = self.getArgs td.keys
+                        vs = self.getArgs td.vals
+                        i = local USize 0
+                        while i < ks.len.
+                            when self.hasTerm ks[i] target or self.hasTerm vs[i] target. return true
+                            i <- i + 1
+                        false
+                    .pack pd => do
+                        es = self.getArgs pd.elems
+                        i = local USize 0
+                        while i < es.len.
+                            when self.hasTerm es[i] target. return true
+                            i <- i + 1
+                        false
+                    .app ap => do
+                        when self.hasTerm ap.callee target. return true
+                        args = self.getArgs ap.args
+                        i = local USize 0
+                        while i < args.len.
+                            when self.hasTerm args[i] target. return true
+                            i <- i + 1
+                        false
+                    .pi pd => do
+                        pts = self.getArgs pd.input_types
+                        i = local USize 0
+                        while i < pts.len.
+                            when self.hasTerm pts[i] target. return true
+                            i <- i + 1
+                        self.hasTerm pd.context target or self.hasTerm pd.result target
+                    .func fd => self.hasTerm fd.ty target or self.hasTerm fd.body target
+                    .rec_group rg => do
+                        ts = self.getArgs rg.types
+                        bs = self.getArgs rg.bodies
+                        i = local USize 0
+                        while i < ts.len.
+                            when self.hasTerm ts[i] target or self.hasTerm bs[i] target. return true
+                            i <- i + 1
+                        false
+                    .fix fx => self.hasTerm fx.group target
+                    .sequence sq => do
+                        ts = self.getArgs sq.types
+                        es = self.getArgs sq.exprs
+                        i = local USize 0
+                        while i < ts.len.
+                            when self.hasTerm ts[i] target or self.hasTerm es[i] target. return true
+                            i <- i + 1
+                        self.hasTerm sq.result target
+                    .branch br => self.hasTerm br.cond target or self.hasTerm br.then_br target or self.hasTerm br.else_br target or self.hasTerm br.result_ty target
+                    .block bl => self.hasTerm bl.body target or self.hasTerm bl.context target or self.hasTerm bl.result_ty target or self.hasTerm bl.handlers target
+                    .newtype_val idx => do
+                        nd = self.newtypes[USize idx]
+                        tas = self.getArgs nd.type_args
+                        i = local USize 0
+                        while i < tas.len.
+                            when self.hasTerm tas[i] target. return true
+                            i <- i + 1
+                        sas = self.getArgs nd.scope_args
+                        j = local USize 0
+                        while j < sas.len.
+                            when self.hasTerm sas[j] target. return true
+                            j <- j + 1
+                        self.hasTerm nd.body target
+                    .iface idx => do
+                        d = self.ifaces[USize idx]
+                        pts = self.getArgs d.param_types
+                        i = local USize 0
+                        while i < pts.len.
+                            when self.hasTerm pts[i] target. return true
+                            i <- i + 1
+                        self.hasTerm d.context target or self.hasTerm d.decls target or self.hasTerm d.defaults target or self.hasTerm d.scope target or self.hasTerm d.structural_body target
+                    .inst idx => do
+                        d = self.insts[USize idx]
+                        pts = self.getArgs d.param_types
+                        i = local USize 0
+                        while i < pts.len.
+                            when self.hasTerm pts[i] target. return true
+                            i <- i + 1
+                        self.hasTerm d.context target or self.hasTerm d.target target or self.hasTerm d.members target or self.hasTerm d.scope target
+                    _ => false
+
+        hasTermIn = fun self: ptr $R2 Self, Re: Region, tid: ids/TermId, target: ids/TermId -> Bool
+            with [/mem/Read R2, /mem/Read R, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+                when tid == target. return true
+                when not tid.isValid () or not target.isValid (). return false
+                when tid.raw () < target.raw (). return false
+                visited = local (/mem/HashMap Re U32 Bool).empty
+                defer visited.deinit ()
+                self.hasTermVisited tid target @visited
+
+        hasTermVisited = fun
+            self: ptr $R2 Self
+            tid: ids/TermId
+            target: ids/TermId
+            visited: ptr $Rv (/mem/HashMap $Re U32 Bool)
+        -> Bool with [
+            /mem/Read R2
+            /mem/Read R
+            /mem/ReadWrite Rv
+            /mem/ReadWrite Re
+            /mem/Alloc Re
+            /ctrl/Err
+        ].
+            when tid == target. return true
+            when not tid.isValid () or tid.raw () < target.raw (). return false
+            when visited.get (tid.raw ()) != null. return false
+            visited.put (tid.raw ()) true
+            match self.nodes[tid.toUSize ()].
+                .array rng | .set rng => do
+                    es = self.getArgs rng
+                    i = local USize 0
+                    while i < es.len.
+                        when self.hasTermVisited es[i] target visited. return true
+                        i <- i + 1
+                    false
+                .map rng => do
+                    kvs = self.getKvs rng
+                    i = local USize 0
+                    while i < kvs.len.
+                        when self.hasTermVisited kvs[i].key target visited or self.hasTermVisited kvs[i].val target visited. return true
+                        i <- i + 1
+                    false
+                .row rd => self.hasTermVisited rd.elements target visited or self.hasTermVisited rd.tails target visited
+                .table td => do
+                    ks = self.getArgs td.keys
+                    vs = self.getArgs td.vals
+                    i = local USize 0
+                    while i < ks.len.
+                        when self.hasTermVisited ks[i] target visited or self.hasTermVisited vs[i] target visited. return true
+                        i <- i + 1
+                    false
+                .pack pd => do
+                    es = self.getArgs pd.elems
+                    i = local USize 0
+                    while i < es.len.
+                        when self.hasTermVisited es[i] target visited. return true
+                        i <- i + 1
+                    false
+                .app ap => do
+                    when self.hasTermVisited ap.callee target visited. return true
+                    args = self.getArgs ap.args
+                    i = local USize 0
+                    while i < args.len.
+                        when self.hasTermVisited args[i] target visited. return true
+                        i <- i + 1
+                    false
+                .pi pd => do
+                    pts = self.getArgs pd.input_types
+                    i = local USize 0
+                    while i < pts.len.
+                        when self.hasTermVisited pts[i] target visited. return true
+                        i <- i + 1
+                    self.hasTermVisited pd.context target visited or self.hasTermVisited pd.result target visited
+                .func fd => self.hasTermVisited fd.ty target visited or self.hasTermVisited fd.body target visited
+                .rec_group rg => do
+                    ts = self.getArgs rg.types
+                    bs = self.getArgs rg.bodies
+                    i = local USize 0
+                    while i < ts.len.
+                        when self.hasTermVisited ts[i] target visited or self.hasTermVisited bs[i] target visited. return true
+                        i <- i + 1
+                    false
+                .fix fx => self.hasTermVisited fx.group target visited
+                .sequence sq => do
+                    ts = self.getArgs sq.types
+                    es = self.getArgs sq.exprs
+                    i = local USize 0
+                    while i < ts.len.
+                        when self.hasTermVisited ts[i] target visited or self.hasTermVisited es[i] target visited. return true
+                        i <- i + 1
+                    self.hasTermVisited sq.result target visited
+                .branch br => self.hasTermVisited br.cond target visited or self.hasTermVisited br.then_br target visited or self.hasTermVisited br.else_br target visited or self.hasTermVisited br.result_ty target visited
+                .block bl => self.hasTermVisited bl.body target visited or self.hasTermVisited bl.context target visited or self.hasTermVisited bl.result_ty target visited or self.hasTermVisited bl.handlers target visited
+                .newtype_val idx => do
+                    nd = self.newtypes[USize idx]
+                    tas = self.getArgs nd.type_args
+                    i = local USize 0
+                    while i < tas.len.
+                        when self.hasTermVisited tas[i] target visited. return true
+                        i <- i + 1
+                    sas = self.getArgs nd.scope_args
+                    j = local USize 0
+                    while j < sas.len.
+                        when self.hasTermVisited sas[j] target visited. return true
+                        j <- j + 1
+                    self.hasTermVisited nd.body target visited
+                .iface idx => do
+                    d = self.ifaces[USize idx]
+                    pts = self.getArgs d.param_types
+                    i = local USize 0
+                    while i < pts.len.
+                        when self.hasTermVisited pts[i] target visited. return true
+                        i <- i + 1
+                    self.hasTermVisited d.context target visited or self.hasTermVisited d.decls target visited or self.hasTermVisited d.defaults target visited or self.hasTermVisited d.scope target visited or self.hasTermVisited d.structural_body target visited
+                .inst idx => do
+                    d = self.insts[USize idx]
+                    pts = self.getArgs d.param_types
+                    i = local USize 0
+                    while i < pts.len.
+                        when self.hasTermVisited pts[i] target visited. return true
+                        i <- i + 1
+                    self.hasTermVisited d.context target visited or self.hasTermVisited d.target target visited or self.hasTermVisited d.members target visited or self.hasTermVisited d.scope target visited
+                _ => false

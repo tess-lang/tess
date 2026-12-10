@@ -1,0 +1,2885 @@
+;;; Core IR expression, function-body, operator, construct & loop MIR lowering
+
+ids = ~/core/ids
+sp = ~/core/span
+iop = ~/ir/op
+tm = ~/ir/term
+sem = ~/sema/tc/sem
+tc = ~/sema/tc/tc
+mids = ../ids
+mty = ../types
+minst = ../inst
+mmod = ../module
+lctx = ~/mir/lower/ctx
+lty = ~/mir/lower/types
+lcl = ~/mir/lower/closure
+lpl = ~/mir/lower/place
+lcall = ~/mir/lower/call
+
+public extractSymbolName = fun pool: ptr $Rp (~/ir/intern/TermPool $Rd), v: ids/TermId -> opt ids/NameId
+    with [/mem/Read Rp, /mem/Read Rd].
+        when not v.isValid () or v == pool.term_undef. return null
+        when pool.asIdent v is val nm. return nm
+        when pool.asBuiltinApp v is val ba.
+            when ba.builtin == .symbol and ba.args.len == 1.
+                return pool.asIdent ba.args[0]
+        null
+
+private isNullEnumerant = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    v: ids/TermId
+-> Bool with [/mem/Read Rl, /mem/Read Rdb, /mem/Read Rd].
+    p = lctx/poolPtr lo
+    intn = lctx/internerPtr lo
+    when p.asBuiltinApp v is val ba.
+        when ba.builtin == .enumerant and ba.args.len == 1.
+            when p.asIdent ba.args[0] is val nm.
+                return /str/eql (intn.get nm) "null"
+    false
+
+private endsInSelectExpr = fun pool: ptr $Rp (~/ir/intern/TermPool $Rd), term: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        cur = local term
+        guard = local USize 0
+        while guard < 16.
+            guard <- guard + 1
+            match pool.getNode cur.
+                .sequence sq => cur <- sq.result
+                .app ap => return ap.callee == pool.opTerm .select_expr
+                _ => return false
+        false
+
+private findLoopTarget = fun
+    fc: ptr $Re (lctx/FnCtx $Rm Re)
+    lbl: opt ids/NameId
+-> opt lctx/LoopTarget with [/mem/Read Re].
+    ls = fc.loop_stack.slice ()
+    i = local ls.len
+    while i > 0.
+        i <- i - 1
+        t = ls[i]
+        match lbl.
+            null => when t.is_loop. return t
+            val ln => when t.name != tm/invalid_name and t.name == ln. return t
+    null
+
+private findNonLocalLoopTarget = fun
+    fc: ptr $Re (lctx/FnCtx $Rm Re)
+    lbl: opt ids/NameId
+    require_loop: Bool
+-> opt lctx/NonLocalLoopTarget with [/mem/Read Re].
+    ns = fc.nonlocal_loops.slice ()
+    i = local ns.len
+    while i > 0.
+        i <- i - 1
+        t = ns[i]
+        match lbl.
+            null => when t.is_loop. return t
+            val ln => when
+                not require_loop or t.is_loop
+                t.name != tm/invalid_name
+                t.name == ln
+            .
+                return t
+    null
+
+public hasComptimeOrMetaParams = lcall/hasComptimeOrMetaParams
+
+private isPolymorphicLocalDef = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    v: ids/TermId
+-> Bool with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    match p.getNode v.
+        .fix fx => match p.getNode fx.group.
+            .rec_group rg => do
+                bods = p.getArgs rg.bodies
+                b = bods[USize fx.index]
+                match p.getNode b.
+                    .newtype_val _ => true
+                    .func fd => hasComptimeOrMetaParams lo env depth fd.ty
+                    _ => false
+            _ => false
+        .func fd => hasComptimeOrMetaParams lo env depth fd.ty
+        _ => false
+
+public lowerDefinedFunction = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    pending: lctx/PendingFunc
+-> () with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    intn = lctx/internerPtr lo
+    h = lo.hooks orelse unreachable
+
+    prev_source_id = lo.active_source_id
+    defer lo.active_source_id <- prev_source_id
+
+    match pending.kind.
+        .regular spec => do
+            lo.active_source_id <- if spec.source_id.isValid (). spec.source_id else lo.opts.source_id
+            lcl/checkNoEscape lo spec.ret_ty spec.span "escape via function return value"
+            loaded_env = lctx/loadEnv lo spec.saved_env
+            fc = /mem/create Re (lctx/FnCtx Rm Re)
+            fc.* <- (lctx/FnCtx Rm Re).init loaded_env spec.depth spec.ret_ty spec.ret_core_ty
+            defer do
+                fc.deinit ()
+                /mem/destroy fc
+
+            ;; seed thrown tags from declared signature
+            existing_throws = lo.mb.fn_throws.getSlice lo.mb.functions[pending.id.toUSize ()].throws
+            ti = local USize 0
+            while ti < existing_throws.len.
+                fc.recordThrow existing_throws[ti]
+                ti <- ti + 1
+
+            ;; if this function belongs to a `RecGroup` (`Fix`), push the `RecGroup` frame first
+            when spec.rec_fix.isValid ().
+                match p.getNode spec.rec_fix.
+                    .fix fx => match p.getNode fx.group.
+                        .rec_group rg => do
+                            bods = p.getArgs rg.bodies
+                            rtys = p.getArgs rg.types
+                            rec_f = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
+                            defer rec_f.deinit ()
+                            rec_tc = local (/mem/ArrayList Re ids/TermId).empty
+                            defer rec_tc.deinit ()
+                            j = local USize 0
+                            while j < bods.len.
+                                mfix = p.makeFix fx.group (/instr/castWrap U32 j)
+                                mty_t = if j < rtys.len. rtys[j] else p.term_undef
+                                rec_f.append (.rec_fix lctx/RecFixBind{ .fix_term = mfix, .ty = mids/MirTypeId.invalid, .core_ty = mty_t })
+                                rec_tc.append mty_t
+                                j <- j + 1
+                            fc.pushFrame (rec_f.slice ())
+                            fc.type_ctx.pushFrame (rec_tc.slice ())
+                        _ => ()
+                    _ => ()
+
+            fd = match p.getNode spec.func_term. .func f => f; _ => lctx/fail lo spec.span "regular spec is not a function"
+            pi = match p.getNode fd.ty. .pi pd => pd; _ => lctx/fail lo spec.span "function type is not a Pi"
+            ins = p.getArgs pi.inputs
+            itys = p.getArgs pi.input_types
+            total_inputs = ins.len
+
+            ct_args_s = lo.term_lists.getSlice spec.comptime_args
+            rt_indices_s = lo.u32_lists.getSlice spec.runtime_param_indices
+            rt_tys_s = lo.mir_ty_lists.getSlice spec.runtime_param_tys
+            rt_core_s = lo.term_lists.getSlice spec.runtime_param_core_tys
+            pslots_s = lo.param_slot_lists.getSlice spec.param_slots
+
+            pframe = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
+            defer pframe.deinit ()
+            ptctx = local (/mem/ArrayList Re ids/TermId).empty
+            defer ptctx.deinit ()
+
+            if pslots_s.len == total_inputs.
+                i = local USize 0
+                while i < total_inputs.
+                    p_name = lctx/getDebugName p fd.debug_names i orelse tm/invalid_name
+                    slot = pslots_s[i]
+                    match slot.kind.
+                        .comptime_arg => do
+                            ci = USize slot.a
+                            ct_v = if ci < ct_args_s.len. ct_args_s[ci] else p.term_undef
+                            pframe.append (.comptime_val ct_v)
+                            ptctx.append itys[i]
+                        .runtime_single => do
+                            ri = USize slot.a
+                            p_ty = rt_tys_s[ri]
+                            p_core = rt_core_s[ri]
+                            loc = fc.fb.addParam p_name p_ty
+                            pframe.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = p_ty, .core_ty = p_core })
+                            ptctx.append p_core
+                        .runtime_pack => do
+                            start = USize slot.a
+                            cnt = USize slot.b
+                            sub = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
+                            defer sub.deinit ()
+                            j = local USize 0
+                            while j < cnt.
+                                p_ty = rt_tys_s[start + j]
+                                p_core = rt_core_s[start + j]
+                                loc = fc.fb.addParam tm/invalid_name p_ty
+                                sub.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = p_ty, .core_ty = p_core })
+                                j <- j + 1
+                            srng = fc.bindings_pool.appendSlice (sub.slice ())
+                            pframe.append (.pack srng)
+                            ptctx.append itys[i]
+                        .patt_closure => do
+                            ci = USize slot.a
+                            ri = USize slot.b
+                            p_ty = rt_tys_s[ri]
+                            p_core = rt_core_s[ri]
+                            ct_v = if ci < ct_args_s.len. ct_args_s[ci] else p.term_undef
+                            loc = fc.fb.addParam p_name p_ty
+                            pframe.append (.patt_closure lctx/PattClosureBind{
+                                .local_id = loc
+                                .ty = p_ty
+                                .core_ty = p_core
+                                .comptime_patt = ct_v
+                            })
+                            ptctx.append p_core
+                        .poly_closure => do
+                            pid = slot.a
+                            ri = USize slot.b
+                            meta = lo.poly_closures[USize pid]
+                            p_core = rt_core_s[ri]
+                            env_loc = fc.fb.addParam p_name meta.env_ptr_ty
+                            pframe.append (.poly_closure lctx/PolyClosureBind{
+                                .local_id = env_loc
+                                .ty = meta.env_ptr_ty
+                                .core_ty = p_core
+                                .poly_id = pid
+                            })
+                            ptctx.append p_core
+                    i <- i + 1
+            else
+                rt_pos = local USize 0
+                ct_pos = local USize 0
+                i = local USize 0
+                while i < total_inputs.
+                    is_rt = rt_pos < rt_indices_s.len and USize rt_indices_s[rt_pos] == i
+                    if is_rt.
+                        p_ty = rt_tys_s[rt_pos]
+                        p_core = rt_core_s[rt_pos]
+                        p_name = lctx/getDebugName p fd.debug_names i orelse tm/invalid_name
+                        loc = fc.fb.addParam p_name p_ty
+                        pframe.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = p_ty, .core_ty = p_core })
+                        ptctx.append p_core
+                        rt_pos <- rt_pos + 1
+                    else
+                        ct_v = if ct_pos < ct_args_s.len. ct_args_s[ct_pos] else p.term_undef
+                        pframe.append (.comptime_val ct_v)
+                        ptctx.append itys[i]
+                        ct_pos <- ct_pos + 1
+                    i <- i + 1
+
+            fc.pushFrame (pframe.slice ())
+            fc.type_ctx.pushFrame (ptctx.slice ())
+
+            dyn_syms = lo.term_lists.getSlice spec.dyn_reg_syms
+            dsi = local USize 0
+            while dsi < dyn_syms.len.
+                dsym = dyn_syms[dsi]
+                dloc = fc.fb.addParam tm/invalid_name lo.mb.ev_ptr_ty
+                bnm = lctx/extractBaseFrameName lo dsym orelse unreachable
+                fc.dyn_reg_ctxs.append lctx/DynRegBinding{
+                    .reg_sym = dsym
+                    .base_frame = bnm
+                    .ctx_local = dloc
+                }
+                dsi <- dsi + 1
+
+            when pi.context != p.term_empty_row.
+                in_fr_rng = h.collect_effect_frame_regs lo fc.sem_env fc.depth pi.context
+                in_fr = lo.term_lists.getSlice in_fr_rng
+                ifi = local USize 0
+                while ifi < in_fr.len.
+                    when lctx/extractBaseFrameName lo in_fr[ifi] is val bnm.
+                        fc.addIncomingEffectFrame bnm
+                    ifi <- ifi + 1
+
+            entry = fc.fb.createRegion ()
+            fc.fb.setRegion entry
+
+            body_to_lower = if fd.body == p.term_undef. do
+                sargs = local (/mem/ArrayList Re ids/TermId).empty
+                defer sargs.deinit ()
+                si = local USize 0
+                while si < total_inputs.
+                    vd = match p.getNode ins[si]. .variable v => v; _ => tm/VarData{}
+                    cfg = if vd.has_config. iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity } else iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
+                    sargs.append (p.makeIndexVar cfg 0 (/instr/castWrap U32 si))
+                    si <- si + 1
+                p.makeApp spec.func_term (sargs.slice ())
+            else
+                fd.body
+
+            res_inst = lowerExpr lo fc body_to_lower spec.ret_ty spec.span
+            res_ty = fc.fb.insts[res_inst.toUSize ()].ty
+            when res_ty != lo.mb.never_ty.
+                if spec.ret_ty == lo.mb.unit_ty.
+                    _ = fc.fb.emit lo.mb.never_ty spec.span (.ret null)
+                else
+                    coerced = lpl/coerceInst lo fc res_inst spec.ret_ty spec.span
+                    _ = fc.fb.emit lo.mb.never_ty spec.span (.ret coerced)
+
+            defined_body = fc.fb.finalize entry
+            lo.mb.setFuncBody pending.id defined_body
+            when fc.thrown_tags.len () > 0.
+                lo.mb.setFuncThrows pending.id (fc.thrown_tags.slice ())
+
+        .closure spec => do
+            lo.active_source_id <- if spec.source_id.isValid (). spec.source_id else lo.opts.source_id
+            lcl/checkNoEscape lo spec.ret_ty spec.span "escape via closure return value"
+            loaded_env = lctx/loadEnv lo spec.saved_env
+            fc = /mem/create Re (lctx/FnCtx Rm Re)
+            fc.* <- (lctx/FnCtx Rm Re).init loaded_env spec.depth spec.ret_ty spec.ret_core_ty
+            defer do
+                fc.deinit ()
+                /mem/destroy fc
+            fc.nonlocal_ret <- spec.nonlocal_ret
+            nlls = lo.nl_loop_lists.getSlice spec.nonlocal_loops
+            when nlls.len > 0. fc.nonlocal_loops.appendSlice nlls
+
+            existing_throws = lo.mb.fn_throws.getSlice lo.mb.functions[pending.id.toUSize ()].throws
+            ti = local USize 0
+            while ti < existing_throws.len.
+                fc.recordThrow existing_throws[ti]
+                ti <- ti + 1
+
+            ;; param 0: `env_ptr`
+            env_param = fc.fb.addParam (intn.intern "env") spec.env_ptr_ty
+            lcl/rebuildCapturedOuterFrames lo fc env_param spec.env_ptr_ty spec.outer_frame_count spec.outer_frames_snapshot spec.captures
+
+            fd = match p.getNode spec.func_term. .func f => f; _ => lctx/fail lo spec.span "closure spec is not a function"
+            pi = match p.getNode fd.ty. .pi pd => pd; _ => lctx/fail lo spec.span "closure type is not a Pi"
+            ins = p.getArgs pi.inputs
+            itys = p.getArgs pi.input_types
+            total_inputs = ins.len
+
+            ct_args_s = lo.term_lists.getSlice spec.comptime_args
+            rt_indices_s = lo.u32_lists.getSlice spec.runtime_param_indices
+            rt_tys_s = lo.mir_ty_lists.getSlice spec.runtime_param_tys
+            rt_core_s = lo.term_lists.getSlice spec.runtime_param_core_tys
+
+            pframe = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
+            defer pframe.deinit ()
+            ptctx = local (/mem/ArrayList Re ids/TermId).empty
+            defer ptctx.deinit ()
+            sem_rigids = local (/mem/ArrayList Re ids/SemId).empty
+            defer sem_rigids.deinit ()
+
+            rt_pos = local USize 0
+            ct_pos = local USize 0
+            i = local USize 0
+            while i < total_inputs.
+                is_rt = rt_pos < rt_indices_s.len and USize rt_indices_s[rt_pos] == i
+                if is_rt.
+                    p_ty = rt_tys_s[rt_pos]
+                    p_core = rt_core_s[rt_pos]
+                    p_name = lctx/getDebugName p fd.debug_names i orelse tm/invalid_name
+                    loc = fc.fb.addParam p_name p_ty
+                    pframe.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = p_ty, .core_ty = p_core })
+                    ptctx.append p_core
+                    sem_rigids.append (lo.tc.sem_pool.makeRigid fc.depth (/instr/castWrap U32 i))
+                    rt_pos <- rt_pos + 1
+                else
+                    ct_v = if ct_pos < ct_args_s.len. ct_args_s[ct_pos] else p.term_undef
+                    ct_pos <- ct_pos + 1
+                    pframe.append (.comptime_val ct_v)
+                    ptctx.append itys[i]
+                    sem_rigids.append (tc/eval lo.tc fc.sem_env fc.depth ct_v)
+                i <- i + 1
+
+            fc.pushFrame (pframe.slice ())
+            fc.type_ctx.pushFrame (ptctx.slice ())
+            fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env (sem_rigids.slice ())
+            fc.depth <- fc.depth + 1
+
+            dyn_syms = lo.term_lists.getSlice spec.dyn_reg_syms
+            dsi = local USize 0
+            while dsi < dyn_syms.len.
+                dsym = dyn_syms[dsi]
+                dloc = fc.fb.addParam tm/invalid_name lo.mb.ev_ptr_ty
+                bnm = lctx/extractBaseFrameName lo dsym orelse unreachable
+                fc.dyn_reg_ctxs.append lctx/DynRegBinding{
+                    .reg_sym = dsym
+                    .base_frame = bnm
+                    .ctx_local = dloc
+                }
+                dsi <- dsi + 1
+
+            when pi.context != p.term_empty_row.
+                in_fr_rng = h.collect_effect_frame_regs lo fc.sem_env fc.depth pi.context
+                in_fr = lo.term_lists.getSlice in_fr_rng
+                ifi = local USize 0
+                while ifi < in_fr.len.
+                    when lctx/extractBaseFrameName lo in_fr[ifi] is val bnm.
+                        fc.addIncomingEffectFrame bnm
+                    ifi <- ifi + 1
+
+            entry = fc.fb.createRegion ()
+            fc.fb.setRegion entry
+
+            when spec.dyn_reg_captures.len > 0.
+                lcl/emitRebuildCapturedDynRegs lo fc env_param spec.env_ptr_ty spec.dyn_reg_captures spec.span
+
+            body_to_lower = if fd.body == p.term_undef. do
+                sargs = local (/mem/ArrayList Re ids/TermId).empty
+                defer sargs.deinit ()
+                si = local USize 0
+                while si < total_inputs.
+                    vd = match p.getNode ins[si]. .variable v => v; _ => tm/VarData{}
+                    cfg = if vd.has_config. iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity } else iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
+                    sargs.append (p.makeIndexVar cfg 0 (/instr/castWrap U32 si))
+                    si <- si + 1
+                p.makeApp spec.func_term (sargs.slice ())
+            else
+                fd.body
+
+            sib_ptr_loc = local (opt mids/LocalId) null
+            sib_old_loc = local (opt mids/LocalId) null
+            when spec.sibling_flag_byte_offset is val sib_off.
+                bool_ptr_ty = lo.mb.types.internPtr mty/PtrType{
+                    .memory = lo.mb.default_memory
+                    .pointee = lo.mb.bool_ty
+                }
+                bool_ptr_ptr_ty = lo.mb.types.internPtr mty/PtrType{
+                    .memory = lo.mb.default_memory
+                    .pointee = bool_ptr_ty
+                }
+                env_p = fc.fb.emit spec.env_ptr_ty spec.span (.local_get env_param)
+                fld_p = fc.fb.emit bool_ptr_ptr_ty spec.span (.ptr_offset minst/PtrOffsetData{
+                    .base = env_p
+                    .memory = lo.mb.default_memory
+                    .byte_offset = sib_off
+                })
+                fp_v = fc.fb.emit bool_ptr_ty spec.span (.load minst/LoadData{
+                    .ptr_val = fld_p
+                    .memory = lo.mb.default_memory
+                    .alignment = (lo.mb.getType bool_ptr_ty).layout.align
+                })
+                fpl = fc.fb.addLocal tm/invalid_name bool_ptr_ty false
+                _ = fc.fb.emit lo.mb.unit_ty spec.span (.local_set minst/LocalSetData{ .local_id = fpl, .val = fp_v })
+                old_v = fc.fb.emit lo.mb.bool_ty spec.span (.load minst/LoadData{
+                    .ptr_val = fp_v
+                    .memory = lo.mb.default_memory
+                    .alignment = (lo.mb.getType lo.mb.bool_ty).layout.align
+                })
+                ol = fc.fb.addLocal tm/invalid_name lo.mb.bool_ty false
+                _ = fc.fb.emit lo.mb.unit_ty spec.span (.local_set minst/LocalSetData{ .local_id = ol, .val = old_v })
+                tr_v = fc.fb.emit lo.mb.bool_ty spec.span (.const_bool true)
+                _ = fc.fb.emit lo.mb.unit_ty spec.span (.store minst/StoreData{
+                    .ptr_val = fp_v
+                    .val = tr_v
+                    .memory = lo.mb.default_memory
+                    .alignment = (lo.mb.getType lo.mb.bool_ty).layout.align
+                })
+                sib_ptr_loc <- fpl
+                sib_old_loc <- ol
+
+            res_inst = if spec.tail_captures.len > 0. do
+                restores = local (/mem/ArrayList Re lctx/RestoreEvDefer).empty
+                defer restores.deinit ()
+                lcl/emitInstallCapturedEvSwaps lo fc env_param spec.env_ptr_ty spec.tail_captures @restores spec.span
+                guard = lcl/emitEvScopeBegin lo fc (restores.slice ()) spec.span
+                bv = lowerExpr lo fc body_to_lower spec.ret_ty spec.span
+                lcl/emitEvScopeEnd lo fc guard (restores.slice ()) bv spec.span
+            else
+                lowerExpr lo fc body_to_lower spec.ret_ty spec.span
+            res_ty = fc.fb.insts[res_inst.toUSize ()].ty
+            when res_ty != lo.mb.never_ty.
+                when sib_ptr_loc is val fpl, sib_old_loc is val ol.
+                    bool_ptr_ty = lo.mb.types.internPtr mty/PtrType{
+                        .memory = lo.mb.default_memory
+                        .pointee = lo.mb.bool_ty
+                    }
+                    fp_v = fc.fb.emit bool_ptr_ty spec.span (.local_get fpl)
+                    old_v = fc.fb.emit lo.mb.bool_ty spec.span (.local_get ol)
+                    _ = fc.fb.emit lo.mb.unit_ty spec.span (.store minst/StoreData{
+                        .ptr_val = fp_v
+                        .val = old_v
+                        .memory = lo.mb.default_memory
+                        .alignment = (lo.mb.getType lo.mb.bool_ty).layout.align
+                    })
+                if spec.ret_ty == lo.mb.unit_ty.
+                    _ = fc.fb.emit lo.mb.never_ty spec.span (.ret null)
+                else
+                    coerced = lpl/coerceInst lo fc res_inst spec.ret_ty spec.span
+                    _ = fc.fb.emit lo.mb.never_ty spec.span (.ret coerced)
+
+            defined_body = fc.fb.finalize entry
+            lo.mb.setFuncBody pending.id defined_body
+            when fc.thrown_tags.len () > 0.
+                lo.mb.setFuncThrows pending.id (fc.thrown_tags.slice ())
+
+        .effect_body spec => do
+            lo.active_source_id <- if spec.source_id.isValid (). spec.source_id else lo.opts.source_id
+            h.lower_effect_body lo pending.id spec
+        .effect_driver spec => do
+            lo.active_source_id <- if spec.source_id.isValid (). spec.source_id else lo.opts.source_id
+            h.lower_effect_driver lo pending.id spec
+
+public lowerExpr = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    term_in: ids/TermId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    intn = lctx/internerPtr lo
+    h = lo.hooks orelse unreachable
+    term = lo.tc.deepZonk term_in
+
+    match p.getNode term.
+        .undef => do
+            ty = expected_ty orelse lo.mb.unit_ty
+            fc.fb.emit ty span .const_undef
+        .comp_err => lctx/fail lo span "compilation error term reached MIR lowering"
+        .builtin b => do
+            when b == .unit or b == .undef.
+                return fc.fb.emit lo.mb.unit_ty span .const_unit
+            lctx/fail lo span "comptime builtin cannot be evaluated at runtime"
+        .bool_val b => fc.fb.emit lo.mb.bool_ty span (.const_bool b)
+        .int_val _ => do
+            iv = p.asInt term orelse unreachable
+            when expected_ty is val et.
+                ee = lo.mb.getType et
+                match ee.kind.
+                    .int_ty it => when lty/intFitsIntType iv it.
+                        return lpl/emitIntConst lo fc iv et span
+                    .float_ty _ | .enum_ty _ => return lpl/emitIntConst lo fc iv et span
+                    .optional_ty o => do
+                        pe = lo.mb.getType o.payload
+                        fits_pl = match pe.kind.
+                            .int_ty it => lty/intFitsIntType iv it
+                            .float_ty _ | .enum_ty _ => true
+                            _ => false
+                        when fits_pl.
+                            vi = lpl/emitIntConst lo fc iv o.payload span
+                            return fc.fb.emit et span (.opt_some vi)
+                    _ => ()
+            target_ty = lty/shrinkRangeInt lo iv iv span
+            lpl/emitIntConst lo fc iv target_ty span
+        .float_val _ => do
+            fv = p.asFloat term orelse unreachable
+            when expected_ty is val et.
+                ee = lo.mb.getType et
+                when mty/entryIsFloat ee.
+                    return lpl/emitFloatConst lo fc fv et span
+                match ee.kind.
+                    .optional_ty o => do
+                        when mty/entryIsFloat (lo.mb.getType o.payload).
+                            vi = lpl/emitFloatConst lo fc fv o.payload span
+                            return fc.fb.emit et span (.opt_some vi)
+                    _ => ()
+            f64_ty = lo.mb.types.internFloat .f64
+            lpl/emitFloatConst lo fc fv f64_ty span
+        .str_val s_id => do
+            bytes = intn.get s_id
+            when expected_ty is val et.
+                match (lo.mb.getType et).kind.
+                    .slice_ty _ => do
+                        cid = lctx/internStringSliceConst lo bytes
+                        return fc.fb.emit et span (.const_ref cid)
+                    _ => ()
+            u8_ty = lo.mb.types.internInt false 8
+            sent0 = lo.mb.addConstInt 0
+            arr_ty = lo.mb.types.internArray u8_ty (U64 bytes.len) sent0
+            ptr_ty = lo.mb.types.internPtr mty/PtrType{
+                .memory = lo.mb.default_memory
+                .pointee = arr_ty
+            }
+            cid = lctx/internStringArrayPtrConst lo bytes
+            fc.fb.emit ptr_ty span (.const_ref cid)
+        .variable vd => lowerVariable lo fc term vd expected_ty span
+        .sequence sq => lowerSequence lo fc sq expected_ty span
+        .branch br => lowerBranch lo fc br expected_ty span
+        .block bl => h.lower_block lo fc bl expected_ty span
+        .func _ => do
+            when lpl/unwrapExpectedFnRef lo expected_ty is val fr.
+                inst = lcl/lowerFnRefLiteral lo fc term ids/TermId.invalid fr.fn_ref_ty span
+                when fr.wrap_opt_ty is val opt_ty.
+                    return fc.fb.emit opt_ty span (.opt_some inst)
+                return inst
+            lcl/lowerClosureLiteral lo fc term expected_ty span
+        .fix fx => do
+            match p.getNode fx.group.
+                .rec_group rg => do
+                    bods = p.getArgs rg.bodies
+                    body_t = bods[USize fx.index]
+                    match p.getNode body_t.
+                        .func _ => do
+                            when lpl/unwrapExpectedFnRef lo expected_ty is val fr.
+                                inst = lcl/lowerFnRefLiteral lo fc body_t term fr.fn_ref_ty span
+                                when fr.wrap_opt_ty is val opt_ty.
+                                    return fc.fb.emit opt_ty span (.opt_some inst)
+                                return inst
+                            return lcl/lowerClosureLiteral lo fc body_t expected_ty span
+                        _ => ()
+                _ => ()
+            lctx/fail lo span "cannot lower recursive Fix value directly"
+        .app ap => lowerApplication lo fc term ap expected_ty span
+        .array rng => do
+            arr = p.getArgs rng
+            elem_ty = do
+                when expected_ty is val et.
+                    match (lo.mb.getType et).kind.
+                        .array_ty a => return do
+                            elems = local (/mem/ArrayList Re mids/InstId).empty
+                            defer elems.deinit ()
+                            i = local USize 0
+                            while i < arr.len.
+                                ev = lowerExpr lo fc arr[i] a.elem span
+                                elems.append (lpl/coerceInst lo fc ev a.elem span)
+                                i <- i + 1
+                            arr_ty = lo.mb.types.internArray a.elem (U64 arr.len) null
+                            fc.fb.emit arr_ty span (.make_array (fc.fb.inst_args.appendSlice (elems.slice ())))
+                        .vec_ty v => return do
+                            elems = local (/mem/ArrayList Re mids/InstId).empty
+                            defer elems.deinit ()
+                            i = local USize 0
+                            while i < arr.len.
+                                ev = lowerExpr lo fc arr[i] v.elem span
+                                elems.append (lpl/coerceInst lo fc ev v.elem span)
+                                i <- i + 1
+                            arr_ty = lo.mb.types.internArray v.elem (U64 arr.len) null
+                            fc.fb.emit arr_ty span (.make_array (fc.fb.inst_args.appendSlice (elems.slice ())))
+                        _ => ()
+                core_ty = tc/typeofInCtx lo.tc fc.sem_env @fc.type_ctx fc.depth term
+                lowered = lty/lowerType lo fc.sem_env fc.depth core_ty span
+                match (lo.mb.getType lowered).kind.
+                    .array_ty a => a.elem
+                    _ => lo.mb.unit_ty
+            elems = local (/mem/ArrayList Re mids/InstId).empty
+            defer elems.deinit ()
+            i = local USize 0
+            while i < arr.len.
+                ev = lowerExpr lo fc arr[i] elem_ty span
+                elems.append (lpl/coerceInst lo fc ev elem_ty span)
+                i <- i + 1
+            arr_ty = lo.mb.types.internArray elem_ty (U64 arr.len) null
+            fc.fb.emit arr_ty span (.make_array (fc.fb.inst_args.appendSlice (elems.slice ())))
+        _ => do
+            norm = tc/whnf lo.tc fc.sem_env fc.depth term
+            when norm != term.
+                return lowerExpr lo fc norm expected_ty span
+            lctx/fail lo span "comptime value cannot be lowered to runtime MIR"
+
+private lowerVariable = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    var_term: ids/TermId
+    vd: tm/VarData
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    binding = match lpl/lookupBinding fc vd.
+        val b => b
+        null => do
+            evaluated = tc/whnf lo.tc fc.sem_env fc.depth var_term
+            when evaluated != var_term.
+                return lowerExpr lo fc evaluated expected_ty span
+            lctx/fail lo span "unbound variable during MIR lowering"
+
+    match binding.
+        .comptime_val cv => lowerExpr lo fc cv expected_ty span
+        .local_val lv => fc.fb.emit lv.ty span (.local_get lv.local_id)
+        .stack_slot ss => do
+            ptr_ty = lo.mb.types.internPtr mty/PtrType{
+                .memory = lo.mb.default_memory
+                .pointee = ss.ty
+            }
+            ap = fc.fb.emit ptr_ty span (.slot_addr ss.slot)
+            fc.fb.emit ss.ty span (.load minst/LoadData{
+                .ptr_val = ap
+                .memory = lo.mb.default_memory
+                .alignment = (lo.mb.getType ss.ty).layout.align
+            })
+        .captured_val cv => do
+            env_p = fc.fb.emit cv.env_ptr_ty span (.local_get cv.env_local)
+            fld_p_ty = lo.mb.types.internPtr mty/PtrType{
+                .memory = lo.mb.default_memory
+                .pointee = cv.ty
+            }
+            fld_p = fc.fb.emit fld_p_ty span (.ptr_offset minst/PtrOffsetData{
+                .base = env_p
+                .memory = lo.mb.default_memory
+                .byte_offset = cv.byte_offset
+            })
+            fc.fb.emit cv.ty span (.load minst/LoadData{
+                .ptr_val = fld_p
+                .memory = lo.mb.default_memory
+                .alignment = (lo.mb.getType cv.ty).layout.align
+            })
+        .captured_slot_ptr csp => do
+            env_p = fc.fb.emit csp.env_ptr_ty span (.local_get csp.env_local)
+            fld_p_ty = lo.mb.types.internPtr mty/PtrType{
+                .memory = lo.mb.default_memory
+                .pointee = csp.ptr_ty
+            }
+            fld_p = fc.fb.emit fld_p_ty span (.ptr_offset minst/PtrOffsetData{
+                .base = env_p
+                .memory = lo.mb.default_memory
+                .byte_offset = csp.byte_offset
+            })
+            slot_p = fc.fb.emit csp.ptr_ty span (.load minst/LoadData{
+                .ptr_val = fld_p
+                .memory = lo.mb.default_memory
+                .alignment = (lo.mb.getType csp.ptr_ty).layout.align
+            })
+            fc.fb.emit csp.ty span (.load minst/LoadData{
+                .ptr_val = slot_p
+                .memory = lo.mb.default_memory
+                .alignment = (lo.mb.getType csp.ty).layout.align
+            })
+        .patt_closure pc => fc.fb.emit pc.ty span (.local_get pc.local_id)
+        .poly_closure _ => lctx/fail lo span "polymorphic closure cannot escape or be used as a first-class runtime value"
+        .rec_fix rf => lowerExpr lo fc rf.fix_term expected_ty span
+        .pack _ => lctx/fail lo span "unexpanded variadic pack cannot be used as a runtime value"
+        .resume_cont _ => lctx/fail lo span "one-shot continuation 'resume' cannot be used as a first-class value"
+
+private lowerSequence = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    sq: tm/SeqData
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    stys = p.getArgs sq.types
+    sexprs = p.getArgs sq.exprs
+    n = sexprs.len
+
+    init_frame = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
+    defer init_frame.deinit ()
+    init_tctx = local (/mem/ArrayList Re ids/TermId).empty
+    defer init_tctx.deinit ()
+    init_sem = local (/mem/ArrayList Re ids/SemId).empty
+    defer init_sem.deinit ()
+    undef_sem = lo.tc.sem_pool.fromVal p.term_undef
+
+    k = local USize 0
+    while k < n.
+        init_frame.append (.comptime_val p.term_undef)
+        init_tctx.append p.term_undef
+        init_sem.append undef_sem
+        k <- k + 1
+
+    saved_sem = fc.sem_env
+    fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env (init_sem.slice ())
+    sem_frames = lo.tc.sem_pool.getFrames fc.sem_env.frames
+    sem_frame_rng = sem_frames[sem_frames.len - 1]
+
+    fc.type_ctx.pushFrame (init_tctx.slice ())
+    tctx_rng = (fc.type_ctx.frame_ranges.slice ())[fc.type_ctx.frame_ranges.len () - 1]
+
+    fc.pushFrame (init_frame.slice ())
+    frame_abs_idx = fc.frames.len () - 1
+    fc.depth <- fc.depth + 1
+
+    defer do
+        fc.popFrame ()
+        fc.type_ctx.popFrame ()
+        fc.sem_env <- saved_sem
+        fc.depth <- fc.depth - 1
+
+    i = local USize 0
+    while i < n.
+        raw_ty = stys[i]
+        raw_expr = sexprs[i]
+        norm_ty = tc/whnf lo.tc fc.sem_env fc.depth (lo.tc.deepZonk raw_ty)
+        (fc.type_ctx.types.slice ())[USize tctx_rng.start + i] <- norm_ty
+
+        local_name_opt = lctx/getDebugName p sq.debug_names i
+        local_name = local_name_opt orelse tm/invalid_name
+
+        is_alloc_local = match p.getNode raw_expr.
+            .app ap => ap.callee == p.opTerm .alloc_local and ap.args.len == 3
+            _ => false
+
+        is_ct_node = match p.getNode raw_expr.
+            .iface _ | .inst _ | .newtype_val _ => true
+            _ => false
+
+        is_cont_fn = lty/piHasContParam lo fc.sem_env fc.depth norm_ty
+        is_comptime_binding = not is_alloc_local and (lty/isComptimeOnlyType lo fc.sem_env fc.depth norm_ty or is_ct_node or is_cont_fn or isPolymorphicLocalDef lo fc.sem_env fc.depth raw_expr)
+
+        when is_comptime_binding.
+            handled_patt = local false
+            when lcall/isMonomorphicPatternCoreType p norm_ty.
+                when lcall/tryLoadExistingPattClosure lo fc raw_expr span is val existing.
+                    loc = fc.fb.addLocal local_name existing.closure_ty false
+                    fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = loc, .val = existing.closure_inst })
+                    (fc.frameSlice frame_abs_idx)[i] <- .patt_closure lctx/PattClosureBind{
+                        .local_id = loc
+                        .ty = existing.closure_ty
+                        .core_ty = norm_ty
+                        .comptime_patt = existing.comptime_patt
+                    }
+                    (lo.tc.sem_pool.getArgs sem_frame_rng)[i] <- lo.tc.sem_pool.makeRigid (fc.depth - 1) (/instr/castWrap U32 i)
+                    handled_patt <- true
+                unless handled_patt.
+                    when lcall/resolvePattExtractor lo fc raw_expr p.term_undef is val resolved.
+                        unless resolved.rec_fix.isValid ().
+                            match p.getNode resolved.func_term.
+                                .func pfd => match p.getNode pfd.ty.
+                                    .pi ppi => do
+                                        ct_s = lo.term_lists.getSlice resolved.ct_args
+                                        when ct_s.len + 1 == USize ppi.inputs.len.
+                                            caps = local (/mem/ArrayList Re lctx/Capture).empty
+                                            defer caps.deinit ()
+                                            lcl/collectFreeRuntimeCaptures lo fc pfd.body 1 @caps
+                                            when caps.len () > 0.
+                                                cl_res = lcl/lowerPattAsClosure lo fc resolved.func_term ct_s null span
+                                                loc = fc.fb.addLocal local_name cl_res.closure_ty false
+                                                fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = loc, .val = cl_res.closure_inst })
+                                                (fc.frameSlice frame_abs_idx)[i] <- .patt_closure lctx/PattClosureBind{
+                                                    .local_id = loc
+                                                    .ty = cl_res.closure_ty
+                                                    .core_ty = norm_ty
+                                                    .comptime_patt = raw_expr
+                                                }
+                                                (lo.tc.sem_pool.getArgs sem_frame_rng)[i] <- lo.tc.sem_pool.makeRigid (fc.depth - 1) (/instr/castWrap U32 i)
+                                                handled_patt <- true
+                                    _ => ()
+                                _ => ()
+            unless handled_patt.
+                match p.getNode raw_expr.
+                    .func pfd => when
+                        not is_cont_fn
+                        not lty/isComptimeOnlyType lo fc.sem_env fc.depth norm_ty
+                    .
+                        caps = local (/mem/ArrayList Re lctx/Capture).empty
+                        defer caps.deinit ()
+                        lcl/collectFreeRuntimeCaptures lo fc pfd.body 1 @caps
+                        when caps.len () > 0.
+                            packed_pc = lcl/packPolyClosure lo fc raw_expr ids/TermId.invalid true span
+                            env_loc = fc.fb.addLocal local_name packed_pc.env_ptr_ty false
+                            fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = env_loc, .val = packed_pc.env_ptr_inst })
+                            (fc.frameSlice frame_abs_idx)[i] <- .poly_closure lctx/PolyClosureBind{
+                                .local_id = env_loc
+                                .ty = packed_pc.env_ptr_ty
+                                .core_ty = norm_ty
+                                .poly_id = packed_pc.poly_id
+                            }
+                            (lo.tc.sem_pool.getArgs sem_frame_rng)[i] <- lo.tc.sem_pool.makeRigid (fc.depth - 1) (/instr/castWrap U32 i)
+                            handled_patt <- true
+                    _ => ()
+            unless handled_patt.
+                eval_sem = tc/eval lo.tc fc.sem_env fc.depth raw_expr
+                quoted = tc/quote lo.tc fc.sem_env fc.depth eval_sem
+                (lo.tc.sem_pool.getArgs sem_frame_rng)[i] <- eval_sem
+                (fc.frameSlice frame_abs_idx)[i] <- .comptime_val quoted
+            i <- i + 1
+            continue
+
+        when is_alloc_local.
+            aargs = match p.getNode raw_expr. .app ap => p.getArgs ap.args; _ => unreachable
+            when extractSymbolName p aargs[0] is val rnm.
+                fc.recordLocalFrameRegion rnm
+            elem_core_ty = tc/whnf lo.tc fc.sem_env fc.depth (lo.tc.deepZonk aargs[1])
+            slot_ty = lty/lowerType lo fc.sem_env fc.depth elem_core_ty span
+            init_inst = lowerExpr lo fc aargs[2] slot_ty span
+            coerced_init = lpl/coerceInst lo fc init_inst slot_ty span
+            slot_lyt = (lo.mb.getType slot_ty).layout
+            slot_id = fc.fb.addStackSlot local_name slot_ty slot_lyt
+            ptr_ty = lo.mb.types.internPtr mty/PtrType{
+                .memory = lo.mb.default_memory
+                .pointee = slot_ty
+            }
+            s_addr = fc.fb.emit ptr_ty span (.slot_addr slot_id)
+            _ = fc.fb.emit lo.mb.unit_ty span (.store minst/StoreData{
+                .ptr_val = s_addr
+                .val = coerced_init
+                .memory = lo.mb.default_memory
+                .alignment = slot_lyt.align
+            })
+            (fc.frameSlice frame_abs_idx)[i] <- .stack_slot lctx/StackSlotBind{
+                .slot = slot_id
+                .ty = slot_ty
+                .core_ty = elem_core_ty
+            }
+            (lo.tc.sem_pool.getArgs sem_frame_rng)[i] <- lo.tc.sem_pool.makeRigid (fc.depth - 1) (/instr/castWrap U32 i)
+            i <- i + 1
+            continue
+
+        bind_ty : opt mids/MirTypeId = if local_name_opt != null.
+            lty/lowerType lo fc.sem_env fc.depth norm_ty span
+        else if norm_ty != p.builtinTerm .unit and norm_ty != p.builtinTerm .never.
+            lty/tryLowerType lo fc.sem_env fc.depth norm_ty span
+        else
+            null
+
+        val_inst = lowerExpr lo fc raw_expr bind_ty span
+        actual_ty = fc.fb.insts[val_inst.toUSize ()].ty
+        when actual_ty == lo.mb.never_ty.
+            return val_inst
+
+        when local_name_opt != null and actual_ty != lo.mb.never_ty.
+            target_ty = bind_ty orelse actual_ty
+            coerced = lpl/coerceInst lo fc val_inst target_ty span
+            loc = fc.fb.addLocal local_name target_ty false
+            fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = loc, .val = coerced })
+            (fc.frameSlice frame_abs_idx)[i] <- .local_val lctx/LocalValBind{
+                .local_id = loc
+                .ty = target_ty
+                .core_ty = norm_ty
+            }
+        (lo.tc.sem_pool.getArgs sem_frame_rng)[i] <- lo.tc.sem_pool.makeRigid (fc.depth - 1) (/instr/castWrap U32 i)
+        i <- i + 1
+
+    lowerExpr lo fc sq.result expected_ty span
+
+private lowerBranch = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    br: tm/BranchData
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    cond_ct = tc/whnf lo.tc fc.sem_env fc.depth (lo.tc.deepZonk br.cond)
+    when p.asBool cond_ct is val bv.
+        return lowerExpr lo fc (if bv. br.then_br else br.else_br) expected_ty span
+
+    res_ty = expected_ty orelse lty/lowerType lo fc.sem_env fc.depth br.result_ty span
+    cond_inst = lowerExpr lo fc br.cond lo.mb.bool_ty span
+
+    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+
+    then_reg = fc.fb.createRegion ()
+    else_reg = fc.fb.createRegion ()
+
+    saved_reg = fc.fb.setRegion then_reg
+    fc.next_branch_hint <- .none
+    then_val = lowerExpr lo fc br.then_br res_ty span
+    captured_hint = fc.next_branch_hint
+    fc.next_branch_hint <- .none
+
+    when res_local is val rl.
+        when fc.fb.insts[then_val.toUSize ()].ty != lo.mb.never_ty.
+            c = lpl/coerceInst lo fc then_val res_ty span
+            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
+
+    _ = fc.fb.setRegion else_reg
+    else_val = lowerExpr lo fc br.else_br res_ty span
+    when res_local is val rl.
+        when fc.fb.insts[else_val.toUSize ()].ty != lo.mb.never_ty.
+            c = lpl/coerceInst lo fc else_val res_ty span
+            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
+
+    fc.fb.setRegion saved_reg
+    _ = fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{
+        .cond = cond_inst
+        .then_region = then_reg
+        .else_region = else_reg
+        .hint = captured_hint
+    })
+
+    when res_local is val rl.
+        return fc.fb.emit res_ty span (.local_get rl)
+    when res_ty == lo.mb.never_ty.
+        return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+    fc.fb.emit lo.mb.unit_ty span .const_unit
+
+private lowerEnumerantVal = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    name_val: ids/TermId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    intn = lctx/internerPtr lo
+    nm = p.asIdent name_val orelse lctx/fail lo span "malformed enumerant"
+
+    when expected_ty is val et.
+        entry = lo.mb.getType et
+        match entry.kind.
+            .optional_ty o => do
+                when /str/eql (intn.get nm) "null".
+                    return fc.fb.emit et span .opt_none
+                pl_inst = lowerEnumerantVal lo fc name_val o.payload span
+                when fc.fb.insts[pl_inst.toUSize ()].ty == o.payload.
+                    return fc.fb.emit et span (.opt_some pl_inst)
+                return pl_inst
+            .enum_ty en => do
+                vs = lo.mb.types.enum_variants.getSlice en.variants
+                i = local USize 0
+                while i < vs.len.
+                    when vs[i].name != tm/invalid_name and vs[i].name == nm.
+                        return lpl/emitIntConst lo fc vs[i].value et span
+                    i <- i + 1
+            .union_ty ut => do
+                vs = lo.mb.types.union_variants.getSlice ut.variants
+                i = local USize 0
+                while i < vs.len.
+                    when vs[i].name != tm/invalid_name and vs[i].name == nm.
+                        unit_v = fc.fb.emit lo.mb.unit_ty span .const_unit
+                        return fc.fb.emit et span (.union_init minst/UnionInitData{ .variant_idx = /instr/castWrap U32 i, .payload = unit_v })
+                    i <- i + 1
+            _ => ()
+
+    ev = local (array 1 mty/EnumVariant) [mty/EnumVariant{ .name = nm, .value = 0 }]
+    zst_enum = lo.mb.types.internEnum null ev[0 ..< 1] tm/invalid_name
+    fc.fb.emit zst_enum span (.const_i64 0)
+
+private lowerApplication = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    app_term: ids/TermId
+    ap: tm/AppData
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    args = p.getArgs ap.args
+    match p.getNode ap.callee.
+        .builtin b => do
+            when b == .enumerant and args.len == 1.
+                return lowerEnumerantVal lo fc args[0] expected_ty span
+            lctx/fail lo span "type constructor cannot appear as a runtime value"
+        .op op => lowerOp lo fc app_term op args expected_ty span
+        _ => lcall/lowerCall lo fc ap.callee args (/mem/emptySlice 'Constant ids/TermId) expected_ty span
+
+private lowerConstruct = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    target_ty_val: ids/TermId
+    payload: ids/TermId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    raw_target = tc/whnf lo.tc fc.sem_env fc.depth (lo.tc.deepZonk target_ty_val)
+    is_pack_target = do
+        res = local false
+        match p.getNode raw_target.
+            .app ap => when ap.callee == p.opTerm .splat_type. res <- true
+            _ => ()
+        when p.asBuiltinApp raw_target is val ba.
+            when ba.builtin == .variadic. res <- true
+        res
+    collapsed_ty = lty/collapseVariadicType lo fc.sem_env fc.depth target_ty_val span
+    target_tid = lty/lowerType lo fc.sem_env fc.depth collapsed_ty span
+    entry = lo.mb.getType target_tid
+
+    when lctx/asArray p payload is val el_arr.
+        has_splat = local false
+        si = local USize 0
+        while si < el_arr.len.
+            match p.getNode el_arr[si].
+                .app ea => when ea.callee == p.opTerm .splat. has_splat <- true
+                _ => ()
+            si <- si + 1
+        is_seq_kind = match entry.kind. .array_ty _ | .vec_ty _ | .slice_ty _ => true; _ => false
+        when is_pack_target or has_splat or not is_seq_kind.
+            exp_insts = local (/mem/ArrayList Re mids/InstId).empty
+            defer exp_insts.deinit ()
+            exp_tys = local (/mem/ArrayList Re mids/MirTypeId).empty
+            defer exp_tys.deinit ()
+            exp_core_tys = local (/mem/ArrayList Re ids/TermId).empty
+            defer exp_core_tys.deinit ()
+
+            elem_hint : opt mids/MirTypeId = if is_pack_target.
+                match entry.kind. .struct_ty _ => null; _ => target_tid
+            else
+                match entry.kind.
+                    .array_ty a => a.elem
+                    .vec_ty v => v.elem
+                    .slice_ty s => s.elem
+                    .struct_ty _ => null
+                    _ => target_tid
+
+            ei = local USize 0
+            while ei < el_arr.len.
+                lcall/expandRuntimePackArg lo fc el_arr[ei] elem_hint @exp_insts @exp_tys @exp_core_tys span
+                ei <- ei + 1
+
+            when target_tid == lo.mb.unit_ty.
+                return fc.fb.emit lo.mb.unit_ty span .const_unit
+
+            when exp_insts.len () == 1.
+                inst_ty = fc.fb.insts[exp_insts[0].toUSize ()].ty
+                is_struct_target = match entry.kind. .struct_ty _ => true; _ => false
+                when inst_ty == target_tid or (is_pack_target and not is_struct_target).
+                    return lpl/coerceInst lo fc exp_insts[0] target_tid span
+                match entry.kind.
+                    .slice_ty sl => match (lo.mb.getType inst_ty).kind.
+                        .ptr_ty pt => match (lo.mb.getType pt.pointee).kind.
+                            .array_ty ar => when ar.elem == sl.elem.
+                                return lpl/coerceInst lo fc exp_insts[0] target_tid span
+                            _ => ()
+                        _ => ()
+                    _ => ()
+
+            match entry.kind.
+                .struct_ty st => do
+                    fields = lo.mb.types.struct_fields.getSlice st.fields
+                    when exp_insts.len () != fields.len.
+                        lctx/fail lo span "variadic tuple pack arity mismatch"
+                    es = exp_insts.slice ()
+                    k = local USize 0
+                    while k < fields.len.
+                        es[k] <- lpl/coerceInst lo fc es[k] fields[k].ty span
+                        k <- k + 1
+                    return fc.fb.emit target_tid span (.make_struct (fc.fb.inst_args.appendSlice es))
+                .array_ty arr => do
+                    es = exp_insts.slice ()
+                    k = local USize 0
+                    while k < es.len.
+                        es[k] <- lpl/coerceInst lo fc es[k] arr.elem span
+                        k <- k + 1
+                    return fc.fb.emit target_tid span (.make_array (fc.fb.inst_args.appendSlice es))
+                .vec_ty v => do
+                    es = exp_insts.slice ()
+                    k = local USize 0
+                    while k < es.len.
+                        es[k] <- lpl/coerceInst lo fc es[k] v.elem span
+                        k <- k + 1
+                    return fc.fb.emit target_tid span (.make_vec (fc.fb.inst_args.appendSlice es))
+                .slice_ty sl => do
+                    arr_ty = lo.mb.types.internArray sl.elem (U64 (exp_insts.len ())) sl.sentinel
+                    es = exp_insts.slice ()
+                    k = local USize 0
+                    while k < es.len.
+                        es[k] <- lpl/coerceInst lo fc es[k] sl.elem span
+                        k <- k + 1
+                    mk = fc.fb.emit arr_ty span (.make_array (fc.fb.inst_args.appendSlice es))
+                    lyt = (lo.mb.getType arr_ty).layout
+                    slot = fc.fb.addStackSlot tm/invalid_name arr_ty lyt
+                    ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = arr_ty }
+                    ap = fc.fb.emit ptr_ty span (.slot_addr slot)
+                    fc.fb.emit lo.mb.unit_ty span (.store minst/StoreData{ .ptr_val = ap, .val = mk, .memory = lo.mb.default_memory, .alignment = lyt.align })
+                    len_inst = lpl/emitIntConst lo fc (I256 (exp_insts.len ())) lo.mb.usize_ty span
+                    return fc.fb.emit target_tid span (.make_slice minst/MakeSliceData{ .ptr_val = ap, .len = len_inst })
+                _ => do
+                    when exp_insts.len () != 1.
+                        lctx/fail lo span "variadic pack expansion expected 1 value"
+                    return lpl/coerceInst lo fc exp_insts[0] target_tid span
+
+    match entry.kind.
+        .struct_ty st => do
+            match p.getNode payload.
+                .table _ => ()
+                _ => lctx/fail lo span "struct construct payload is not a table"
+            fields = lo.mb.types.struct_fields.getSlice st.fields
+            fvals = local (/mem/ArrayList Re mids/InstId).empty
+            defer fvals.deinit ()
+            fi = local USize 0
+            while fi < fields.len.
+                fld = fields[fi]
+                key = if fld.name != tm/invalid_name. p.makeIdent fld.name else p.makeInt (I256 fi)
+                raw_fval = p.tableGet payload key orelse lctx/fail lo span "missing field in struct construct"
+                fv = lowerExpr lo fc raw_fval fld.ty span
+                fvals.append (lpl/coerceInst lo fc fv fld.ty span)
+                fi <- fi + 1
+            fc.fb.emit target_tid span (.make_struct (fc.fb.inst_args.appendSlice (fvals.slice ())))
+        .array_ty arr => do
+            el_arr = lctx/asArray p payload orelse lctx/fail lo span "array construct payload is not an array"
+            evals = local (/mem/ArrayList Re mids/InstId).empty
+            defer evals.deinit ()
+            i = local USize 0
+            while i < el_arr.len.
+                ev = lowerExpr lo fc el_arr[i] arr.elem span
+                evals.append (lpl/coerceInst lo fc ev arr.elem span)
+                i <- i + 1
+            fc.fb.emit target_tid span (.make_array (fc.fb.inst_args.appendSlice (evals.slice ())))
+        .vec_ty v => do
+            el_arr = lctx/asArray p payload orelse lctx/fail lo span "vec construct payload is not an array"
+            evals = local (/mem/ArrayList Re mids/InstId).empty
+            defer evals.deinit ()
+            i = local USize 0
+            while i < el_arr.len.
+                ev = lowerExpr lo fc el_arr[i] v.elem span
+                evals.append (lpl/coerceInst lo fc ev v.elem span)
+                i <- i + 1
+            fc.fb.emit target_tid span (.make_vec (fc.fb.inst_args.appendSlice (evals.slice ())))
+        .slice_ty sl => do
+            el_arr = lctx/asArray p payload orelse lctx/fail lo span "slice construct payload is not an array"
+            arr_ty = lo.mb.types.internArray sl.elem (U64 el_arr.len) sl.sentinel
+            evals = local (/mem/ArrayList Re mids/InstId).empty
+            defer evals.deinit ()
+            i = local USize 0
+            while i < el_arr.len.
+                ev = lowerExpr lo fc el_arr[i] sl.elem span
+                evals.append (lpl/coerceInst lo fc ev sl.elem span)
+                i <- i + 1
+            mk = fc.fb.emit arr_ty span (.make_array (fc.fb.inst_args.appendSlice (evals.slice ())))
+            lyt = (lo.mb.getType arr_ty).layout
+            slot = fc.fb.addStackSlot tm/invalid_name arr_ty lyt
+            ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = arr_ty }
+            ap = fc.fb.emit ptr_ty span (.slot_addr slot)
+            fc.fb.emit lo.mb.unit_ty span (.store minst/StoreData{ .ptr_val = ap, .val = mk, .memory = lo.mb.default_memory, .alignment = lyt.align })
+            len_inst = lpl/emitIntConst lo fc (I256 el_arr.len) lo.mb.usize_ty span
+            fc.fb.emit target_tid span (.make_slice minst/MakeSliceData{ .ptr_val = ap, .len = len_inst })
+        _ => lctx/fail lo span "unsupported target type for construct"
+
+private lowerOp = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    app_term: ids/TermId
+    op: iop/Op
+    args: ptr $Ra slice ids/TermId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [/mem/Read Ra, ...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    intn = lctx/internerPtr lo
+    h = lo.hooks orelse unreachable
+
+    match op.
+        .with_instances => do
+            when args.len < 1. lctx/fail lo span "malformed with_instances"
+            resolved = local (/mem/ArrayList Re ids/TermId).empty
+            defer resolved.deinit ()
+            i = local USize 1
+            while i < args.len.
+                resolved.append (lcall/resolveActiveInstance lo fc args[i])
+                i <- i + 1
+            inner = args[0]
+            match p.getNode inner.
+                .app iapp => lcall/lowerCall lo fc iapp.callee (p.getArgs iapp.args) (resolved.slice ()) expected_ty span
+                _ => lowerExpr lo fc inner expected_ty span
+
+        .perform_effect => h.lower_perform_effect lo fc (lo.term_lists.appendSlice args) expected_ty span
+        .resume_cont => h.lower_resume_cont lo fc (lo.term_lists.appendSlice args) expected_ty span
+
+        .size_of | .bitsize_of | .align_of | .layout_hash | .is_portable_layout | .offset_of | .bitoffset_of | .strify | .type_info | .type_name | .refl_fields | .refl_variants | .refl_underlying | .refl_implements | .pack_len | .pack_get => do
+            folded = tc/whnfFull lo.tc fc.sem_env fc.depth app_term
+            when folded == app_term.
+                lctx/fail lo span "reflection op could not be evaluated at compile time"
+            lowerExpr lo fc folded expected_ty span
+
+        .refl_field => do
+            when args.len < 2. lctx/fail lo span "refl_field requires at least 2 args"
+            key_t = extractReflDescKey lo fc args[1] span
+            lpl/lowerSelectMember lo fc args[0] key_t expected_ty span
+
+        .refl_field_ptr => do
+            when args.len < 2. lctx/fail lo span "refl_field_ptr requires at least 2 args"
+            lowerReflFieldPtr lo fc args[0] args[1] span
+
+        .refl_as_variant => do
+            when args.len < 3. lctx/fail lo span "refl_as_variant requires 3 args"
+            lowerReflAsVariant lo fc args[0] args[1] args[2] span
+
+        .refl_make_variant => do
+            when args.len != 3. lctx/fail lo span "refl_make_variant requires 3 args"
+            lowerReflMakeVariant lo fc args[0] args[1] args[2] span
+
+        .refl_tag_name => do
+            when args.len != 1. lctx/fail lo span "refl_tag_name requires 1 arg"
+            lowerReflTagName lo fc args[0] expected_ty span
+
+        .add | .sub | .mul | .div | .rem | .pow | .min | .max | .add_checked | .sub_checked | .mul_checked | .div_checked | .rem_checked | .add_wrap | .sub_wrap | .mul_wrap | .add_sat | .sub_sat | .mul_sat | .bit_and | .bit_or | .bit_xor | .shl | .shl_checked | .shl_wrap | .shr | .shr_checked | .shr_wrap | .rotl | .rotr => do
+            when args.len != 2. lctx/fail lo span "binary op requires 2 args"
+            mir_op : minst/BinaryOp = match op.
+                .add => .add_trap
+                .sub => .sub_trap
+                .mul => .mul_trap
+                .div => .div_trap
+                .rem => .rem_trap
+                .pow => .pow
+                .min => .min
+                .max => .max
+                .add_checked => .add_checked
+                .sub_checked => .sub_checked
+                .mul_checked => .mul_checked
+                .div_checked => .div_checked
+                .rem_checked => .rem_checked
+                .add_wrap => .add_wrap
+                .sub_wrap => .sub_wrap
+                .mul_wrap => .mul_wrap
+                .add_sat => .add_sat
+                .sub_sat => .sub_sat
+                .mul_sat => .mul_sat
+                .bit_and => .bit_and
+                .bit_or => .bit_or
+                .bit_xor => .bit_xor
+                .shl => .shl_trap
+                .shl_checked => .shl_checked
+                .shl_wrap => .shl_wrap
+                .shr => .shr_trap
+                .shr_checked => .shr_checked
+                .shr_wrap => .shr_wrap
+                .rotl => .rotl
+                .rotr => .rotr
+                _ => unreachable
+            when minst/binaryIsChecked mir_op. fc.recordThrow lo.mb.reject_tag
+            arith_expected = lpl/rangeIntArithHint lo fc app_term args expected_ty span
+            is_shift_op = op == .shl or op == .shl_checked or op == .shl_wrap or op == .shr or op == .shr_checked or op == .shr_wrap
+            ;; For scalar integer shifts with decoupled RHS width/signedness, keep LHS type as result type,
+            ;; bounds-check RHS against LHS bit width at RHS's own width before coercing RHS to LHS type.
+            when is_shift_op.
+                lhs_raw = lowerExpr lo fc args[0] arith_expected span
+                lhs_ty = fc.fb.insts[lhs_raw.toUSize ()].ty
+                when (lo.mb.getType lhs_ty).kind is .int_ty lhs_it.
+                    rhs_hint : opt mids/MirTypeId = if lpl/isNumericLit p args[1]. lhs_ty else null
+                    rhs_raw = lowerExpr lo fc args[1] rhs_hint span
+                    rhs_ty = fc.fb.insts[rhs_raw.toUSize ()].ty
+                    when (lo.mb.getType rhs_ty).kind is .int_ty rhs_it.
+                        rhs_coerced = local rhs_raw
+                        when rhs_ty != lhs_ty.
+                            is_safe_check = (mir_op == .shl_trap or mir_op == .shr_trap) and lo.opts.safety == .safe
+                            is_checked_op = mir_op == .shl_checked or mir_op == .shr_checked
+                            when is_safe_check or is_checked_op.
+                                bad_cond = local (opt mids/InstId) null
+                                when rhs_it.signed.
+                                    z_rhs = lpl/emitIntConst lo fc (I256 0) rhs_ty span
+                                    bad_cond <- fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .lt, .lhs = rhs_raw, .rhs = z_rhs })
+                                max_fits_bits = if rhs_it.signed.
+                                    rhs_it.bits >= 10 or U32 1 bshl (rhs_it.bits - 1) > U32 lhs_it.bits
+                                else
+                                    rhs_it.bits >= 9 or U32 1 bshl rhs_it.bits > U32 lhs_it.bits
+                                when max_fits_bits.
+                                    w_rhs = lpl/emitIntConst lo fc (I256 lhs_it.bits) rhs_ty span
+                                    ge_w = fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .ge, .lhs = rhs_raw, .rhs = w_rhs })
+                                    bad_cond <- match bad_cond.
+                                        val prev => fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .bit_or, .lhs = prev, .rhs = ge_w })
+                                        null => ge_w
+                                when bad_cond is val bc.
+                                    trap_reg = fc.fb.createRegion ()
+                                    saved_r = fc.fb.setRegion trap_reg
+                                    if is_checked_op.
+                                        _ = fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = lo.mb.reject_tag })
+                                    else
+                                        _ = fc.fb.emit lo.mb.never_ty span .trap
+                                    fc.fb.setRegion saved_r
+                                    _ = fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = bc, .then_region = trap_reg, .hint = .unlikely })
+                            rhs_coerced <- lpl/coerceInst lo fc rhs_raw lhs_ty span
+                        return fc.fb.emit lhs_ty span (.binary minst/BinaryData{ .kind = mir_op, .lhs = lhs_raw, .rhs = rhs_coerced })
+            pair = lpl/lowerPeerOperands lo fc args[0] args[1] arith_expected span
+            pair_entry = lo.mb.getType pair.ty
+            match pair_entry.kind.
+                .vec_ty v => do
+                    lanes = local (/mem/ArrayList Re mids/InstId).empty
+                    defer lanes.deinit ()
+                    lane = local U32 0
+                    while lane < v.len.
+                        idx_i = lpl/emitIntConst lo fc (I256 lane) lo.mb.usize_ty span
+                        li = fc.fb.emit v.elem span (.extract_elem minst/ExtractElemData{ .agg = pair.lhs, .index = idx_i })
+                        ri = fc.fb.emit v.elem span (.extract_elem minst/ExtractElemData{ .agg = pair.rhs, .index = idx_i })
+                        lanes.append (fc.fb.emit v.elem span (.binary minst/BinaryData{ .kind = mir_op, .lhs = li, .rhs = ri }))
+                        lane <- lane + 1
+                    fc.fb.emit pair.ty span (.make_vec (fc.fb.inst_args.appendSlice (lanes.slice ())))
+                _ => fc.fb.emit pair.ty span (.binary minst/BinaryData{ .kind = mir_op, .lhs = pair.lhs, .rhs = pair.rhs })
+
+        .mul_add => do
+            when args.len != 3. lctx/fail lo span "mul_add requires 3 args"
+            arith_expected = lpl/rangeIntArithHint lo fc app_term args expected_ty span
+            p01 = lpl/lowerPeerOperands lo fc args[0] args[1] arith_expected span
+            c_hint : opt mids/MirTypeId = if arith_expected != null.
+                arith_expected
+            else
+                c_ct = tc/whnf lo.tc fc.sem_env fc.depth (tc/typeofInCtx lo.tc fc.sem_env @fc.type_ctx fc.depth args[2])
+                if lpl/isNumericLit p args[2] or lpl/isCoreRangeTy p c_ct. null else p01.ty
+            c_raw = lowerExpr lo fc args[2] c_hint span
+            c_ty = fc.fb.insts[c_raw.toUSize ()].ty
+            ty = if p01.ty == c_ty. p01.ty else lpl/choosePeerMirType lo p01.ty c_ty span
+            a = lpl/coerceInst lo fc p01.lhs ty span
+            b = lpl/coerceInst lo fc p01.rhs ty span
+            c = lpl/coerceInst lo fc c_raw ty span
+            match (lo.mb.getType ty).kind.
+                .vec_ty v => do
+                    lanes = local (/mem/ArrayList Re mids/InstId).empty
+                    defer lanes.deinit ()
+                    lane = local U32 0
+                    while lane < v.len.
+                        idx_i = lpl/emitIntConst lo fc (I256 lane) lo.mb.usize_ty span
+                        ai = fc.fb.emit v.elem span (.extract_elem minst/ExtractElemData{ .agg = a, .index = idx_i })
+                        bi = fc.fb.emit v.elem span (.extract_elem minst/ExtractElemData{ .agg = b, .index = idx_i })
+                        ci = fc.fb.emit v.elem span (.extract_elem minst/ExtractElemData{ .agg = c, .index = idx_i })
+                        lanes.append (fc.fb.emit v.elem span (.ternary minst/TernaryData{ .kind = .mul_add, .a = ai, .b = bi, .c = ci }))
+                        lane <- lane + 1
+                    fc.fb.emit ty span (.make_vec (fc.fb.inst_args.appendSlice (lanes.slice ())))
+                _ => fc.fb.emit ty span (.ternary minst/TernaryData{ .kind = .mul_add, .a = a, .b = b, .c = c })
+
+        .select => do
+            when args.len != 3. lctx/fail lo span "select requires 3 args"
+            cond = lowerExpr lo fc args[0] null span
+            pair = lpl/lowerPeerOperands lo fc args[1] args[2] expected_ty span
+            when fc.fb.insts[cond.toUSize ()].ty == lo.mb.never_ty. return cond
+            when fc.fb.insts[pair.lhs.toUSize ()].ty == lo.mb.never_ty. return pair.lhs
+            when fc.fb.insts[pair.rhs.toUSize ()].ty == lo.mb.never_ty. return pair.rhs
+            fc.fb.emit pair.ty span (.ternary minst/TernaryData{ .kind = .select, .a = cond, .b = pair.lhs, .c = pair.rhs })
+
+        .workgroup_barrier => fc.fb.emit lo.mb.unit_ty span (.gpu_barrier .workgroup)
+        .storage_barrier => fc.fb.emit lo.mb.unit_ty span (.gpu_barrier .storage)
+        .sample2d => do
+            when args.len != 3. lctx/fail lo span "sample2d requires 3 args"
+            img = lowerExpr lo fc args[0] null span
+            samp = lowerExpr lo fc args[1] null span
+            coord = lowerExpr lo fc args[2] null span
+            f32_ty = lo.mb.types.internFloat .f32
+            vec4_ty = lo.mb.types.internVec f32_ty 4
+            fc.fb.emit vec4_ty span (.gpu_sample minst/GpuSampleData{ .image = img, .sampler = samp, .coord = coord })
+        .wasm_heap_base => fc.fb.emit lo.mb.usize_ty span .wasm_heap_base
+        .wasm_memory_size => fc.fb.emit lo.mb.usize_ty span .wasm_memory_size
+        .wasm_memory_grow => do
+            when args.len != 1. lctx/fail lo span "wasmMemoryGrow requires 1 arg"
+            delta = lpl/coerceInst lo fc (lowerExpr lo fc args[0] lo.mb.usize_ty span) lo.mb.usize_ty span
+            i32_ty = lo.mb.types.internInt true 32
+            fc.fb.emit i32_ty span (.wasm_memory_grow delta)
+
+        .neg | .neg_checked | .neg_wrap | .abs | .floor | .round | .ceil | .trunc | .sin | .cos | .tan | .sqrt | .rsqrt | .exp | .exp2 | .log | .log2 | .not | .bit_not | .clz | .ctz | .popcnt => do
+            when args.len != 1. lctx/fail lo span "unary op requires 1 arg"
+            when op == .neg.
+                when p.asInt args[0] is val ia.
+                    neg_val = -ia
+                    target_ty = local mids/MirTypeId.invalid
+                    when expected_ty is val et.
+                        cur = lpl/unwrapOptionalMirType lo et
+                        ce = lo.mb.getType cur
+                        fits = match ce.kind.
+                            .int_ty it => lty/intFitsIntType neg_val it
+                            .float_ty _ | .enum_ty _ => true
+                            _ => false
+                        when fits. target_ty <- cur
+                    unless target_ty.isValid ().
+                        target_ty <- lty/shrinkRangeInt lo neg_val neg_val span
+                    val_inst = lpl/emitIntConst lo fc neg_val target_ty span
+                    when expected_ty is val et.
+                        match (lo.mb.getType et).kind.
+                            .optional_ty o => when target_ty == o.payload.
+                                return fc.fb.emit et span (.opt_some val_inst)
+                            _ => ()
+                    return val_inst
+                when p.asFloat args[0] is val fa.
+                    neg_val = -fa
+                    target_ty = local mids/MirTypeId.invalid
+                    when expected_ty is val et.
+                        cur = local et
+                        while true.
+                            match (lo.mb.getType cur).kind.
+                                .optional_ty o => cur <- o.payload
+                                _ => break
+                        when mty/entryIsFloat (lo.mb.getType cur).
+                            target_ty <- cur
+                    unless target_ty.isValid ().
+                        target_ty <- lo.mb.types.internFloat .f64
+                    val_inst = lpl/emitFloatConst lo fc neg_val target_ty span
+                    when expected_ty is val et.
+                        match (lo.mb.getType et).kind.
+                            .optional_ty o => when target_ty == o.payload.
+                                return fc.fb.emit et span (.opt_some val_inst)
+                            _ => ()
+                    return val_inst
+            mir_uop : minst/UnaryOp = match op.
+                .neg => .neg_trap
+                .neg_checked => .neg_checked
+                .neg_wrap => .neg_wrap
+                .abs => .abs
+                .floor => .floor
+                .round => .round
+                .ceil => .ceil
+                .trunc => .trunc
+                .sin => .sin
+                .cos => .cos
+                .tan => .tan
+                .sqrt => .sqrt
+                .rsqrt => .rsqrt
+                .exp => .exp
+                .exp2 => .exp2
+                .log => .log
+                .log2 => .log2
+                .not => .bool_not
+                .bit_not => .bit_not
+                .clz => .clz
+                .ctz => .ctz
+                .popcnt => .popcnt
+                _ => unreachable
+            when op == .neg_checked. fc.recordThrow lo.mb.reject_tag
+            neg_is_range = op == .neg and lpl/rangeIntBounds p (tc/whnf lo.tc fc.sem_env fc.depth (tc/typeofInCtx lo.tc fc.sem_env @fc.type_ctx fc.depth app_term)) != null
+            u_expected = if neg_is_range. lpl/rangeIntArithHint lo fc app_term args expected_ty span else expected_ty
+            opd_raw = lowerExpr lo fc args[0] u_expected span
+            opd_raw_ty = fc.fb.insts[opd_raw.toUSize ()].ty
+            opd = if neg_is_range, u_expected is val ue.
+                ue_unw = lpl/unwrapOptionalMirType lo ue
+                if
+                    ue_unw != opd_raw_ty
+                    mty/entryIsInt (lo.mb.getType opd_raw_ty)
+                    mty/entryIsInt (lo.mb.getType ue_unw)
+                .
+                    peer_ty = lpl/choosePeerMirType lo opd_raw_ty ue_unw span
+                    lpl/coerceInst lo fc opd_raw peer_ty span
+                else opd_raw
+            else opd_raw
+            ty = fc.fb.insts[opd.toUSize ()].ty
+            match (lo.mb.getType ty).kind.
+                .vec_ty v => do
+                    lanes = local (/mem/ArrayList Re mids/InstId).empty
+                    defer lanes.deinit ()
+                    lane = local U32 0
+                    while lane < v.len.
+                        idx_i = lpl/emitIntConst lo fc (I256 lane) lo.mb.usize_ty span
+                        vi = fc.fb.emit v.elem span (.extract_elem minst/ExtractElemData{ .agg = opd, .index = idx_i })
+                        lanes.append (fc.fb.emit v.elem span (.unary minst/UnaryData{ .kind = mir_uop, .operand = vi }))
+                        lane <- lane + 1
+                    fc.fb.emit ty span (.make_vec (fc.fb.inst_args.appendSlice (lanes.slice ())))
+                _ => fc.fb.emit ty span (.unary minst/UnaryData{ .kind = mir_uop, .operand = opd })
+
+        .eq | .ne | .lt | .le | .gt | .ge => do
+            when args.len != 2. lctx/fail lo span "comparison op requires 2 args"
+            when op == .eq or op == .ne.
+                ct_eq = tc/whnfFull lo.tc fc.sem_env fc.depth app_term
+                when p.asBool ct_eq is val bv.
+                    return fc.fb.emit lo.mb.bool_ty span (.const_bool bv)
+                when isNullEnumerant lo args[1].
+                    lhs = lowerExpr lo fc args[0] null span
+                    lhs_ty = fc.fb.insts[lhs.toUSize ()].ty
+                    match (lo.mb.getType lhs_ty).kind.
+                        .optional_ty _ => do
+                            is_some = fc.fb.emit lo.mb.bool_ty span (.opt_is_some lhs)
+                            return if op == .ne. is_some else fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = is_some })
+                        _ => ()
+                    rhs = lowerExpr lo fc args[1] lhs_ty span
+                    eq_inst = lpl/lowerValuesEq lo fc lhs rhs lhs_ty span
+                    return if op == .eq. eq_inst else fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = eq_inst })
+                when isNullEnumerant lo args[0].
+                    rhs = lowerExpr lo fc args[1] null span
+                    rhs_ty = fc.fb.insts[rhs.toUSize ()].ty
+                    match (lo.mb.getType rhs_ty).kind.
+                        .optional_ty _ => do
+                            is_some = fc.fb.emit lo.mb.bool_ty span (.opt_is_some rhs)
+                            return if op == .ne. is_some else fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = is_some })
+                        _ => ()
+                    lhs = lowerExpr lo fc args[0] rhs_ty span
+                    eq_inst = lpl/lowerValuesEq lo fc lhs rhs rhs_ty span
+                    return if op == .eq. eq_inst else fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = eq_inst })
+            pair = lpl/lowerPeerOperands lo fc args[0] args[1] null span
+            mir_cmp : minst/BinaryOp = match op.
+                .eq => .eq
+                .ne => .ne
+                .lt => .lt
+                .le => .le
+                .gt => .gt
+                .ge => .ge
+                _ => unreachable
+            pair_entry = lo.mb.getType pair.ty
+            when
+                op == .eq or op == .ne
+                match pair_entry.kind. .optional_ty _ => true; _ => false
+            .
+                eq_inst = lpl/lowerValuesEq lo fc pair.lhs pair.rhs pair.ty span
+                return if op == .eq. eq_inst else fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = eq_inst })
+            match pair_entry.kind.
+                .vec_ty v => do
+                    res_vec_ty = lo.mb.types.internVec lo.mb.bool_ty v.len
+                    lanes = local (/mem/ArrayList Re mids/InstId).empty
+                    defer lanes.deinit ()
+                    lane = local U32 0
+                    while lane < v.len.
+                        idx_i = lpl/emitIntConst lo fc (I256 lane) lo.mb.usize_ty span
+                        li = fc.fb.emit v.elem span (.extract_elem minst/ExtractElemData{ .agg = pair.lhs, .index = idx_i })
+                        ri = fc.fb.emit v.elem span (.extract_elem minst/ExtractElemData{ .agg = pair.rhs, .index = idx_i })
+                        lanes.append (fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = mir_cmp, .lhs = li, .rhs = ri }))
+                        lane <- lane + 1
+                    fc.fb.emit res_vec_ty span (.make_vec (fc.fb.inst_args.appendSlice (lanes.slice ())))
+                _ => fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = mir_cmp, .lhs = pair.lhs, .rhs = pair.rhs })
+
+        .cat => do
+            when args.len != 2. lctx/fail lo span "cat requires 2 args"
+            folded = tc/whnf lo.tc fc.sem_env fc.depth app_term
+            still_cat = match p.getNode folded. .app fa => fa.callee == p.opTerm .cat; _ => false
+            when not still_cat and folded != app_term.
+                return lowerExpr lo fc folded expected_ty span
+            lctx/fail lo span "concatenation ('++') could not be evaluated at compile time"
+
+        .drop => do
+            folded = tc/whnf lo.tc fc.sem_env fc.depth app_term
+            still_drop = match p.getNode folded. .app fa => fa.callee == p.opTerm .drop; _ => false
+            when not still_drop and folded != app_term.
+                return lowerExpr lo fc folded expected_ty span
+            lctx/fail lo span "drop op could not be evaluated at compile time"
+
+        .repeat => do
+            when args.len != 3. lctx/fail lo span "repeat requires 3 args"
+            folded = tc/whnf lo.tc fc.sem_env fc.depth app_term
+            still_rep = match p.getNode folded. .app fa => fa.callee == p.opTerm .repeat; _ => false
+            when not still_rep and folded != app_term.
+                return lowerExpr lo fc folded expected_ty span
+            out_ty_norm = tc/whnf lo.tc fc.sem_env fc.depth args[0]
+            target_tid = lty/lowerType lo fc.sem_env fc.depth out_ty_norm span
+            cnt_val = tc/whnf lo.tc fc.sem_env fc.depth args[2]
+            cnt_i = p.asInt cnt_val orelse lctx/fail lo span "repeat count must be a compile-time integer"
+            when cnt_i < 0 or cnt_i > 1048576. lctx/fail lo span "invalid repeat count"
+            cnt = /instr/castWrap USize cnt_i
+            lhs_inst = lowerExpr lo fc args[1] null span
+            lhs_entry = lo.mb.getType fc.fb.insts[lhs_inst.toUSize ()].ty
+            lhs_len = local USize 0
+            lhs_elem_ty = local mids/MirTypeId.invalid
+            match lhs_entry.kind.
+                .array_ty a => do
+                    lhs_len <- /instr/castWrap USize a.len
+                    lhs_elem_ty <- a.elem
+                .vec_ty v => do
+                    lhs_len <- USize v.len
+                    lhs_elem_ty <- v.elem
+                _ => lctx/fail lo span "runtime repeat requires array or vec operand"
+            target_entry = lo.mb.getType target_tid
+            dst_elem_ty = match target_entry.kind.
+                .array_ty a => a.elem
+                .vec_ty v => v.elem
+                .slice_ty sl => sl.elem
+                _ => lctx/fail lo span "unsupported target type for repeat"
+            base_elems = local (/mem/ArrayList Re mids/InstId).empty
+            defer base_elems.deinit ()
+            i = local USize 0
+            while i < lhs_len.
+                idx_inst = lpl/emitIntConst lo fc (I256 i) lo.mb.usize_ty span
+                ext = fc.fb.emit lhs_elem_ty span (.extract_elem minst/ExtractElemData{ .agg = lhs_inst, .index = idx_inst })
+                base_elems.append (lpl/coerceInst lo fc ext dst_elem_ty span)
+                i <- i + 1
+            out_elems = local (/mem/ArrayList Re mids/InstId).empty
+            defer out_elems.deinit ()
+            c = local USize 0
+            while c < cnt.
+                out_elems.appendSlice (base_elems.slice ())
+                c <- c + 1
+            match target_entry.kind.
+                .array_ty _ => fc.fb.emit target_tid span (.make_array (fc.fb.inst_args.appendSlice (out_elems.slice ())))
+                .vec_ty _ => fc.fb.emit target_tid span (.make_vec (fc.fb.inst_args.appendSlice (out_elems.slice ())))
+                .slice_ty sl => do
+                    arr_ty = lo.mb.types.internArray sl.elem (U64 (out_elems.len ())) sl.sentinel
+                    mk = fc.fb.emit arr_ty span (.make_array (fc.fb.inst_args.appendSlice (out_elems.slice ())))
+                    lyt = (lo.mb.getType arr_ty).layout
+                    slot = fc.fb.addStackSlot tm/invalid_name arr_ty lyt
+                    ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = arr_ty }
+                    ap = fc.fb.emit ptr_ty span (.slot_addr slot)
+                    fc.fb.emit lo.mb.unit_ty span (.store minst/StoreData{ .ptr_val = ap, .val = mk, .memory = lo.mb.default_memory, .alignment = lyt.align })
+                    len_inst = lpl/emitIntConst lo fc (I256 (out_elems.len ())) lo.mb.usize_ty span
+                    fc.fb.emit target_tid span (.make_slice minst/MakeSliceData{ .ptr_val = ap, .len = len_inst })
+                _ => unreachable
+
+        .select_member => do
+            when args.len != 2. lctx/fail lo span "select_member requires 2 args"
+            lpl/lowerSelectMember lo fc args[0] args[1] expected_ty span
+
+        .select_expr => do
+            when args.len != 2. lctx/fail lo span "select_expr requires 2 args"
+            lpl/lowerSelectExpr lo fc args[0] args[1] expected_ty span
+
+        .slice_range => do
+            when args.len != 3. lctx/fail lo span "slice_range requires 3 args"
+            lpl/lowerSliceRange lo fc args[0] args[1] args[2] span
+
+        .range_excl | .range_incl => do
+            when args.len != 2. lctx/fail lo span "range op requires 2 args"
+            pair = lpl/lowerPeerOperands lo fc args[0] args[1] null span
+            flds = local ((array 2 mty/FieldInput) [
+                mty/FieldInput{ .name = intn.intern "lo", .ty = pair.ty }
+                mty/FieldInput{ .name = intn.intern "hi", .ty = pair.ty }
+            ])
+            rng_ty = lo.mb.types.internStruct .standard flds[0 ..< 2] (intn.intern "Range")
+            margs = local (array 2 mids/InstId) [pair.lhs, pair.rhs]
+            fc.fb.emit rng_ty span (.make_struct (fc.fb.inst_args.appendSlice margs[0 ..< 2]))
+
+        .construct => do
+            when args.len != 2. lctx/fail lo span "construct requires 2 args"
+            lowerConstruct lo fc args[0] args[1] span
+
+        .variant => do
+            when args.len != 3. lctx/fail lo span "variant requires 3 args"
+            u_tid = lty/lowerType lo fc.sem_env fc.depth args[0] span
+            u_entry = lo.mb.getType u_tid
+            ut = match u_entry.kind. .union_ty u => u; _ => lctx/fail lo span "variant target is not a union"
+            tag_name = p.asIdent args[1] orelse lctx/fail lo span "union variant tag is not a name"
+            vs = lo.mb.types.union_variants.getSlice ut.variants
+            vi = local USize 0
+            while vi < vs.len.
+                when vs[vi].name != tm/invalid_name and vs[vi].name == tag_name.
+                    pl = lowerExpr lo fc args[2] vs[vi].ty span
+                    coerced_pl = lpl/coerceInst lo fc pl vs[vi].ty span
+                    return fc.fb.emit u_tid span (.union_init minst/UnionInitData{ .variant_idx = /instr/castWrap U32 vi, .payload = coerced_pl })
+                vi <- vi + 1
+            lctx/fail lo span "union has no matching variant"
+
+        .convert => do
+            when args.len != 2. lctx/fail lo span "convert requires 2 args"
+            lpl/lowerConvert lo fc args[0] args[1] false span
+
+        .convert_checked => do
+            when args.len != 2. lctx/fail lo span "convert_checked requires 2 args"
+            lpl/lowerConvert lo fc args[0] args[1] true span
+
+        .cast_wrap | .cast_checked | .cast_sat | .int_to_float | .float_to_int | .float_to_int_checked | .float_to_int_sat | .bit_cast => do
+            when args.len != 2. lctx/fail lo span "conversion op requires 2 args"
+            dst_ty = lty/lowerType lo fc.sem_env fc.depth args[0] span
+            src = lowerExpr lo fc args[1] null span
+            src_ty = fc.fb.insts[src.toUSize ()].ty
+            when op == .bit_cast.
+                src_bits = (lo.mb.getType src_ty).layout.size_bits
+                dst_bits = (lo.mb.getType dst_ty).layout.size_bits
+                when src_bits != dst_bits. lctx/fail lo span "bitCast size mismatch"
+                when src_ty == dst_ty. return src
+                return fc.fb.emit dst_ty span (.cast minst/CastData{ .kind = .bitcast, .val = src })
+            when op == .cast_checked or op == .float_to_int_checked.
+                fc.recordThrow lo.mb.reject_tag
+            src_entry = lo.mb.getType src_ty
+            dst_entry = lo.mb.getType dst_ty
+            match src_entry.kind.
+                .vec_ty sv => match dst_entry.kind.
+                    .vec_ty dv => do
+                        when sv.len != dv.len. lctx/fail lo span "vector cast length mismatch"
+                        lane_cast = lpl/classifyMirCast lo op (lo.mb.getType sv.elem) (lo.mb.getType dv.elem) span
+                        lanes = local (/mem/ArrayList Re mids/InstId).empty
+                        defer lanes.deinit ()
+                        lane = local U32 0
+                        while lane < dv.len.
+                            idx_i = lpl/emitIntConst lo fc (I256 lane) lo.mb.usize_ty span
+                            vi = fc.fb.emit sv.elem span (.extract_elem minst/ExtractElemData{ .agg = src, .index = idx_i })
+                            lanes.append (fc.fb.emit dv.elem span (.cast minst/CastData{ .kind = lane_cast, .val = vi }))
+                            lane <- lane + 1
+                        return fc.fb.emit dst_ty span (.make_vec (fc.fb.inst_args.appendSlice (lanes.slice ())))
+                    _ => ()
+                _ => ()
+            cast_kind = lpl/classifyMirCast lo op src_entry dst_entry span
+            fc.fb.emit dst_ty span (.cast minst/CastData{ .kind = cast_kind, .val = src })
+
+        .alloc_local => do
+            when args.len != 3. lctx/fail lo span "alloc_local requires 3 args"
+            when extractSymbolName p args[0] is val rnm. fc.recordLocalFrameRegion rnm
+            slot_ty = lty/lowerType lo fc.sem_env fc.depth args[1] span
+            init_val = lpl/coerceInst lo fc (lowerExpr lo fc args[2] slot_ty span) slot_ty span
+            lyt = (lo.mb.getType slot_ty).layout
+            sid = fc.fb.addStackSlot tm/invalid_name slot_ty lyt
+            ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = slot_ty }
+            ap = fc.fb.emit ptr_ty span (.slot_addr sid)
+            fc.fb.emit lo.mb.unit_ty span (.store minst/StoreData{ .ptr_val = ap, .val = init_val, .memory = lo.mb.default_memory, .alignment = lyt.align })
+            fc.fb.emit slot_ty span (.load minst/LoadData{ .ptr_val = ap, .memory = lo.mb.default_memory, .alignment = lyt.align })
+
+        .alloc_shared => do
+            gid = h.get_or_create_shared lo tm/invalid_name .private app_term p.term_undef span
+            g = lo.mb.globals[gid.toUSize ()]
+            when g.storage == .wasm_global.
+                return fc.fb.emit g.ty span (.global_get gid)
+            ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = g.memory, .pointee = g.ty }
+            ga = fc.fb.emit ptr_ty span (.global_addr gid)
+            fc.fb.emit g.ty span (.load minst/LoadData{
+                .ptr_val = ga
+                .memory = g.memory
+                .alignment = (lo.mb.getType g.ty).layout.align
+            })
+
+        .read_place => do
+            when args.len != 1. lctx/fail lo span "read_place requires 1 arg"
+            place = lpl/lowerPlace lo fc args[0] span
+            match place.
+                .stack_slot ss => do
+                    ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = ss.ty }
+                    ap = fc.fb.emit ptr_ty span (.slot_addr ss.slot)
+                    fc.fb.emit ss.ty span (.load minst/LoadData{
+                        .ptr_val = ap
+                        .memory = lo.mb.default_memory
+                        .alignment = (lo.mb.getType ss.ty).layout.align
+                    })
+                .wasm_global wg => fc.fb.emit wg.ty span (.global_get wg.global)
+                .mem_ptr mp => fc.fb.emit mp.ty span (.load minst/LoadData{
+                    .ptr_val = mp.ptr_inst
+                    .memory = mp.memory
+                    .alignment = mp.alignment
+                })
+                .bitfield _ => lctx/fail lo span "cannot read bitfield via read_place"
+
+        .addr => do
+            when args.len != 2. lctx/fail lo span "addr requires 2 args"
+            when lty/tryLowerType lo fc.sem_env fc.depth args[0] span is val addr_ty.
+                match (lo.mb.getType addr_ty).kind.
+                    .fn_ref _ => return lowerExpr lo fc args[1] addr_ty span
+                    _ => ()
+            place = lpl/lowerPlace lo fc args[1] span
+            match place.
+                .stack_slot ss => do
+                    ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = ss.ty }
+                    fc.fb.emit ptr_ty span (.slot_addr ss.slot)
+                .wasm_global wg => do
+                    gp = lo.mb.globals.getPtr (wg.global.toUSize ()) catch unreachable
+                    gp.storage <- .static_memory_slot
+                    ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = gp.memory, .pointee = gp.ty }
+                    fc.fb.emit ptr_ty span (.global_addr wg.global)
+                .mem_ptr mp => do
+                    ptr_ty = lty/lowerType lo fc.sem_env fc.depth args[0] span
+                    when fc.fb.insts[mp.ptr_inst.toUSize ()].ty == ptr_ty. return mp.ptr_inst
+                    fc.fb.emit ptr_ty span (.cast minst/CastData{ .kind = .bitcast, .val = mp.ptr_inst })
+                .bitfield bf => do
+                    ptr_ty = lty/lowerType lo fc.sem_env fc.depth args[0] span
+                    fc.fb.emit ptr_ty span (.cast minst/CastData{ .kind = .bitcast, .val = bf.base_ptr })
+
+        .deref => do
+            when args.len != 1. lctx/fail lo span "deref requires 1 arg"
+            ptr_hint : opt mids/MirTypeId = if endsInSelectExpr p args[0].
+                lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = lo.mb.unit_ty }
+            else
+                null
+            ptr_inst = lowerExpr lo fc args[0] ptr_hint span
+            ptr_entry = lo.mb.getType fc.fb.insts[ptr_inst.toUSize ()].ty
+            match ptr_entry.kind.
+                .fn_ref _ => return ptr_inst
+                .ptr_ty pt => do
+                    when pt.host is val hl.
+                        pt_entry = lo.mb.getType pt.pointee
+                        pt_signed = mty/entryIsSignedInt pt_entry or (match pt_entry.kind.
+                            .enum_ty en => match en.backing_int.
+                                val bi => mty/entryIsSignedInt (lo.mb.getType bi)
+                                null => false
+                            _ => false)
+                        return fc.fb.emit pt.pointee span (.load_bits minst/LoadBitsData{
+                            .ptr_val = ptr_inst
+                            .memory = pt.memory
+                            .bit_offset = U64 hl.bit_offset
+                            .bit_size = /instr/castWrap U16 pt_entry.layout.size_bits
+                            .signed = pt_signed
+                        })
+                    eff_align = pt.align_override orelse (lo.mb.getType pt.pointee).layout.align
+                    fc.fb.emit pt.pointee span (.load minst/LoadData{
+                        .ptr_val = ptr_inst
+                        .memory = pt.memory
+                        .alignment = eff_align
+                    })
+                _ => lctx/fail lo span "deref operand is not a pointer"
+
+        .assign => do
+            when args.len != 2. lctx/fail lo span "assign requires 2 args"
+            place = lpl/lowerPlace lo fc args[0] span
+            match place.
+                .stack_slot ss => do
+                    rhs = lpl/coerceInst lo fc (lowerExpr lo fc args[1] ss.ty span) ss.ty span
+                    ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = ss.ty }
+                    ap = fc.fb.emit ptr_ty span (.slot_addr ss.slot)
+                    fc.fb.emit lo.mb.unit_ty span (.store minst/StoreData{
+                        .ptr_val = ap
+                        .val = rhs
+                        .memory = lo.mb.default_memory
+                        .alignment = (lo.mb.getType ss.ty).layout.align
+                    })
+                .wasm_global wg => do
+                    lcl/checkNoEscape lo wg.ty span "be stored into a shared global"
+                    rhs = lpl/coerceInst lo fc (lowerExpr lo fc args[1] wg.ty span) wg.ty span
+                    fc.fb.emit lo.mb.unit_ty span (.global_set minst/GlobalSetData{ .global = wg.global, .val = rhs })
+                .mem_ptr mp => do
+                    unless mp.is_frame_local.
+                        lcl/checkNoEscape lo mp.ty span "be stored into a non-local or outer-frame pointer"
+                    rhs = lpl/coerceInst lo fc (lowerExpr lo fc args[1] mp.ty span) mp.ty span
+                    fc.fb.emit lo.mb.unit_ty span (.store minst/StoreData{
+                        .ptr_val = mp.ptr_inst
+                        .val = rhs
+                        .memory = mp.memory
+                        .alignment = mp.alignment
+                    })
+                .bitfield bf => do
+                    unless bf.is_frame_local.
+                        lcl/checkNoEscape lo bf.ty span "be stored into a non-local bitfield"
+                    rhs = lpl/coerceInst lo fc (lowerExpr lo fc args[1] bf.ty span) bf.ty span
+                    fc.fb.emit lo.mb.unit_ty span (.store_bits minst/StoreBitsData{
+                        .ptr_val = bf.base_ptr
+                        .val = rhs
+                        .memory = bf.memory
+                        .bit_offset = bf.bit_offset
+                        .bit_size = bf.bit_size
+                    })
+
+        .trap => fc.fb.emit lo.mb.never_ty span .trap
+        .unreach => fc.fb.emit lo.mb.never_ty span (if lo.opts.safety == .safe. .trap else .unreachable_hint)
+
+        .ret => do
+            when args.len != 1. lctx/fail lo span "ret requires 1 arg"
+            when fc.local_ret_target is val lrt.
+                if lrt.ty == lo.mb.unit_ty or lrt.ty == lo.mb.never_ty.
+                    _ = lowerExpr lo fc args[0] lo.mb.unit_ty span
+                else
+                    v = lpl/coerceInst lo fc (lowerExpr lo fc args[0] lrt.ty span) lrt.ty span
+                    when lrt.res_local is val rl.
+                        _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = v })
+                h.emit_defers lo fc (USize lrt.defer_depth) true span
+                return fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = lrt.label, .val = null })
+            when fc.nonlocal_ret is val nlr.
+                lcl/checkNoEscape lo nlr.payload_ty span "escape via 'return'"
+                fc.recordThrow nlr.tag
+                when nlr.payload_ty == lo.mb.unit_ty.
+                    lowerExpr lo fc args[0] lo.mb.unit_ty span
+                    h.emit_defers lo fc 0 true span
+                    return fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = nlr.tag, .payload = null })
+                v = lpl/coerceInst lo fc (lowerExpr lo fc args[0] nlr.payload_ty span) nlr.payload_ty span
+                when fc.defer_stack.len () > 0.
+                    tmp = fc.fb.addLocal tm/invalid_name nlr.payload_ty true
+                    fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = tmp, .val = v })
+                    h.emit_defers lo fc 0 true span
+                    reloaded = fc.fb.emit nlr.payload_ty span (.local_get tmp)
+                    return fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = nlr.tag, .payload = reloaded })
+                return fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = nlr.tag, .payload = v })
+            lcl/checkNoEscape lo fc.ret_ty span "escape via 'return'"
+            when fc.ret_ty == lo.mb.unit_ty.
+                lowerExpr lo fc args[0] lo.mb.unit_ty span
+                h.emit_defers lo fc 0 true span
+                return fc.fb.emit lo.mb.never_ty span (.ret null)
+            v = lpl/coerceInst lo fc (lowerExpr lo fc args[0] fc.ret_ty span) fc.ret_ty span
+            when fc.defer_stack.len () > 0.
+                tmp = fc.fb.addLocal tm/invalid_name fc.ret_ty true
+                fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = tmp, .val = v })
+                h.emit_defers lo fc 0 true span
+                reloaded = fc.fb.emit fc.ret_ty span (.local_get tmp)
+                return fc.fb.emit lo.mb.never_ty span (.ret reloaded)
+            fc.fb.emit lo.mb.never_ty span (.ret v)
+
+        .unwind => do
+            when args.len != 2. lctx/fail lo span "unwind requires 2 args"
+            payload_core = (lty/extractUnwindPayload lo fc.sem_env fc.depth args[0]) orelse p.builtinTerm .unit
+            payload_tid = lty/lowerType lo fc.sem_env fc.depth payload_core span
+            lcl/checkNoEscape lo payload_tid span "escape via 'unwind' payload"
+            tag = lty/internCoreUnwindTag lo fc.sem_env fc.depth payload_core payload_tid span
+            fc.recordThrow tag
+            when payload_tid == lo.mb.unit_ty.
+                lowerExpr lo fc args[1] lo.mb.unit_ty span
+                return fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = tag, .payload = null })
+            pl = lpl/coerceInst lo fc (lowerExpr lo fc args[1] payload_tid span) payload_tid span
+            fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = tag, .payload = pl })
+
+        .opt_some => do
+            when args.len != 2. lctx/fail lo span "opt_some requires 2 args"
+            payload_ty = lty/lowerType lo fc.sem_env fc.depth args[0] span
+            opt_ty = match expected_ty.
+                val et => match (lo.mb.getType et).kind.
+                    .optional_ty _ => et
+                    _ => lo.mb.types.internOptional payload_ty
+                null => lo.mb.types.internOptional payload_ty
+            opt_payload = match (lo.mb.getType opt_ty).kind.
+                .optional_ty o => o.payload
+                _ => payload_ty
+            inner_v = lpl/coerceInst lo fc (lowerExpr lo fc args[1] opt_payload span) opt_payload span
+            fc.fb.emit opt_ty span (.opt_some inner_v)
+
+        .unwrap => do
+            when args.len != 1. lctx/fail lo span "unwrap requires 1 arg"
+            opt_inst = lowerExpr lo fc args[0] null span
+            opt_entry = lo.mb.getType fc.fb.insts[opt_inst.toUSize ()].ty
+            o = match opt_entry.kind. .optional_ty x => x; _ => lctx/fail lo span "'val' unwrap requires optional"
+            fc.recordThrow lo.mb.reject_tag
+            is_some = fc.fb.emit lo.mb.bool_ty span (.opt_is_some opt_inst)
+            is_none = fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = is_some })
+            throw_reg = fc.fb.createRegion ()
+            saved_reg = fc.fb.setRegion throw_reg
+            fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = lo.mb.reject_tag, .payload = null })
+            fc.fb.setRegion saved_reg
+            fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = is_none, .then_region = throw_reg, .else_region = null, .hint = .unlikely })
+            fc.fb.emit o.payload span (.opt_unwrap_unchecked opt_inst)
+
+        .orelse_op => do
+            when args.len != 3. lctx/fail lo span "orelse requires 3 args"
+            opt_inst = lowerExpr lo fc args[0] null span
+            opt_entry = lo.mb.getType fc.fb.insts[opt_inst.toUSize ()].ty
+            o = match opt_entry.kind. .optional_ty x => x; _ => lctx/fail lo span "'orelse' requires optional LHS"
+            res_ty = expected_ty orelse lty/lowerType lo fc.sem_env fc.depth args[2] span
+            is_some = fc.fb.emit lo.mb.bool_ty span (.opt_is_some opt_inst)
+            need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+            res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+            then_reg = fc.fb.createRegion ()
+            else_reg = fc.fb.createRegion ()
+            saved_reg = fc.fb.setRegion then_reg
+            unwrapped = fc.fb.emit o.payload span (.opt_unwrap_unchecked opt_inst)
+            when res_local is val rl.
+                c = lpl/coerceInst lo fc unwrapped res_ty span
+                _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
+            fc.fb.setRegion else_reg
+            fb_val = lowerExpr lo fc args[1] res_ty span
+            when res_local is val rl.
+                when fc.fb.insts[fb_val.toUSize ()].ty != lo.mb.never_ty.
+                    c = lpl/coerceInst lo fc fb_val res_ty span
+                    _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
+            fc.fb.setRegion saved_reg
+            fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = is_some, .then_region = then_reg, .else_region = else_reg, .hint = .none })
+            when res_local is val rl. return fc.fb.emit res_ty span (.local_get rl)
+            when res_ty == lo.mb.never_ty. return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+            fc.fb.emit lo.mb.unit_ty span .const_unit
+
+        .while_loop => do
+            when args.len < 4 or args.len > 5. lctx/fail lo span "while_loop requires 4 or 5 args"
+            lbl = if args.len >= 5. extractSymbolName p args[4] else null
+            lowerWhileLoop lo fc args[0] args[1] args[2] args[3] lbl expected_ty span
+
+        .while_in => do
+            when args.len < 4 or args.len > 5. lctx/fail lo span "while_in requires 4 or 5 args"
+            lbl = if args.len >= 5. extractSymbolName p args[4] else null
+            lowerWhileIn lo fc args[0] args[1] args[2] args[3] lbl expected_ty span
+
+        .comptime_for => do
+            when args.len < 4 or args.len > 5. lctx/fail lo span "comptime_for requires 4 or 5 args"
+            lbl = if args.len >= 5. extractSymbolName p args[4] else null
+            lowerComptimeFor lo fc args[0] args[1] args[2] args[3] lbl expected_ty span
+
+        .loop_expr => do
+            when args.len < 4 or args.len > 5. lctx/fail lo span "loop_expr requires 4 or 5 args"
+            lbl = if args.len >= 5. extractSymbolName p args[4] else null
+            lowerLoopExpr lo fc args[0] args[1] args[2] args[3] lbl expected_ty span
+
+        .label_block => do
+            when args.len != 3. lctx/fail lo span "label_block requires 3 args"
+            lbl = extractSymbolName p args[0]
+            lowerLabelBlock lo fc lbl args[1] args[2] expected_ty span
+
+        .break_loop => do
+            when args.len != 2. lctx/fail lo span "break_loop requires 2 args"
+            lbl = extractSymbolName p args[0]
+            when findLoopTarget fc lbl is val target.
+                if target.res_local is val rl.
+                    raw_val = if target.wraps_opt. do
+                        inner_ty = match (lo.mb.getType target.break_ty).kind. .optional_ty o => o.payload; _ => unreachable
+                        v = lpl/coerceInst lo fc (lowerExpr lo fc args[1] inner_ty span) inner_ty span
+                        fc.fb.emit target.break_ty span (.opt_some v)
+                    else
+                        lpl/coerceInst lo fc (lowerExpr lo fc args[1] target.break_ty span) target.break_ty span
+                    _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = raw_val })
+                else
+                    _ = lowerExpr lo fc args[1] lo.mb.unit_ty span
+                h.emit_defers lo fc (USize target.defer_depth) false span
+                return fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = target.break_label, .val = null })
+            when findNonLocalLoopTarget fc lbl false is val nl.
+                btag = nl.break_tag orelse lctx/fail lo span "non-local break tag missing"
+                fc.recordThrow btag
+                if nl.has_res.
+                    raw_val = if nl.wrap_break_in_opt. do
+                        inner_ty = match (lo.mb.getType nl.break_ty).kind. .optional_ty o => o.payload; _ => unreachable
+                        v = lpl/coerceInst lo fc (lowerExpr lo fc args[1] inner_ty span) inner_ty span
+                        fc.fb.emit nl.break_ty span (.opt_some v)
+                    else
+                        lpl/coerceInst lo fc (lowerExpr lo fc args[1] nl.break_ty span) nl.break_ty span
+                    when fc.defer_stack.len () > 0.
+                        tmp = fc.fb.addLocal tm/invalid_name nl.break_ty true
+                        fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = tmp, .val = raw_val })
+                        h.emit_defers lo fc 0 false span
+                        reloaded = fc.fb.emit nl.break_ty span (.local_get tmp)
+                        return fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = btag, .payload = reloaded })
+                    return fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = btag, .payload = raw_val })
+                else
+                    lowerExpr lo fc args[1] lo.mb.unit_ty span
+                    h.emit_defers lo fc 0 false span
+                    return fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = btag, .payload = null })
+            lctx/fail lo span "break target loop not in scope"
+
+        .continue_loop => do
+            when args.len != 1. lctx/fail lo span "continue_loop requires 1 arg"
+            lbl = extractSymbolName p args[0]
+            when findLoopTarget fc lbl is val target.
+                cont_lbl = target.continue_label orelse lctx/fail lo span "continue target is not a loop"
+                h.emit_defers lo fc (USize target.defer_depth) false span
+                return fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = cont_lbl, .val = null })
+            when findNonLocalLoopTarget fc lbl true is val nl.
+                cont_tag = nl.continue_tag orelse lctx/fail lo span "continue target is not a loop"
+                fc.recordThrow cont_tag
+                h.emit_defers lo fc 0 false span
+                return fc.fb.emit lo.mb.never_ty span (.throw minst/ThrowData{ .tag = cont_tag, .payload = null })
+            lctx/fail lo span "continue target loop not in scope"
+
+        .match_is => do
+            when args.len != 2. lctx/fail lo span "match_is requires 2 args"
+            h.lower_match_is lo fc (lo.term_lists.appendSlice args) span
+
+        .match_expr => do
+            when args.len != 3. lctx/fail lo span "match_expr requires 3 args"
+            h.lower_match_expr lo fc (lo.term_lists.appendSlice args) expected_ty span
+
+        .pat_branch => do
+            when args.len != 3. lctx/fail lo span "pat_branch requires 3 args"
+            h.lower_pat_branch lo fc (lo.term_lists.appendSlice args) expected_ty span
+
+        .pat_while => do
+            when args.len != 4. lctx/fail lo span "pat_while requires 4 args"
+            h.lower_pat_while lo fc (lo.term_lists.appendSlice args) expected_ty span
+
+        .patt_apply | .patt_inst | .pat_wildcard | .pat_or | .pat_chain =>
+            lctx/fail lo span "unspecialized pattern extractor reached runtime"
+
+        .external_import => do
+            when args.len == 3.
+                when lpl/unwrapExpectedFnRef lo expected_ty is val fr.
+                    sig = match (lo.mb.getType fr.fn_ref_ty).kind. .fn_ref s => s; _ => unreachable
+                    ps = lo.mb.types.type_lists.getSlice sig.params
+                    rt_rng = if ps.len > 0. lo.mir_ty_lists.appendSlice ps else ids/empty_range
+                    fid = h.get_or_lower_external lo tm/invalid_name .private app_term ids/empty_range rt_rng span
+                    inst = fc.fb.emit fr.fn_ref_ty span (.func_ref fid)
+                    when fr.wrap_opt_ty is val opt_ty.
+                        return fc.fb.emit opt_ty span (.opt_some inst)
+                    return inst
+            lctx/fail lo span "external_import must be called directly or coerced to a thin function pointer"
+
+        .splat | .splat_type | .constrain_eq | .constrain_sub_row | .map_row =>
+            lctx/fail lo span "unexpanded compile-time intrinsic reached runtime"
+
+private lowerLabelBlock = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    label: opt ids/NameId
+    body_term: ids/TermId
+    res_ty_val: ids/TermId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    res_ty = expected_ty orelse lty/lowerType lo fc.sem_env fc.depth res_ty_val span
+    dyn_prev = lcl/emitEnterScopedRegion lo fc label span
+    defer when dyn_prev is val pl. fc.dyn_reg_ctxs.truncate pl
+    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+
+    break_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
+    body_reg = fc.fb.createRegion ()
+    fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = break_lbl, .body = body_reg })
+
+    saved_reg = fc.fb.setRegion body_reg
+    fc.loop_stack.append lctx/LoopTarget{
+        .name = label orelse tm/invalid_name
+        .is_loop = false
+        .break_label = break_lbl
+        .break_ty = res_ty
+        .continue_label = null
+        .res_local = res_local
+        .wraps_opt = false
+        .defer_depth = /instr/castWrap U32 (fc.defer_stack.len ())
+    }
+    body_val = do
+        defer do
+            fc.loop_stack.pop ()
+            _ = fc.fb.setRegion saved_reg
+        bv = lowerExpr lo fc body_term res_ty span
+        when res_local is val rl.
+            when fc.fb.insts[bv.toUSize ()].ty != lo.mb.never_ty.
+                c = lpl/coerceInst lo fc bv res_ty span
+                _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
+        bv
+    body_val
+
+    when res_local is val rl. return fc.fb.emit res_ty span (.local_get rl)
+    when res_ty == lo.mb.never_ty. return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+    fc.fb.emit lo.mb.unit_ty span .const_unit
+
+private lowerWhileLoop = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    cond_term: ids/TermId
+    body_term: ids/TermId
+    else_term: ids/TermId
+    res_ty_val: ids/TermId
+    label: opt ids/NameId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    dyn_prev = lcl/emitEnterScopedRegion lo fc label span
+    defer when dyn_prev is val pl. fc.dyn_reg_ctxs.truncate pl
+    res_ty = lty/lowerType lo fc.sem_env fc.depth res_ty_val span
+    has_else = else_term != p.builtinTerm .unit
+    wrap_opt = not has_else and (match (lo.mb.getType res_ty).kind. .optional_ty _ => true; _ => false)
+
+    cond_ct = tc/whnf lo.tc fc.sem_env fc.depth (lo.tc.deepZonk cond_term)
+    cond_always_true = local false
+    when p.asBool cond_ct is val bv.
+        if not bv.
+            ev = if has_else.
+                lowerExpr lo fc else_term res_ty span
+            else if wrap_opt.
+                fc.fb.emit res_ty span .opt_none
+            else
+                fc.fb.emit lo.mb.unit_ty span .const_unit
+            when expected_ty is val et.
+                when
+                    et != fc.fb.insts[ev.toUSize ()].ty
+                    fc.fb.insts[ev.toUSize ()].ty != lo.mb.never_ty
+                .
+                    return lpl/coerceInst lo fc ev et span
+            return ev
+        else
+            cond_always_true <- true
+
+    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+
+    break_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
+    cont_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .loop_lbl, .payload_ty = lo.mb.unit_ty }
+
+    outer_reg = fc.fb.createRegion ()
+    loop_reg = fc.fb.createRegion ()
+    exit_reg_opt : opt mids/RegionId = if cond_always_true. null else fc.fb.createRegion ()
+
+    fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = break_lbl, .body = outer_reg })
+
+    saved_reg = fc.fb.setRegion outer_reg
+    fc.fb.emit lo.mb.unit_ty span (.loop_expr minst/BlockData{ .label = cont_lbl, .body = loop_reg })
+
+    fc.fb.setRegion loop_reg
+    when exit_reg_opt is val exit_reg.
+        cond_val = lowerExpr lo fc cond_term lo.mb.bool_ty span
+        not_cond = fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = cond_val })
+        fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = not_cond, .then_region = exit_reg, .else_region = null, .hint = .none })
+
+    fc.loop_stack.append lctx/LoopTarget{
+        .name = label orelse tm/invalid_name
+        .is_loop = true
+        .break_label = break_lbl
+        .break_ty = res_ty
+        .continue_label = cont_lbl
+        .res_local = res_local
+        .wraps_opt = wrap_opt
+        .defer_depth = /instr/castWrap U32 (fc.defer_stack.len ())
+    }
+    do
+        defer _ = fc.loop_stack.pop ()
+        _ = lowerExpr lo fc body_term null span
+    fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = cont_lbl, .val = null })
+
+    when exit_reg_opt is val exit_reg.
+        fc.fb.setRegion exit_reg
+        if res_local is val rl.
+            ev = if wrap_opt.
+                fc.fb.emit res_ty span .opt_none
+            else
+                lpl/coerceInst lo fc (lowerExpr lo fc else_term res_ty span) res_ty span
+            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = ev })
+        else when has_else.
+            _ = lowerExpr lo fc else_term lo.mb.unit_ty span
+        fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = break_lbl, .val = null })
+
+    fc.fb.setRegion saved_reg
+    loop_val = if res_local is val rl.
+        fc.fb.emit res_ty span (.local_get rl)
+    else if res_ty == lo.mb.never_ty.
+        return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+    else
+        fc.fb.emit lo.mb.unit_ty span .const_unit
+    when expected_ty is val et.
+        when et != res_ty. return lpl/coerceInst lo fc loop_val et span
+    loop_val
+
+private lowerLoopExpr = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    body_term: ids/TermId
+    until_term: ids/TermId
+    else_term: ids/TermId
+    res_ty_val: ids/TermId
+    label: opt ids/NameId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    dyn_prev = lcl/emitEnterScopedRegion lo fc label span
+    defer when dyn_prev is val pl. fc.dyn_reg_ctxs.truncate pl
+    res_ty = lty/lowerType lo fc.sem_env fc.depth res_ty_val span
+    until_ct = tc/whnf lo.tc fc.sem_env fc.depth (lo.tc.deepZonk until_term)
+    has_until = until_ct != p.boolTerm false
+    has_else = else_term != p.builtinTerm .unit
+
+    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+
+    break_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
+    top_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .loop_lbl, .payload_ty = lo.mb.unit_ty }
+    cont_lbl = if has_until. fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty } else top_lbl
+
+    outer_reg = fc.fb.createRegion ()
+    loop_reg = fc.fb.createRegion ()
+
+    fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = break_lbl, .body = outer_reg })
+
+    saved_reg = fc.fb.setRegion outer_reg
+    fc.fb.emit lo.mb.unit_ty span (.loop_expr minst/BlockData{ .label = top_lbl, .body = loop_reg })
+
+    fc.fb.setRegion loop_reg
+    when has_until.
+        body_reg = fc.fb.createRegion ()
+        fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = cont_lbl, .body = body_reg })
+        _ = fc.fb.setRegion body_reg
+
+    fc.loop_stack.append lctx/LoopTarget{
+        .name = label orelse tm/invalid_name
+        .is_loop = true
+        .break_label = break_lbl
+        .break_ty = res_ty
+        .continue_label = cont_lbl
+        .res_local = res_local
+        .wraps_opt = false
+        .defer_depth = /instr/castWrap U32 (fc.defer_stack.len ())
+    }
+    do
+        defer _ = fc.loop_stack.pop ()
+        _ = lowerExpr lo fc body_term null span
+
+    when has_until.
+        fc.fb.setRegion loop_reg
+        u_cond = lowerExpr lo fc until_term lo.mb.bool_ty span
+        exit_reg = fc.fb.createRegion ()
+        saved2 = fc.fb.setRegion exit_reg
+        if res_local is val rl.
+            ev = lpl/coerceInst lo fc (lowerExpr lo fc else_term res_ty span) res_ty span
+            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = ev })
+        else when has_else.
+            _ = lowerExpr lo fc else_term lo.mb.unit_ty span
+        fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = break_lbl, .val = null })
+        fc.fb.setRegion saved2
+        _ = fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = u_cond, .then_region = exit_reg, .else_region = null, .hint = .none })
+
+    fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = top_lbl, .val = null })
+    fc.fb.setRegion saved_reg
+
+    loop_val = if res_local is val rl.
+        fc.fb.emit res_ty span (.local_get rl)
+    else if res_ty == lo.mb.never_ty.
+        return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+    else
+        fc.fb.emit lo.mb.unit_ty span .const_unit
+    when expected_ty is val et.
+        when et != res_ty. return lpl/coerceInst lo fc loop_val et span
+    loop_val
+
+private lowerWhileIn = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    iter_term: ids/TermId
+    body_fn_term: ids/TermId
+    else_term: ids/TermId
+    res_ty_val: ids/TermId
+    label: opt ids/NameId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    intn = lctx/internerPtr lo
+    dyn_prev = lcl/emitEnterScopedRegion lo fc label span
+    defer when dyn_prev is val pl. fc.dyn_reg_ctxs.truncate pl
+    body_fn = match p.getNode body_fn_term. .func fd => fd; _ => lctx/fail lo span "while_in body is not a function"
+    body_pi = match p.getNode body_fn.ty. .pi pd => pd; _ => lctx/fail lo span "while_in body type is not Pi"
+    res_ty = lty/lowerType lo fc.sem_env fc.depth res_ty_val span
+    has_else = else_term != p.builtinTerm .unit
+    wrap_opt = not has_else and (match (lo.mb.getType res_ty).kind. .optional_ty _ => true; _ => false)
+    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+
+    elem_core_ty = (p.getArgs body_pi.input_types)[0]
+    elem_env = lo.tc.sem_pool.pushFrame fc.sem_env (/mem/emptySlice 'Constant ids/SemId)
+    elem_ty = lty/lowerType lo elem_env fc.depth elem_core_ty span
+
+    is_range = local false
+    is_incl = local false
+    start_inst = local mids/InstId.invalid
+    end_inst = local mids/InstId.invalid
+    idx_ty = local lo.mb.usize_ty
+    iter_local = local (opt mids/LocalId) null
+    iter_ty = local lo.mb.unit_ty
+
+    match p.getNode iter_term.
+        .app i_app => do
+            i_args = p.getArgs i_app.args
+            when
+                i_app.callee == p.opTerm .range_excl or i_app.callee == p.opTerm .range_incl
+                i_args.len == 2
+            .
+                is_range <- true
+                is_incl <- i_app.callee == p.opTerm .range_incl
+                idx_ty <- elem_ty
+                start_inst <- lpl/coerceInst lo fc (lowerExpr lo fc i_args[0] idx_ty span) idx_ty span
+                end_inst <- lpl/coerceInst lo fc (lowerExpr lo fc i_args[1] idx_ty span) idx_ty span
+        _ => ()
+
+    unless is_range.
+        it_inst = lowerExpr lo fc iter_term null span
+        iter_ty <- fc.fb.insts[it_inst.toUSize ()].ty
+        il = fc.fb.addLocal tm/invalid_name iter_ty false
+        fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = il, .val = it_inst })
+        iter_local <- il
+        start_inst <- lpl/emitIntConst lo fc 0 lo.mb.usize_ty span
+        it_entry = lo.mb.getType iter_ty
+        end_inst <- match it_entry.kind.
+            .slice_ty _ => fc.fb.emit lo.mb.usize_ty span (.slice_len it_inst)
+            .array_ty a => lpl/emitIntConst lo fc (I256 a.len) lo.mb.usize_ty span
+            .vec_ty v => lpl/emitIntConst lo fc (I256 v.len) lo.mb.usize_ty span
+            .ptr_ty pt => match (lo.mb.getType pt.pointee).kind.
+                .array_ty a => lpl/emitIntConst lo fc (I256 a.len) lo.mb.usize_ty span
+                _ => lctx/fail lo span "unsupported pointer iterator type in while_in"
+            _ => lctx/fail lo span "unsupported iterator type in while_in"
+
+    idx_local = fc.fb.addLocal (intn.intern "iter_idx") idx_ty true
+    end_local = fc.fb.addLocal (intn.intern "iter_end") idx_ty false
+    elem_local = fc.fb.addLocal tm/invalid_name elem_ty true
+    fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = idx_local, .val = start_inst })
+    fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = end_local, .val = end_inst })
+
+    break_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
+    cont_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .loop_lbl, .payload_ty = lo.mb.unit_ty }
+    outer_reg = fc.fb.createRegion ()
+    loop_reg = fc.fb.createRegion ()
+    exit_reg = fc.fb.createRegion ()
+
+    fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = break_lbl, .body = outer_reg })
+
+    saved_reg = fc.fb.setRegion outer_reg
+    fc.fb.emit lo.mb.unit_ty span (.loop_expr minst/BlockData{ .label = cont_lbl, .body = loop_reg })
+
+    fc.fb.setRegion loop_reg
+    cur_i = fc.fb.emit idx_ty span (.local_get idx_local)
+    cur_end = fc.fb.emit idx_ty span (.local_get end_local)
+    done_cmp = fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{
+        .kind = if is_incl. .gt else .ge
+        .lhs = cur_i
+        .rhs = cur_end
+    })
+    fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = done_cmp, .then_region = exit_reg, .else_region = null, .hint = .none })
+
+    cur_elem = if is_range.
+        cur_i
+    else do
+        it_v = fc.fb.emit iter_ty span (.local_get (iter_local orelse unreachable))
+        it_e = lo.mb.getType iter_ty
+        match it_e.kind.
+            .slice_ty sl => do
+                eff_align = lpl/effectiveIndexedAlign lo sl.align_override sl.elem p.term_undef
+                elem_nat = (lo.mb.getType sl.elem).layout.align
+                buf_ty = lo.mb.types.internBuffer mty/BufferType{
+                    .memory = sl.memory
+                    .elem = sl.elem
+                    .align_override = sl.align_override
+                    .sentinel = sl.sentinel
+                    .bit_size = sl.ptr_bit_size
+                }
+                bp = fc.fb.emit buf_ty span (.slice_ptr it_v)
+                ep_ty = lo.mb.types.internPtr mty/PtrType{
+                    .memory = sl.memory
+                    .pointee = sl.elem
+                    .align_override = if eff_align != elem_nat. eff_align else null
+                }
+                ep = fc.fb.emit ep_ty span (.ptr_index minst/PtrIndexData{
+                    .base = bp
+                    .index = cur_i
+                    .memory = sl.memory
+                    .elem_stride_bytes = lpl/elemStrideBytes lo sl.elem
+                })
+                fc.fb.emit sl.elem span (.load minst/LoadData{ .ptr_val = ep, .memory = sl.memory, .alignment = eff_align })
+            .ptr_ty pt => do
+                arr_e = match (lo.mb.getType pt.pointee).kind. .array_ty a => a; _ => unreachable
+                eff_align = lpl/effectiveIndexedAlign lo pt.align_override arr_e.elem p.term_undef
+                elem_nat = (lo.mb.getType arr_e.elem).layout.align
+                buf_ty = lo.mb.types.internBuffer mty/BufferType{
+                    .memory = pt.memory
+                    .elem = arr_e.elem
+                    .align_override = pt.align_override
+                    .sentinel = arr_e.sentinel
+                    .bit_size = pt.bit_size
+                }
+                bp = lpl/coerceInst lo fc it_v buf_ty span
+                ep_ty = lo.mb.types.internPtr mty/PtrType{
+                    .memory = pt.memory
+                    .pointee = arr_e.elem
+                    .align_override = if eff_align != elem_nat. eff_align else null
+                }
+                ep = fc.fb.emit ep_ty span (.ptr_index minst/PtrIndexData{
+                    .base = bp
+                    .index = cur_i
+                    .memory = pt.memory
+                    .elem_stride_bytes = lpl/elemStrideBytes lo arr_e.elem
+                })
+                fc.fb.emit arr_e.elem span (.load minst/LoadData{ .ptr_val = ep, .memory = pt.memory, .alignment = eff_align })
+            .array_ty _ | .vec_ty _ => fc.fb.emit elem_ty span (.extract_elem minst/ExtractElemData{ .agg = it_v, .index = cur_i })
+            _ => unreachable
+    fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = elem_local, .val = cur_elem })
+    one = lpl/emitIntConst lo fc 1 idx_ty span
+    next_i = fc.fb.emit idx_ty span (.binary minst/BinaryData{ .kind = .add_wrap, .lhs = cur_i, .rhs = one })
+    fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = idx_local, .val = next_i })
+
+    b_arr = local (array 1 lctx/RuntimeBinding) [.local_val lctx/LocalValBind{ .local_id = elem_local, .ty = elem_ty, .core_ty = elem_core_ty }]
+    s_arr = local (array 1 ids/SemId) [lo.tc.sem_pool.makeRigid fc.depth 0]
+    t_arr = local (array 1 ids/TermId) [elem_core_ty]
+
+    saved_sem = fc.sem_env
+    fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env s_arr[0 ..< 1]
+    fc.type_ctx.pushFrame t_arr[0 ..< 1]
+    fc.pushFrame b_arr[0 ..< 1]
+    fc.depth <- fc.depth + 1
+    fc.loop_stack.append lctx/LoopTarget{
+        .name = label orelse tm/invalid_name
+        .is_loop = true
+        .break_label = break_lbl
+        .break_ty = res_ty
+        .continue_label = cont_lbl
+        .res_local = res_local
+        .wraps_opt = wrap_opt
+        .defer_depth = /instr/castWrap U32 (fc.defer_stack.len ())
+    }
+    do
+        defer do
+            fc.loop_stack.pop ()
+            fc.popFrame ()
+            fc.type_ctx.popFrame ()
+            fc.sem_env <- saved_sem
+            fc.depth <- fc.depth - 1
+        _ = lowerExpr lo fc body_fn.body null span
+
+    fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = cont_lbl, .val = null })
+
+    fc.fb.setRegion exit_reg
+    if res_local is val rl.
+        ev = if wrap_opt.
+            fc.fb.emit res_ty span .opt_none
+        else
+            lpl/coerceInst lo fc (lowerExpr lo fc else_term res_ty span) res_ty span
+        _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = ev })
+    else when has_else.
+        _ = lowerExpr lo fc else_term lo.mb.unit_ty span
+    fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = break_lbl, .val = null })
+
+    fc.fb.setRegion saved_reg
+    loop_val = if res_local is val rl.
+        fc.fb.emit res_ty span (.local_get rl)
+    else if res_ty == lo.mb.never_ty.
+        return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+    else
+        fc.fb.emit lo.mb.unit_ty span .const_unit
+    when expected_ty is val et.
+        when et != res_ty. return lpl/coerceInst lo fc loop_val et span
+    loop_val
+
+private extractReflDescKey = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    desc_term: ids/TermId
+    span: sp/Span
+-> ids/TermId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    intn = lctx/internerPtr lo
+    norm = tc/whnfFull lo.tc fc.sem_env fc.depth (lo.tc.deepZonk desc_term)
+    sym_term = local norm
+    when p.asOpApp norm is val oa.
+        when oa.op == .construct and oa.args.len == 2.
+            when p.getNode oa.args[1] is .table _.
+                nk = p.makeIdent (intn.intern "name")
+                when p.tableGet oa.args[1] nk is val nv.
+                    sym_term <- tc/whnfFull lo.tc fc.sem_env fc.depth nv
+    nm = match p.asBuiltinApp sym_term.
+        val ba => if ba.builtin == .symbol and ba.args.len == 1.
+            p.asIdent ba.args[0] orelse lctx/fail lo span "reflection descriptor name is not a compile-time symbol"
+        else lctx/fail lo span "reflection descriptor name is not a compile-time symbol"
+        null => p.asIdent sym_term orelse lctx/fail lo span "reflection descriptor is not a compile-time FieldInfo/VariantInfo or Symbol"
+    ;; Tuple fields use integer keys in `struct_ty` (`'0` -> `0`)
+    s = intn.get nm
+    when s.len > 0 and s[0] >= U8 '0' and s[0] <= U8 '9'.
+        all_digits = local true
+        di = local USize 0
+        while di < s.len.
+            when s[di] < U8 '0' or s[di] > U8 '9'.
+                all_digits <- false
+                break
+            di <- di + 1
+        when all_digits.
+            parsed : opt U64 = /str/parseU64 s catch null
+            when parsed is val idx_u.
+                return p.makeInt (I256 idx_u)
+    p.makeIdent nm
+
+private lowerReflFieldPtr = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    ptr_term: ids/TermId
+    fld_term: ids/TermId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    key_t = extractReflDescKey lo fc fld_term span
+    ptr_inst = lowerExpr lo fc ptr_term null span
+    ptr_e = lo.mb.getType fc.fb.insts[ptr_inst.toUSize ()].ty
+    pt = match ptr_e.kind. .ptr_ty p_t => p_t; _ => lctx/fail lo span "refl_field_ptr requires a pointer"
+    pt_e = lo.mb.getType pt.pointee
+    when pt_e.kind is .union_ty ut, ut.tag_ty == null.
+        vnm = (lctx/poolPtr lo).asIdent key_t orelse lctx/fail lo span "refl_field_ptr union key must be an identifier"
+        uvs = lo.mb.types.union_variants.getSlice ut.variants
+        vi = local USize 0
+        while vi < uvs.len.
+            when uvs[vi].name == vnm.
+                v_ty = uvs[vi].ty
+                base_al = pt.align_override orelse pt_e.layout.align
+                vnat = (lo.mb.getType v_ty).layout.align
+                eff_al = base_al.min vnat
+                al_ov : opt iop/Alignment = if eff_al != vnat. eff_al else null
+                vptr_ty = lo.mb.types.internPtr mty/PtrType{
+                    .memory = pt.memory
+                    .pointee = v_ty
+                    .align_override = al_ov
+                }
+                return fc.fb.emit vptr_ty span (.ptr_offset minst/PtrOffsetData{
+                    .base = ptr_inst
+                    .memory = pt.memory
+                    .byte_offset = 0
+                })
+            vi <- vi + 1
+        lctx/fail lo span "union variant not found in refl_field_ptr"
+    st = match pt_e.kind. .struct_ty s_t => s_t; _ => lctx/fail lo span "refl_field_ptr pointee is not a struct"
+    found = lpl/findStructField lo st key_t orelse lctx/fail lo span "struct field not found in refl_field_ptr"
+    when st.kind == .bitpacked.
+        base_bo : U64 = match pt.host. val hl => U64 hl.bit_offset; null => 0
+        total_bo = base_bo + found.field.bit_offset
+        fe = lo.mb.getType found.field.ty
+        f_bits = fe.layout.size_bits
+        byte_off = /instr/castWrap U32 (total_bo / 8)
+        rem_bo = /instr/castWrap U16 (total_bo % 8)
+        need_host = rem_bo != 0 or f_bits % 8 != 0
+        host_lyt : opt mty/HostBitLayout = if need_host.
+            host_bytes = /instr/castWrap U16 (mty/divCeilBits (U64 rem_bo + f_bits))
+            mty/HostBitLayout{ .bit_offset = rem_bo, .host_size = host_bytes }
+        else null
+        fptr_ty = lo.mb.types.internPtr mty/PtrType{
+            .memory = pt.memory
+            .pointee = found.field.ty
+            .align_override = if need_host. iop/Alignment.one else null
+            .host = host_lyt
+        }
+        return fc.fb.emit fptr_ty span (.ptr_offset minst/PtrOffsetData{
+            .base = ptr_inst
+            .memory = pt.memory
+            .byte_offset = byte_off
+        })
+    base_al = pt.align_override orelse pt_e.layout.align
+    byte_off = /instr/castWrap U32 (found.field.bit_offset / 8)
+    eff_al = if byte_off == 0. base_al else lpl/indexedElemAlign base_al (U64 byte_off)
+    fnat = (lo.mb.getType found.field.ty).layout.align
+    al_ov : opt iop/Alignment = if eff_al != fnat. eff_al else null
+    fptr_ty = lo.mb.types.internPtr mty/PtrType{
+        .memory = pt.memory
+        .pointee = found.field.ty
+        .align_override = al_ov
+    }
+    fc.fb.emit fptr_ty span (.ptr_offset minst/PtrOffsetData{
+        .base = ptr_inst
+        .memory = pt.memory
+        .byte_offset = byte_off
+    })
+
+private lowerReflAsVariant = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    tgt_term: ids/TermId
+    var_term: ids/TermId
+    res_ty_term: ids/TermId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    key_t = extractReflDescKey lo fc var_term span
+    vname = p.asIdent key_t orelse lctx/fail lo span "refl_as_variant requires a named VariantInfo"
+    tgt_inst = lowerExpr lo fc tgt_term null span
+    tgt_e = lo.mb.getType fc.fb.insts[tgt_inst.toUSize ()].ty
+    ut = match tgt_e.kind. .union_ty u => u; _ => lctx/fail lo span "refl_as_variant requires a tagged union"
+    tag_ty = ut.tag_ty orelse lctx/fail lo span "refl_as_variant requires a tagged union"
+    opt_ty = lty/lowerType lo fc.sem_env fc.depth res_ty_term span
+    vs = lo.mb.types.union_variants.getSlice ut.variants
+    vi = local USize 0
+    while vi < vs.len.
+        when vs[vi].name != tm/invalid_name and vs[vi].name == vname.
+            actual_tag = fc.fb.emit tag_ty span (.union_tag tgt_inst)
+            exp_disc = lpl/emitIntConst lo fc (if vs[vi].has_tag_value. vs[vi].tag_value else I256 vi) tag_ty span
+            cond = fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .eq, .lhs = actual_tag, .rhs = exp_disc })
+            res_loc = fc.fb.addLocal tm/invalid_name opt_ty true
+            then_reg = fc.fb.createRegion ()
+            else_reg = fc.fb.createRegion ()
+            saved_reg = fc.fb.setRegion then_reg
+            pl = fc.fb.emit vs[vi].ty span (.union_payload minst/UnionPayloadData{ .agg = tgt_inst, .variant_idx = /instr/castWrap U32 vi })
+            some_v = fc.fb.emit opt_ty span (.opt_some pl)
+            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = res_loc, .val = some_v })
+            _ = fc.fb.setRegion else_reg
+            none_v = fc.fb.emit opt_ty span .opt_none
+            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = res_loc, .val = none_v })
+            fc.fb.setRegion saved_reg
+            _ = fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = cond, .then_region = then_reg, .else_region = else_reg, .hint = .none })
+            return fc.fb.emit opt_ty span (.local_get res_loc)
+        vi <- vi + 1
+    fc.fb.emit opt_ty span .opt_none
+
+private lowerReflMakeVariant = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    dst_ty_term: ids/TermId
+    var_term: ids/TermId
+    payload_term: ids/TermId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    key_t = extractReflDescKey lo fc var_term span
+    vname = p.asIdent key_t orelse lctx/fail lo span "refl_make_variant requires a named VariantInfo"
+    u_tid = lty/lowerType lo fc.sem_env fc.depth dst_ty_term span
+    u_entry = lo.mb.getType u_tid
+    ut = match u_entry.kind. .union_ty u => u; _ => lctx/fail lo span "refl_make_variant target is not a union"
+    vs = lo.mb.types.union_variants.getSlice ut.variants
+    vi = local USize 0
+    while vi < vs.len.
+        when vs[vi].name != tm/invalid_name and vs[vi].name == vname.
+            pl = lowerExpr lo fc payload_term vs[vi].ty span
+            coerced = lpl/coerceInst lo fc pl vs[vi].ty span
+            return fc.fb.emit u_tid span (.union_init minst/UnionInitData{ .variant_idx = /instr/castWrap U32 vi, .payload = coerced })
+        vi <- vi + 1
+    lctx/fail lo span "union has no matching variant in refl_make_variant"
+
+private emitConstStrSlice = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    s: ptr $Rs slice U8
+    slice_ty: mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [/mem/Read Rs, ...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    u8_ty = lo.mb.types.internInt false 8
+    sent0 = lo.mb.addConstInt 0
+    arr_ty = lo.mb.types.internArray u8_ty (U64 s.len) sent0
+    ptr_ty = lo.mb.types.internPtr mty/PtrType{
+        .memory = lo.mb.default_memory
+        .pointee = arr_ty
+    }
+    cid = lctx/internStringArrayPtrConst lo s
+    ptr_inst = fc.fb.emit ptr_ty span (.const_ref cid)
+    lpl/coerceInst lo fc ptr_inst slice_ty span
+
+private emitNameStrSlice = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    nm: ids/NameId
+    slice_ty: mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    if nm != tm/invalid_name.
+        intn = lctx/internerPtr lo
+        emitConstStrSlice lo fc (intn.get nm) slice_ty span
+    else
+        emitConstStrSlice lo fc "" slice_ty span
+
+private lowerReflTagName = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    tgt_term: ids/TermId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    tgt_inst = lowerExpr lo fc tgt_term null span
+    tgt_ty = fc.fb.insts[tgt_inst.toUSize ()].ty
+    tgt_e = lo.mb.getType tgt_ty
+    u8_ty = lo.mb.types.internInt false 8
+    str_slice_ty = expected_ty orelse lo.mb.types.internSlice mty/SliceType{
+        .memory = lo.mb.default_memory
+        .elem = u8_ty
+    }
+    match tgt_e.kind.
+        .enum_ty en => do
+            vs = lo.mb.types.enum_variants.getSlice en.variants
+            when vs.len == 0. return emitConstStrSlice lo fc "" str_slice_ty span
+            res_loc = fc.fb.addLocal tm/invalid_name str_slice_ty true
+            def_s = emitNameStrSlice lo fc vs[0].name str_slice_ty span
+            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = res_loc, .val = def_s })
+            i = local USize 1
+            while i < vs.len.
+                dv = lpl/emitIntConst lo fc vs[i].value tgt_ty span
+                cond = fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .eq, .lhs = tgt_inst, .rhs = dv })
+                then_reg = fc.fb.createRegion ()
+                saved_reg = fc.fb.setRegion then_reg
+                ns = emitNameStrSlice lo fc vs[i].name str_slice_ty span
+                _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = res_loc, .val = ns })
+                fc.fb.setRegion saved_reg
+                _ = fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = cond, .then_region = then_reg, .else_region = null, .hint = .none })
+                i <- i + 1
+            fc.fb.emit str_slice_ty span (.local_get res_loc)
+        .union_ty ut => do
+            tag_ty = ut.tag_ty orelse lctx/fail lo span "refl_tag_name requires an enum or tagged union"
+            vs = lo.mb.types.union_variants.getSlice ut.variants
+            when vs.len == 0. return emitConstStrSlice lo fc "" str_slice_ty span
+            actual_tag = fc.fb.emit tag_ty span (.union_tag tgt_inst)
+            res_loc = fc.fb.addLocal tm/invalid_name str_slice_ty true
+            def_s = emitNameStrSlice lo fc vs[0].name str_slice_ty span
+            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = res_loc, .val = def_s })
+            i = local USize 1
+            while i < vs.len.
+                dv = lpl/emitIntConst lo fc (if vs[i].has_tag_value. vs[i].tag_value else I256 i) tag_ty span
+                cond = fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .eq, .lhs = actual_tag, .rhs = dv })
+                then_reg = fc.fb.createRegion ()
+                saved_reg = fc.fb.setRegion then_reg
+                ns = emitNameStrSlice lo fc vs[i].name str_slice_ty span
+                _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = res_loc, .val = ns })
+                fc.fb.setRegion saved_reg
+                _ = fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = cond, .then_region = then_reg, .else_region = null, .hint = .none })
+                i <- i + 1
+            fc.fb.emit str_slice_ty span (.local_get res_loc)
+        _ => lctx/fail lo span "refl_tag_name requires an enum or tagged union"
+
+private lowerComptimeFor = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    iter_term: ids/TermId
+    body_fn_term: ids/TermId
+    else_term: ids/TermId
+    res_ty_val: ids/TermId
+    label: opt ids/NameId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    body_fn = match p.getNode body_fn_term. .func fd => fd; _ => lctx/fail lo span "comptime_for body is not a function"
+    body_pi = match p.getNode body_fn.ty. .pi pd => pd; _ => lctx/fail lo span "comptime_for body type is not Pi"
+    elem_core_ty = (p.getArgs body_pi.input_types)[0]
+
+    iter_q = tc/whnfFull lo.tc fc.sem_env fc.depth (lo.tc.deepZonk iter_term)
+    elems = local (/mem/ArrayList Re ids/TermId).empty
+    defer elems.deinit ()
+    if p.closedPackSlice iter_q is val ps.
+        elems.appendSlice ps
+    else match p.getNode iter_q.
+        .array ar => elems.appendSlice (p.getArgs ar)
+        _ => match p.asOpApp iter_q.
+            val oa => when (oa.op == .range_excl or oa.op == .range_incl) and oa.args.len == 2.
+                lo_v = p.asInt (tc/whnfFull lo.tc fc.sem_env fc.depth oa.args[0]) orelse lctx/fail lo span "comptime_for range start must be compile-time integer"
+                hi_v = p.asInt (tc/whnfFull lo.tc fc.sem_env fc.depth oa.args[1]) orelse lctx/fail lo span "comptime_for range end must be compile-time integer"
+                cur_v = local lo_v
+                while (if oa.op == .range_incl. cur_v <= hi_v else cur_v < hi_v).
+                    elems.append (p.makeInt cur_v)
+                    cur_v <- cur_v + I256 1
+            null => lctx/fail lo span "erase while iterator must evaluate to a concrete compile-time Pack, array, or integer range"
+
+    res_ty = lty/lowerType lo fc.sem_env fc.depth res_ty_val span
+    has_else = else_term != p.builtinTerm .unit
+    wrap_opt = not has_else and (match (lo.mb.getType res_ty).kind. .optional_ty _ => true; _ => false)
+    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+
+    break_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
+    outer_reg = fc.fb.createRegion ()
+    fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = break_lbl, .body = outer_reg })
+    saved_reg = fc.fb.setRegion outer_reg
+
+    es = elems.slice ()
+    ei = local USize 0
+    while ei < es.len.
+        iter_cont_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
+        iter_reg = fc.fb.createRegion ()
+        fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = iter_cont_lbl, .body = iter_reg })
+        prev_iter_reg = fc.fb.setRegion iter_reg
+
+        b_arr = local (array 1 lctx/RuntimeBinding) [.comptime_val es[ei]]
+        s_arr = local (array 1 ids/SemId) [tc/eval lo.tc fc.sem_env fc.depth es[ei]]
+        t_arr = local (array 1 ids/TermId) [elem_core_ty]
+        saved_sem = fc.sem_env
+        fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env s_arr[0 ..< 1]
+        fc.type_ctx.pushFrame t_arr[0 ..< 1]
+        fc.pushFrame b_arr[0 ..< 1]
+        fc.depth <- fc.depth + 1
+        fc.loop_stack.append lctx/LoopTarget{
+            .name = label orelse tm/invalid_name
+            .is_loop = true
+            .break_label = break_lbl
+            .break_ty = res_ty
+            .continue_label = iter_cont_lbl
+            .res_local = res_local
+            .wraps_opt = wrap_opt
+            .defer_depth = /instr/castWrap U32 (fc.defer_stack.len ())
+        }
+        do
+            defer do
+                fc.loop_stack.pop ()
+                fc.popFrame ()
+                fc.type_ctx.popFrame ()
+                fc.sem_env <- saved_sem
+                fc.depth <- fc.depth - 1
+            _ = lowerExpr lo fc body_fn.body null span
+
+        fc.fb.setRegion prev_iter_reg
+        ei <- ei + 1
+
+    if res_local is val rl.
+        ev = if wrap_opt.
+            fc.fb.emit res_ty span .opt_none
+        else
+            lpl/coerceInst lo fc (lowerExpr lo fc else_term res_ty span) res_ty span
+        _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = ev })
+    else when has_else.
+        _ = lowerExpr lo fc else_term lo.mb.unit_ty span
+
+    fc.fb.setRegion saved_reg
+    loop_val = if res_local is val rl.
+        fc.fb.emit res_ty span (.local_get rl)
+    else if res_ty == lo.mb.never_ty.
+        return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+    else
+        fc.fb.emit lo.mb.unit_ty span .const_unit
+    when expected_ty is val et.
+        when et != res_ty. return lpl/coerceInst lo fc loop_val et span
+    loop_val

@@ -1,0 +1,1639 @@
+;;; Native QBE 1.3 -> assembly -> C11 link/archive toolchain driver
+
+tgt = ~/core/target
+proj = ~/core/project
+qty = ~/qbe/types
+ert = ~/runtime/embed_rt
+
+public ArtifactKind = enum {
+    .exe
+    .static_lib
+    .shared_lib
+}
+
+public inferArtifactKind = fun path: ptr $Rs slice U8 -> ArtifactKind with [/mem/Read Rs].
+    if /str/endsWith path ".a" or /str/endsWith path ".lib". .static_lib
+    else if /str/endsWith path ".so" or /str/endsWith path ".dylib" or /str/endsWith path ".dll". .shared_lib
+    else .exe
+
+public CompileOptions = fun Rc: Region -> Type.
+    newtype struct {
+        .target: tgt/Target = tgt/hostNative ()
+        .mode: tgt/BuildMode = .debug
+        .kind: ArtifactKind = .exe
+        .include_dirs: ptr Rc slice (ptr Rc slice U8) = /mem/emptySlice Rc (ptr Rc slice U8)
+        .lib_dirs: ptr Rc slice (ptr Rc slice U8) = /mem/emptySlice Rc (ptr Rc slice U8)
+        .libs: ptr Rc slice (ptr Rc slice U8) = /mem/emptySlice Rc (ptr Rc slice U8)
+        .link_cpp: Bool = false
+        .emit_qbe: Bool = false
+        .emit_qbe_path: opt ptr 'Constant slice U8 = null
+        .emit_rt_c: Bool = false
+        .emit_rt_c_path: opt ptr 'Constant slice U8 = null
+        .emit_c: Bool = false
+        .emit_c_path: opt ptr 'Constant slice U8 = null
+        .use_embedded_qbe: Bool = false
+        .no_cache: Bool = false
+        .soft_rt_obj: opt (ptr Rc slice U8) = null
+    }
+
+public CompileResult = fun R: Region -> Type.
+    newtype struct {
+        .ok: Bool = false
+        .stderr: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.stderr.deinit ()
+
+;;; Resolves the QBE command specification in priority order:
+;;; - `$QBE`
+;;; - `$TESS_QBE_BIN`
+;;; - Embedded QBE (`<self_exe> --internal-qbe`) when `use_embedded_qbe` is true
+;;; - Sibling `tess-qbe` next to the running `tess` binary
+;;; - `<ancestor>/tess-out/bin/tess-qbe` walking up from the running `tess` binary directory
+;;; - `tess-out/bin/tess-qbe` relative to cwd
+;;; - Dev fallback `tess-out/bin/tess --internal-qbe` (for standalone unit test binaries)
+;;; - `"qbe"` on `PATH`
+public resolveQbeSpecWith = fun R: Region, use_embedded_qbe: Bool -> ToolSpec R
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err].
+        spec = local (ToolSpec R).empty
+        ok = local false
+        defer when not ok. spec.deinit ()
+
+        qbe_env : opt ptr 'Constant slice U8 = (/host/envGet "QBE") catch null
+        when qbe_env is val v, v.len > 0.
+            spec.prog.appendSlice v
+            ok <- true
+            return spec
+
+        tess_qbe_env : opt ptr 'Constant slice U8 = (/host/envGet "TESS_QBE_BIN") catch null
+        when tess_qbe_env is val v, v.len > 0.
+            spec.prog.appendSlice v
+            ok <- true
+            return spec
+
+        is_win = /host/os () == .windows
+        qbe_name : ptr 'Constant slice U8 = if is_win. "tess-qbe.exe" else "tess-qbe"
+        qbe_rel : ptr 'Constant slice U8 = if is_win. "tess-out/bin/tess-qbe.exe" else "tess-out/bin/tess-qbe"
+        tess_rel : ptr 'Constant slice U8 = if is_win. "tess-out/bin/tess.exe" else "tess-out/bin/tess"
+        tess_min_rel : ptr 'Constant slice U8 = if is_win. "tess-out/bin/tess-min.exe" else "tess-out/bin/tess-min"
+
+        exe_opt : opt ptr R slice U8 = (/fs/realpath R "/proc/self/exe") catch null
+        when exe_opt is val exe_path.
+            defer /mem/free exe_path
+            when use_embedded_qbe.
+                spec.prog.appendSlice exe_path
+                spec.pushExtra "--internal-qbe"
+                ok <- true
+                return spec
+
+            cur = local proj/dirName exe_path
+            when cur is val exe_dir.
+                c0 = local proj/resolveJoin R exe_dir qbe_name
+                if /fs/exists R (c0.slice ()).
+                    spec.prog <- c0
+                    ok <- true
+                    return spec
+                else c0.deinit ()
+            depth = local USize 0
+            while depth < 6.
+                dir = cur orelse break
+                cand = local proj/resolveJoin R dir qbe_rel
+                if /fs/exists R (cand.slice ()).
+                    spec.prog <- cand
+                    ok <- true
+                    return spec
+                else cand.deinit ()
+                parent = proj/dirName dir
+                when parent is val p, /str/eql p dir. break
+                cur <- parent
+                depth <- depth + 1
+
+        when /fs/exists R qbe_rel.
+            spec.prog.appendSlice qbe_rel
+            ok <- true
+            return spec
+
+        when not use_embedded_qbe and /fs/exists R tess_rel.
+            spec.prog.appendSlice tess_rel
+            spec.pushExtra "--internal-qbe"
+            ok <- true
+            return spec
+
+        when not use_embedded_qbe and /fs/exists R tess_min_rel.
+            spec.prog.appendSlice tess_min_rel
+            spec.pushExtra "--internal-qbe"
+            ok <- true
+            return spec
+
+        spec.prog.appendSlice "qbe"
+        ok <- true
+        return spec
+
+public resolveQbeSpec = fun R: Region -> ToolSpec R
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err].
+        resolveQbeSpecWith R false
+
+public resolveQbeBinaryWith = fun R: Region, use_embedded_qbe: Bool -> /mem/ArrayList R U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err].
+        spec = local resolveQbeSpecWith R use_embedded_qbe
+        out = local (/mem/ArrayList R U8).empty
+        out.appendSlice (spec.prog.slice ())
+        spec.deinit ()
+        out
+
+public resolveQbeBinary = fun R: Region -> /mem/ArrayList R U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err].
+        resolveQbeBinaryWith R false
+
+;;; Returns true if embedded QBE or a usable external QBE binary exists.
+public isQbeAvailableWith = fun R: Region, use_embedded_qbe: Bool -> Bool
+    with [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ].
+        spec = local resolveQbeSpecWith R use_embedded_qbe
+        defer spec.deinit ()
+        qs = spec.prog.slice ()
+        when
+            use_embedded_qbe
+            spec.extra_args.len () > 0
+            /str/eql (spec.extra_args[0].slice ()) "--internal-qbe"
+        .
+            return true
+        when /str/contains qs "/" or /str/contains qs "\\".
+            return /fs/exists R qs
+        cmd = local spec.initCommand ()
+        defer cmd.deinit ()
+        cmd.arg "-h"
+        cap_opt : opt (/process/CapturedOutput R) = (cmd.runCaptureSized 1024) catch null
+        match cap_opt.
+            val c0 => do
+                c = local c0
+                ok = c.exit_code == 0
+                c.deinit ()
+                ok
+            null => false
+
+public isQbeAvailable = fun R: Region -> Bool
+    with [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ].
+        isQbeAvailableWith R false
+
+;;; Resolves a companion CLI tool binary in priority order:
+;;; - Environment variable `env_var` (if non-empty)
+;;; - Sibling `<exe_dir>/<default_name>` next to the running binary
+;;; - `<default_name>` on `PATH`
+public resolveToolBinary = fun
+    R: Region
+    env_var: ptr 'Constant slice U8
+    default_name: ptr 'Constant slice U8
+-> /mem/ArrayList R U8 with [
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /host/Interop
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    ok = local false
+    defer when not ok. out.deinit ()
+
+    env_opt : opt ptr 'Constant slice U8 = (/host/envGet env_var) catch null
+    when env_opt is val v.
+        when v.len > 0.
+            out.appendSlice v
+            ok <- true
+            return out
+
+    exe_opt : opt ptr R slice U8 = (/fs/realpath R "/proc/self/exe") catch null
+    when exe_opt is val exe_path.
+        defer /mem/free exe_path
+        when proj/dirName exe_path is val exe_dir.
+            when /host/os () == .windows and not /str/endsWith default_name ".exe".
+                cand_exe = local proj/resolveJoin R exe_dir default_name
+                cand_exe.appendSlice ".exe"
+                if /fs/exists R (cand_exe.slice ()).
+                    out <- cand_exe
+                    ok <- true
+                    return out
+                else cand_exe.deinit ()
+            cand = local proj/resolveJoin R exe_dir default_name
+            if /fs/exists R (cand.slice ()).
+                out <- cand
+                ok <- true
+                return out
+            else cand.deinit ()
+
+    out.appendSlice default_name
+    ok <- true
+    out
+
+public resolveCcProgram = fun () -> ptr 'Constant slice U8 with [/host/Interop].
+    cc_opt : opt ptr 'Constant slice U8 = (/host/envGet "CC") catch null
+    when cc_opt is val v.
+        when v.len > 0. return v
+    "cc"
+
+public resolveArProgram = fun () -> ptr 'Constant slice U8 with [/host/Interop].
+    ar_opt : opt ptr 'Constant slice U8 = (/host/envGet "AR") catch null
+    when ar_opt is val v.
+        when v.len > 0. return v
+    "ar"
+
+public ToolSpec = fun R: Region -> Type.
+    newtype struct {
+        .prog: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .extra_args: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.prog.deinit ()
+            sl = self.extra_args.slice ()
+            i = local USize 0
+            while i < sl.len.
+                sl[i].deinit ()
+                i <- i + 1
+            self.extra_args.deinit ()
+
+        pushExtra = fun self: ptr $R2 Self, s: ptr $Rs slice U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                a = local (/mem/ArrayList R U8).empty
+                a.appendSlice s
+                self.extra_args.append a
+
+        initCommand = fun self: ptr $R2 Self -> /process/Command R
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                cmd = local (/process/Command R).init (self.prog.slice ())
+                sl = self.extra_args.slice ()
+                i = local USize 0
+                while i < sl.len.
+                    cmd.arg (sl[i].slice ())
+                    i <- i + 1
+                cmd
+
+private parseToolSpec = fun R: Region, raw: ptr $Rs slice U8 -> ToolSpec R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        spec = local (ToolSpec R).empty
+        ok = local false
+        defer when not ok. spec.deinit ()
+        i = local USize 0
+        first = local true
+        while i < raw.len.
+            while i < raw.len and (raw[i] == U8 ' ' or raw[i] == U8 '\t').
+                i <- i + 1
+            start : USize = i
+            while i < raw.len and raw[i] != U8 ' ' and raw[i] != U8 '\t'.
+                i <- i + 1
+            when i > start.
+                tok = raw[start ..< i]
+                if first.
+                    spec.prog.appendSlice tok
+                    first <- false
+                else
+                    spec.pushExtra tok
+        ok <- true
+        spec
+
+public hasToolOnPath = fun R: Region, prog: ptr $Rp slice U8 -> Bool
+    with [
+        /mem/Read Rp
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /process/Process R
+        /ctrl/Err
+    ].
+        when /str/contains prog "/" or /str/contains prog "\\".
+            return /fs/exists R prog
+        cmd = local (/process/Command R).init prog
+        defer cmd.deinit ()
+        cmd.arg "--version"
+        cap_opt : opt (/process/CapturedOutput R) = (cmd.runCaptureSized 256) catch null
+        match cap_opt.
+            val c0 => do
+                c = local c0
+                ;; POSIX fork+execvp exits 127 when the program is missing and 126 when not executable.
+                ok = c.exit_code != 127 and c.exit_code != 126
+                c.deinit ()
+                ok
+            null => false
+
+;;; Resolves the C compiler (`$TESS_WIN_CC` -> `zig cc -target x86_64-windows-gnu` -> `x86_64-w64-mingw32-gcc` for cross-Windows; `$CC` -> `cc` otherwise).
+public resolveTargetCc = fun R: Region, target: tgt/Target -> ToolSpec R
+    with [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ].
+        if tgt/isWindowsResolved target and /host/os () != .windows.
+            win_cc_env : opt ptr 'Constant slice U8 = (/host/envGet "TESS_WIN_CC") catch null
+            when win_cc_env is val v, v.len > 0.
+                return parseToolSpec R v
+            when hasToolOnPath R "zig".
+                spec = local (ToolSpec R).empty
+                ok = local false
+                defer when not ok. spec.deinit ()
+                spec.prog.appendSlice "zig"
+                spec.pushExtra "cc"
+                spec.pushExtra "-target"
+                spec.pushExtra "x86_64-windows-gnu"
+                ok <- true
+                return spec
+            parseToolSpec R "x86_64-w64-mingw32-gcc"
+        else
+            parseToolSpec R (resolveCcProgram ())
+
+;;; Resolves the archiver (`$TESS_WIN_AR` -> `zig ar` -> `x86_64-w64-mingw32-ar` for cross-Windows; `$AR` -> `ar` otherwise).
+public resolveTargetAr = fun R: Region, target: tgt/Target -> ToolSpec R
+    with [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ].
+        if tgt/isWindowsResolved target and /host/os () != .windows.
+            win_ar_env : opt ptr 'Constant slice U8 = (/host/envGet "TESS_WIN_AR") catch null
+            when win_ar_env is val v, v.len > 0.
+                return parseToolSpec R v
+            when hasToolOnPath R "zig".
+                spec = local (ToolSpec R).empty
+                ok = local false
+                defer when not ok. spec.deinit ()
+                spec.prog.appendSlice "zig"
+                spec.pushExtra "ar"
+                ok <- true
+                return spec
+            parseToolSpec R "x86_64-w64-mingw32-ar"
+        else
+            parseToolSpec R (resolveArProgram ())
+
+;;; Initializes a Wine command configured for clean headless execution of a Windows `.exe`.
+public initWineCommand = fun R: Region, exe_path: ptr $Re slice U8 -> /process/Command R
+    with [/mem/Read Re, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        wine_env : opt ptr 'Constant slice U8 = (/host/envGet "TESS_WINE") catch null
+        wine_prog : ptr 'Constant slice U8 = match wine_env.
+            val v => if v.len > 0. v else "wine"
+            null => "wine"
+        cmd = local (/process/Command R).init wine_prog
+        cmd.setEnv "WINEDEBUG" "-all"
+        cmd.setEnv "WINEDLLOVERRIDES" "mscoree,mshtml="
+        cmd.arg exe_path
+        cmd
+
+;;; Initializes a command to execute a compiled native binary (wrapping in Wine when cross-targeting Windows on non-Windows hosts).
+public initNativeExecCommand = fun R: Region, target: tgt/Target, exe_path: ptr $Re slice U8 -> /process/Command R
+    with [/mem/Read Re, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        if tgt/needsWine target.
+            initWineCommand R exe_path
+        else
+            (/process/Command R).init exe_path
+
+private appendCompilerBase = fun
+    cmd: ptr $Rcmd (/process/Command $R)
+    opts: CompileOptions $Rc
+-> () with [/mem/ReadWrite Rcmd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    match opts.mode.
+        .debug => do
+            cmd.arg "-O0"
+            cmd.arg "-g"
+        .release_safe => cmd.arg "-O2"
+        .release_fast => cmd.arg "-O3"
+
+private makeFailResult = fun R: Region, msg: ptr $Rm slice U8 -> CompileResult R
+    with [/mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        buf = local (/mem/ArrayList R U8).empty
+        buf.appendSlice msg
+        (CompileResult R){ .ok = false, .stderr = buf }
+
+private runToolCapture = fun
+    R: Region
+    cmd: ptr $Rcmd (/process/Command R)
+    label: ptr 'Constant slice U8
+-> CompileResult R with [
+    /mem/Read Rcmd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /process/Process R
+    /ctrl/Err
+].
+    cap_opt : opt (/process/CapturedOutput R) = (cmd.runCaptureSized 1048576) catch null
+    cap = local cap_opt orelse return makeFailResult R label
+    defer cap.deinit ()
+    when cap.exit_code == 0.
+        return (CompileResult R){ .ok = true }
+    buf = local (/mem/ArrayList R U8).empty
+    if cap.stderr.len > 0.
+        buf.appendSlice cap.stderr
+    else if cap.stdout.len > 0.
+        buf.appendSlice cap.stdout
+    else
+        buf.appendSlice label
+    (CompileResult R){ .ok = false, .stderr = buf }
+
+private hexDigit = fun v: U8 -> U8.
+    if v < 10. U8 '0' + v else U8 'a' + (v - 10)
+
+private fnv1aStr = fun h0: U64, s: ptr $Rs slice U8 -> U64 with [/mem/Read Rs].
+    h = local h0
+    i = local USize 0
+    while i < s.len.
+        h <- /instr/mulWrap U64 (h bxor U64 s[i]) 1099511628211
+        i <- i + 1
+    h
+
+public appendHexU64 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        shift = local U64 60
+        i = local USize 0
+        while i < 16.
+            nib = /instr/castWrap U8 ((v bshr shift) band 0x0f)
+            out.append (hexDigit nib)
+            when shift >= 4. shift <- shift - 4
+            i <- i + 1
+
+private resolveTempDir = fun () -> ptr 'Constant slice U8 with [/host/Interop].
+    t0 : opt ptr 'Constant slice U8 = (/host/envGet "TMPDIR") catch null
+    when t0 is val v, v.len > 0. return v
+    t1 : opt ptr 'Constant slice U8 = (/host/envGet "TEMP") catch null
+    when t1 is val v, v.len > 0. return v
+    t2 : opt ptr 'Constant slice U8 = (/host/envGet "TMP") catch null
+    when t2 is val v, v.len > 0. return v
+    "/tmp"
+
+public resolveRuntimeCacheDir = fun R: Region -> /mem/ArrayList R U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        c_env : opt ptr 'Constant slice U8 = (/host/envGet "TESS_CACHE_DIR") catch null
+        when c_env is val v, v.len > 0.
+            out.appendSlice (proj/trimTrailingSep v)
+            out.appendSlice "/rt"
+            return out
+        xdg : opt ptr 'Constant slice U8 = (/host/envGet "XDG_CACHE_HOME") catch null
+        when xdg is val v, v.len > 0.
+            out.appendSlice (proj/trimTrailingSep v)
+            out.appendSlice "/tess/rt"
+            return out
+        local_app : opt ptr 'Constant slice U8 = (/host/envGet "LOCALAPPDATA") catch null
+        when local_app is val v, v.len > 0.
+            out.appendSlice (proj/trimTrailingSep v)
+            out.appendSlice "/tess/rt"
+            return out
+        home : opt ptr 'Constant slice U8 = (/host/envGet "HOME") catch null
+        when home is val v, v.len > 0.
+            out.appendSlice (proj/trimTrailingSep v)
+            out.appendSlice "/.cache/tess/rt"
+            return out
+        user_prof : opt ptr 'Constant slice U8 = (/host/envGet "USERPROFILE") catch null
+        when user_prof is val v, v.len > 0.
+            out.appendSlice (proj/trimTrailingSep v)
+            out.appendSlice "/.cache/tess/rt"
+            return out
+        td = resolveTempDir ()
+        out.appendSlice (proj/trimTrailingSep td)
+        out.appendSlice "/tess-cache/rt"
+        out
+
+public computeRuntimeCacheKey = fun
+    R: Region
+    opts: CompileOptions $Rc
+    cc_spec: ptr $Rcc (ToolSpec R)
+    is_pic: Bool
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rc
+    /mem/Read Rcc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /host/Interop
+    /ctrl/Err
+].
+    h = local U64 14695981039346656037
+    rt_hex = local (/mem/ArrayList R U8).empty
+    defer rt_hex.deinit ()
+    appendHexU64 @rt_hex (ert/runtimeHash ())
+    h <- fnv1aStr h (rt_hex.slice ())
+    h <- fnv1aStr h "|v2|"
+    h <- fnv1aStr h (cc_spec.prog.slice ())
+    ex_sl = cc_spec.extra_args.slice ()
+    ei = local USize 0
+    while ei < ex_sl.len.
+        h <- fnv1aStr h " "
+        h <- fnv1aStr h (ex_sl[ei].slice ())
+        ei <- ei + 1
+    h <- fnv1aStr h "|"
+    h <- fnv1aStr h (tgt/resolveQbeTargetFlag opts.target)
+    h <- fnv1aStr h "|"
+    mode_s : ptr 'Constant slice U8 = match opts.mode.
+        .debug => "debug"
+        .release_safe => "release-safe"
+        .release_fast => "release-fast"
+    h <- fnv1aStr h mode_s
+    h <- fnv1aStr h (if is_pic. "|pic" else "|nopic")
+    out = local (/mem/ArrayList R U8).empty
+    appendHexU64 @out h
+    out
+
+public hasCachedRuntimeLib = fun
+    R: Region
+    opts: CompileOptions $Rc
+    is_pic: Bool
+-> Bool with [
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    when opts.no_cache. return false
+    cc_spec = local resolveTargetCc R opts.target
+    defer cc_spec.deinit ()
+    rt_dir = local resolveRuntimeCacheDir R
+    defer rt_dir.deinit ()
+    key = local computeRuntimeCacheKey R opts @cc_spec is_pic
+    defer key.deinit ()
+    lib_path = local (/mem/ArrayList R U8).empty
+    defer lib_path.deinit ()
+    lib_path.appendSlice (rt_dir.slice ())
+    lib_path.appendSlice "/libtess_rt_"
+    lib_path.appendSlice (key.slice ())
+    lib_path.appendSlice ".a"
+    /fs/exists R (lib_path.slice ())
+
+private compileCRuntimeObjTo = fun
+    R: Region
+    opts: CompileOptions $Rc
+    cc_spec: ptr $Rcc (ToolSpec R)
+    is_pic: Bool
+    tmp_c_path: ptr $Rt slice U8
+    dst_obj_path: ptr $Rd slice U8
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rcc
+    /mem/Read Rt
+    /mem/Read Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    src = local (/mem/ArrayList R U8).empty
+    defer src.deinit ()
+    src.appendSlice ert/tess_rt_h
+    src.append (U8 '\n')
+    src.appendSlice ert/tess_rt_c
+    (/fs/writeBytes R tmp_c_path (src.slice ())) catch do
+        return makeFailResult R "failed to write tess_rt.c source"
+    defer (/fs/remove R tmp_c_path) catch ()
+
+    is_win = tgt/isWindowsResolved opts.target
+    cmd = local cc_spec.initCommand ()
+    defer cmd.deinit ()
+    appendCompilerBase @cmd opts
+    cmd.arg "-std=c11"
+    when is_pic and not is_win. cmd.arg "-fPIC"
+    cmd.arg "-c"
+    cmd.arg tmp_c_path
+    cmd.arg "-o"
+    cmd.arg dst_obj_path
+    runToolCapture R @cmd "C compiler failed building tess_rt.o"
+
+public compileQbeToObj = fun
+    R: Region
+    opts: CompileOptions $Rc
+    is_pic: Bool
+    qbe_il: ptr $Rq slice U8
+    dst_obj_path: ptr $Rd slice U8
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rq
+    /mem/Read Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    ssa_path = local (/mem/ArrayList R U8).empty
+    defer ssa_path.deinit ()
+    ssa_path.appendSlice dst_obj_path
+    ssa_path.appendSlice ".ssa"
+    defer (/fs/remove R (ssa_path.slice ())) catch ()
+
+    asm_path = local (/mem/ArrayList R U8).empty
+    defer asm_path.deinit ()
+    asm_path.appendSlice dst_obj_path
+    asm_path.appendSlice ".s"
+    defer (/fs/remove R (asm_path.slice ())) catch ()
+
+    (/fs/writeBytes R (ssa_path.slice ()) qbe_il) catch do
+        return makeFailResult R "failed to write soft_rt QBE IL"
+
+    qbe_spec = local resolveQbeSpecWith R opts.use_embedded_qbe
+    defer qbe_spec.deinit ()
+    qcmd = local qbe_spec.initCommand ()
+    defer qcmd.deinit ()
+    qcmd.arg "-t"
+    qcmd.arg (tgt/resolveQbeTargetFlag opts.target)
+    qcmd.arg "-o"
+    qcmd.arg (asm_path.slice ())
+    qcmd.arg (ssa_path.slice ())
+    qres = local runToolCapture R @qcmd "QBE compiler failed building soft_rt"
+    unless qres.ok. return qres
+    qres.deinit ()
+
+    cc_spec = local resolveTargetCc R opts.target
+    defer cc_spec.deinit ()
+    is_win = tgt/isWindowsResolved opts.target
+    acmd = local cc_spec.initCommand ()
+    defer acmd.deinit ()
+    appendCompilerBase @acmd opts
+    when is_pic and not is_win. acmd.arg "-fPIC"
+    acmd.arg "-c"
+    acmd.arg (asm_path.slice ())
+    acmd.arg "-o"
+    acmd.arg dst_obj_path
+    runToolCapture R @acmd "assembler failed building soft_rt.o"
+
+private archiveObjectsTo = fun
+    R: Region
+    ar_spec: ptr $Rar (ToolSpec R)
+    obj0: ptr $R0 slice U8
+    obj1_opt: opt (ptr $R1 slice U8)
+    dst_lib_path: ptr $Rd slice U8
+-> CompileResult R with [
+    /mem/Read Rar
+    /mem/Read R0
+    /mem/Read R1
+    /mem/Read Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /process/Process R
+    /ctrl/Err
+].
+    cmd_ar = local ar_spec.initCommand ()
+    defer cmd_ar.deinit ()
+    cmd_ar.arg "rcs"
+    cmd_ar.arg dst_lib_path
+    cmd_ar.arg obj0
+    when obj1_opt is val o1, o1.len > 0.
+        cmd_ar.arg o1
+    runToolCapture R @cmd_ar "archiver (`ar`) failed building libtess_rt.a"
+
+private ensureCachedRuntimeObj = fun
+    R: Region
+    opts: CompileOptions $Rc
+    cc_spec: ptr $Rcc (ToolSpec R)
+    is_pic: Bool
+    out_obj_path: ptr $Rp (/mem/ArrayList R U8)
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rcc
+    /mem/ReadWrite Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    out_obj_path.clear ()
+    when opts.no_cache.
+        tmp_c = local makeTempPath R "tess_rt_" 0
+        tmp_c.appendSlice ".c"
+        defer tmp_c.deinit ()
+        tmp_o = local makeTempPath R "tess_rt_" 1
+        tmp_o.appendSlice ".o"
+        res = local compileCRuntimeObjTo R opts cc_spec is_pic (tmp_c.slice ()) (tmp_o.slice ())
+        unless res.ok.
+            (/fs/remove R (tmp_o.slice ())) catch ()
+            tmp_o.deinit ()
+            return res
+        res.deinit ()
+        out_obj_path.appendSlice (tmp_o.slice ())
+        tmp_o.deinit ()
+        return (CompileResult R){ .ok = true }
+
+    rt_dir = local resolveRuntimeCacheDir R
+    defer rt_dir.deinit ()
+    key = local computeRuntimeCacheKey R opts cc_spec is_pic
+    defer key.deinit ()
+
+    out_obj_path.appendSlice (rt_dir.slice ())
+    out_obj_path.appendSlice "/tess_rt_"
+    out_obj_path.appendSlice (key.slice ())
+    out_obj_path.appendSlice ".o"
+
+    when /fs/exists R (out_obj_path.slice ()).
+        return (CompileResult R){ .ok = true }
+
+    (/fs/mkdir R (rt_dir.slice ())) catch ()
+    ns = /instr/castWrap U64 (/host/clockNow ())
+
+    tmp_c = local (/mem/ArrayList R U8).empty
+    defer tmp_c.deinit ()
+    tmp_c.appendSlice (rt_dir.slice ())
+    tmp_c.appendSlice "/tess_rt_"
+    tmp_c.appendSlice (key.slice ())
+    tmp_c.append (U8 '_')
+    qty/writeU64 @tmp_c ns
+    tmp_c.appendSlice ".c"
+
+    tmp_o = local (/mem/ArrayList R U8).empty
+    defer tmp_o.deinit ()
+    tmp_o.appendSlice (out_obj_path.slice ())
+    tmp_o.append (U8 '.')
+    qty/writeU64 @tmp_o ns
+    tmp_o.appendSlice ".tmp.o"
+    defer (/fs/remove R (tmp_o.slice ())) catch ()
+
+    res = local compileCRuntimeObjTo R opts cc_spec is_pic (tmp_c.slice ()) (tmp_o.slice ())
+    unless res.ok. return res
+    res.deinit ()
+
+    (/fs/rename R (tmp_o.slice ()) (out_obj_path.slice ())) catch do
+        unless /fs/exists R (out_obj_path.slice ()).
+            return makeFailResult R "failed to commit cached tess_rt.o"
+    (CompileResult R){ .ok = true }
+
+private ensureCachedRuntimeLib = fun
+    R: Region
+    opts: CompileOptions $Rc
+    cc_spec: ptr $Rcc (ToolSpec R)
+    ar_spec: ptr $Rar (ToolSpec R)
+    is_pic: Bool
+    out_lib_path: ptr $Rp (/mem/ArrayList R U8)
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rcc
+    /mem/Read Rar
+    /mem/ReadWrite Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    out_lib_path.clear ()
+    when opts.no_cache.
+        obj_path = local (/mem/ArrayList R U8).empty
+        defer obj_path.deinit ()
+        ores = local ensureCachedRuntimeObj R opts cc_spec is_pic @obj_path
+        unless ores.ok. return ores
+        ores.deinit ()
+        defer (/fs/remove R (obj_path.slice ())) catch ()
+        tmp_a = local makeTempPath R "libtess_rt_" 2
+        tmp_a.appendSlice ".a"
+        ares = local archiveObjectsTo R ar_spec (obj_path.slice ()) opts.soft_rt_obj (tmp_a.slice ())
+        unless ares.ok.
+            (/fs/remove R (tmp_a.slice ())) catch ()
+            tmp_a.deinit ()
+            return ares
+        ares.deinit ()
+        out_lib_path.appendSlice (tmp_a.slice ())
+        tmp_a.deinit ()
+        return (CompileResult R){ .ok = true }
+
+    rt_dir = local resolveRuntimeCacheDir R
+    defer rt_dir.deinit ()
+    key = local computeRuntimeCacheKey R opts cc_spec is_pic
+    defer key.deinit ()
+
+    out_lib_path.appendSlice (rt_dir.slice ())
+    out_lib_path.appendSlice "/libtess_rt_"
+    out_lib_path.appendSlice (key.slice ())
+    out_lib_path.appendSlice ".a"
+
+    when /fs/exists R (out_lib_path.slice ()).
+        return (CompileResult R){ .ok = true }
+
+    obj_path = local (/mem/ArrayList R U8).empty
+    defer obj_path.deinit ()
+    ores = local ensureCachedRuntimeObj R opts cc_spec is_pic @obj_path
+    unless ores.ok. return ores
+    ores.deinit ()
+
+    ns = /instr/castWrap U64 (/host/clockNow ())
+    tmp_a = local (/mem/ArrayList R U8).empty
+    defer tmp_a.deinit ()
+    tmp_a.appendSlice (out_lib_path.slice ())
+    tmp_a.append (U8 '.')
+    qty/writeU64 @tmp_a ns
+    tmp_a.appendSlice ".tmp.a"
+    defer (/fs/remove R (tmp_a.slice ())) catch ()
+
+    ares = local archiveObjectsTo R ar_spec (obj_path.slice ()) opts.soft_rt_obj (tmp_a.slice ())
+    unless ares.ok. return ares
+    ares.deinit ()
+
+    (/fs/rename R (tmp_a.slice ()) (out_lib_path.slice ())) catch do
+        unless /fs/exists R (out_lib_path.slice ()).
+            return makeFailResult R "failed to commit cached libtess_rt.a"
+    (CompileResult R){ .ok = true }
+
+private compileStaticLib = fun
+    R: Region
+    asm_path: ptr $Ra slice U8
+    rt_c_path: ptr $Rr slice U8
+    rt_obj_path: ptr $Rrt slice U8
+    out_path: ptr $Ro slice U8
+    opts: CompileOptions $Rc
+    cc_spec: ptr $Rcc (ToolSpec R)
+    ar_spec: ptr $Rar (ToolSpec R)
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Ra
+    /mem/Read Rr
+    /mem/Read Ro
+    /mem/Read Rrt
+    /mem/Read Rcc
+    /mem/Read Rar
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsWrite R
+    /process/Process R
+    /ctrl/Err
+].
+    obj0 = local (/mem/ArrayList R U8).empty
+    defer obj0.deinit ()
+    obj0.appendSlice out_path
+    obj0.appendSlice ".0.o"
+    defer (/fs/remove R (obj0.slice ())) catch ()
+
+    obj1 = local (/mem/ArrayList R U8).empty
+    defer obj1.deinit ()
+    obj1.appendSlice out_path
+    obj1.appendSlice ".1.o"
+    defer (/fs/remove R (obj1.slice ())) catch ()
+
+    ;; Assemble `.s` -> `.0.o`
+    cmd0 = local cc_spec.initCommand ()
+    defer cmd0.deinit ()
+    appendCompilerBase @cmd0 opts
+    cmd0.arg "-c"
+    cmd0.arg (asm_path)
+    cmd0.arg "-o"
+    cmd0.arg (obj0.slice ())
+    r0 = local runToolCapture R @cmd0 "assembler failed"
+    unless r0.ok. return r0
+    r0.deinit ()
+
+    ;; Compile `_rt.c` -> `.1.o`
+    cmd1 = local cc_spec.initCommand ()
+    defer cmd1.deinit ()
+    appendCompilerBase @cmd1 opts
+    cmd1.arg "-c"
+    cmd1.arg "-std=c11"
+    ii = local USize 0
+    while ii < opts.include_dirs.len.
+        cmd1.arg "-I"
+        cmd1.arg opts.include_dirs[ii]
+        ii <- ii + 1
+    cmd1.arg rt_c_path
+    cmd1.arg "-o"
+    cmd1.arg (obj1.slice ())
+    r1 = local runToolCapture R @cmd1 "C compiler failed"
+    unless r1.ok. return r1
+    r1.deinit ()
+
+    ;; Archive into `.a`
+    cmd_ar = local ar_spec.initCommand ()
+    defer cmd_ar.deinit ()
+    cmd_ar.arg "rcs"
+    cmd_ar.arg out_path
+    cmd_ar.arg (obj0.slice ())
+    cmd_ar.arg (obj1.slice ())
+    cmd_ar.arg rt_obj_path
+    when opts.soft_rt_obj is val sobj, sobj.len > 0.
+        cmd_ar.arg sobj
+    runToolCapture R @cmd_ar "archiver (`ar`) failed"
+
+private readLogFailResult = fun
+    R: Region
+    log_path: ptr $Rp slice U8
+    fallback: ptr 'Constant slice U8
+-> CompileResult R with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+    data_opt : opt ptr R slice U8 = (/fs/readFile R log_path) catch null
+    when data_opt is val bs.
+        defer when bs.len > 0. /mem/free bs
+        when bs.len > 0.
+            buf = local (/mem/ArrayList R U8).empty
+            buf.appendSlice bs
+            return (CompileResult R){ .ok = false, .stderr = buf }
+    makeFailResult R fallback
+
+private makeShardPath = fun
+    R: Region
+    base: ptr $Rb slice U8
+    idx: USize
+    suffix: ptr 'Constant slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    p = local (/mem/ArrayList R U8).empty
+    p.appendSlice base
+    p.appendSlice ".s"
+    qty/writeUSize @p idx
+    p.appendSlice suffix
+    p
+
+private cleanupPathList = fun
+    R: Region
+    paths: ptr $Rp (/mem/ArrayList R (/mem/ArrayList R U8))
+-> () with [/mem/ReadWrite Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsWrite R].
+    sl = paths.slice ()
+    i = local USize 0
+    while i < sl.len.
+        (/fs/remove R (sl[i].slice ())) catch ()
+        sl[i].deinit ()
+        i <- i + 1
+    paths.deinit ()
+
+private reapChildren = fun
+    children: ptr $Rc (/mem/ArrayList $R /process/Child)
+-> () with [/mem/Read Rc, /mem/Read R, /host/Interop].
+    sl = children.slice ()
+    i = local USize 0
+    while i < sl.len.
+        _ = (sl[i].wait ()) catch I32 -1
+        i <- i + 1
+
+private appendLinkLibs = fun
+    cmd: ptr $Rcmd (/process/Command $R)
+    opts: CompileOptions $Rc
+-> () with [
+    /mem/Read Rc
+    /mem/ReadWrite Rcmd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /host/Interop
+    /ctrl/Err
+].
+    is_win = tgt/isWindowsResolved opts.target
+    li = local USize 0
+    while li < opts.lib_dirs.len.
+        cmd.arg "-L"
+        cmd.arg opts.lib_dirs[li]
+        li <- li + 1
+
+    links_wasmtime = local false
+    ki = local USize 0
+    while ki < opts.libs.len.
+        lib_name = opts.libs[ki]
+        when /str/eql lib_name "tess_wasmtime". links_wasmtime <- true
+        skip_win_unix_lib = is_win and (/str/eql lib_name "dl" or /str/eql lib_name "pthread" or /str/eql lib_name "m")
+        unless skip_win_unix_lib.
+            cmd.arg "-l"
+            cmd.arg lib_name
+        ki <- ki + 1
+
+    when is_win and links_wasmtime.
+        cmd.arg "-l"
+        cmd.arg "ws2_32"
+        cmd.arg "-l"
+        cmd.arg "bcrypt"
+        cmd.arg "-l"
+        cmd.arg "userenv"
+        cmd.arg "-l"
+        cmd.arg "ntdll"
+        cmd.arg "-l"
+        cmd.arg "advapi32"
+
+    when opts.link_cpp.
+        cmd.arg "-l"
+        cmd.arg (if tgt/resolvedOs opts.target == .macos. "c++" else "stdc++")
+
+    unless is_win.
+        cmd.arg "-lm"
+        cmd.arg "-lpthread"
+
+private linkObjectsExeOrShared = fun
+    R: Region
+    obj_paths: ptr $Rob slice (/mem/ArrayList R U8)
+    rt_obj_path: ptr $Rr slice U8
+    rt_lib_path: ptr $Rrt slice U8
+    out_path: ptr $Ro slice U8
+    opts: CompileOptions $Rc
+    cc_spec: ptr $Rcc (ToolSpec R)
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rob
+    /mem/Read Rr
+    /mem/Read Rrt
+    /mem/Read Ro
+    /mem/Read Rcc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    is_win = tgt/isWindowsResolved opts.target
+    cmd = local cc_spec.initCommand ()
+    defer cmd.deinit ()
+    appendCompilerBase @cmd opts
+    if opts.kind == .shared_lib.
+        cmd.arg "-shared"
+        unless is_win. cmd.arg "-fPIC"
+    else
+        when tgt/resolvedOs opts.target == .linux. cmd.arg "-no-pie"
+        when is_win. cmd.arg "-Wl,--stack,16777216"
+    when is_win. cmd.arg "-static-libgcc"
+
+    oi = local USize 0
+    while oi < obj_paths.len.
+        cmd.arg (obj_paths[oi].slice ())
+        oi <- oi + 1
+    cmd.arg rt_obj_path
+    cmd.arg rt_lib_path
+    cmd.arg "-o"
+    cmd.arg out_path
+    appendLinkLibs @cmd opts
+    runToolCapture R @cmd "C compiler/linker failed"
+
+private compileExeOrShared = fun
+    R: Region
+    asm_path: ptr $Ra slice U8
+    rt_c_path: ptr $Rr slice U8
+    rt_lib_path: ptr $Rrt slice U8
+    out_path: ptr $Ro slice U8
+    opts: CompileOptions $Rc
+    cc_spec: ptr $Rcc (ToolSpec R)
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Ra
+    /mem/Read Rr
+    /mem/Read Rrt
+    /mem/Read Ro
+    /mem/Read Rcc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    is_win = tgt/isWindowsResolved opts.target
+    cmd = local cc_spec.initCommand ()
+    defer cmd.deinit ()
+    appendCompilerBase @cmd opts
+    cmd.arg "-std=c11"
+    if opts.kind == .shared_lib.
+        cmd.arg "-shared"
+        unless is_win. cmd.arg "-fPIC"
+    else
+        ;; QBE 1.3 emits non-PIC R_X86_64_PC32 relocations for external symbol addresses;
+        ;; pass `-no-pie` only on Linux GCC toolchains (macOS clang rejects `-no-pie`).
+        when tgt/resolvedOs opts.target == .linux. cmd.arg "-no-pie"
+        when is_win. cmd.arg "-Wl,--stack,16777216"
+    when is_win. cmd.arg "-static-libgcc"
+
+    ii = local USize 0
+    while ii < opts.include_dirs.len.
+        cmd.arg "-I"
+        cmd.arg opts.include_dirs[ii]
+        ii <- ii + 1
+
+    cmd.arg asm_path
+    cmd.arg rt_c_path
+    cmd.arg rt_lib_path
+    cmd.arg "-o"
+    cmd.arg out_path
+    appendLinkLibs @cmd opts
+    runToolCapture R @cmd "C compiler/linker failed"
+
+;;; Writes QBE IL and C11 runtime companion, runs `tess-qbe`/`qbe`, and links/archives into `out_path`.
+public compileQbeBuffers = fun
+    R: Region
+    qbe_il: ptr $Rq slice U8
+    runtime_c: ptr $Rr slice U8
+    out_path: ptr $Ro slice U8
+    opts: CompileOptions $Rc
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rq
+    /mem/Read Rr
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    ;; Ensure parent output directory exists
+    when proj/dirName out_path is val out_dir.
+        when out_dir.len > 0 and not /str/eql out_dir ".".
+            (/fs/mkdir R out_dir) catch ()
+
+    is_ssa_only = /str/endsWith out_path ".ssa"
+
+    ;; Determine `.ssa` path
+    ssa_path = local (/mem/ArrayList R U8).empty
+    defer ssa_path.deinit ()
+    if opts.emit_qbe_path is val eqp.
+        ssa_path.appendSlice eqp
+    else if is_ssa_only.
+        ssa_path.appendSlice out_path
+    else
+        ssa_path.appendSlice out_path
+        ssa_path.appendSlice ".ssa"
+
+    keep_ssa = opts.emit_qbe or is_ssa_only
+    defer when not keep_ssa. (/fs/remove R (ssa_path.slice ())) catch ()
+
+    when proj/dirName (ssa_path.slice ()) is val ssa_dir.
+        when ssa_dir.len > 0 and not /str/eql ssa_dir ".".
+            (/fs/mkdir R ssa_dir) catch ()
+
+    (/fs/writeBytes R (ssa_path.slice ()) qbe_il) catch do
+        return makeFailResult R "failed to write QBE IL (`.ssa`) file"
+
+    ;; Optional retained runtime C path (even for `.ssa` outputs if requested)
+    when opts.emit_rt_c_path is val rcp.
+        when proj/dirName rcp is val rcd.
+            when rcd.len > 0 and not /str/eql rcd ".".
+                (/fs/mkdir R rcd) catch ()
+        (/fs/writeBytes R rcp runtime_c) catch do
+            return makeFailResult R "failed to write runtime C companion file"
+
+    when is_ssa_only.
+        return (CompileResult R){ .ok = true }
+
+    ;; Determine companion C path
+    rt_c_path = local (/mem/ArrayList R U8).empty
+    defer rt_c_path.deinit ()
+    keep_rt_c = opts.emit_rt_c
+    if opts.emit_rt_c_path is val rcp2.
+        rt_c_path.appendSlice rcp2
+    else
+        rt_c_path.appendSlice out_path
+        rt_c_path.appendSlice ".tess_rt.c"
+        (/fs/writeBytes R (rt_c_path.slice ()) runtime_c) catch do
+            return makeFailResult R "failed to write temporary runtime C companion file"
+    defer when not keep_rt_c. (/fs/remove R (rt_c_path.slice ())) catch ()
+
+    ;; Run QBE: `<qbe_spec> -t <target_flag> -o <asm_path> <ssa_path>`
+    qbe_spec = local resolveQbeSpecWith R opts.use_embedded_qbe
+    defer qbe_spec.deinit ()
+
+    asm_path = local (/mem/ArrayList R U8).empty
+    defer asm_path.deinit ()
+    asm_path.appendSlice (ssa_path.slice ())
+    asm_path.appendSlice ".qbe.s"
+    defer (/fs/remove R (asm_path.slice ())) catch ()
+
+    qcmd = local qbe_spec.initCommand ()
+    defer qcmd.deinit ()
+    qcmd.arg "-t"
+    qcmd.arg (tgt/resolveQbeTargetFlag opts.target)
+    qcmd.arg "-o"
+    qcmd.arg (asm_path.slice ())
+    qcmd.arg (ssa_path.slice ())
+
+    qres = local runToolCapture R @qcmd "QBE compiler failed"
+    unless qres.ok. return qres
+    qres.deinit ()
+
+    ;; Run C compiler / linker / archiver with cached libtess_rt
+    cc_spec = local resolveTargetCc R opts.target
+    defer cc_spec.deinit ()
+    ar_spec = local resolveTargetAr R opts.target
+    defer ar_spec.deinit ()
+    is_pic = opts.kind == .shared_lib and not tgt/isWindowsResolved opts.target
+    if opts.kind == .static_lib.
+        rt_obj = local (/mem/ArrayList R U8).empty
+        defer rt_obj.deinit ()
+        rt_res = local ensureCachedRuntimeObj R opts @cc_spec false @rt_obj
+        unless rt_res.ok. return rt_res
+        rt_res.deinit ()
+        defer when opts.no_cache. (/fs/remove R (rt_obj.slice ())) catch ()
+        compileStaticLib R (asm_path.slice ()) (rt_c_path.slice ()) (rt_obj.slice ()) out_path opts @cc_spec @ar_spec
+    else
+        rt_lib = local (/mem/ArrayList R U8).empty
+        defer rt_lib.deinit ()
+        rt_res = local ensureCachedRuntimeLib R opts @cc_spec @ar_spec is_pic @rt_lib
+        unless rt_res.ok. return rt_res
+        rt_res.deinit ()
+        defer when opts.no_cache. (/fs/remove R (rt_lib.slice ())) catch ()
+        compileExeOrShared R (asm_path.slice ()) (rt_c_path.slice ()) (rt_lib.slice ()) out_path opts @cc_spec
+
+;;; Compiles sharded QBE IL buffers in parallel (`K` QBE workers + `rt.c` compile, then `K` parallel
+;;; assemblers, then one deterministic link in shard order `0 ..< K`).
+public compileQbeShards = fun
+    R: Region
+    qbe_shards: ptr $Rsh slice (/mem/ArrayList $Rbuf U8)
+    runtime_c: ptr $Rr slice U8
+    out_path: ptr $Ro slice U8
+    opts: CompileOptions $Rc
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rsh
+    /mem/Read Rbuf
+    /mem/Read Rr
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    when qbe_shards.len == 0.
+        return makeFailResult R "no QBE shards provided"
+    when qbe_shards.len == 1.
+        return compileQbeBuffers R (qbe_shards[0].slice ()) runtime_c out_path opts
+
+    when proj/dirName out_path is val out_dir.
+        when out_dir.len > 0 and not /str/eql out_dir ".".
+            (/fs/mkdir R out_dir) catch ()
+
+    ;; Optional retained runtime C path
+    when opts.emit_rt_c_path is val rcp.
+        when proj/dirName rcp is val rcd.
+            when rcd.len > 0 and not /str/eql rcd ".".
+                (/fs/mkdir R rcd) catch ()
+        (/fs/writeBytes R rcp runtime_c) catch do
+            return makeFailResult R "failed to write runtime C companion file"
+
+    rt_c_path = local (/mem/ArrayList R U8).empty
+    defer rt_c_path.deinit ()
+    keep_rt_c = opts.emit_rt_c
+    if opts.emit_rt_c_path is val rcp2.
+        rt_c_path.appendSlice rcp2
+    else
+        rt_c_path.appendSlice out_path
+        rt_c_path.appendSlice ".tess_rt.c"
+        (/fs/writeBytes R (rt_c_path.slice ()) runtime_c) catch do
+            return makeFailResult R "failed to write temporary runtime C companion file"
+    defer when not keep_rt_c. (/fs/remove R (rt_c_path.slice ())) catch ()
+
+    rt_obj_path = local (/mem/ArrayList R U8).empty
+    defer rt_obj_path.deinit ()
+    rt_obj_path.appendSlice out_path
+    rt_obj_path.appendSlice ".tess_rt.o"
+    defer (/fs/remove R (rt_obj_path.slice ())) catch ()
+
+    rt_log_path = local (/mem/ArrayList R U8).empty
+    defer rt_log_path.deinit ()
+    rt_log_path.appendSlice out_path
+    rt_log_path.appendSlice ".tess_rt.log"
+    defer (/fs/remove R (rt_log_path.slice ())) catch ()
+
+    k = qbe_shards.len
+    ssa_paths = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    defer cleanupPathList R @ssa_paths
+    asm_paths = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    defer cleanupPathList R @asm_paths
+    obj_paths = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    defer cleanupPathList R @obj_paths
+    log_paths = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    defer cleanupPathList R @log_paths
+
+    ssa_paths.ensureCapacity k
+    asm_paths.ensureCapacity k
+    obj_paths.ensureCapacity k
+    log_paths.ensureCapacity k
+    pi = local USize 0
+    while pi < k.
+        ssa_paths.append (makeShardPath R out_path pi ".ssa")
+        asm_paths.append (makeShardPath R out_path pi ".s")
+        obj_paths.append (makeShardPath R out_path pi ".o")
+        log_paths.append (makeShardPath R out_path pi ".log")
+        pi <- pi + 1
+
+    ;; Write all shard `.ssa` files
+    wi = local USize 0
+    while wi < k.
+        (/fs/writeBytes R (ssa_paths[wi].slice ()) (qbe_shards[wi].slice ())) catch do
+            return makeFailResult R "failed to write QBE IL shard (`.ssa`) file"
+        wi <- wi + 1
+
+    qbe_spec = local resolveQbeSpecWith R opts.use_embedded_qbe
+    defer qbe_spec.deinit ()
+    cc_spec = local resolveTargetCc R opts.target
+    defer cc_spec.deinit ()
+    ar_spec = local resolveTargetAr R opts.target
+    defer ar_spec.deinit ()
+
+    is_pic = opts.kind == .shared_lib and not tgt/isWindowsResolved opts.target
+    rt_lib = local (/mem/ArrayList R U8).empty
+    defer rt_lib.deinit ()
+    rt_res = local ensureCachedRuntimeLib R opts @cc_spec @ar_spec is_pic @rt_lib
+    unless rt_res.ok. return rt_res
+    rt_res.deinit ()
+    defer when opts.no_cache. (/fs/remove R (rt_lib.slice ())) catch ()
+
+    ;; Wave 1: Spawn `K` QBE workers + companion `rt.c -> rt.o` in parallel
+    qbe_target = tgt/resolveQbeTargetFlag opts.target
+    qbe_children = local (/mem/ArrayList R /process/Child).empty
+    defer qbe_children.deinit ()
+    qbe_children.ensureCapacity k
+
+    qi = local USize 0
+    while qi < k.
+        qcmd = local qbe_spec.initCommand ()
+        defer qcmd.deinit ()
+        qcmd.arg "-t"
+        qcmd.arg qbe_target
+        qcmd.arg "-o"
+        qcmd.arg (asm_paths[qi].slice ())
+        qcmd.arg (ssa_paths[qi].slice ())
+        ch = qcmd.spawnToFile (log_paths[qi].slice ()) catch do
+            reapChildren @qbe_children
+            return makeFailResult R "failed to spawn QBE compiler"
+        qbe_children.append ch
+        qi <- qi + 1
+
+    rt_cmd = local cc_spec.initCommand ()
+    defer rt_cmd.deinit ()
+    appendCompilerBase @rt_cmd opts
+    rt_cmd.arg "-std=c11"
+    rt_cmd.arg "-c"
+    ii = local USize 0
+    while ii < opts.include_dirs.len.
+        rt_cmd.arg "-I"
+        rt_cmd.arg opts.include_dirs[ii]
+        ii <- ii + 1
+    rt_cmd.arg (rt_c_path.slice ())
+    rt_cmd.arg "-o"
+    rt_cmd.arg (rt_obj_path.slice ())
+    rt_child = rt_cmd.spawnToFile (rt_log_path.slice ()) catch do
+        reapChildren @qbe_children
+        return makeFailResult R "failed to spawn C compiler for runtime companion"
+
+    first_qbe_fail : opt USize = local null
+    wqi = local USize 0
+    while wqi < k.
+        ec = (qbe_children[wqi].wait ()) catch I32 -1
+        when ec != 0 and first_qbe_fail == null.
+            first_qbe_fail <- wqi
+        wqi <- wqi + 1
+    rt_ec = (rt_child.wait ()) catch I32 -1
+    when first_qbe_fail is val fi.
+        return readLogFailResult R (log_paths[fi].slice ()) "QBE compiler failed"
+    when rt_ec != 0.
+        return readLogFailResult R (rt_log_path.slice ()) "C compiler failed on runtime companion"
+
+    ;; Wave 2: Spawn `K` assemblers (`s<i>.s -> s<i>.o`) in parallel
+    asm_children = local (/mem/ArrayList R /process/Child).empty
+    defer asm_children.deinit ()
+    asm_children.ensureCapacity k
+
+    ai = local USize 0
+    while ai < k.
+        acmd = local cc_spec.initCommand ()
+        defer acmd.deinit ()
+        appendCompilerBase @acmd opts
+        acmd.arg "-c"
+        acmd.arg (asm_paths[ai].slice ())
+        acmd.arg "-o"
+        acmd.arg (obj_paths[ai].slice ())
+        ch = acmd.spawnToFile (log_paths[ai].slice ()) catch do
+            reapChildren @asm_children
+            return makeFailResult R "failed to spawn assembler"
+        asm_children.append ch
+        ai <- ai + 1
+
+    first_asm_fail : opt USize = local null
+    wai = local USize 0
+    while wai < k.
+        ec = (asm_children[wai].wait ()) catch I32 -1
+        when ec != 0 and first_asm_fail == null.
+            first_asm_fail <- wai
+        wai <- wai + 1
+    when first_asm_fail is val fi.
+        return readLogFailResult R (log_paths[fi].slice ()) "assembler failed"
+
+    ;; Wave 3: Single deterministic link in shard order `0 ..< K`
+    linkObjectsExeOrShared R (obj_paths.slice ()) (rt_obj_path.slice ()) (rt_lib.slice ()) out_path opts @cc_spec
+
+private compileCStaticLib = fun
+    R: Region
+    c_path: ptr $Rcp slice U8
+    out_path: ptr $Ro slice U8
+    opts: CompileOptions $Rc
+    cc_spec: ptr $Rcc (ToolSpec R)
+    ar_spec: ptr $Rar (ToolSpec R)
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rcp
+    /mem/Read Ro
+    /mem/Read Rcc
+    /mem/Read Rar
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsWrite R
+    /process/Process R
+    /ctrl/Err
+].
+    obj0 = local (/mem/ArrayList R U8).empty
+    defer obj0.deinit ()
+    obj0.appendSlice out_path
+    obj0.appendSlice ".0.o"
+    defer (/fs/remove R (obj0.slice ())) catch ()
+
+    cmd0 = local cc_spec.initCommand ()
+    defer cmd0.deinit ()
+    appendCompilerBase @cmd0 opts
+    cmd0.arg "-c"
+    cmd0.arg "-std=c11"
+    ii = local USize 0
+    while ii < opts.include_dirs.len.
+        cmd0.arg "-I"
+        cmd0.arg opts.include_dirs[ii]
+        ii <- ii + 1
+    cmd0.arg c_path
+    cmd0.arg "-o"
+    cmd0.arg (obj0.slice ())
+    r0 = local runToolCapture R @cmd0 "C compiler failed"
+    unless r0.ok. return r0
+    r0.deinit ()
+
+    cmd_ar = local ar_spec.initCommand ()
+    defer cmd_ar.deinit ()
+    cmd_ar.arg "rcs"
+    cmd_ar.arg out_path
+    cmd_ar.arg (obj0.slice ())
+    runToolCapture R @cmd_ar "archiver (`ar`) failed"
+
+private compileCExeOrShared = fun
+    R: Region
+    c_path: ptr $Rcp slice U8
+    out_path: ptr $Ro slice U8
+    opts: CompileOptions $Rc
+    cc_spec: ptr $Rcc (ToolSpec R)
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rcp
+    /mem/Read Ro
+    /mem/Read Rcc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    is_win = tgt/isWindowsResolved opts.target
+    cmd = local cc_spec.initCommand ()
+    defer cmd.deinit ()
+    appendCompilerBase @cmd opts
+    cmd.arg "-std=c11"
+    if opts.kind == .shared_lib.
+        cmd.arg "-shared"
+        unless is_win. cmd.arg "-fPIC"
+    else
+        when tgt/resolvedOs opts.target == .linux. cmd.arg "-no-pie"
+        when is_win. cmd.arg "-Wl,--stack,16777216"
+    when is_win. cmd.arg "-static-libgcc"
+
+    ii = local USize 0
+    while ii < opts.include_dirs.len.
+        cmd.arg "-I"
+        cmd.arg opts.include_dirs[ii]
+        ii <- ii + 1
+
+    cmd.arg c_path
+    cmd.arg "-o"
+    cmd.arg out_path
+
+    li = local USize 0
+    while li < opts.lib_dirs.len.
+        cmd.arg "-L"
+        cmd.arg opts.lib_dirs[li]
+        li <- li + 1
+
+    links_wasmtime = local false
+    ki = local USize 0
+    while ki < opts.libs.len.
+        lib_name = opts.libs[ki]
+        when /str/eql lib_name "tess_wasmtime". links_wasmtime <- true
+        skip_win_unix_lib = is_win and (/str/eql lib_name "dl" or /str/eql lib_name "pthread" or /str/eql lib_name "m")
+        unless skip_win_unix_lib.
+            cmd.arg "-l"
+            cmd.arg lib_name
+        ki <- ki + 1
+
+    when is_win and links_wasmtime.
+        cmd.arg "-l"
+        cmd.arg "ws2_32"
+        cmd.arg "-l"
+        cmd.arg "bcrypt"
+        cmd.arg "-l"
+        cmd.arg "userenv"
+        cmd.arg "-l"
+        cmd.arg "ntdll"
+        cmd.arg "-l"
+        cmd.arg "advapi32"
+
+    when opts.link_cpp.
+        cmd.arg "-l"
+        cmd.arg (if tgt/resolvedOs opts.target == .macos. "c++" else "stdc++")
+
+    unless is_win.
+        cmd.arg "-lm"
+        cmd.arg "-lpthread"
+    runToolCapture R @cmd "C compiler/linker failed"
+
+;;; Writes C11 source and compiles/links/archives it into `out_path` via `$CC` (default `cc`).
+public compileCBuffer = fun
+    R: Region
+    c_src: ptr $Rs slice U8
+    out_path: ptr $Ro slice U8
+    opts: CompileOptions $Rc
+-> CompileResult R with [
+    /mem/Read Rc
+    /mem/Read Rs
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    when proj/dirName out_path is val out_dir.
+        when out_dir.len > 0 and not /str/eql out_dir ".".
+            (/fs/mkdir R out_dir) catch ()
+
+    is_c_only = /str/endsWith out_path ".c"
+
+    c_path = local (/mem/ArrayList R U8).empty
+    defer c_path.deinit ()
+    if opts.emit_c_path is val ecp.
+        c_path.appendSlice ecp
+    else if is_c_only.
+        c_path.appendSlice out_path
+    else
+        c_path.appendSlice out_path
+        c_path.appendSlice ".tess.c"
+
+    keep_c = opts.emit_c or is_c_only
+    defer when not keep_c. (/fs/remove R (c_path.slice ())) catch ()
+
+    when proj/dirName (c_path.slice ()) is val c_dir.
+        when c_dir.len > 0 and not /str/eql c_dir ".".
+            (/fs/mkdir R c_dir) catch ()
+
+    (/fs/writeBytes R (c_path.slice ()) c_src) catch do
+        return makeFailResult R "failed to write C11 (`.c`) file"
+
+    when is_c_only.
+        when opts.emit_c_path is val ecp2.
+            unless /str/eql ecp2 out_path.
+                (/fs/writeBytes R out_path c_src) catch do
+                    return makeFailResult R "failed to write output C11 (`.c`) file"
+        return (CompileResult R){ .ok = true }
+
+    cc_spec = local resolveTargetCc R opts.target
+    defer cc_spec.deinit ()
+    if opts.kind == .static_lib.
+        ar_spec = local resolveTargetAr R opts.target
+        defer ar_spec.deinit ()
+        compileCStaticLib R (c_path.slice ()) out_path opts @cc_spec @ar_spec
+    else
+        compileCExeOrShared R (c_path.slice ()) out_path opts @cc_spec
+
+;;; Generates a unique temporary file path under `$TMPDIR`/`$TEMP`/`$TMP` (or `/tmp`).
+public makeTempPath = fun R: Region, prefix: ptr 'Constant slice U8, seq: USize -> /mem/ArrayList R U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        tmp_dir = resolveTempDir ()
+        out.appendSlice (proj/trimTrailingSep tmp_dir)
+        out.append (U8 '/')
+        out.appendSlice prefix
+        ns = /instr/castWrap U64 (/host/clockNow ())
+        ent = /instr/castWrap U64 (/unsafe/eraseAction (/refl/bitCast USize @out))
+        qty/writeU64 @out ns
+        out.append (U8 '_')
+        qty/writeU64 @out (ent bxor (ns bshr 7))
+        out.append (U8 '_')
+        qty/writeUSize @out seq
+        out

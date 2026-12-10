@@ -1,0 +1,633 @@
+;;; `fmt`, `init`, `clean`, and `bindgen` CLI subcommand implementations
+
+dg = ~/core/diag
+sp = ~/core/span
+tgt = ~/core/target
+db = ~/core/db
+proj = ~/core/project
+ids = ~/core/ids
+elab = ~/sema/elab/elab
+fmt = ~/text/format
+cbind = ~/c/bindgen
+wbind = ~/wasm/bindgen
+cli = ~/driver/cli
+qty = ~/qbe/types
+
+private OwnedStr = fun R: Region -> Type.
+    /mem/ArrayList R U8
+
+private resolveAbsPath = fun R: Region, path: ptr $Rp slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        rp_opt : opt ptr R slice U8 = (/fs/realpath R path) catch null
+        when rp_opt is val rp.
+            defer /mem/free rp
+            return proj/normalizePath R rp
+        cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+        when cwd_opt is val cwd_p.
+            defer /mem/free cwd_p
+            return proj/resolveJoin R cwd_p path
+        proj/normalizePath R path
+
+private collectFmtPath = fun
+    path: ptr $Rp slice U8
+    out: ptr $Ro (/mem/ArrayList $R (OwnedStr R))
+-> () with [
+    /mem/Read Rp
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    st_opt : opt /fs/FileStat = (/fs/stat R path) catch null
+    if st_opt is val st, st.kind == .directory.
+        packed_opt : opt ptr R slice U8 = (/fs/readDirPacked R path) catch null
+        when packed_opt is val packed.
+            defer when packed.len > 0. /mem/free packed
+            it = local /fs/dirIter packed
+            while true.
+                name = it.next () orelse break
+                when name.len > 0 and not /str/eql name "." and not /str/eql name "..".
+                    child = local proj/resolveJoin R path name
+                    defer child.deinit ()
+                    cst_opt : opt /fs/FileStat = (/fs/stat R (child.slice ())) catch null
+                    when cst_opt is val cst.
+                        if cst.kind == .directory.
+                            collectFmtPath (child.slice ()) out
+                        else when cst.kind == .file and /str/endsWith (child.slice ()) ".tess".
+                            owned = local (/mem/ArrayList R U8).empty
+                            owned.appendSlice (child.slice ())
+                            out.append owned
+    else
+        owned = local (/mem/ArrayList R U8).empty
+        owned.appendSlice path
+        out.append owned
+
+private discoverManifestForCmd = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+-> opt (proj/Manifest R) with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    db/SourceLoader R
+    dg/DiagSink R
+    /ctrl/Err
+].
+    when opts.no_manifest. return null
+    manifest_path = local (/mem/ArrayList R U8).empty
+    defer manifest_path.deinit ()
+    has_manifest = local false
+    if opts.manifest_flag is val mf.
+        am = resolveAbsPath R mf
+        manifest_path <- am
+        has_manifest <- true
+    else
+        start_dir = local (/mem/ArrayList R U8).empty
+        defer start_dir.deinit ()
+        cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+        match cwd_opt.
+            val cp => do
+                defer /mem/free cp
+                start_dir.appendSlice cp
+            null => start_dir.append (U8 '.')
+        when proj/discover R (start_dir.slice ()) is val found.
+            manifest_path <- found
+            has_manifest <- true
+
+    unless has_manifest. return null
+    (proj/load R (manifest_path.slice ())) catch null
+
+private readAllStdin = fun R: Region -> /mem/ArrayList R U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        ok = local false
+        defer when not ok. out.deinit ()
+        chunk = local (array 4096 U8) undefined
+        while true.
+            n = /io/stdin.read chunk[0 ..< 4096]
+            when n == 0. break
+            out.appendSlice chunk[0 ..< n]
+        ok <- true
+        out
+
+public cmdFmt = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /host/Interop
+].
+    when opts.fmt_stdin.
+        in_opt : opt (/mem/ArrayList R U8) = (readAllStdin R) catch null
+        in_buf = local (in_opt orelse do
+            dg/renderPlainErrorWithOpts "io" "failed to read stdin" render_opts
+            return I32 2)
+        defer in_buf.deinit ()
+
+        fmt_opt : opt (/mem/ArrayList R U8) = (dg/suppressDiags R. fun (). fmt/formatSource R "<stdin>" (in_buf.slice ())) catch null
+        formatted = local (fmt_opt orelse do
+            dg/renderPlainErrorWithOpts "fmt" "failed to parse `<stdin>` for formatting" render_opts
+            return I32 1)
+        defer formatted.deinit ()
+
+        when opts.fmt_check.
+            return if /str/eql (in_buf.slice ()) (formatted.slice ()). I32 0 else I32 1
+        /io/stdout.writeAll (formatted.slice ())
+        return I32 0
+
+    files = local (/mem/ArrayList R (OwnedStr R)).empty
+    defer do
+        fsl = files.slice ()
+        fi = local USize 0
+        while fi < fsl.len.
+            fsl[fi].deinit ()
+            fi <- fi + 1
+        files.deinit ()
+
+    rc = (db/runDiskLoader R. fun ().
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+        dg/collectDiags R (@dlist). fun ().
+            tpaths = opts.test_paths.slice ()
+            if tpaths.len > 0.
+                pi = local USize 0
+                while pi < tpaths.len.
+                    collectFmtPath tpaths[pi] @files
+                    pi <- pi + 1
+            else
+                man_opt = discoverManifestForCmd opts
+                if man_opt is val m0.
+                    man = local m0
+                    defer man.deinit ()
+                    mp_owned = local (/mem/ArrayList R U8).empty
+                    mp_owned.appendSlice (man.manifest_path.slice ())
+                    files.append mp_owned
+                    when man.has_build_script.
+                        bs_dir = /fs/pathDirname (man.build_script.slice ())
+                        if not /str/eql bs_dir (man.root_dir.slice ()) and /fs/exists R bs_dir.
+                            collectFmtPath bs_dir @files
+                        else
+                            bs_owned = local (/mem/ArrayList R U8).empty
+                            bs_owned.appendSlice (man.build_script.slice ())
+                            files.append bs_owned
+                    collectFmtPath (man.src_dir.slice ()) @files
+                    tdir = local proj/resolveJoin R (man.root_dir.slice ()) "test"
+                    defer tdir.deinit ()
+                    when /fs/exists R (tdir.slice ()).
+                        collectFmtPath (tdir.slice ()) @files
+                else
+                    dg/renderPlainErrorWithOpts "cli" "no files provided and no `package.tess` found" render_opts
+                    return I32 2
+
+            changed = local USize 0
+            fsl = files.slice ()
+            fi = local USize 0
+            while fi < fsl.len.
+                fpath = fsl[fi].slice ()
+                orig_opt : opt ptr R slice U8 = (/fs/readFile R fpath) catch null
+                orig = orig_opt orelse do
+                    dg/renderSourceLoadErrorWithOpts R "io" "source file" fpath dg/SourceLoadError{ .kind = .io_read } render_opts true
+                    return I32 2
+                defer /mem/free orig
+
+                fmt_opt : opt (/mem/ArrayList R U8) = (fmt/formatSource R fpath orig) catch null
+                formatted = local (fmt_opt orelse do
+                    if sp/validateSourceBytes orig is val ve, ve.kind == .invalid_utf8.
+                        dg/renderSourceLoadErrorWithOpts R "fmt" "source file" fpath dg/SourceLoadError{
+                            .kind = .invalid_utf8
+                            .line = ve.line + 1
+                            .column = ve.column + 1
+                        } render_opts true
+                    else
+                        msg = local (/mem/ArrayList R U8).empty
+                        defer msg.deinit ()
+                        msg.appendSlice "failed to parse file '"
+                        msg.appendSlice fpath
+                        msg.appendSlice "' for formatting"
+                        dg/renderPlainFileErrorWithOpts "fmt" fpath 0 0 (msg.slice ()) render_opts true
+                    return I32 1)
+                defer formatted.deinit ()
+
+                if opts.fmt_stdout.
+                    /io/stdout.writeAll (formatted.slice ())
+                else when not /str/eql orig (formatted.slice ()).
+                    changed <- changed + 1
+                    if opts.fmt_check.
+                        /io/stderr.writeAll fpath
+                        /io/stderr.writeAll "\n"
+                    else
+                        (/fs/writeBytes R fpath (formatted.slice ())) catch do
+                            dg/renderPlainErrorWithOpts "io" "failed to write formatted file" render_opts
+                            return I32 2
+                fi <- fi + 1
+
+            when opts.fmt_check.
+                return if changed == 0. I32 0 else I32 1
+            I32 0) catch do
+                dg/renderPlainErrorWithOpts "fmt" "out of memory" render_opts
+                return I32 1
+    rc
+
+public cmdInit = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /host/Interop
+].
+    target_dir = opts.input_path orelse "."
+    rc = (do
+        unless /str/eql target_dir ".".
+            (/fs/mkdir R target_dir) catch do
+                dg/renderPlainErrorWithOpts "io" "failed to create target directory" render_opts
+                return I32 2
+
+        abs_dir = local resolveAbsPath R target_dir
+        defer abs_dir.deinit ()
+
+        pkg_name_buf = local (/mem/ArrayList R U8).empty
+        defer pkg_name_buf.deinit ()
+        if opts.init_name is val n.
+            pkg_name_buf.appendSlice n
+        else
+            bn = proj/baseName (abs_dir.slice ())
+            if bn.len > 0 and not /str/eql bn ".".
+                pkg_name_buf.appendSlice bn
+            else
+                pkg_name_buf.appendSlice "my_app"
+        pkg_name = pkg_name_buf.slice ()
+
+        manifest_path = local proj/resolveJoin R target_dir "package.tess"
+        defer manifest_path.deinit ()
+        src_dir = local proj/resolveJoin R target_dir "src"
+        defer src_dir.deinit ()
+        entry_fname = if opts.init_lib. "lib.tess" else "main.tess"
+        entry_path = local proj/resolveJoin R (src_dir.slice ()) entry_fname
+        defer entry_path.deinit ()
+        gi_path = local proj/resolveJoin R target_dir ".gitignore"
+        defer gi_path.deinit ()
+
+        unless opts.init_force.
+            when /fs/exists R (manifest_path.slice ()).
+                dg/renderPlainErrorWithOpts "init" "`package.tess` already exists (pass `--force` to overwrite)" render_opts
+                return I32 2
+            when /fs/exists R (entry_path.slice ()).
+                dg/renderPlainErrorWithOpts "init" "entry source file already exists (pass `--force` to overwrite)" render_opts
+                return I32 2
+
+        (/fs/mkdir R (src_dir.slice ())) catch do
+            dg/renderPlainErrorWithOpts "io" "failed to create `src` directory" render_opts
+            return I32 2
+
+        man_buf = local (/mem/ArrayList R U8).empty
+        defer man_buf.deinit ()
+        man_buf.appendSlice "{\n    .name = \""
+        pi_esc = local USize 0
+        while pi_esc < pkg_name.len.
+            ch = pkg_name[pi_esc]
+            if ch == '"'. man_buf.appendSlice "\\\""
+            else if ch == '\\'. man_buf.appendSlice "\\\\"
+            else if ch == '\n'. man_buf.appendSlice "\\n"
+            else if ch == '\r'. man_buf.appendSlice "\\r"
+            else if ch == '\t'. man_buf.appendSlice "\\t"
+            else when ch >= 0x20. man_buf.append ch
+            pi_esc <- pi_esc + 1
+        man_buf.appendSlice "\"\n    .version = \"0.1.0\"\n    .src = \"src\"\n    .entry = \""
+        if opts.init_lib. man_buf.appendSlice "src/lib.tess" else man_buf.appendSlice "src/main.tess"
+        man_buf.appendSlice "\"\n}\n"
+
+        entry_content : ptr 'Constant slice U8 = if opts.init_lib.
+            ";;; library entry module\n\npublic add = fun a: I32, b: I32 -> I32.\n    a + b\n\ntest add_basic = fun () -> () with [/ctrl/Err].\n    /testing/expectEqual 5 (add 2 3)\n"
+        else
+            ";;; application entry module\n\nadd = fun a: I32, b: I32 -> I32.\n    a + b\n\npublic main = fun () -> () with [/host/Interop].\n    /io/println \"Hello from Tess\"\n\ntest add_basic = fun () -> () with [/ctrl/Err].\n    /testing/expectEqual 5 (add 2 3)\n"
+
+        (/fs/writeBytes R (manifest_path.slice ()) (man_buf.slice ())) catch do
+            dg/renderPlainErrorWithOpts "io" "failed to write `package.tess`" render_opts
+            return I32 2
+        (/fs/writeBytes R (entry_path.slice ()) entry_content) catch do
+            dg/renderPlainErrorWithOpts "io" "failed to write entry source file" render_opts
+            return I32 2
+
+        gi_buf = local (/mem/ArrayList R U8).empty
+        defer gi_buf.deinit ()
+        existing_gi : opt ptr R slice U8 = (/fs/readFile R (gi_path.slice ())) catch null
+        has_out = local false
+        has_cache = local false
+        when existing_gi is val eg.
+            defer /mem/free eg
+            gi_buf.appendSlice eg
+            when eg.len > 0 and eg[eg.len - 1] != '\n'.
+                gi_buf.append '\n'
+            has_out <- /str/contains eg "tess-out/"
+            has_cache <- /str/contains eg ".tess-cache/"
+        unless has_out. gi_buf.appendSlice "tess-out/\n"
+        unless has_cache. gi_buf.appendSlice ".tess-cache/\n"
+        (/fs/writeBytes R (gi_path.slice ()) (gi_buf.slice ())) catch ()
+
+        /io/stdout.writeAll "Initialized Tess project `"
+        /io/stdout.writeAll pkg_name
+        /io/stdout.writeAll "` in "
+        /io/stdout.writeAll target_dir
+        /io/stdout.writeAll "\n"
+        I32 0) catch do
+            dg/renderPlainErrorWithOpts "init" "out of memory" render_opts
+            return I32 1
+    rc
+
+private removeTree = fun R: Region, path: ptr $Rp slice U8 -> Bool
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /fs/FsWrite R, /ctrl/Err].
+        /fs/removeTree R path
+
+public cmdClean = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /host/Interop
+].
+    rc = (db/runDiskLoader R. fun ().
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+        dg/collectDiags R (@dlist). fun ().
+            man_opt = discoverManifestForCmd opts
+            out_dir = local (/mem/ArrayList R U8).empty
+            defer out_dir.deinit ()
+            cache_dir = local (/mem/ArrayList R U8).empty
+            defer cache_dir.deinit ()
+            if man_opt is val m0.
+                man = local m0
+                defer man.deinit ()
+                out_dir.appendSlice (man.out_dir.slice ())
+                cd = local proj/resolveJoin R (man.root_dir.slice ()) ".tess-cache"
+                cache_dir <- cd
+            else
+                out_dir.appendSlice "tess-out"
+                cache_dir.appendSlice ".tess-cache"
+
+            removed = local USize 0
+            when /fs/exists R (out_dir.slice ()).
+                when removeTree R (out_dir.slice ()). removed <- removed + 1
+            when /fs/exists R (cache_dir.slice ()).
+                when removeTree R (cache_dir.slice ()). removed <- removed + 1
+
+            when opts.clean_all.
+                env_cache : opt ptr 'Constant slice U8 = (/host/envGet "TESS_CACHE_DIR") catch null
+                when env_cache is val ec, ec.len > 0.
+                    when not /str/eql ec (cache_dir.slice ()) and /fs/exists R ec.
+                        when removeTree R ec. removed <- removed + 1
+
+                gcache = local (/mem/ArrayList R U8).empty
+                defer gcache.deinit ()
+                xdg : opt ptr 'Constant slice U8 = (/host/envGet "XDG_CACHE_HOME") catch null
+                if xdg is val xd, xd.len > 0.
+                    gc = local proj/resolveJoin R xd "tess"
+                    gcache <- gc
+                else
+                    home : opt ptr 'Constant slice U8 = (/host/envGet "HOME") catch null
+                    if home is val hm, hm.len > 0.
+                        gc = local proj/resolveJoin R hm ".cache/tess"
+                        gcache <- gc
+                    else
+                        local_app : opt ptr 'Constant slice U8 = (/host/envGet "LOCALAPPDATA") catch null
+                        when local_app is val la, la.len > 0.
+                            gc = local proj/resolveJoin R la "tess/cache"
+                            gcache <- gc
+                when gcache.len () > 0.
+                    gs = gcache.slice ()
+                    same_env = match env_cache.
+                        val ec => /str/eql gs ec
+                        null => false
+                    when not /str/eql gs (cache_dir.slice ()) and not same_env and /fs/exists R gs.
+                        when removeTree R gs. removed <- removed + 1
+
+            unless opts.quiet.
+                if removed > 0.
+                    /io/stdout.writeAll "Cleaned "
+                    /io/stdout.writeUInt (U64 removed)
+                    if removed == 1.
+                        /io/stdout.writeAll " build/cache directory.\n"
+                    else
+                        /io/stdout.writeAll " build/cache directories.\n"
+                else
+                    /io/stdout.writeAll "Nothing to clean.\n"
+            I32 0) catch do
+                dg/renderPlainErrorWithOpts "clean" "out of memory" render_opts
+                return I32 1
+    rc
+
+private serializeComptimeTermToJson = fun
+    cdb: ptr $Rdb (db/CompilerDb $R)
+    term_id: ids/TermId
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> Bool with [
+    /mem/Read Rdb
+    /mem/Read R
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when cdb.pool.asString term_id is val s_id.
+        w = /io/arrayListWriter out
+        /json/writeStringBuf out (cdb.nameSlice s_id)
+        return true
+    when cdb.pool.asBool term_id is val bv.
+        out.appendSlice (if bv. "true" else "false")
+        return true
+    inner = local term_id
+    when cdb.pool.asOpApp term_id is val oa.
+        when oa.op == .construct and oa.args.len == 2.
+            inner <- oa.args[1]
+    when inner == cdb.pool.term_empty_row.
+        out.appendSlice "[]"
+        return true
+    match cdb.pool.getNode inner.
+        .array rng => do
+            elems = cdb.pool.getArgs rng
+            out.append (U8 '[')
+            i = local USize 0
+            while i < elems.len.
+                when i > 0. out.append (U8 ',')
+                unless serializeComptimeTermToJson cdb elems[i] out. return false
+                i <- i + 1
+            out.append (U8 ']')
+            true
+        .table td => do
+            when td.splice_count != 0. return false
+            ks = cdb.pool.getArgs td.keys
+            vs = cdb.pool.getArgs td.vals
+            w = /io/arrayListWriter out
+            out.append (U8 '{')
+            i = local USize 0
+            while i < ks.len.
+                when i > 0. out.append (U8 ',')
+                kstr = if cdb.pool.asIdent ks[i] is val kid.
+                    cdb.nameSlice kid
+                else if cdb.pool.asString ks[i] is val ksid.
+                    cdb.nameSlice ksid
+                else return false
+                /json/writeStringBuf out kstr
+                out.append (U8 ':')
+                unless serializeComptimeTermToJson cdb vs[i] out. return false
+                i <- i + 1
+            out.append (U8 '}')
+            true
+        _ => false
+
+public evalTessBindgenConfigToJson = fun
+    R: Region
+    cfg_path: ptr $Rp slice U8
+-> opt (/mem/ArrayList R U8) with [
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    ok = local false
+    defer when not ok. out.deinit ()
+
+    abs_p = local resolveAbsPath R cfg_path
+    defer abs_p.deinit ()
+
+    db/runDiskLoader R. fun ().
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+        dg/collectDiags R (@dlist). fun ().
+            m_db = local (db/CompilerDb R).init (tgt/hostNative ())
+            defer m_db.deinit ()
+            when proj/dirName (abs_p.slice ()) is val d.
+                m_db.setPackageRoot d
+            sid = (m_db.loadSource (abs_p.slice ())) catch return
+            norm = (elab/evaluateComptimeExpr R @m_db sid) catch return
+            when dlist.hasErrors (). return
+            when serializeComptimeTermToJson @m_db norm (@out).
+                ok <- true
+
+    if ok. out else null
+
+public cmdBindgen = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+].
+    input_path = opts.input_path orelse do
+        dg/renderPlainErrorWithOpts "cli" "`tessc bindgen` requires a `.h`/`.hpp` (or `.tess-abi.json`) input file" render_opts
+        return I32 2
+
+    is_c_header = /str/endsWith input_path ".h" or /str/endsWith input_path ".hpp"
+    unless is_c_header.
+        lang = wbind/parseLang opts.bindgen_lang orelse do
+            dg/renderPlainErrorWithOpts "cli" "invalid `--lang` for ABI bindgen (expected `zig`, `ts`, `c`, `rust`, or `tess`)" render_opts
+            return I32 2
+        wrc = (do
+            abi_opt : opt ptr R slice U8 = (/fs/readFile R input_path) catch null
+            abi_bytes = abi_opt orelse do
+                dg/renderSourceLoadErrorWithOpts R "io" "`.tess-abi.json` input file" input_path dg/SourceLoadError{ .kind = .io_read } render_opts true
+                return I32 2
+            defer /mem/free abi_bytes
+
+            wopts = (wbind/BindgenOptions 'Constant){
+                .types_import = opts.bindgen_types_import
+            }
+            gen_opt : opt (/mem/ArrayList R U8) = (wbind/generate R abi_bytes lang wopts) catch null
+            gen = local (gen_opt orelse do
+                dg/renderPlainErrorWithOpts "bindgen" "failed to generate bindings from `.tess-abi.json` (verify Schema v1 JSON)" render_opts
+                return I32 1)
+            defer gen.deinit ()
+
+            match opts.out_path.
+                null => /io/stdout.writeAll (gen.slice ())
+                val op => do
+                    if /str/eql op "-".
+                        /io/stdout.writeAll (gen.slice ())
+                    else
+                        when proj/dirName op is val od.
+                            when od.len > 0 and not /str/eql od ".".
+                                (/fs/mkdir R od) catch ()
+                        (/fs/writeBytes R op (gen.slice ())) catch do
+                            dg/renderPlainErrorWithOpts "io" "failed to write bindgen output file" render_opts
+                            return I32 2
+            I32 0) catch do
+                dg/renderPlainErrorWithOpts "bindgen" "out of memory" render_opts
+                return I32 1
+        return wrc
+
+    rc = (do
+        cfg_opt = local (null : opt ptr R slice U8)
+        cfg_tess_buf = local (/mem/ArrayList R U8).empty
+        defer cfg_tess_buf.deinit ()
+        defer when cfg_opt is val cb. /mem/free cb
+        when opts.bindgen_config_path is val cp.
+            if /str/endsWith cp ".tess".
+                unless /fs/exists R cp.
+                    dg/renderSourceLoadErrorWithOpts R "io" "bindgen config file" cp dg/SourceLoadError{ .kind = .io_read } render_opts true
+                    return I32 2
+                tjson_opt = evalTessBindgenConfigToJson R cp
+                tjson = tjson_opt orelse do
+                    msg = local (/mem/ArrayList R U8).empty
+                    defer msg.deinit ()
+                    msg.appendSlice "failed to evaluate `.tess` bindgen config table '"
+                    msg.appendSlice cp
+                    msg.append (U8 '\'')
+                    dg/renderPlainFileErrorWithOpts "bindgen" cp 0 0 (msg.slice ()) render_opts true
+                    return I32 2
+                cfg_tess_buf <- tjson
+            else
+                cb_opt : opt ptr R slice U8 = (/fs/readFile R cp) catch null
+                cb = cb_opt orelse do
+                    dg/renderSourceLoadErrorWithOpts R "io" "bindgen config file" cp dg/SourceLoadError{ .kind = .io_read } render_opts true
+                    return I32 2
+                cfg_opt <- cb
+
+        eff_cfg_json : opt ptr R slice U8 = if cfg_tess_buf.len () > 0. cfg_tess_buf.slice () else cfg_opt
+        bopts = (cbind/BindgenOptions R R R){
+            .include_dirs = opts.include_dirs.slice ()
+            .prefixes = opts.bindgen_prefixes.slice ()
+            .c_ptr_mode = opts.bindgen_c_ptr_mode
+            .c_string_mode = opts.bindgen_c_string_mode
+            .config_json = eff_cfg_json
+        }
+        gen_opt : opt (/mem/ArrayList R U8) = (cbind/generateFromHeader R input_path bopts) catch null
+        gen = local (gen_opt orelse do
+            dg/renderPlainErrorWithOpts "bindgen" "failed to generate Tess C bindings from header" render_opts
+            return I32 1)
+        defer gen.deinit ()
+
+        match opts.out_path.
+            null => /io/stdout.writeAll (gen.slice ())
+            val op => do
+                if /str/eql op "-".
+                    /io/stdout.writeAll (gen.slice ())
+                else
+                    when proj/dirName op is val od.
+                        when od.len > 0 and not /str/eql od ".".
+                            (/fs/mkdir R od) catch ()
+                    (/fs/writeBytes R op (gen.slice ())) catch do
+                        dg/renderPlainErrorWithOpts "io" "failed to write bindgen output file" render_opts
+                        return I32 2
+        I32 0) catch do
+            dg/renderPlainErrorWithOpts "bindgen" "out of memory" render_opts
+            return I32 1
+    rc

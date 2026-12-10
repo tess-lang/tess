@@ -1,0 +1,1582 @@
+;;; Core IR type, region, effect, attribute, and constant lowering to Runtime MIR
+
+ids = ~/core/ids
+sp = ~/core/span
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+irmod = ~/ir/module
+pre = ~/sema/prelude
+sem = ~/sema/tc/sem
+tc = ~/sema/tc/tc
+mids = ../ids
+mty = ../types
+mmod = ../module
+mver = ../verify
+lctx = ~/mir/lower/ctx
+
+public collapsePackTypeArray = fun pool: ptr $Rp (tir/TermPool $Rd), arr_term: ids/TermId -> ids/TermId
+    with [/mem/ReadWrite Rp, /mem/ReadWrite Rd, /mem/Alloc Rd, /ctrl/Err].
+        es = lctx/asClosedPack pool arr_term orelse return pool.builtinTerm .unit
+        when es.len == 0. return pool.builtinTerm .unit
+        ks = local (/mem/ArrayList Rd ids/TermId).empty
+        defer ks.deinit ()
+        i = local USize 0
+        while i < es.len.
+            ks.append (pool.makeIntI64 (/instr/castWrap I64 i))
+            i <- i + 1
+        ftbl = pool.makeTable (ks.slice ()) es
+        args = local (array 2 ids/TermId) [pool.term_empty_row, ftbl]
+        pool.makeBuiltinApp .struct_ty args[0 ..< 2]
+
+public isComptimeOnlyType = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+-> Bool with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    z = lo.tc.deepZonk ty_in
+    ty = tc/whnf lo.tc env depth z
+    match p.getNode ty.
+        .newtype_val nidx => isComptimeOnlyType lo env depth (p.getNewtype nidx).body
+        .fix _ => match lo.tc.unfoldFixNewtypeBody ty.
+            val body => isComptimeOnlyType lo env depth body
+            null => false
+        .pi pd => do
+            when (p.getFlags pd.result).index == 0.
+                res_w = tc/whnf lo.tc env depth (lo.tc.deepZonk pd.result)
+                when p.asBuiltinApp res_w is val rb.
+                    when rb.builtin == .variadic and rb.args.len == 1.
+                        pk = tc/whnf lo.tc env depth (lo.tc.deepZonk rb.args[0])
+                        when lctx/asClosedPack p pk != null.
+                            col = collapsePackTypeArray p pk
+                            return isComptimeOnlyType lo env depth col
+                return isComptimeOnlyType lo env depth res_w
+            false
+        .iface _ => true
+        .app ap => do
+            cal = tc/whnf lo.tc env depth ap.callee
+            match p.getNode cal.
+                .iface _ => true
+                _ => match p.asBuiltinApp ty.
+                    val ba => isComptimeOnlyBuiltin ba.builtin
+                    null => false
+        .builtin b => isComptimeOnlyBuiltin b
+        _ => false
+
+private isComptimeOnlyBuiltin = fun b: iop/Builtin -> Bool.
+    match b.
+        .ty | .region | .constraint | .interface_kind | .instance_kind | .effect_kind | .handler | .attr | .row | .table | .pack | .module_kind | .alignment | .layout | .source | .diagnostic | .symbol | .pattern | .variadic | .place => true
+        _ => false
+
+public piHasContParam = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+-> Bool with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    ty = tc/whnf lo.tc env depth (lo.tc.deepZonk ty_in)
+    pd = match p.getNode ty.
+        .pi d => d
+        _ => return false
+    itys = p.getArgs pd.input_types
+    ins = p.getArgs pd.inputs
+    eval_all = local (/mem/ArrayList Re ids/SemId).empty
+    defer eval_all.deinit ()
+    i = local USize 0
+    while i < ins.len.
+        part_env = lo.tc.sem_pool.pushFrame env (eval_all.slice ())
+        pty = tc/whnf lo.tc part_env (depth + 1) (lo.tc.deepZonk itys[i])
+        when p.asBuiltinApp pty is val ba.
+            when ba.builtin == .cont and ba.args.len == 2.
+                return true
+        eval_all.append (lo.tc.sem_pool.makeRigid depth (/instr/castWrap U32 i))
+        i <- i + 1
+    false
+
+private isCapabilityIface = fun lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl), iface_tid: ids/TermId, iidx: U32 -> Bool
+    with [/mem/Read Rl, /mem/Read Rdb, /mem/Read Rd].
+        prl = lctx/preludePtr lo
+        when iface_tid == prl.read_iface or iface_tid == prl.write_iface or iface_tid == prl.end_region_iface or iface_tid == prl.interop_iface or iface_tid == prl.transmute_iface.
+            return true
+        p = lctx/poolPtr lo
+        id = p.getIface iidx
+        nm = (lctx/internerPtr lo).get id.name
+        /str/eql nm "Read" or /str/eql nm "Write" or /str/eql nm "EndRegion" or /str/eql nm "Interop" or /str/eql nm "Transmute"
+
+public isCapabilityOrConstraintEffect = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    eff_in: ids/TermId
+-> Bool with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    eff = tc/whnf lo.tc env depth (lo.tc.deepZonk eff_in)
+    match p.getNode eff.
+        .iface iidx => do
+            id = p.getIface iidx
+            when id.kind == .constraint. return true
+            isCapabilityIface lo eff iidx
+        .bool_val _ => true
+        .app ap => do
+            when p.asOpApp eff is val oa.
+                when oa.op == .constrain_eq or oa.op == .constrain_sub_row or oa.op == .map_row.
+                    return true
+            cal = tc/whnf lo.tc env depth ap.callee
+            match p.getNode cal.
+                .iface iidx => do
+                    id = p.getIface iidx
+                    when id.kind == .constraint. return true
+                    isCapabilityIface lo cal iidx
+                _ => do
+                    ety = tc/whnf lo.tc env depth (tc/typeof lo.tc env depth eff)
+                    ety == p.builtinTerm .bool_ty or ety == p.builtinTerm .constraint
+        _ => false
+
+public extractUnwindPayload = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    eff_in: ids/TermId
+-> opt ids/TermId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    eff = tc/whnf lo.tc env depth (lo.tc.deepZonk eff_in)
+    match p.getNode eff.
+        .app ap => do
+            cal = tc/whnf lo.tc env depth ap.callee
+            match p.getNode cal.
+                .iface iidx => do
+                    prl = lctx/preludePtr lo
+                    id = p.getIface iidx
+                    nm = (lctx/internerPtr lo).get id.name
+                    when cal == prl.unwind_iface or /str/eql nm "Unwind".
+                        args = p.getArgs ap.args
+                        when args.len == 1. return args[0]
+                    null
+                _ => null
+        _ => null
+
+public unwrapNewtype = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+-> ids/TermId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    curr = local tc/whnf lo.tc env depth (lo.tc.deepZonk ty_in)
+    guard = local USize 0
+    while guard < 32.
+        match p.getNode curr.
+            .newtype_val nidx => do
+                curr <- tc/whnf lo.tc env depth (p.getNewtype nidx).body
+                guard <- guard + 1
+                continue
+            .fix _ => when lo.tc.unfoldFixNewtypeBody curr is val body.
+                curr <- tc/whnf lo.tc env depth body
+                guard <- guard + 1
+                continue
+            _ => ()
+        break
+    curr
+
+private isFrameOrStaticRegion = fun name: ptr $Rs slice U8 -> Bool with [/mem/Read Rs].
+    /str/eql name "Shared" or /str/eql name "Constant" or /str/startsWith name "Frame#"
+
+public lowerRegion = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    reg_in: ids/TermId
+-> mids/MemoryId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    reg = tc/whnf lo.tc env depth (lo.tc.deepZonk reg_in)
+    when reg == p.term_undef. return lo.mb.default_memory
+    when p.asOpApp reg is val oa.
+        when oa.op == .external_import and oa.args.len >= 3 and oa.args[2] == p.builtinTerm .region.
+            mod_nm = p.asIdent oa.args[0] orelse return lo.mb.default_memory
+            sym_nm = p.asIdent oa.args[1] orelse return lo.mb.default_memory
+            min_p = local U32 0
+            max_p_init : opt U32 = null
+            max_p = local max_p_init
+            when oa.args.len >= 4.
+                when p.asInt oa.args[3] is val iv.
+                    when iv >= 0 and iv <= 0xFFFFFFFF. min_p <- /instr/castWrap U32 iv
+            when oa.args.len >= 5.
+                when p.asInt oa.args[4] is val iv.
+                    when iv >= 0 and iv <= 0xFFFFFFFF. max_p <- /instr/castWrap U32 iv
+            return lo.mb.internImportedRegionMemory irmod/ExternalSpec{ .module_name = mod_nm, .symbol_name = sym_nm } min_p max_p
+    when p.asIdent reg is val nm.
+        s = (lctx/internerPtr lo).get nm
+        when isFrameOrStaticRegion s. return lo.mb.default_memory
+        return lo.mb.internRegionMemory nm
+    when p.asBuiltinApp reg is val ba.
+        when ba.builtin == .symbol and ba.args.len == 1.
+            when p.asIdent ba.args[0] is val nm.
+                s = (lctx/internerPtr lo).get nm
+                when isFrameOrStaticRegion s. return lo.mb.default_memory
+                return lo.mb.internRegionMemory nm
+    lo.mb.default_memory
+
+public isLocalFrameRegion = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    reg_in: ids/TermId
+    local_regions: ptr $Rlr slice ids/NameId
+-> Bool with [/mem/Read Rlr, ...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    when local_regions.len == 0. return false
+    p = lctx/poolPtr lo
+    reg = tc/whnf lo.tc env depth (lo.tc.deepZonk reg_in)
+    when p.asBuiltinApp reg is val ba.
+        when ba.builtin == .symbol and ba.args.len == 1.
+            when p.asIdent ba.args[0] is val nm.
+                i = local USize 0
+                while i < local_regions.len.
+                    when local_regions[i] == nm. return true
+                    i <- i + 1
+    false
+
+public isFrameRegion = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    reg_in: ids/TermId
+-> Bool with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    reg = tc/whnf lo.tc env depth (lo.tc.deepZonk reg_in)
+    when p.asBuiltinApp reg is val ba.
+        when ba.builtin == .symbol and ba.args.len == 1.
+            when p.asIdent ba.args[0] is val nm.
+                return /str/startsWith ((lctx/internerPtr lo).get nm) "Frame#"
+    false
+
+public checkNoEscape = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    ty: mids/MirTypeId
+    span: sp/Span
+    reason: ptr 'Constant slice U8
+-> () with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    when mver/typeContainsClosure Re @lo.mb ty.
+        lctx/fail lo span reason
+
+;;; Compute a canonical structural hash for a Core IR unwind payload type so distinct
+;;; `newtype`s and `range_int`s with identical lowered MIR types get distinct `EffectTag`s.
+private hashCoreUnwindTypeRec = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    guard: USize
+-> U64 with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    when guard >= 32. return /hash/fnv_offset
+    p = lctx/poolPtr lo
+    ty = tc/whnf lo.tc env depth (lo.tc.deepZonk ty_in)
+    h = local /hash/fnv_offset
+    match p.getNode ty.
+        .newtype_val nidx => do
+            nt = p.getNewtype nidx
+            h <- /hash/fnvMixU32 (/hash/fnvMixByte h 1) (U32 nt.id)
+            tas = p.getArgs nt.type_args
+            h <- /hash/fnvMixU32 h (/instr/castWrap U32 tas.len)
+            i = local USize 0
+            while i < tas.len.
+                h <- /hash/fnvMixU64 h (hashCoreUnwindTypeRec lo env depth tas[i] (guard + 1))
+                i <- i + 1
+            h
+        .fix fx => do
+            h <- /hash/fnvMixU32 (/hash/fnvMixByte h 2) fx.index
+            /hash/fnvMixU32 h (fx.group.raw ())
+        .builtin b => /hash/fnvMixU32 (/hash/fnvMixByte h 3) (U32 (U8 b))
+        .app ap => do
+            h <- /hash/fnvMixU64 (/hash/fnvMixByte h 4) (hashCoreUnwindTypeRec lo env depth ap.callee (guard + 1))
+            args = p.getArgs ap.args
+            h <- /hash/fnvMixU32 h (/instr/castWrap U32 args.len)
+            i = local USize 0
+            while i < args.len.
+                h <- /hash/fnvMixU64 h (hashCoreUnwindTypeRec lo env depth args[i] (guard + 1))
+                i <- i + 1
+            h
+        .int_val idx => do
+            v = p.getInt idx
+            h <- /hash/fnvMixByte h 5
+            h <- /hash/fnvMixU64 h (/instr/castWrap U64 v)
+            h <- /hash/fnvMixU64 h (/instr/castWrap U64 (v bshr 64))
+            h <- /hash/fnvMixU64 h (/instr/castWrap U64 (v bshr 128))
+            /hash/fnvMixU64 h (/instr/castWrap U64 (v bshr 192))
+        .bool_val bv => /hash/fnvMixByte (/hash/fnvMixByte h 6) (if bv. 1 else 0)
+        .ident nm => /hash/fnvMixU32 (/hash/fnvMixByte h 7) (U32 nm)
+        .table td => do
+            ks = p.getArgs td.keys
+            vs = p.getArgs td.vals
+            h <- /hash/fnvMixU32 (/hash/fnvMixByte h 8) (/instr/castWrap U32 ks.len)
+            i = local USize 0
+            while i < ks.len.
+                h <- /hash/fnvMixU64 h (hashCoreUnwindTypeRec lo env depth ks[i] (guard + 1))
+                h <- /hash/fnvMixU64 h (hashCoreUnwindTypeRec lo env depth vs[i] (guard + 1))
+                i <- i + 1
+            h
+        _ => /hash/fnvMixU32 (/hash/fnvMixByte h 9) (ty.raw ())
+
+public internCoreUnwindTag = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    core_pay_ty: ids/TermId
+    mir_pay_ty: mids/MirTypeId
+    span: sp/Span
+-> mids/TagId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    when mty/entryByteSize (lo.mb.getType mir_pay_ty) > 256.
+        lctx/fail lo span "unwind payload exceeds maximum 256-byte ceiling"
+    norm_core = tc/whnf lo.tc env depth (lo.tc.deepZonk core_pay_ty)
+    is_builtin_reject = norm_core == p.builtinTerm .unit
+    core_key = if is_builtin_reject. U64 0 else hashCoreUnwindTypeRec lo env depth norm_core 0
+    lo.mb.internUnwindTagKeyed mir_pay_ty core_key is_builtin_reject tm/invalid_name
+
+public lowerEffects = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    row_in: ids/TermId
+    span: sp/Span
+-> ids/IdRange with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    quoted = tc/quoteRow lo.tc env depth row_in
+    elems = match p.getNode quoted.
+        .row rd => lctx/asSet p rd.elements orelse return ids/empty_range
+        _ => return ids/empty_range
+
+    tags = local (/mem/ArrayList Re mids/TagId).empty
+    defer tags.deinit ()
+
+    i = local USize 0
+    while i < elems.len.
+        el = elems[i]
+        when isCapabilityOrConstraintEffect lo env depth el.
+            i <- i + 1
+            continue
+        when extractUnwindPayload lo env depth el is val pay_ty.
+            pay_tid = lowerType lo env depth pay_ty span
+            checkNoEscape lo pay_tid span "non-escaping stack-allocated closure cannot escape via '/ctrl/Unwind' payload"
+            tid = internCoreUnwindTag lo env depth pay_ty pay_tid span
+            seen = local false
+            j = local USize 0
+            while j < tags.len ().
+                when tags[j] == tid.
+                    seen <- true
+                    break
+                j <- j + 1
+            unless seen. tags.append tid
+            i <- i + 1
+            continue
+        ;; user-defined `.abort` effect operations (`-> Never`)
+        when lo.hooks is val h.
+            et_rng = h.collect_abort_effect_tags lo env depth el span
+            ets = lo.tag_lists.getSlice et_rng
+            k = local USize 0
+            while k < ets.len.
+                tid = ets[k]
+                seen = local false
+                j = local USize 0
+                while j < tags.len ().
+                    when tags[j] == tid.
+                        seen <- true
+                        break
+                    j <- j + 1
+                unless seen. tags.append tid
+                k <- k + 1
+        i <- i + 1
+
+    lo.tag_lists.appendSlice (tags.slice ())
+
+public rowMayUnwind = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    row_in: ids/TermId
+    span: sp/Span
+-> Bool with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    ths = lowerEffects lo env depth row_in span
+    when ths.len > 0. return true
+    p = lctx/poolPtr lo
+    quoted = tc/quoteRow lo.tc env depth row_in
+    elems = match p.getNode quoted.
+        .row rd => lctx/asSet p rd.elements orelse return false
+        _ => return false
+    i = local USize 0
+    while i < elems.len.
+        el = tc/whnf lo.tc env depth (lo.tc.deepZonk elems[i])
+        iface_opt : opt U32 = match p.getNode el.
+            .iface idx => idx
+            .app ap => match p.getNode (tc/whnf lo.tc env depth ap.callee).
+                .iface idx => idx
+                _ => null
+            _ => null
+        when iface_opt is val idx.
+            id = p.getIface idx
+            when id.kind == .effect_kind.
+                when lctx/asSet p id.resumptive is val rs.
+                    when rs.len > 0. return true
+        i <- i + 1
+    false
+
+private bitWidthU256 = fun u: U256 -> U32.
+    when u == 0. return 0
+    w3 = /instr/castWrap U64 (u bshr 192)
+    when w3 != 0. return 256 - /instr/castWrap U32 (/instr/clz U64 w3)
+    w2 = /instr/castWrap U64 (u bshr 128)
+    when w2 != 0. return 192 - /instr/castWrap U32 (/instr/clz U64 w2)
+    w1 = /instr/castWrap U64 (u bshr 64)
+    when w1 != 0. return 128 - /instr/castWrap U32 (/instr/clz U64 w1)
+    w0 = /instr/castWrap U64 u
+    64 - /instr/castWrap U32 (/instr/clz U64 w0)
+
+public computeRangeIntBits = fun lo_v: I256, hi_v: I256 -> U32.
+    if lo_v >= 0.
+        when hi_v == 0. return 1
+        bitWidthU256 (/instr/castWrap U256 hi_v)
+    else
+        neg_inv = /instr/castWrap U256 (bnot lo_v)
+        neg_bits = bitWidthU256 neg_inv
+        pos_bits = if hi_v <= 0. U32 0 else bitWidthU256 (/instr/castWrap U256 hi_v)
+        1 + (if neg_bits >= pos_bits. neg_bits else pos_bits)
+
+public intFitsIntType = fun iv: I256, it: mty/IntType -> Bool.
+    when it.bits == 0. return false
+    if not it.signed.
+        when iv < 0. return false
+        computeRangeIntBits iv iv <= U32 it.bits
+    else
+        when iv == 0. return true
+        if iv > 0. computeRangeIntBits iv iv + 1 <= U32 it.bits
+        else computeRangeIntBits iv iv <= U32 it.bits
+
+public rangeFitsIntType = fun lo_v: I256, hi_v: I256, it: mty/IntType -> Bool.
+    intFitsIntType lo_v it and intFitsIntType hi_v it
+
+public shrinkRangeInt = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    lo_v: I256
+    hi_v: I256
+    span: sp/Span
+-> mids/MirTypeId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    when lo_v > hi_v.
+        lctx/fail lo span "invalid empty range_int at runtime"
+    signed = lo_v < 0
+    req_bits = computeRangeIntBits lo_v hi_v
+    when req_bits > 256.
+        lctx/fail lo span "runtime range_int exceeds the 256-bit maximum"
+    when req_bits > 64.
+        lctx/warn lo span "runtime range_int shrinks to > 64 bits"
+    lo.mb.types.internInt signed (/instr/castWrap U16 req_bits)
+
+public AttrTarget = enum [/attr/backing U8] {
+    .ptr_tgt = 0
+    .slice_tgt = 1
+    .buffer_tgt = 2
+    .array_tgt = 3
+    .vec_tgt = 4
+    .struct_tgt = 5
+    .union_tgt = 6
+    .enum_tgt = 7
+}
+
+private attrTargetAllows = fun target: AttrTarget, ks: ptr $Rs slice U8 -> Bool with [/mem/Read Rs].
+    match target.
+        .ptr_tgt => /str/eql ks "align" or /str/eql ks "bitSize" or /str/eql ks "host"
+        .slice_tgt => /str/eql ks "sentinel" or /str/eql ks "bitSize"
+        .buffer_tgt => /str/eql ks "sentinel"
+        .array_tgt => /str/eql ks "sentinel" or /str/eql ks "align"
+        .vec_tgt => /str/eql ks "align"
+        .struct_tgt => /str/eql ks "bitpacked" or /str/eql ks "align" or /str/eql ks "std140" or /str/eql ks "std430" or /str/eql ks "scalar"
+        .union_tgt => /str/eql ks "tag" or /str/eql ks "align"
+        .enum_tgt => /str/eql ks "backing" or /str/eql ks "align"
+
+public ExtractedTypeAttrs = struct {
+    .align_override: opt iop/Alignment = null
+    .bit_size: opt U16 = null
+    .host: opt mty/HostBitLayout = null
+    .sentinel: opt mids/ConstId = null
+    .bitpacked: Bool = false
+    .layout_rule: mty/StructLayoutRule = .default
+    .tag: opt ids/TermId = null
+    .backing: opt ids/TermId = null
+}
+
+private resolveAlignAttr = fun pool: ptr $Rp (tir/TermPool $Rd), intn: ptr $Ri (/mem/StringInterner Rd), v: ids/TermId -> opt iop/Alignment
+    with [/mem/Read Rp, /mem/Read Ri, /mem/Read Rd].
+        match pool.getNode v.
+            .alignment a => return a
+            .table td => do
+                ks = pool.getArgs td.keys
+                i = local USize 0
+                while i < ks.len.
+                    when pool.asIdent ks[i] is val kn.
+                        when /str/eql (intn.get kn) "alignFwd".
+                            return iop/Alignment.fromByteUnits 4096
+                    i <- i + 1
+            _ => ()
+        when pool.asInt v is val iv.
+            when iv > 0 and iv <= 0x10000000.
+                b = /instr/castWrap U64 iv
+                when b band (b - 1) == 0.
+                    return iop/Alignment.fromByteUnits b
+        when pool.asBuiltinApp v is val ba.
+            when ba.builtin == .enumerant and ba.args.len == 1.
+                when pool.asIdent ba.args[0] is val en.
+                    when /str/eql (intn.get en) "page".
+                        return iop/Alignment.fromByteUnits 4096
+        null
+
+private resolveBitSizeAttr = fun pool: ptr $Rp (tir/TermPool $Rd), v: ids/TermId -> opt U16
+    with [/mem/Read Rp, /mem/Read Rd].
+        iv = pool.asInt v orelse return null
+        when iv <= 0 or iv > 65535. return null
+        /instr/castWrap U16 iv
+
+private resolveHostAttr = fun pool: ptr $Rp (tir/TermPool $Rd), v: ids/TermId -> opt mty/HostBitLayout
+    with [/mem/Read Rp, /mem/Read Rd].
+        arr = lctx/asArray pool v orelse return null
+        when arr.len != 2. return null
+        bo = pool.asInt arr[0] orelse return null
+        hs = pool.asInt arr[1] orelse return null
+        when bo < 0 or bo > 65535 or hs <= 0 or hs > 65535. return null
+        mty/HostBitLayout{
+            .bit_offset = /instr/castWrap U16 bo
+            .host_size = /instr/castWrap U16 hs
+        }
+
+private validateIntInPeerType = fun pool: ptr $Rp (tir/TermPool $Rd), v: I256, ty: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        ba = pool.asBuiltinApp ty orelse return true
+        match ba.builtin.
+            .bit_int => do
+                when ba.args.len < 2. return true
+                signed = pool.asBool ba.args[0] orelse return true
+                bits_i = pool.asInt ba.args[1] orelse return true
+                when bits_i <= 0 or bits_i > 256. return false
+                bits = /instr/castWrap U32 bits_i
+                if signed.
+                    when bits == 256. return true
+                    half : I256 = I256 1 bshl (bits - 1)
+                    v >= -half and v < half
+                else
+                    when v < 0. return false
+                    when bits == 256. return true
+                    when bits == 255. return true
+                    lim : I256 = I256 1 bshl bits
+                    v < lim
+            .range_int => do
+                when ba.args.len != 2. return true
+                lo = pool.asInt ba.args[0] orelse return true
+                hi = pool.asInt ba.args[1] orelse return true
+                v >= lo and v <= hi
+            _ => true
+
+private extractTypeAttrs = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    attr_val_in: ids/TermId
+    target: AttrTarget
+    sentinel_ty: opt mids/MirTypeId
+    span: sp/Span
+-> ExtractedTypeAttrs with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    interner = lctx/internerPtr lo
+    out = local ExtractedTypeAttrs{}
+    attr_val = tc/whnf lo.tc env depth (lo.tc.deepZonk attr_val_in)
+    when attr_val == p.term_err. lctx/fail lo span "invalid attribute row reached MIR lowering"
+    rd = match p.getNode attr_val. .row r => r; _ => lctx/fail lo span "non-concrete attribute row reached MIR lowering"
+    tails = lctx/asSet p rd.tails orelse /mem/emptySlice Rd ids/TermId
+    when tails.len != 0. lctx/fail lo span "unspecialized open attribute row reached MIR lowering"
+    elems = lctx/asSet p rd.elements orelse return out
+
+    seen = local (/mem/ArrayList Re ids/NameId).empty
+    defer seen.deinit ()
+
+    i = local USize 0
+    while i < elems.len.
+        norm_el = tc/whnf lo.tc env depth (lo.tc.deepZonk elems[i])
+        ba = p.asBuiltinApp norm_el orelse lctx/fail lo span "non-attribute element in type attribute row"
+        when ba.builtin != .attr or ba.args.len != 2.
+            lctx/fail lo span "non-attribute element in type attribute row"
+        kname = p.asIdent ba.args[0] orelse lctx/fail lo span "attribute key is not an identifier"
+        ks = interner.get kname
+        unless attrTargetAllows target ks.
+            lctx/fail lo span "attribute is not supported on this type target"
+        si = local USize 0
+        while si < seen.len ().
+            when seen[si] == kname. lctx/fail lo span "duplicate attribute in type attribute row"
+            si <- si + 1
+        seen.append kname
+
+        aval = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[1])
+        if /str/eql ks "align".
+            al = resolveAlignAttr p interner aval orelse lctx/fail lo span "invalid '/attr/align' value"
+            out.align_override <- al
+        else if /str/eql ks "bitSize".
+            bs = resolveBitSizeAttr p aval orelse lctx/fail lo span "invalid '/attr/bitSize' value"
+            when bs > lo.mb.target.layout.ptr_bits.
+                lctx/fail lo span "'/attr/bitSize' exceeds target pointer width"
+            out.bit_size <- bs
+        else if /str/eql ks "host".
+            hl = resolveHostAttr p aval orelse lctx/fail lo span "invalid '/attr/host' value"
+            out.host <- hl
+        else if /str/eql ks "sentinel".
+            out.sentinel <- lowerConstValueTyped lo env depth aval sentinel_ty span
+        else if /str/eql ks "bitpacked".
+            out.bitpacked <- (aval == p.term_true)
+        else if /str/eql ks "std140".
+            when aval == p.term_true. out.layout_rule <- .std140
+        else if /str/eql ks "std430".
+            when aval == p.term_true. out.layout_rule <- .std430
+        else if /str/eql ks "scalar".
+            when aval == p.term_true. out.layout_rule <- .scalar
+        else if /str/eql ks "tag".
+            out.tag <- aval
+        else when /str/eql ks "backing".
+            out.backing <- aval
+        i <- i + 1
+    out
+
+private termContainsFix = fun Re: Region, pool: ptr $Rp (tir/TermPool $Rd), root: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+        seen = local (/mem/HashMap Re U32 Bool).empty
+        defer seen.deinit ()
+        stack = local (/mem/ArrayList Re ids/TermId).empty
+        defer stack.deinit ()
+        stack.append root
+        while stack.len () > 0.
+            v = stack.pop () orelse break
+            when (match pool.getNode v. .fix _ => true; _ => false). return true
+            when seen.get (v.raw ()) != null. continue
+            seen.put (v.raw ()) true
+            match pool.getNode v.
+                .app ap => do
+                    stack.append ap.callee
+                    as = pool.getArgs ap.args
+                    i = local USize 0
+                    while i < as.len.
+                        stack.append as[i]
+                        i <- i + 1
+                .table td => do
+                    vs = pool.getArgs td.vals
+                    i = local USize 0
+                    while i < vs.len.
+                        stack.append vs[i]
+                        i <- i + 1
+                .array rng | .set rng => do
+                    es = pool.getArgs rng
+                    i = local USize 0
+                    while i < es.len.
+                        stack.append es[i]
+                        i <- i + 1
+                .pi pd => do
+                    its = pool.getArgs pd.input_types
+                    i = local USize 0
+                    while i < its.len.
+                        stack.append its[i]
+                        i <- i + 1
+                    stack.append pd.result
+                    stack.append pd.context
+                .row rd => do
+                    stack.append rd.elements
+                    stack.append rd.tails
+                .newtype_val nidx => stack.append (pool.getNewtype nidx).body
+                _ => ()
+        false
+
+private structContainsDirectSelf = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    fields: ids/IdRange
+    self_id: mids/MirTypeId
+-> Bool with [/mem/Read Rm, /mem/Read Rmod].
+    fs = m.types.getStructFields fields
+    i = local USize 0
+    while i < fs.len.
+        fty = fs[i].ty
+        when fty == self_id. return true
+        fe = m.getType fty
+        match fe.kind.
+            .array_ty a => when a.elem == self_id and a.len > 0. return true
+            .optional_ty o => when o.payload == self_id. return true
+            _ => ()
+        i <- i + 1
+    false
+
+private findRecNewtypePlaceholder = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    nt_id: ids/NewtypeId
+    ta: ptr $Ra slice ids/TermId
+    sa: ptr $Rb slice ids/TermId
+-> opt mids/MirTypeId with [
+    /mem/Read Ra
+    /mem/Read Rb
+    /mem/Read Rl
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Re
+].
+    es = lo.rec_nt_entries.slice ()
+    i = local USize 0
+    while i < es.len.
+        when es[i].nt_id == nt_id.
+            eta = lo.term_lists.getSlice es[i].type_args
+            esa = lo.term_lists.getSlice es[i].scope_args
+            when eta.len == ta.len and esa.len == sa.len.
+                ok = local true
+                j = local USize 0
+                while j < ta.len.
+                    when eta[j] != ta[j].
+                        ok <- false
+                        break
+                    j <- j + 1
+                k = local USize 0
+                while ok and k < sa.len.
+                    when esa[k] != sa[k].
+                        ok <- false
+                        break
+                    k <- k + 1
+                when ok. return es[i].result
+        i <- i + 1
+    null
+
+public lowerType = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    span: sp/Span
+-> mids/MirTypeId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    lowerTypeNamed lo env depth ty_in tm/invalid_name span
+
+public tryLowerType = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    span: sp/Span
+-> opt mids/MirTypeId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    prev = lo.suppress_diags
+    lo.suppress_diags <- true
+    defer lo.suppress_diags <- prev
+    lowerType lo env depth ty_in span catch null
+
+private mirTypeHasTailOpKeysRec = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    tid: mids/MirTypeId
+    visited: ptr $Rv (/mem/ArrayList Re mids/MirTypeId)
+-> Bool with [
+    /mem/Read Rl
+    /mem/Read Rm
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    vs = visited.slice ()
+    vi = local USize 0
+    while vi < vs.len.
+        when vs[vi] == tid. return false
+        vi <- vi + 1
+    visited.append tid
+
+    match (lo.mb.getType tid).kind.
+        .closure cl => do
+            when cl.tail_op_keys.len > 0. return true
+            ps = lo.mb.types.getTypeList cl.sig.params
+            i = local USize 0
+            while i < ps.len.
+                when mirTypeHasTailOpKeysRec lo ps[i] visited. return true
+                i <- i + 1
+            mirTypeHasTailOpKeysRec lo cl.sig.result visited
+        .fn_ref sig => do
+            ps = lo.mb.types.getTypeList sig.params
+            i = local USize 0
+            while i < ps.len.
+                when mirTypeHasTailOpKeysRec lo ps[i] visited. return true
+                i <- i + 1
+            mirTypeHasTailOpKeysRec lo sig.result visited
+        .ptr_ty pt => mirTypeHasTailOpKeysRec lo pt.pointee visited
+        .buffer_ty bt => mirTypeHasTailOpKeysRec lo bt.elem visited
+        .slice_ty st => mirTypeHasTailOpKeysRec lo st.elem visited
+        .array_ty at => mirTypeHasTailOpKeysRec lo at.elem visited
+        .optional_ty ot => mirTypeHasTailOpKeysRec lo ot.payload visited
+        .struct_ty st => do
+            fs = lo.mb.types.getStructFields st.fields
+            i = local USize 0
+            while i < fs.len.
+                when mirTypeHasTailOpKeysRec lo fs[i].ty visited. return true
+                i <- i + 1
+            false
+        .union_ty ut => do
+            uvs = lo.mb.types.getUnionVariants ut.variants
+            i = local USize 0
+            while i < uvs.len.
+                when mirTypeHasTailOpKeysRec lo uvs[i].ty visited. return true
+                i <- i + 1
+            false
+        .cont_ref ct => do
+            ps = lo.mb.types.getTypeList ct.params
+            i = local USize 0
+            while i < ps.len.
+                when mirTypeHasTailOpKeysRec lo ps[i] visited. return true
+                i <- i + 1
+            mirTypeHasTailOpKeysRec lo ct.result visited
+        _ => false
+
+private mirTypeHasTailOpKeys = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    tid: mids/MirTypeId
+-> Bool with [/mem/Read Rl, /mem/Read Rm, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+    match (lo.mb.getType tid).kind.
+        .closure cl => when cl.tail_op_keys.len > 0. return true
+        .unit | .never | .bool_ty | .int_ty _ | .float_ty _ | .vec_ty _ | .enum_ty _ | .exn_ref | .image2d | .sampler | .opaque_ty => return false
+        _ => ()
+    visited = local (/mem/ArrayList Re mids/MirTypeId).empty
+    defer visited.deinit ()
+    mirTypeHasTailOpKeysRec lo tid @visited
+
+public lowerTypeNamed = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    debug_name: ids/NameId
+    span: sp/Span
+-> mids/MirTypeId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    ai = env.active_instances
+    ai_vf = p.getFlags ai
+    ai_closed = ai_vf.index == 0 and ai_vf.level == 0 and ai_vf.meta == 0
+    vf_in = p.getFlags ty_in
+    is_fix_in = match p.getNode ty_in. .fix _ => true; _ => false
+    cacheable_in = lo.active_layout_rule == .default and ai_closed and not is_fix_in and vf_in.index == 0 and vf_in.level == 0 and vf_in.meta == 0
+    canon_ty_in = local ids/TermId.invalid
+    when cacheable_in.
+        when lctx/lookupLowerTypeCache lo ty_in ai debug_name is val cached. return cached
+        ct_in = lctx/canonicalizeFrameRegions lo ty_in
+        canon_ty_in <- ct_in
+        when ct_in != ty_in.
+            when lctx/lookupLowerTypeCache lo ct_in ai debug_name is val cached. return cached
+    z = lo.tc.deepZonk ty_in
+    ty = tc/whnf lo.tc env depth z
+    vf = p.getFlags ty
+    is_fix = match p.getNode ty. .fix _ => true; _ => false
+    cacheable = lo.active_layout_rule == .default and ai_closed and not is_fix and vf.index == 0 and vf.level == 0 and vf.meta == 0
+    canon_ty = local ids/TermId.invalid
+    when cacheable.
+        when ty != ty_in.
+            when lctx/lookupLowerTypeCache lo ty ai debug_name is val cached.
+                when cacheable_in.
+                    lctx/putLowerTypeCache lo ty_in ai debug_name cached
+                    when
+                        lo.active_placeholder_depth == 0
+                        not mirTypeHasTailOpKeys lo cached
+                        canon_ty_in != ty_in
+                    .
+                        lctx/putLowerTypeCache lo canon_ty_in ai debug_name cached
+                return cached
+        ct = if cacheable_in and ty == ty_in. canon_ty_in else lctx/canonicalizeFrameRegions lo ty
+        canon_ty <- ct
+        when ct != ty and ct != canon_ty_in.
+            when lctx/lookupLowerTypeCache lo ct ai debug_name is val cached.
+                lctx/putLowerTypeCache lo ty ai debug_name cached
+                when cacheable_in and ty != ty_in.
+                    lctx/putLowerTypeCache lo ty_in ai debug_name cached
+                    when
+                        lo.active_placeholder_depth == 0
+                        canon_ty_in != ty_in
+                        canon_ty_in != ct
+                    .
+                        lctx/putLowerTypeCache lo canon_ty_in ai debug_name cached
+                return cached
+    tid = lowerTypeNamedInner lo env depth ty debug_name span
+    when cacheable.
+        lctx/putLowerTypeCache lo ty ai debug_name tid
+        when cacheable_in and ty != ty_in.
+            lctx/putLowerTypeCache lo ty_in ai debug_name tid
+        when lo.active_placeholder_depth == 0 and not mirTypeHasTailOpKeys lo tid.
+            when canon_ty != ty.
+                lctx/putLowerTypeCache lo canon_ty ai debug_name tid
+            when cacheable_in and canon_ty_in != ty_in and canon_ty_in != canon_ty.
+                lctx/putLowerTypeCache lo canon_ty_in ai debug_name tid
+    tid
+
+private lowerTypeNamedInner = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ty: ids/TermId
+    debug_name: ids/NameId
+    span: sp/Span
+-> mids/MirTypeId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    prl = lctx/preludePtr lo
+    interner = lctx/internerPtr lo
+
+    ;; Special case: `/ctrl/Error` erases comptime `.tag: Symbol` and preserves `.msg: String`
+    when ty == prl.error_ty.
+        str_tid = lowerType lo env depth prl.string_ty span
+        fields = local ((array 1 mty/FieldInput) [
+            mty/FieldInput{ .name = interner.intern "msg", .ty = str_tid }
+        ])
+        return lo.mb.types.internStruct .standard fields[0 ..< 1] (interner.intern "Error")
+
+    match p.getNode ty.
+        .variable vd => do
+            if vd.scope == .meta.
+                lctx/fail lo span "unsolved metavariable survived into runtime type position"
+            else
+                lctx/fail lo span "unspecialized type variable survived into runtime type position"
+        .comp_err => lctx/fail lo span "compilation error type reached MIR lowering"
+        .undef => lo.mb.unit_ty
+        .newtype_val nidx => do
+            nt = p.getNewtype nidx
+            raw_ta = p.getArgs nt.type_args
+            raw_sa = p.getArgs nt.scope_args
+            when findRecNewtypePlaceholder lo nt.id raw_ta raw_sa is val ph. return ph
+            has_fix = match lo.term_contains_fix_cache.get (nt.body.raw ()).
+                val c => c
+                null => do
+                    r = termContainsFix Re p nt.body
+                    lo.term_contains_fix_cache.put (nt.body.raw ()) r
+                    r
+            when has_fix.
+                unwrapped = tc/whnf lo.tc env depth nt.body
+                ph = lo.mb.types.reservePlaceholder nt.name
+                lo.active_placeholder_depth <- lo.active_placeholder_depth + 1
+                defer lo.active_placeholder_depth <- lo.active_placeholder_depth - 1
+                lo.rec_nt_entries.append lctx/RecNewtypeEntry{
+                    .nt_id = nt.id
+                    .type_args = if raw_ta.len > 0. lo.term_lists.appendSlice raw_ta else ids/empty_range
+                    .scope_args = if raw_sa.len > 0. lo.term_lists.appendSlice raw_sa else ids/empty_range
+                    .result = ph
+                }
+                when p.asBuiltinApp unwrapped is val ba.
+                    when ba.builtin == .struct_ty and ba.args.len >= 2.
+                        st_d = buildStructData lo env depth ba.args span
+                        inps = local (/mem/ArrayList Re mty/FieldInput).empty
+                        defer inps.deinit ()
+                        copyFieldInputs lo st_d @inps
+                        comp = lo.mb.types.computeStructLayoutWithRule st_d.kind (inps.slice ()) st_d.align_override st_d.layout_rule
+                        when structContainsDirectSelf @lo.mb comp.fields ph.
+                            lctx/fail lo span "recursive type has infinite by-value size"
+                        lo.mb.types.fillPlaceholder ph (.struct_ty mty/StructType{
+                            .kind = st_d.kind
+                            .fields = comp.fields
+                            .align_override = st_d.align_override
+                            .layout_rule = st_d.layout_rule
+                        }) comp.layout nt.name
+                        return ph
+                    when ba.builtin == .union_ty and ba.args.len == 2.
+                        u_tid = lowerUnionType lo env depth ba.args nt.name span
+                        ue = lo.mb.getType u_tid
+                        lo.mb.types.fillPlaceholder ph ue.kind ue.layout nt.name
+                        return ph
+                inner_tid = lowerTypeNamed lo env depth unwrapped nt.name span
+                when inner_tid == ph. lctx/fail lo span "recursive type has infinite size"
+                ie = lo.mb.getType inner_tid
+                lo.mb.types.fillPlaceholder ph ie.kind ie.layout nt.name
+                return ph
+            lowerTypeNamed lo env depth nt.body nt.name span
+        .fix fx => do
+            when lo.rec_fix_placeholders.get (ty.raw ()) is val ph. return ph
+            rg = match p.getNode fx.group. .rec_group r => r; _ => lctx/fail lo span "malformed Fix in type position"
+            bods = p.getArgs rg.bodies
+            when USize fx.index >= bods.len. lctx/fail lo span "Fix index out of bounds"
+            raw_nt = match p.getNode bods[USize fx.index].
+                .newtype_val nidx => p.getNewtype nidx
+                _ => lctx/fail lo span "non-newtype recursive Fix in type position"
+            unfolded = lo.tc.unfoldFixNewtypeBody ty orelse lctx/fail lo span "non-newtype recursive Fix in type position"
+            unwrapped = tc/whnf lo.tc env depth unfolded
+            ph = lo.mb.types.reservePlaceholder raw_nt.name
+            lo.active_placeholder_depth <- lo.active_placeholder_depth + 1
+            defer lo.active_placeholder_depth <- lo.active_placeholder_depth - 1
+            lo.rec_fix_placeholders.put (ty.raw ()) ph
+            when p.asBuiltinApp unwrapped is val ba.
+                when ba.builtin == .struct_ty and ba.args.len >= 2.
+                    st_d = buildStructData lo env depth ba.args span
+                    inps = local (/mem/ArrayList Re mty/FieldInput).empty
+                    defer inps.deinit ()
+                    copyFieldInputs lo st_d @inps
+                    comp = lo.mb.types.computeStructLayoutWithRule st_d.kind (inps.slice ()) st_d.align_override st_d.layout_rule
+                    when structContainsDirectSelf @lo.mb comp.fields ph.
+                        lctx/fail lo span "recursive type has infinite by-value size"
+                    lo.mb.types.fillPlaceholder ph (.struct_ty mty/StructType{
+                        .kind = st_d.kind
+                        .fields = comp.fields
+                        .align_override = st_d.align_override
+                        .layout_rule = st_d.layout_rule
+                    }) comp.layout raw_nt.name
+                    return ph
+                when ba.builtin == .union_ty and ba.args.len == 2.
+                    u_tid = lowerUnionType lo env depth ba.args raw_nt.name span
+                    ue = lo.mb.getType u_tid
+                    lo.mb.types.fillPlaceholder ph ue.kind ue.layout raw_nt.name
+                    return ph
+            inner_tid = lowerTypeNamed lo env depth unwrapped raw_nt.name span
+            when inner_tid == ph. lctx/fail lo span "recursive type has infinite size"
+            ie = lo.mb.getType inner_tid
+            lo.mb.types.fillPlaceholder ph ie.kind ie.layout raw_nt.name
+            ph
+        .pi pd => lowerPiAsClosureType lo env depth pd span
+        .builtin _ | .app _ => do
+            ba = p.asBuiltinApp ty orelse lctx/fail lo span "unsupported type in runtime position"
+            lowerBuiltinType lo env depth ba debug_name span
+        _ => lctx/fail lo span "non-type value in runtime type position"
+
+public collapseVariadicType = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    span: sp/Span
+-> ids/TermId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    ty = tc/whnf lo.tc env depth (lo.tc.deepZonk ty_in)
+    when p.asBuiltinApp ty is val ba.
+        when ba.builtin == .variadic and ba.args.len == 1.
+            pk = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[0])
+            when lctx/asClosedPack p pk != null. return collapsePackTypeArray p pk
+            lctx/fail lo span "unspecialized variadic pack type reached runtime"
+    ty
+
+private lowerPiAsFnRefSig = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    pd: tm/PiData
+    span: sp/Span
+-> mids/MirTypeId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    ins = p.getArgs pd.inputs
+    itys = p.getArgs pd.input_types
+    params = local (/mem/ArrayList Re mids/MirTypeId).empty
+    defer params.deinit ()
+
+    i = local USize 0
+    while i < ins.len.
+        vd = p.asVar ins[i] orelse tm/VarData{}
+        stage = if vd.has_config. vd.stage else .runtime
+        norm_pty = tc/whnf lo.tc env depth (lo.tc.deepZonk itys[i])
+        handled_var = local false
+        when p.asBuiltinApp norm_pty is val vb.
+            when vb.builtin == .variadic and vb.args.len == 1.
+                pk = tc/whnf lo.tc env depth (lo.tc.deepZonk vb.args[0])
+                es = lctx/asClosedPack p pk orelse lctx/fail lo span "unspecialized variadic parameter pack cannot be lowered as thin function pointer"
+                j = local USize 0
+                while j < es.len.
+                    params.append (lowerType lo env depth es[j] span)
+                    j <- j + 1
+                handled_var <- true
+        unless handled_var.
+            when stage == .compilation or isComptimeOnlyType lo env depth norm_pty.
+                lctx/fail lo span "polymorphic/staged function type cannot be lowered as thin function pointer"
+            params.append (lowerType lo env depth norm_pty span)
+        i <- i + 1
+
+    has_tail_ops = local false
+    when lo.hooks is val h.
+        tops_rng = h.collect_tail_ops lo env depth pd.context span
+        when tops_rng.len > 0.
+            has_tail_ops <- true
+
+    can_unwind = rowMayUnwind lo env depth pd.context span or has_tail_ops
+    res_core = collapseVariadicType lo env depth pd.result span
+    res_tid = lowerType lo env depth res_core span
+    lo.mb.types.internFnRefEx (params.slice ()) res_tid can_unwind
+
+private lowerPiAsClosureType = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    pd: tm/PiData
+    span: sp/Span
+-> mids/MirTypeId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    ins = p.getArgs pd.inputs
+    itys = p.getArgs pd.input_types
+    params = local (/mem/ArrayList Re mids/MirTypeId).empty
+    defer params.deinit ()
+
+    i = local USize 0
+    while i < ins.len.
+        vd = p.asVar ins[i] orelse tm/VarData{}
+        stage = if vd.has_config. vd.stage else .runtime
+        norm_pty = tc/whnf lo.tc env depth (lo.tc.deepZonk itys[i])
+        handled_var = local false
+        when p.asBuiltinApp norm_pty is val vb.
+            when vb.builtin == .variadic and vb.args.len == 1.
+                pk = tc/whnf lo.tc env depth (lo.tc.deepZonk vb.args[0])
+                es = lctx/asClosedPack p pk orelse lctx/fail lo span "unspecialized variadic parameter pack cannot be lowered as runtime closure"
+                j = local USize 0
+                while j < es.len.
+                    params.append (lowerType lo env depth es[j] span)
+                    j <- j + 1
+                handled_var <- true
+        unless handled_var.
+            when stage == .compilation or isComptimeOnlyType lo env depth norm_pty.
+                lctx/fail lo span "polymorphic/staged function type cannot be used as a first-class runtime closure without specialization"
+            params.append (lowerType lo env depth norm_pty span)
+        i <- i + 1
+
+    res_core = collapseVariadicType lo env depth pd.result span
+    res_tid = lowerType lo env depth res_core span
+    lo.mb.types.internClosure (params.slice ()) res_tid lo.mb.default_memory
+
+private StructBuildData = struct {
+    .kind: mty/StructKind = .standard
+    .align_override: opt iop/Alignment = null
+    .layout_rule: mty/StructLayoutRule = .default
+    .names: ids/IdRange = ids/empty_range
+    .tys: ids/IdRange = ids/empty_range
+}
+
+private copyFieldInputs = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    st_d: StructBuildData
+    out: ptr $Ro (/mem/ArrayList Re mty/FieldInput)
+-> () with [/mem/Read Rl, /mem/ReadWrite Ro, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+    nms = lo.u32_lists.getSlice st_d.names
+    tys = lo.mir_ty_lists.getSlice st_d.tys
+    i = local USize 0
+    while i < tys.len.
+        out.append mty/FieldInput{ .name = ids/NameId nms[i], .ty = tys[i] }
+        i <- i + 1
+
+private buildStructData = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    args: ptr $Ra slice ids/TermId
+    span: sp/Span
+-> StructBuildData with [/mem/Read Ra, ...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    attrs = extractTypeAttrs lo env depth args[0] .struct_tgt null span
+    kind : mty/StructKind = if attrs.bitpacked. .bitpacked else .standard
+    eff_rule : mty/StructLayoutRule = if attrs.layout_rule != .default. attrs.layout_rule else lo.active_layout_rule
+    saved_rule = lo.active_layout_rule
+    lo.active_layout_rule <- eff_rule
+    defer lo.active_layout_rule <- saved_rule
+    ftbl_val = tc/whnf lo.tc env depth (lo.tc.deepZonk args[1])
+    td = match p.getNode ftbl_val. .table t => t; _ => lctx/fail lo span "struct field table is not concrete"
+    when td.splice_count != 0. lctx/fail lo span "struct field table is open"
+
+    ks = p.getArgs td.keys
+    vs = p.getArgs td.vals
+    nms = local (/mem/ArrayList Re U32).empty
+    defer nms.deinit ()
+    tys = local (/mem/ArrayList Re mids/MirTypeId).empty
+    defer tys.deinit ()
+    total_bits = local U64 0
+
+    i = local USize 0
+    while i < ks.len.
+        fty = lowerType lo env depth vs[i] span
+        when kind == .bitpacked.
+            fe = lo.mb.getType fty
+            unless mver/isBitpackedMirType fe.
+                lctx/fail lo span "field of bitpacked struct has incompatible type"
+            total_bits <- total_bits + fe.layout.size_bits
+            when total_bits > 256.
+                lctx/fail lo span "bitpacked struct exceeds maximum size of 256 bits"
+        nm = p.asIdent ks[i] orelse tm/invalid_name
+        nms.append (U32 nm)
+        tys.append fty
+        i <- i + 1
+
+    StructBuildData{
+        .kind = kind
+        .align_override = attrs.align_override
+        .layout_rule = eff_rule
+        .names = lo.u32_lists.appendSlice (nms.slice ())
+        .tys = lo.mir_ty_lists.appendSlice (tys.slice ())
+    }
+
+private isAutoEnumerant = fun pool: ptr $Rp (tir/TermPool $Rd), interner: ptr $Ri (/mem/StringInterner Rd), t: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Ri, /mem/Read Rd].
+        ba = pool.asBuiltinApp t orelse return false
+        when ba.builtin != .enumerant or ba.args.len != 1. return false
+        nm = pool.asIdent ba.args[0] orelse return false
+        /str/eql (interner.get nm) "auto"
+
+private lowerUnionType = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    args: ptr $Ra slice ids/TermId
+    debug_name: ids/NameId
+    span: sp/Span
+-> mids/MirTypeId with [/mem/Read Ra, ...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    interner = lctx/internerPtr lo
+    attrs = extractTypeAttrs lo env depth args[0] .union_tgt null span
+    vtbl_val = tc/whnf lo.tc env depth (lo.tc.deepZonk args[1])
+    td = match p.getNode vtbl_val. .table t => t; _ => lctx/fail lo span "union variant table is not concrete"
+    when td.splice_count != 0. lctx/fail lo span "union variant table is open"
+
+    tag_ty_init : opt mids/MirTypeId = null
+    tag_ty = local tag_ty_init
+    when attrs.tag is val tt_raw.
+        tt_norm = tc/whnf lo.tc env depth (lo.tc.deepZonk tt_raw)
+        resolved_tt = if isAutoEnumerant p interner tt_norm.
+            tc/synthesizeUnionTagEnum p vtbl_val orelse lctx/fail lo span "duplicate key in tagged union"
+        else tt_norm
+        lowered_tag = lowerType lo env depth resolved_tt span
+        when (match (lo.mb.getType lowered_tag).kind. .enum_ty _ => false; _ => true).
+            lctx/fail lo span "union tag type must be an enum"
+        tag_ty <- lowered_tag
+
+    ks = p.getArgs td.keys
+    vs = p.getArgs td.vals
+    uvs = local (/mem/ArrayList Re mty/UnionVariant).empty
+    defer uvs.deinit ()
+
+    i = local USize 0
+    while i < ks.len.
+        vty = lowerType lo env depth vs[i] span
+        vname = p.asIdent ks[i] orelse tm/invalid_name
+        has_tv = local false
+        tv = local I256 0
+        when tag_ty is val tt.
+            te = lo.mb.getType tt
+            match te.kind.
+                .enum_ty et => when vname != tm/invalid_name.
+                    evs = lo.mb.types.getEnumVariants et.variants
+                    ei = local USize 0
+                    while ei < evs.len.
+                        when evs[ei].name == vname.
+                            has_tv <- true
+                            tv <- evs[ei].value
+                            break
+                        ei <- ei + 1
+                _ => ()
+            unless has_tv. lctx/fail lo span "union variant does not exist in tag enum"
+        uvs.append mty/UnionVariant{
+            .name = vname
+            .ty = vty
+            .has_tag_value = has_tv
+            .tag_value = tv
+        }
+        i <- i + 1
+
+    lo.mb.types.internUnionAligned tag_ty (uvs.slice ()) attrs.align_override debug_name
+
+private lowerBuiltinType = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    ba: tir/BuiltinAppView Rd
+    debug_name: ids/NameId
+    span: sp/Span
+-> mids/MirTypeId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    interner = lctx/internerPtr lo
+    match ba.builtin.
+        .unit | .undef => lo.mb.unit_ty
+        .never => lo.mb.never_ty
+        .bool_ty => lo.mb.bool_ty
+        .image2d => lo.mb.types.internImage2D ()
+        .sampler => lo.mb.types.internSampler ()
+        .type_union => lctx/fail lo span "type union (A | B) cannot appear in a runtime position"
+        .type_inter => lctx/fail lo span "type intersection (A & B) cannot appear in a runtime position"
+        .any => lctx/fail lo span "'Any' cannot appear in a runtime position"
+        .ty | .region | .constraint | .interface_kind | .instance_kind | .effect_kind | .handler | .attr | .row | .table | .pack | .module_kind | .alignment | .layout | .source | .diagnostic | .symbol | .pattern | .variadic | .place =>
+            lctx/fail lo span "comptime-only type cannot appear in a runtime position"
+        .cont => lctx/fail lo span "one-shot continuation '/ctrl/Cont' cannot appear in a standalone runtime type"
+        .comp_err => lctx/fail lo span "compilation_error type cannot be lowered"
+        .bit_int => do
+            when ba.args.len < 2. lctx/fail lo span "malformed bit_int type"
+            sv = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[0])
+            bv = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[1])
+            signed = p.asBool sv orelse lctx/fail lo span "non-concrete signedness in bit_int"
+            bits_i = p.asInt bv orelse lctx/fail lo span "non-concrete width in bit_int"
+            when bits_i <= 0 or bits_i > 256. lctx/fail lo span "integer bit width outside 1..=256"
+            lo.mb.types.internInt signed (/instr/castWrap U16 bits_i)
+        .range_int => do
+            when ba.args.len != 2. lctx/fail lo span "malformed range_int type"
+            lov = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[0])
+            hiv = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[1])
+            when lov == p.term_err or hiv == p.term_err. lctx/fail lo span "range_int bounds overflowed 256 bits"
+            lo_i = p.asInt lov orelse lctx/fail lo span "non-concrete lower bound in range_int"
+            hi_i = p.asInt hiv orelse lctx/fail lo span "non-concrete upper bound in range_int"
+            shrinkRangeInt lo lo_i hi_i span
+        .bit_float => do
+            when ba.args.len != 1. lctx/fail lo span "malformed bit_float type"
+            bv = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[0])
+            bits_i = p.asInt bv orelse lctx/fail lo span "non-concrete width in bit_float"
+            ft : mty/FloatType = if bits_i == 16. .f16
+                else if bits_i == 32. .f32
+                else if bits_i == 64. .f64
+                else if bits_i == 128. .f128
+                else lctx/fail lo span "unsupported float bit width"
+            lo.mb.types.internFloat ft
+        .range_float => lo.mb.types.internFloat .f32
+        .ptr => do
+            when ba.args.len != 3. lctx/fail lo span "malformed ptr type"
+            memory = lowerRegion lo env depth ba.args[0]
+            attrs = extractTypeAttrs lo env depth ba.args[1] .ptr_tgt null span
+            pointee_raw = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[2])
+
+            ;; unwrap transparent newtype/Fix wrappers around unsized slice/buffer/opaque/fn_ref
+            dst_check = local pointee_raw
+            dst_env = local env
+            guard = local USize 0
+            while guard < 16.
+                match p.getNode dst_check.
+                    .fix fx => do
+                        rg = match p.getNode fx.group. .rec_group r => r; _ => break
+                        bods = p.getArgs rg.bodies
+                        when USize fx.index >= bods.len. break
+                        nt = match p.getNode bods[USize fx.index]. .newtype_val nidx => p.getNewtype nidx; _ => break
+                        dst_env <- lo.tc.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = dst_env.active_instances } dst_check
+                        dst_check <- tc/whnf lo.tc dst_env depth (lo.tc.deepZonk nt.body)
+                        guard <- guard + 1
+                        continue
+                    .newtype_val nidx => do
+                        dst_check <- tc/whnf lo.tc dst_env depth (lo.tc.deepZonk (p.getNewtype nidx).body)
+                        guard <- guard + 1
+                        continue
+                    _ => ()
+                break
+
+            when p.asBuiltinApp dst_check is val pb.
+                when pb.builtin == .slice and pb.args.len == 2.
+                    elem_tid = lowerType lo env depth pb.args[1] span
+                    s_attrs = extractTypeAttrs lo env depth pb.args[0] .slice_tgt elem_tid span
+                    return lo.mb.types.internSlice mty/SliceType{
+                        .memory = memory
+                        .elem = elem_tid
+                        .align_override = attrs.align_override
+                        .sentinel = s_attrs.sentinel
+                        .ptr_bit_size = attrs.bit_size
+                        .len_bit_size = s_attrs.bit_size
+                    }
+                when pb.builtin == .buffer and pb.args.len == 2.
+                    elem_tid = lowerType lo env depth pb.args[1] span
+                    b_attrs = extractTypeAttrs lo env depth pb.args[0] .buffer_tgt elem_tid span
+                    return lo.mb.types.internBuffer mty/BufferType{
+                        .memory = memory
+                        .elem = elem_tid
+                        .align_override = attrs.align_override
+                        .sentinel = b_attrs.sentinel
+                        .bit_size = attrs.bit_size
+                    }
+                when pb.builtin == .opaque_ty.
+                    when attrs.host != null. lctx/fail lo span "'/attr/host' cannot be used on a pointer to 'Opaque'"
+                    op_tid = lo.mb.types.internOpaque ()
+                    return lo.mb.types.internPtr mty/PtrType{
+                        .memory = memory
+                        .pointee = op_tid
+                        .align_override = attrs.align_override
+                        .bit_size = attrs.bit_size
+                        .host = null
+                    }
+
+            when p.getNode dst_check is .pi pd.
+                unless isFrameRegion lo env depth ba.args[0].
+                    when attrs.host != null. lctx/fail lo span "'/attr/host' cannot be used on a function pointer"
+                    when attrs.bit_size is val bs.
+                        when bs != lo.mb.target.layout.ptr_bits.
+                            lctx/fail lo span "non-native '/attr/bitSize' is not supported on function pointers"
+                    return lowerPiAsFnRefSig lo dst_env depth pd span
+
+            pointee_tid = lowerType lo env depth pointee_raw span
+            pt_bits = (lo.mb.getType pointee_tid).layout.size_bits
+            host_init : opt mty/HostBitLayout = null
+            host_lyt = local host_init
+            when attrs.host is val h.
+                when U64 h.bit_offset + pt_bits > U64 h.host_size * 8.
+                    lctx/fail lo span "'/attr/host' bit range exceeds host_size"
+                unless h.bit_offset == 0 and pt_bits % 8 == 0.
+                    host_lyt <- h
+            lo.mb.types.internPtr mty/PtrType{
+                .memory = memory
+                .pointee = pointee_tid
+                .align_override = attrs.align_override
+                .bit_size = attrs.bit_size
+                .host = host_lyt
+            }
+        .buffer => lctx/fail lo span "unsized 'buffer' type cannot be lowered directly (must be behind 'ptr')"
+        .slice => lctx/fail lo span "unsized 'slice' type cannot be lowered directly (must be behind 'ptr')"
+        .opaque_ty => lctx/fail lo span "unsized 'Opaque' type cannot be lowered directly (must be behind 'ptr')"
+        .array => do
+            when ba.args.len != 3. lctx/fail lo span "malformed array type"
+            lv = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[0])
+            li = p.asInt lv orelse lctx/fail lo span "non-concrete array length"
+            when li < 0. lctx/fail lo span "negative array length"
+            elem_tid = lowerType lo env depth ba.args[2] span
+            attrs = extractTypeAttrs lo env depth ba.args[1] .array_tgt elem_tid span
+            lo.mb.types.internArrayWithRule elem_tid (/instr/castWrap U64 li) attrs.sentinel attrs.align_override lo.active_layout_rule debug_name
+        .vec => do
+            when ba.args.len != 3. lctx/fail lo span "malformed vec type"
+            lv = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[0])
+            li = p.asInt lv orelse lctx/fail lo span "non-concrete vec length"
+            when li < 0 or li > 0xFFFFFFFF. lctx/fail lo span "invalid vec length"
+            attrs = extractTypeAttrs lo env depth ba.args[1] .vec_tgt null span
+            elem_tid = lowerType lo env depth ba.args[2] span
+            lo.mb.types.internVecWithRule elem_tid (/instr/castWrap U32 li) attrs.align_override lo.active_layout_rule debug_name
+        .optional => do
+            when ba.args.len != 1. lctx/fail lo span "malformed optional type"
+            inner_tid = lowerType lo env depth ba.args[0] span
+            allow_niche = match (lo.mb.getType inner_tid).kind.
+                .ptr_ty pt => (lo.mb.getMemory pt.memory).import_spec == null
+                .buffer_ty bt => (lo.mb.getMemory bt.memory).import_spec == null
+                _ => true
+            lo.mb.types.internOptionalWithRepr inner_tid allow_niche
+        .enum_ty => do
+            when ba.args.len != 2. lctx/fail lo span "malformed enum type"
+            attrs = extractTypeAttrs lo env depth ba.args[0] .enum_tgt null span
+            eb_init : opt mids/MirTypeId = null
+            exp_backing = local eb_init
+            when attrs.backing is val bt.
+                exp_backing <- lowerType lo env depth bt span
+            vtbl_val = tc/whnf lo.tc env depth (lo.tc.deepZonk ba.args[1])
+            td = match p.getNode vtbl_val. .table t => t; _ => lctx/fail lo span "enum variant table is not concrete"
+            when td.splice_count != 0. lctx/fail lo span "enum variant table is open"
+            ks = p.getArgs td.keys
+            vs = p.getArgs td.vals
+            variants = local (/mem/ArrayList Re mty/EnumVariant).empty
+            defer variants.deinit ()
+            next_val = local I256 0
+            i = local USize 0
+            while i < ks.len.
+                vn = tc/whnf lo.tc env depth vs[i]
+                disc = local I256 0
+                if p.asInt vn is val iv.
+                    when exp_backing == null and iv != I256 i.
+                        lctx/fail lo span "explicit enum discriminant requires '/attr/backing'"
+                    disc <- iv
+                    next_val <- iv + I256 1
+                else
+                    disc <- next_val
+                    next_val <- next_val + I256 1
+                when attrs.backing is val bt.
+                    bt_norm = tc/whnf lo.tc env depth bt
+                    unless validateIntInPeerType p disc bt_norm.
+                        lctx/fail lo span "enum discriminant does not fit in backing type"
+                pv = variants.slice ()
+                pi = local USize 0
+                while pi < pv.len.
+                    when pv[pi].value == disc. lctx/fail lo span "duplicate enum discriminant value"
+                    pi <- pi + 1
+                vnm = p.asIdent ks[i] orelse tm/invalid_name
+                variants.append mty/EnumVariant{ .name = vnm, .value = disc }
+                i <- i + 1
+            lo.mb.types.internEnumAligned exp_backing (variants.slice ()) attrs.align_override debug_name
+        .struct_ty => do
+            when ba.args.len < 2. lctx/fail lo span "malformed struct type"
+            st_d = buildStructData lo env depth ba.args span
+            inps = local (/mem/ArrayList Re mty/FieldInput).empty
+            defer inps.deinit ()
+            copyFieldInputs lo st_d @inps
+            lo.mb.types.internStructWithRule st_d.kind (inps.slice ()) st_d.align_override st_d.layout_rule debug_name
+        .union_ty => do
+            when ba.args.len != 2. lctx/fail lo span "malformed union type"
+            lowerUnionType lo env depth ba.args debug_name span
+        .enumerant => do
+            nm = if ba.args.len == 1. p.asIdent ba.args[0] orelse tm/invalid_name else tm/invalid_name
+            arr = local (array 1 mty/EnumVariant) [mty/EnumVariant{ .name = nm, .value = 0 }]
+            lo.mb.types.internEnum null arr[0 ..< 1] debug_name
+        .range => do
+            when ba.args.len != 1. lctx/fail lo span "malformed range type"
+            elem_tid = lowerType lo env depth ba.args[0] span
+            inps = local ((array 2 mty/FieldInput) [
+                mty/FieldInput{ .name = interner.intern "lo", .ty = elem_tid }
+                mty/FieldInput{ .name = interner.intern "hi", .ty = elem_tid }
+            ])
+            lo.mb.types.internStruct .standard inps[0 ..< 2] (interner.intern "Range")
+        .fun_ty => lctx/fail lo span "raw Builtin.fun type is not supported at runtime"
+
+public lowerConstValue = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    val_in: ids/TermId
+    span: sp/Span
+-> mids/ConstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    lowerConstValueTyped lo env depth val_in null span
+
+public lowerConstValueTyped = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    env: sem/Env
+    depth: U32
+    val_in: ids/TermId
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/ConstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    interner = lctx/internerPtr lo
+    v = tc/whnf lo.tc env depth (lo.tc.deepZonk val_in)
+    match p.getNode v.
+        .undef => lo.mb.addConstRaw .undef
+        .bool_val b => lo.mb.addConstRaw (.bool_val b)
+        .int_val idx => lo.mb.addConstInt (p.getInt idx)
+        .float_val idx => lo.mb.addConstFloat (p.getFloat idx)
+        .str_val sid => lctx/internStringSliceConst lo (interner.get sid)
+        .builtin b => do
+            when b == .unit. return lo.mb.addConstRaw .unit
+            lctx/fail lo span "cannot lower comptime builtin as constant"
+        .app _ => do
+            when p.asBuiltinApp v is val ba.
+                when ba.builtin == .enumerant and ba.args.len == 1.
+                    when p.asIdent ba.args[0] is val nm.
+                        when /str/eql (interner.get nm) "null".
+                            return lo.mb.addConstRaw .null_val
+                        when expected_ty is val et.
+                            eff_et = local et
+                            while true.
+                                match (lo.mb.getType eff_et).kind.
+                                    .optional_ty o => eff_et <- o.payload
+                                    _ => break
+                            match (lo.mb.getType eff_et).kind.
+                                .enum_ty e => do
+                                    evs = lo.mb.types.getEnumVariants e.variants
+                                    ei = local USize 0
+                                    while ei < evs.len.
+                                        when evs[ei].name == nm. return lo.mb.addConstInt evs[ei].value
+                                        ei <- ei + 1
+                                _ => ()
+                    return lo.mb.addConstInt 0
+            when p.asOpApp v is val oa.
+                when oa.op == .convert and oa.args.len == 2.
+                    dst_tid = lowerType lo env depth oa.args[0] span
+                    return lowerConstValueTyped lo env depth oa.args[1] dst_tid span
+                when oa.op == .construct and oa.args.len == 2.
+                    when lctx/asArray p oa.args[1] is val arr.
+                        target_tid = lowerType lo env depth oa.args[0] span
+                        te = lo.mb.getType target_tid
+                        ety : opt mids/MirTypeId = match te.kind.
+                            .array_ty a => a.elem
+                            .vec_ty vc => vc.elem
+                            _ => null
+                        elems = local (/mem/ArrayList Re mids/ConstId).empty
+                        defer elems.deinit ()
+                        i = local USize 0
+                        while i < arr.len.
+                            elems.append (lowerConstValueTyped lo env depth arr[i] ety span)
+                            i <- i + 1
+                        return lo.mb.addConstAggregate (elems.slice ())
+                    when p.getNode oa.args[1] is .table _.
+                        target_tid = lowerType lo env depth oa.args[0] span
+                        te = lo.mb.getType target_tid
+                        when te.kind is .struct_ty st.
+                            fs = lo.mb.types.getStructFields st.fields
+                            cfields = local (/mem/ArrayList Re mids/ConstId).empty
+                            defer cfields.deinit ()
+                            fi = local USize 0
+                            while fi < fs.len.
+                                key = if fs[fi].name != tm/invalid_name.
+                                    p.makeIdent fs[fi].name
+                                else
+                                    p.makeIntI64 (/instr/castWrap I64 fi)
+                                raw_fv = p.tableGet oa.args[1] key orelse lctx/fail lo span "missing field in constant struct"
+                                cfields.append (lowerConstValueTyped lo env depth raw_fv fs[fi].ty span)
+                                fi <- fi + 1
+                            return lo.mb.addConstAggregate (cfields.slice ())
+            lctx/fail lo span "non-constant expression in constant position"
+        _ => lctx/fail lo span "cannot lower expression as constant"

@@ -1,0 +1,859 @@
+;;; Lightweight RFC 8259 JSON scanner, flat single-deinit DOM (`Document R`),
+;;; and streaming JSON writer helpers over `/io/Out Tag`.
+;;;
+;;; ```tess
+;;; checkOk = fun R: Region, src: ptr $RS slice U8 -> Bool
+;;;     with [/mem/Read RS, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+;;;         doc = local /json/parse R src
+;;;         defer doc.deinit ()
+;;;         match doc.getField (doc.root ()) "ok".
+;;;             val id => doc.asBool id
+;;;             null => false
+;;; ```
+
+;;; RFC 8259 JSON lexical token discriminant.
+public TokenKind = enum {
+    ;;; Opening object brace (`{`).
+    .object_begin
+    ;;; Closing object brace (`}`).
+    .object_end
+    ;;; Opening array bracket (`[`).
+    .array_begin
+    ;;; Closing array bracket (`]`).
+    .array_end
+    ;;; Key-value separator colon (`:`).
+    .colon
+    ;;; Element separator comma (`,`).
+    .comma
+    ;;; Quoted JSON string token.
+    .string
+    ;;; JSON numeric literal token.
+    .number
+    ;;; JSON boolean `true` literal token.
+    .true
+    ;;; JSON boolean `false` literal token.
+    .false
+    ;;; JSON `null` literal token.
+    .null
+    ;;; End-of-input sentinel token.
+    .eof
+}
+
+;;; Zero-copy token produced by `Scanner R`.
+public Token = fun R: Region -> Type.
+    struct {
+        ;;; Lexical token kind.
+        .kind: TokenKind = .eof
+        ;;; Raw byte slice of the token (for `.string`, the unescaped content between quotes).
+        .raw: ptr R slice U8
+        ;;; Whether a `.string` token contains backslash escape sequences.
+        .has_escapes: Bool = false
+        ;;; Whether a `.number` token contains a fractional part or exponent.
+        .is_float: Bool = false
+    }
+
+private Span = struct {
+    .start: U32
+    .len: U32
+}
+
+private isJsonSpace = fun c: U8 -> Bool.
+    c == ' ' or c == '\t' or c == '\n' or c == '\r'
+
+private hexDigitVal = fun c: U8 -> opt U32.
+    if c >= '0' and c <= '9'. U32 (c - '0')
+    else if c >= 'a' and c <= 'f'. U32 (c - 'a') + 10
+    else if c >= 'A' and c <= 'F'. U32 (c - 'A') + 10
+    else null
+
+private parseHex4 = fun s: ptr $R slice U8, off: USize -> U32
+    with [/mem/Read R, /ctrl/Err].
+        /ctrl/assert 'InvalidJson (off + 4 <= s.len). "truncated \\uXXXX escape"
+        d0 = hexDigitVal s[off + 0] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape"
+        d1 = hexDigitVal s[off + 1] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape"
+        d2 = hexDigitVal s[off + 2] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape"
+        d3 = hexDigitVal s[off + 3] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape"
+        (d0 * 4096) + (d1 * 256) + (d2 * 16) + d3
+
+;;; Decode JSON string escape sequences (including `\uXXXX` and UTF-16 surrogate pairs) into `out`.
+public unescapeInto = fun ROut: Region, raw: ptr $RS slice U8, out: ptr $RO (/mem/ArrayList ROut U8) -> ()
+    with [/mem/Read RS, /mem/ReadWrite RO, /mem/ReadWrite ROut, /mem/Alloc ROut, /ctrl/Err].
+        i = local USize 0
+        while i < raw.len.
+            c = raw[i]
+            if c != '\\'.
+                out.append c
+                i <- i + 1
+            else
+                i <- i + 1
+                /ctrl/assert 'InvalidJson (i < raw.len). "unterminated escape in JSON string"
+                esc = raw[i]
+                i <- i + 1
+                if esc == '"'. out.append '"'
+                else if esc == '\\'. out.append '\\'
+                else if esc == '/'. out.append '/'
+                else if esc == 'b'. out.append 0x08
+                else if esc == 'f'. out.append 0x0C
+                else if esc == 'n'. out.append '\n'
+                else if esc == 'r'. out.append '\r'
+                else if esc == 't'. out.append '\t'
+                else if esc == 'u'.
+                    u1 = parseHex4 raw i
+                    i <- i + 4
+                    if /unicode/isHighSurrogate (/instr/castWrap U16 u1).
+                        /ctrl/assert 'InvalidJson (i + 6 <= raw.len). "missing low surrogate in \\u escape"
+                        /ctrl/assert 'InvalidJson (raw[i] == '\\' and raw[i + 1] == 'u').
+                            "expected \\u low surrogate"
+                        i <- i + 2
+                        u2 = parseHex4 raw i
+                        i <- i + 4
+                        cp = /unicode/decodeSurrogatePair (/instr/castWrap U16 u1) (/instr/castWrap U16 u2)
+                            orelse /ctrl/fail 'InvalidJson "invalid low surrogate range"
+                        /unicode/appendUtf8 out cp
+                    else
+                        /ctrl/assert 'InvalidJson (not /unicode/isLowSurrogate (/instr/castWrap U16 u1)).
+                            "unexpected lone low surrogate in \\u escape"
+                        /unicode/appendUtf8 out u1
+                else /ctrl/fail 'InvalidJson "unknown JSON escape sequence"
+
+;;; Zero-allocation streaming RFC 8259 JSON tokenizer over `ptr R slice U8`.
+public Scanner = fun R: Region -> Type.
+    Tok = Token R
+    newtype struct {
+        ;;; Underlying UTF-8 JSON input slice.
+        .src: ptr R slice U8
+        ;;; Current byte offset into `src`.
+        .pos: USize = 0
+    } with
+        ;;; Construct a scanner positioned at the start of `src`.
+        init = fun src: ptr R slice U8 -> Self.
+            { .src = src }
+
+        ;;; Advance past any leading RFC 8259 whitespace bytes.
+        skipWs = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Read R].
+            while self.pos < self.src.len, isJsonSpace self.src[self.pos].
+                self.pos <- self.pos + 1
+
+        ;;; Skip leading whitespace and return the next input byte, or `null` at end of input.
+        peekByte = fun self: ptr $R2 Self -> opt U8 with [/mem/ReadWrite R2, /mem/Read R].
+            self.skipWs ()
+            if self.pos >= self.src.len. null
+            else self.src[self.pos]
+
+        ;;; Scan and return the next lexical JSON token.
+        next = fun self: ptr $R2 Self -> Tok with [/mem/ReadWrite R2, /mem/Read R, /ctrl/Err].
+            self.skipWs ()
+            empty_sl = self.src[self.pos ..< self.pos]
+            when self.pos >= self.src.len.
+                return { .kind = .eof, .raw = empty_sl }
+
+            c = self.src[self.pos]
+            when c == '{'.
+                sl = self.src[self.pos ..< self.pos + 1]
+                self.pos <- self.pos + 1
+                return { .kind = .object_begin, .raw = sl }
+            when c == '}'.
+                sl = self.src[self.pos ..< self.pos + 1]
+                self.pos <- self.pos + 1
+                return { .kind = .object_end, .raw = sl }
+            when c == '['.
+                sl = self.src[self.pos ..< self.pos + 1]
+                self.pos <- self.pos + 1
+                return { .kind = .array_begin, .raw = sl }
+            when c == ']'.
+                sl = self.src[self.pos ..< self.pos + 1]
+                self.pos <- self.pos + 1
+                return { .kind = .array_end, .raw = sl }
+            when c == ':'.
+                sl = self.src[self.pos ..< self.pos + 1]
+                self.pos <- self.pos + 1
+                return { .kind = .colon, .raw = sl }
+            when c == ','.
+                sl = self.src[self.pos ..< self.pos + 1]
+                self.pos <- self.pos + 1
+                return { .kind = .comma, .raw = sl }
+
+            when c == '"'.
+                self.pos <- self.pos + 1
+                start = self.pos
+                has_esc = local false
+                loop do
+                    /ctrl/assert 'InvalidJson (self.pos < self.src.len). "unterminated JSON string"
+                    ch = self.src[self.pos]
+                    /ctrl/assert 'InvalidJson (ch >= 0x20). "unescaped control character in JSON string"
+                    when ch == '"'. break
+                    if ch == '\\'.
+                        has_esc <- true
+                        self.pos <- self.pos + 1
+                        /ctrl/assert 'InvalidJson (self.pos < self.src.len). "unterminated escape in JSON string"
+                        ec = self.src[self.pos]
+                        self.pos <- self.pos + 1
+                        if ec == '"' or ec == '\\' or ec == '/' or ec == 'b' or ec == 'f' or ec == 'n' or ec == 'r' or ec == 't'.
+                            ()
+                        else if ec == 'u'.
+                            _ = parseHex4 self.src self.pos
+                            self.pos <- self.pos + 4
+                        else
+                            /ctrl/fail 'InvalidJson "unknown JSON escape sequence"
+                    else
+                        self.pos <- self.pos + 1
+                raw = self.src[start ..< self.pos]
+                self.pos <- self.pos + 1
+                return { .kind = .string, .raw = raw, .has_escapes = has_esc }
+
+            when c == 't'.
+                /ctrl/assert 'InvalidJson (self.pos + 4 <= self.src.len). "unexpected token in JSON"
+                sl = self.src[self.pos ..< self.pos + 4]
+                /ctrl/assert 'InvalidJson (/mem/eql sl "true"). "expected 'true'"
+                self.pos <- self.pos + 4
+                return { .kind = .true, .raw = sl }
+
+            when c == 'f'.
+                /ctrl/assert 'InvalidJson (self.pos + 5 <= self.src.len). "unexpected token in JSON"
+                sl = self.src[self.pos ..< self.pos + 5]
+                /ctrl/assert 'InvalidJson (/mem/eql sl "false"). "expected 'false'"
+                self.pos <- self.pos + 5
+                return { .kind = .false, .raw = sl }
+
+            when c == 'n'.
+                /ctrl/assert 'InvalidJson (self.pos + 4 <= self.src.len). "unexpected token in JSON"
+                sl = self.src[self.pos ..< self.pos + 4]
+                /ctrl/assert 'InvalidJson (/mem/eql sl "null"). "expected 'null'"
+                self.pos <- self.pos + 4
+                return { .kind = .null, .raw = sl }
+
+            when c == '-' or /str/isDigit c.
+                start = self.pos
+                is_flt = local false
+                when c == '-'.
+                    self.pos <- self.pos + 1
+                    /ctrl/assert 'InvalidJson (self.pos < self.src.len). "expected digit after '-'"
+                first_d = self.src[self.pos]
+                /ctrl/assert 'InvalidJson (/str/isDigit first_d). "expected digit in JSON number"
+                if first_d == '0'.
+                    self.pos <- self.pos + 1
+                else
+                    while self.pos < self.src.len, /str/isDigit self.src[self.pos].
+                        self.pos <- self.pos + 1
+                when self.pos < self.src.len, self.src[self.pos] == '.'.
+                    is_flt <- true
+                    self.pos <- self.pos + 1
+                    /ctrl/assert 'InvalidJson (self.pos < self.src.len and /str/isDigit self.src[self.pos]).
+                        "expected digit after '.' in JSON number"
+                    while self.pos < self.src.len, /str/isDigit self.src[self.pos].
+                        self.pos <- self.pos + 1
+                when
+                    self.pos < self.src.len
+                    self.src[self.pos] == 'e' or self.src[self.pos] == 'E'
+                .
+                    is_flt <- true
+                    self.pos <- self.pos + 1
+                    when
+                        self.pos < self.src.len
+                        self.src[self.pos] == '+' or self.src[self.pos] == '-'
+                    .
+                        self.pos <- self.pos + 1
+                    /ctrl/assert 'InvalidJson (self.pos < self.src.len and /str/isDigit self.src[self.pos]).
+                        "expected digit in JSON exponent"
+                    while self.pos < self.src.len, /str/isDigit self.src[self.pos].
+                        self.pos <- self.pos + 1
+                return { .kind = .number, .raw = self.src[start ..< self.pos], .is_float = is_flt }
+
+            /ctrl/fail 'InvalidJson "unexpected character in JSON input"
+
+        ;;; Skip one complete JSON value iteratively without allocating.
+        skipValue = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Read R, /ctrl/Err].
+            ;; frame_kind: 0 = array, 1 = object; frame_state: 0 = first, 1 = expect_sep, 2 = expect_elem
+            frame_kind = local [U8 0] ** 64
+            frame_state = local [U8 0] ** 64
+            depth = local USize 0
+
+            t0 = self.next ()
+            match t0.kind.
+                .null | .true | .false | .string | .number => return
+                .array_begin => do
+                    frame_kind[0] <- 0
+                    frame_state[0] <- 0
+                    depth <- 1
+                .object_begin => do
+                    frame_kind[0] <- 1
+                    frame_state[0] <- 0
+                    depth <- 1
+                _ => /ctrl/fail 'InvalidJson "expected JSON value"
+
+            while depth > 0.
+                top = depth - 1
+                fk = frame_kind[top]
+                fs = frame_state[top]
+
+                if fk == 0.
+                    if fs == 1.
+                        match (self.next ()).kind.
+                            .comma => frame_state[top] <- 2
+                            .array_end => depth <- top
+                            _ => /ctrl/fail 'InvalidJson "expected ',' or ']' in JSON array"
+                    else
+                        match (self.next ()).kind.
+                            .array_end => do
+                                /ctrl/assert 'InvalidJson (fs == 0). "trailing comma in JSON array"
+                                depth <- top
+                            .null | .true | .false | .string | .number => frame_state[top] <- 1
+                            .array_begin => do
+                                /ctrl/assert 'MaxDepthExceeded (depth < 64). "JSON nesting exceeds maximum depth (64)"
+                                frame_state[top] <- 1
+                                frame_kind[depth] <- 0
+                                frame_state[depth] <- 0
+                                depth <- depth + 1
+                            .object_begin => do
+                                /ctrl/assert 'MaxDepthExceeded (depth < 64). "JSON nesting exceeds maximum depth (64)"
+                                frame_state[top] <- 1
+                                frame_kind[depth] <- 1
+                                frame_state[depth] <- 0
+                                depth <- depth + 1
+                            _ => /ctrl/fail 'InvalidJson "unexpected token in JSON array"
+                else
+                    if fs == 1.
+                        match (self.next ()).kind.
+                            .comma => frame_state[top] <- 2
+                            .object_end => depth <- top
+                            _ => /ctrl/fail 'InvalidJson "expected ',' or '}' in JSON object"
+                    else
+                        match (self.next ()).kind.
+                            .object_end => do
+                                /ctrl/assert 'InvalidJson (fs == 0). "trailing comma in JSON object"
+                                depth <- top
+                            .string => do
+                                /ctrl/assert 'InvalidJson ((self.next ()).kind == .colon). "expected ':' after JSON object key"
+                                match (self.next ()).kind.
+                                    .null | .true | .false | .string | .number => frame_state[top] <- 1
+                                    .array_begin => do
+                                        /ctrl/assert 'MaxDepthExceeded (depth < 64). "JSON nesting exceeds maximum depth (64)"
+                                        frame_state[top] <- 1
+                                        frame_kind[depth] <- 0
+                                        frame_state[depth] <- 0
+                                        depth <- depth + 1
+                                    .object_begin => do
+                                        /ctrl/assert 'MaxDepthExceeded (depth < 64). "JSON nesting exceeds maximum depth (64)"
+                                        frame_state[top] <- 1
+                                        frame_kind[depth] <- 1
+                                        frame_state[depth] <- 0
+                                        depth <- depth + 1
+                                    _ => /ctrl/fail 'InvalidJson "expected JSON value"
+                            _ => /ctrl/fail 'InvalidJson "expected string key or '}' in JSON object"
+
+;;; Construct a `Scanner R` over JSON byte slice `src`.
+public scanner = fun src: ptr $R slice U8 -> Scanner R.
+    (Scanner R).init src
+
+;;; Opaque handle indexing a value node inside a `Document R`.
+public NodeId = newtype U32 with
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+;;; Value kind of a parsed JSON DOM `Node`.
+public NodeKind = enum {
+    ;;; JSON `null` value.
+    .null
+    ;;; JSON boolean value.
+    .bool
+    ;;; JSON integer value stored in `i64_val` or `u64_val`.
+    .int
+    ;;; JSON floating-point value stored in `f64_val`.
+    .float
+    ;;; JSON string value referencing a range in `Document.strings`.
+    .string
+    ;;; JSON array value referencing a range in `Document.array_items`.
+    .array
+    ;;; JSON object value referencing a range in `Document.object_entries`.
+    .object
+}
+
+;;; Flat arena-stored JSON DOM value node inside `Document R`.
+public Node = struct {
+    ;;; Discriminant identifying which payload fields are active.
+    .kind: NodeKind = .null
+    ;;; Boolean payload when `kind` is `.bool`.
+    .bool_val: Bool = false
+    ;;; Whether an `.int` node stores an unsigned value in `u64_val` rather than `i64_val`.
+    .is_u64: Bool = false
+    ;;; Signed 64-bit integer payload when `kind` is `.int` and `is_u64` is `false`.
+    .i64_val: I64 = 0
+    ;;; Unsigned 64-bit integer payload when `kind` is `.int` and `is_u64` is `true`.
+    .u64_val: U64 = 0
+    ;;; Floating-point (`F64`) payload when `kind` is `.float`.
+    .f64_val: F64 = 0.0
+    ;;; Starting index into the document's string, array-item, or object-entry buffer.
+    .start: U32 = 0
+    ;;; Byte length for `.string` or element count for `.array` and `.object`.
+    .len: U32 = 0
+}
+
+;;; Key/value entry inside a parsed JSON object stored in `Document R`.
+public ObjectEntry = struct {
+    ;;; Starting byte offset of the unescaped key in `Document.strings`.
+    .key_start: U32 = 0
+    ;;; Byte length of the unescaped key in `Document.strings`.
+    .key_len: U32 = 0
+    ;;; Node handle of the entry's value.
+    .val_id: NodeId = NodeId 0
+}
+
+;;; Flat, single-deinit parsed JSON DOM allocated in region `R`.
+public Document = fun R: Region -> Type.
+    newtype struct {
+        ;;; Arena of all parsed JSON value nodes.
+        .nodes: /mem/ArrayList R Node = (/mem/ArrayList R Node).empty
+        ;;; Contiguous storage of child `NodeId` slices for all `.array` nodes.
+        .array_items: /mem/ArrayList R NodeId = (/mem/ArrayList R NodeId).empty
+        ;;; Contiguous storage of key/value entries for all `.object` nodes.
+        .object_entries: /mem/ArrayList R ObjectEntry = (/mem/ArrayList R ObjectEntry).empty
+        ;;; Contiguous UTF-8 byte buffer storing all unescaped strings and object keys.
+        .strings: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Handle of the document's root JSON value.
+        .root_id: NodeId = NodeId 0
+    } with
+        ;;; Empty unparsed document with no heap allocations.
+        empty = Self{}
+
+        ;;; Free all internal buffers owned by this document.
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/Alloc R].
+                self.nodes.deinit ()
+                self.array_items.deinit ()
+                self.object_entries.deinit ()
+                self.strings.deinit ()
+
+        ;;; Return the `NodeId` of the document's root value.
+        root = fun self: ptr $R2 Self -> NodeId with [/mem/Read R2].
+            self.root_id
+
+        ;;; Return the `Node` at `id`, unwinding `/ctrl/Err` if out of range.
+        getNode = fun self: ptr $R2 Self, id: NodeId -> Node with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            idx = /instr/castWrap USize (U32 id)
+            self.nodes.get idx catch /ctrl/fail 'InvalidIndex "invalid JSON NodeId"
+
+        ;;; Return the `NodeKind` of node `id`.
+        kind = fun self: ptr $R2 Self, id: NodeId -> NodeKind with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            (self.getNode id).kind
+
+        ;;; Return `true` if node `id` is JSON `null`.
+        isNull = fun self: ptr $R2 Self, id: NodeId -> Bool with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            (self.getNode id).kind == .null
+
+        ;;; Return the `Bool` value of node `id`, unwinding `/ctrl/Err` on type mismatch.
+        asBool = fun self: ptr $R2 Self, id: NodeId -> Bool with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = self.getNode id
+            /ctrl/assert 'TypeMismatch (n.kind == .bool). "JSON node is not a boolean"
+            n.bool_val
+
+        ;;; Return the signed `I64` value of node `id`, unwinding `/ctrl/Err` on type mismatch or overflow.
+        asI64 = fun self: ptr $R2 Self, id: NodeId -> I64 with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = self.getNode id
+            /ctrl/assert 'TypeMismatch (n.kind == .int). "JSON node is not an integer"
+            /ctrl/assert 'RangeError (not n.is_u64). "JSON integer exceeds I64 range"
+            n.i64_val
+
+        ;;; Return the unsigned `U64` value of node `id`, unwinding `/ctrl/Err` on type mismatch or negative value.
+        asU64 = fun self: ptr $R2 Self, id: NodeId -> U64 with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = self.getNode id
+            /ctrl/assert 'TypeMismatch (n.kind == .int). "JSON node is not an integer"
+            when n.is_u64. return n.u64_val
+            /ctrl/assert 'RangeError (n.i64_val >= 0). "JSON integer is negative"
+            /instr/castWrap U64 n.i64_val
+
+        ;;; Return the `F64` numeric value of node `id` (converting integers), unwinding `/ctrl/Err` on type mismatch.
+        asF64 = fun self: ptr $R2 Self, id: NodeId -> F64 with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = self.getNode id
+            if n.kind == .float. n.f64_val
+            else if n.kind == .int.
+                if n.is_u64. /instr/intToFloat F64 n.u64_val
+                else /instr/intToFloat F64 n.i64_val
+            else /ctrl/fail 'TypeMismatch "JSON node is not a number"
+
+        ;;; Return the unescaped UTF-8 string slice of node `id`, unwinding `/ctrl/Err` on type mismatch.
+        asStr = fun self: ptr $R2 Self, id: NodeId -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = self.getNode id
+            /ctrl/assert 'TypeMismatch (n.kind == .string). "JSON node is not a string"
+            all = self.strings.slice ()
+            s = /instr/castWrap USize n.start
+            l = /instr/castWrap USize n.len
+            all[s ..< s + l]
+
+        ;;; Return the number of elements in array node `id`.
+        arrayLen = fun self: ptr $R2 Self, id: NodeId -> USize with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = self.getNode id
+            /ctrl/assert 'TypeMismatch (n.kind == .array). "JSON node is not an array"
+            /instr/castWrap USize n.len
+
+        ;;; Return the child `NodeId` at `index` in array node `id`.
+        arrayGet = fun self: ptr $R2 Self, id: NodeId, index: USize -> NodeId with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = self.getNode id
+            /ctrl/assert 'TypeMismatch (n.kind == .array). "JSON node is not an array"
+            l = /instr/castWrap USize n.len
+            /ctrl/assert 'IndexOutOfBounds (index < l). "JSON array index out of bounds"
+            s = /instr/castWrap USize n.start
+            self.array_items.get (s + index) catch unreachable
+
+        ;;; Return the number of key/value entries in object node `id`.
+        objectLen = fun self: ptr $R2 Self, id: NodeId -> USize with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = self.getNode id
+            /ctrl/assert 'TypeMismatch (n.kind == .object). "JSON node is not an object"
+            /instr/castWrap USize n.len
+
+        ;;; Return the unescaped UTF-8 key slice for an `ObjectEntry`.
+        entryKey = fun self: ptr $R2 Self, entry: ObjectEntry -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            all = self.strings.slice ()
+            s = /instr/castWrap USize entry.key_start
+            l = /instr/castWrap USize entry.key_len
+            all[s ..< s + l]
+
+        ;;; Return the `ObjectEntry` at `index` in object node `id`.
+        objectEntry = fun self: ptr $R2 Self, id: NodeId, index: USize -> ObjectEntry with [
+            /mem/Read R2
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = self.getNode id
+            /ctrl/assert 'TypeMismatch (n.kind == .object). "JSON node is not an object"
+            l = /instr/castWrap USize n.len
+            /ctrl/assert 'IndexOutOfBounds (index < l). "JSON object entry index out of bounds"
+            s = /instr/castWrap USize n.start
+            self.object_entries.get (s + index) catch unreachable
+
+        ;;; Look up `key` in object node `obj_id` and return its value `NodeId`, or `null` if absent.
+        getField = fun self: ptr $R2 Self, obj_id: NodeId, key: ptr $RK slice U8 -> opt NodeId
+            with [/mem/Read R2, /mem/Read R, /mem/Read RK, /ctrl/Err].
+                n = self.getNode obj_id
+                /ctrl/assert 'TypeMismatch (n.kind == .object). "JSON node is not an object"
+                s = /instr/castWrap USize n.start
+                l = /instr/castWrap USize n.len
+                all_str = self.strings.slice ()
+                i = local USize 0
+                while i < l.
+                    e = self.object_entries.get (s + i) catch unreachable
+                    ks = /instr/castWrap USize e.key_start
+                    kl = /instr/castWrap USize e.key_len
+                    when /mem/eql all_str[ks ..< ks + kl] key.
+                        return e.val_id
+                    i <- i + 1
+                null
+
+private pushString = fun
+    R: Region
+    doc: ptr $RD (Document R)
+    raw: ptr $RS slice U8
+    has_escapes: Bool
+-> Span with [/mem/ReadWrite RD, /mem/ReadWrite R, /mem/Read RS, /mem/Alloc R, /ctrl/Err].
+    start_pos = doc.strings.len ()
+    if has_escapes. unescapeInto R raw @doc.strings
+    else doc.strings.appendSlice raw
+    end_pos = doc.strings.len ()
+    {
+        .start = /instr/castWrap U32 start_pos
+        .len = /instr/castWrap U32 (end_pos - start_pos)
+    }
+
+private makeScalarNode = fun
+    R: Region
+    RS: Region
+    doc: ptr $RD (Document R)
+    tok: Token RS
+-> NodeId with [/mem/ReadWrite RD, /mem/ReadWrite R, /mem/Read RS, /mem/Alloc R, /ctrl/Err].
+    match tok.kind.
+        .null => do
+            id = NodeId (/instr/castWrap U32 (doc.nodes.len ()))
+            doc.nodes.append { .kind = .null }
+            id
+        .true => do
+            id = NodeId (/instr/castWrap U32 (doc.nodes.len ()))
+            doc.nodes.append { .kind = .bool, .bool_val = true }
+            id
+        .false => do
+            id = NodeId (/instr/castWrap U32 (doc.nodes.len ()))
+            doc.nodes.append { .kind = .bool, .bool_val = false }
+            id
+        .string => do
+            span = pushString R doc tok.raw tok.has_escapes
+            id = NodeId (/instr/castWrap U32 (doc.nodes.len ()))
+            doc.nodes.append { .kind = .string, .start = span.start, .len = span.len }
+            id
+        .number => do
+            id = NodeId (/instr/castWrap U32 (doc.nodes.len ()))
+            if not tok.is_float.
+                int_opt: opt I64 = /str/parseI64 tok.raw catch null
+                match int_opt.
+                    val iv => doc.nodes.append { .kind = .int, .i64_val = iv }
+                    null => do
+                        u64_opt: opt U64 = if tok.raw.len > 0 and tok.raw[0] != '-'.
+                            /str/parseU64 tok.raw catch null
+                        else null
+                        match u64_opt.
+                            val uv => doc.nodes.append { .kind = .int, .is_u64 = true, .u64_val = uv }
+                            null => do
+                                fv = /str/parseF64 tok.raw catch /ctrl/fail 'InvalidJson "invalid JSON number"
+                                doc.nodes.append { .kind = .float, .f64_val = fv }
+            else
+                fv = /str/parseF64 tok.raw catch /ctrl/fail 'InvalidJson "invalid JSON float"
+                doc.nodes.append { .kind = .float, .f64_val = fv }
+            id
+        _ => /ctrl/fail 'InvalidJson "unexpected token while parsing JSON value"
+
+private ParseFrame = struct {
+    .is_obj: Bool = false
+    .state: U8 = 0
+    .pending_base: USize = 0
+    .cur_key_start: U32 = 0
+    .cur_key_len: U32 = 0
+}
+
+;;; Parse a complete JSON document iteratively into a flat `Document R` allocated via ambient `/mem/Alloc R`.
+public parse = fun R: Region, src: ptr $RS slice U8 -> Document R
+    with [/mem/Read RS, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        /ctrl/assert 'InvalidJson (U64 src.len <= U64 0xFFFF_FFFF). "JSON document exceeds 4 GiB limit"
+        doc = local (Document R).empty
+        unwind defer doc.deinit ()
+
+        sc = local scanner src
+        frames = local [ParseFrame{}] ** 64
+        pending_items = local (/mem/ArrayList R NodeId).empty
+        defer pending_items.deinit ()
+        pending_entries = local (/mem/ArrayList R ObjectEntry).empty
+        defer pending_entries.deinit ()
+
+        depth = local USize 0
+        root_id = local NodeId 0
+        have_root = local false
+
+        pushFrame = fun is_obj: Bool -> ().
+            /ctrl/assert 'MaxDepthExceeded (depth < 64). "JSON nesting exceeds maximum depth (64)"
+            base_idx = if is_obj. pending_entries.len () else pending_items.len ()
+            frames[depth] <- { .is_obj = is_obj, .pending_base = base_idx }
+            depth <- depth + 1
+
+        finishContainer = fun kind: NodeKind, dst_start: USize, count: USize -> ().
+            cid = NodeId (/instr/castWrap U32 (doc.nodes.len ()))
+            doc.nodes.append {
+                .kind = kind
+                .start = /instr/castWrap U32 dst_start
+                .len = /instr/castWrap U32 count
+            }
+            depth <- depth - 1
+            if depth == 0.
+                root_id <- cid
+                have_root <- true
+            else
+                pfr = frames[depth - 1]
+                if not pfr.is_obj.
+                    pending_items.append cid
+                else
+                    pending_entries.append {
+                        .key_start = pfr.cur_key_start
+                        .key_len = pfr.cur_key_len
+                        .val_id = cid
+                    }
+                frames[depth - 1].state <- 1
+
+        t0 = sc.next ()
+        match t0.kind.
+            .array_begin => pushFrame false
+            .object_begin => pushFrame true
+            _ => do
+                root_id <- makeScalarNode R RS @doc t0
+                have_root <- true
+
+        while depth > 0.
+            top = depth - 1
+            fr = frames[top]
+
+            if not fr.is_obj.
+                if fr.state == 1.
+                    match (sc.next ()).kind.
+                        .comma => frames[top].state <- 2
+                        .array_end => do
+                            base_idx = fr.pending_base
+                            count = pending_items.len () - base_idx
+                            dst_start = doc.array_items.len ()
+                            when count > 0.
+                                sl = pending_items.slice ()
+                                doc.array_items.appendSlice sl[base_idx ..< base_idx + count]
+                                pending_items.count <- base_idx
+                            finishContainer .array dst_start count
+                        _ => /ctrl/fail 'InvalidJson "expected ',' or ']' in JSON array"
+                else
+                    tok = sc.next ()
+                    match tok.kind.
+                        .array_end => do
+                            /ctrl/assert 'InvalidJson (fr.state == 0). "trailing comma in JSON array"
+                            finishContainer .array (doc.array_items.len ()) 0
+                        .array_begin => pushFrame false
+                        .object_begin => pushFrame true
+                        _ => do
+                            nid = makeScalarNode R RS @doc tok
+                            pending_items.append nid
+                            frames[top].state <- 1
+            else
+                if fr.state == 1.
+                    match (sc.next ()).kind.
+                        .comma => frames[top].state <- 2
+                        .object_end => do
+                            base_idx = fr.pending_base
+                            count = pending_entries.len () - base_idx
+                            dst_start = doc.object_entries.len ()
+                            when count > 0.
+                                sl = pending_entries.slice ()
+                                doc.object_entries.appendSlice sl[base_idx ..< base_idx + count]
+                                pending_entries.count <- base_idx
+                            finishContainer .object dst_start count
+                        _ => /ctrl/fail 'InvalidJson "expected ',' or '}' in JSON object"
+                else
+                    ktok = sc.next ()
+                    match ktok.kind.
+                        .object_end => do
+                            /ctrl/assert 'InvalidJson (fr.state == 0). "trailing comma in JSON object"
+                            finishContainer .object (doc.object_entries.len ()) 0
+                        .string => do
+                            kspan = pushString R @doc ktok.raw ktok.has_escapes
+                            /ctrl/assert 'InvalidJson ((sc.next ()).kind == .colon). "expected ':' after JSON object key"
+                            frames[top].cur_key_start <- kspan.start
+                            frames[top].cur_key_len <- kspan.len
+                            vtok = sc.next ()
+                            match vtok.kind.
+                                .array_begin => pushFrame false
+                                .object_begin => pushFrame true
+                                _ => do
+                                    vid = makeScalarNode R RS @doc vtok
+                                    pending_entries.append {
+                                        .key_start = kspan.start
+                                        .key_len = kspan.len
+                                        .val_id = vid
+                                    }
+                                    frames[top].state <- 1
+                        _ => /ctrl/fail 'InvalidJson "expected string key or '}' in JSON object"
+
+        /ctrl/assert 'InvalidJson have_root. "empty JSON input"
+        /ctrl/assert 'InvalidJson ((sc.next ()).kind == .eof). "trailing characters after JSON root value"
+        doc.root_id <- root_id
+        doc
+
+;;; Write JSON `null` literal to ambient `/io/Out Tag`.
+public writeNull = fun Tag: Symbol -> () with [/io/Out Tag].
+    /io/write Tag "null"
+
+;;; Write JSON `true` or `false` literal to ambient `/io/Out Tag`.
+public writeBool = fun Tag: Symbol, v: Bool -> () with [/io/Out Tag].
+    if v. /io/write Tag "true" else /io/write Tag "false"
+
+;;; Write a signed 64-bit JSON integer to ambient `/io/Out Tag`.
+public writeInt = fun Tag: Symbol, v: I64 -> () with [/io/Out Tag].
+    /io/writeInt Tag v
+
+;;; Write an unsigned 64-bit JSON integer to ambient `/io/Out Tag`.
+public writeUInt = fun Tag: Symbol, v: U64 -> () with [/io/Out Tag].
+    /io/writeUInt Tag v
+
+private hexChar = fun nibble: U8 -> U8.
+    if nibble < 10. U8 '0' + nibble
+    else U8 'a' + (nibble - 10)
+
+;;; Write a properly quoted and escaped JSON string to ambient `/io/Out Tag`.
+public writeString = fun Tag: Symbol, s: ptr $R slice U8 -> ()
+    with [/mem/Read R, /io/Out Tag].
+        /io/writeByte Tag '"'
+        i = local USize 0
+        while i < s.len.
+            c = s[i]
+            if c == '"'. /io/write Tag "\\\""
+            else if c == '\\'. /io/write Tag "\\\\"
+            else if c == '\n'. /io/write Tag "\\n"
+            else if c == '\r'. /io/write Tag "\\r"
+            else if c == '\t'. /io/write Tag "\\t"
+            else if c == 0x08. /io/write Tag "\\b"
+            else if c == 0x0C. /io/write Tag "\\f"
+            else if c < 0x20.
+                /io/write Tag "\\u00"
+                /io/writeByte Tag (hexChar (c bshr 4))
+                /io/writeByte Tag (hexChar (c band 0x0F))
+            else
+                /io/writeByte Tag c
+            i <- i + 1
+        /io/writeByte Tag '"'
+
+;;; Append a JSON `null` literal directly to a byte `ArrayList`.
+public writeNullBuf = fun out: ptr $Ro (/mem/ArrayList $R U8) -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.appendSlice "null"
+
+;;; Append a JSON boolean literal directly to a byte `ArrayList`.
+public writeBoolBuf = fun out: ptr $Ro (/mem/ArrayList $R U8), v: Bool -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        if v. out.appendSlice "true" else out.appendSlice "false"
+
+;;; Append a signed 64-bit JSON integer directly to a byte `ArrayList`.
+public writeIntBuf = fun out: ptr $Ro (/mem/ArrayList $R U8), v: I64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        buf = local [U8 0] ** 24
+        s = /str/formatInt buf[0 ..< 24] v catch unreachable
+        out.appendSlice s
+
+;;; Append an unsigned 64-bit JSON integer directly to a byte `ArrayList`.
+public writeUIntBuf = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        buf = local [U8 0] ** 24
+        s = /str/formatUInt buf[0 ..< 24] v catch unreachable
+        out.appendSlice s
+
+;;; Append a quoted and escaped JSON string directly to a byte `ArrayList`.
+public writeStringBuf = fun out: ptr $Ro (/mem/ArrayList $R U8), s: ptr $Rs slice U8 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rs, /ctrl/Err].
+        /io/withArrayListOut 'Json out. fun ().
+            writeString 'Json s

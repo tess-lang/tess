@@ -1,0 +1,809 @@
+;;; Colorless cooperative async I/O and structured concurrency built on one-shot `/ctrl/Cont`
+;;; effects, OS readiness polling, non-blocking pipes, nurseries, and worker thread pools.
+;;;
+;;; ```tess
+;;; /time/host_clock.run. fun ().
+;;;     ans = /async/blockOn. fun ().
+;;;         /async/sleep (/time/Duration.fromMs 10)
+;;;         I32 42
+;;;     _ = ans
+;;; ```
+
+private rt_poll_fd2 =
+    external "tess_rt"/"poll_fd2"
+        fun fd: I32, events: U32, wake_fd: I32, timeout_ms: I64 -> I32
+        with [/host/Interop]
+
+private rt_poll_create =
+    external "tess_rt"/"poll_create"
+        fun () -> I32
+        with [/host/Interop]
+
+private rt_poll_destroy =
+    external "tess_rt"/"poll_destroy"
+        fun pfd: I32 -> ()
+        with [/host/Interop]
+
+private rt_poll_add =
+    external "tess_rt"/"poll_add"
+        fun pfd: I32, fd: I32, events: U32, token: U64 -> I32
+        with [/host/Interop]
+
+private rt_poll_del =
+    external "tess_rt"/"poll_del"
+        fun pfd: I32, fd: I32 -> I32
+        with [/host/Interop]
+
+private rt_poll_wait =
+    external "tess_rt"/"poll_wait"
+        fun pfd: I32, out_events: ptr $R Opaque, max_events: U32, timeout_ms: I64 -> I32
+        with [/mem/Write R, /host/Interop]
+
+private rt_pipe_create =
+    external "tess_rt"/"pipe_create"
+        fun out_fds: ptr $R (array 2 I32) -> I32
+        with [/mem/Write R, /host/Interop]
+
+private rt_fd_read =
+    external "tess_rt"/"fd_read"
+        fun fd: I32, dst: ptr $R buffer U8, len: USize, out_count: ptr $R2 USize -> I32
+        with [/mem/Write R, /mem/Write R2, /host/Interop]
+
+private rt_fd_write =
+    external "tess_rt"/"fd_write"
+        fun fd: I32, src: ptr $R buffer U8, len: USize, out_count: ptr $R2 USize -> I32
+        with [/mem/Read R, /mem/Write R2, /host/Interop]
+
+private rt_fd_close =
+    external "tess_rt"/"fd_close"
+        fun fd: I32 -> ()
+        with [/host/Interop]
+
+;;; Readiness interest bitmask constants for `Poller`.
+public POLL_READ : U32 = 1
+;;; Readiness interest flag for writable descriptors.
+public POLL_WRITE : U32 = 2
+;;; Readiness flag reported when a descriptor encounters hangup or error.
+public POLL_ERROR : U32 = 4
+
+;;; Readiness event returned by `Poller.wait`.
+public PollEvent = struct {
+    ;;; Caller-supplied user token associated with the registered descriptor.
+    .token: U64 = 0
+    ;;; Bitmask of `POLL_READ`, `POLL_WRITE`, and `POLL_ERROR`.
+    .events: U32 = 0
+    ;;; Padding to match the 16-byte C runtime layout.
+    .pad: U32 = 0
+}
+
+;;; OS readiness poller backed by `epoll` (Linux) or `kqueue` (macOS).
+public Poller = newtype private struct {
+    .fd: I32 = -1
+} with
+    ;;; Create a new OS readiness poller instance.
+    init = fun () -> Self with [/host/Interop, /ctrl/Err].
+        pfd = rt_poll_create ()
+        when pfd < 0.
+            unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to create OS poller" }
+        Self{ .fd = pfd }
+
+    ;;; Close the underlying OS poller descriptor.
+    deinit = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /host/Interop].
+        when self.fd >= 0.
+            rt_poll_destroy self.fd
+            self.fd <- -1
+
+    ;;; Register or update readiness interest `events` for `fd` with user `token`.
+    add = fun self: ptr $R Self, fd: I32, events: U32, token: U64 -> () with [
+        /mem/Read R
+        /host/Interop
+        /ctrl/Err
+    ].
+        when rt_poll_add self.fd fd events token != 0.
+            unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to register fd with poller" }
+
+    ;;; Remove `fd` from this poller.
+    remove = fun self: ptr $R Self, fd: I32 -> () with [/mem/Read R, /host/Interop].
+        _ = rt_poll_del self.fd fd
+
+    ;;; Block until events arrive or `timeout` expires, writing ready events into `out` and returning the count.
+    wait = fun
+        self: ptr $Rp Self
+        out: ptr $Ro slice PollEvent
+        timeout: opt /time/Duration
+    -> USize
+    with [/mem/Read Rp, /mem/Write Ro, /host/Interop, /ctrl/Err].
+        when out.len == 0. return 0
+        tms: I64 = if timeout is val d.
+            ns = d.asNs ()
+            if ns <= 0. 0
+            else
+                ms = (ns + 999_999) / 1_000_000
+                if ms > I128 0x7FFF_FFFF. 0x7FFF_FFFF else /instr/castWrap I64 ms
+        else -1
+        raw = /unsafe/eraseAction (/refl/bitCast (ptr Ro Opaque) out.ptr)
+        cap = if out.len > USize 0x7FFF_FFFF. U32 0x7FFF_FFFF else /instr/castWrap U32 out.len
+        n = rt_poll_wait self.fd raw cap tms
+        when n < 0.
+            unwind /ctrl/Error{ .tag = 'IoError, .msg = "poller wait failed" }
+        /instr/castWrap USize n
+
+;;; Descriptor wait request with an optional monotonic deadline.
+public FdWait = struct {
+    ;;; OS file descriptor to wait on.
+    .fd: I32
+    ;;; Optional deadline after which the wait reports `.timed_out`.
+    .deadline: opt /time/Instant = null
+}
+
+;;; Reason an async computation suspended to its executor.
+public SuspendReason = union [/attr/tagged] {
+    ;;; Cooperatively yield to allow other tasks to make progress.
+    .yield_now: ()
+    ;;; Sleep until the specified monotonic instant.
+    .sleep_until: /time/Instant
+    ;;; Wait until `fd` becomes readable (or optional deadline expires).
+    .fd_read: FdWait
+    ;;; Wait until `fd` becomes writable (or optional deadline expires).
+    .fd_write: FdWait
+}
+
+;;; Outcome delivered when an executor resumes an `Async.suspend` continuation.
+public WakeResult = enum {
+    ;;; Requested timer, yield, or descriptor readiness completed.
+    .ready
+    ;;; Associated deadline expired before readiness occurred.
+    .timed_out
+    ;;; Enclosing task or nursery was cancelled.
+    .cancelled
+}
+
+;;; Colorless cooperative async suspension effect.
+;;; Functions using `with [Async]` compose transparently with ordinary synchronous code and `defer`/`unwind defer`.
+public Async = effect.
+    ;;; Suspend execution until the executor satisfies `reason` and resumes `k`.
+    suspend : fun reason: SuspendReason, k: /ctrl/Cont WakeResult $R -> R
+
+;;; Standard effect row available inside concurrent async child tasks.
+public AsyncEffects = [
+    Async
+    /mem/ReadWrite 'C
+    /mem/ReadWrite 'Shared
+    /mem/Alloc 'C
+    /time/Clock
+    /time/WallClock
+    /host/Interop
+    /ctrl/Err
+]
+
+;;; Cooperatively yield execution back to the async executor.
+public yieldNow = fun () -> () with [Async].
+    _ = Async.suspend (.yield_now ())
+
+;;; Suspend the current async task for duration `dur`.
+public sleep = fun dur: /time/Duration -> () with [Async, /time/Clock].
+    when dur.asNs () <= 0.
+        yieldNow ()
+        return ()
+    deadline = (/time/now ()).add dur
+    _ = Async.suspend (.sleep_until deadline)
+
+;;; Suspend the current async task until monotonic instant `deadline`.
+public sleepUntil = fun deadline: /time/Instant -> () with [Async].
+    _ = Async.suspend (.sleep_until deadline)
+
+;;; Suspend until OS descriptor `fd` is readable.
+public waitReadable = fun fd: I32 -> () with [Async].
+    _ = Async.suspend (.fd_read FdWait{ .fd = fd })
+
+;;; Suspend until OS descriptor `fd` is writable.
+public waitWritable = fun fd: I32 -> () with [Async].
+    _ = Async.suspend (.fd_write FdWait{ .fd = fd })
+
+;;; Run `body` with a monotonic timeout `dur`; abandons the continuation (triggering `unwind defer`) and returns `null` if time expires.
+public withTimeout = fun
+    dur: /time/Duration
+    body: fun () -> $O with [Async, /time/Clock, ...$Rest]
+-> opt O
+with [Async, /time/Clock, ...Rest].
+    deadline = (/time/now ()).add dur
+    do
+        out: opt O = val (body ())
+        out
+    where
+        Async.suspend reason k => do
+            now = /time/now ()
+            if now >= deadline. null
+            else
+                clamped: SuspendReason = match reason.
+                    .yield_now _ => .yield_now ()
+                    .sleep_until t => .sleep_until (if t < deadline. t else deadline)
+                    .fd_read w => do
+                        d = if w.deadline is val t. (if t < deadline. t else deadline) else deadline
+                        .fd_read FdWait{ .fd = w.fd, .deadline = d }
+                    .fd_write w => do
+                        d = if w.deadline is val t. (if t < deadline. t else deadline) else deadline
+                        .fd_write FdWait{ .fd = w.fd, .deadline = d }
+                wr = Async.suspend clamped
+                match wr.
+                    .cancelled => null
+                    .timed_out =>
+                        if /time/now () >= deadline. null
+                        else k .timed_out
+                    .ready =>
+                        if /time/now () >= deadline. null
+                        else k .ready
+
+private isCancelled = fun flag_opt: opt ptr 'C (/thread/Atomic U32) -> Bool with [
+    /mem/Read 'C
+    /host/Interop
+].
+    match flag_opt.
+        val fp => fp.load .acquire != 0
+        null => false
+
+private remainingMs = fun now: /time/Instant, deadline: /time/Instant -> I64.
+    ns = (deadline.since now).asNs ()
+    when ns <= 0. return 0
+    ms = (ns + 999_999) / 1_000_000
+    if ms <= 0. 1
+    else if ms > I128 0x7FFF_FFFF. 0x7FFF_FFFF
+    else /instr/castWrap I64 ms
+
+private waitReason = fun
+    reason: SuspendReason
+    cancel_flag: opt ptr 'C (/thread/Atomic U32)
+    wake_fd: I32
+-> WakeResult
+with [/mem/Read 'C, /time/Clock, /host/Interop].
+    when isCancelled cancel_flag. return .cancelled
+    match reason.
+        .yield_now _ => do
+            /thread/yieldNow ()
+            if isCancelled cancel_flag. .cancelled else .ready
+        .sleep_until target =>
+            loop do
+                when isCancelled cancel_flag. return .cancelled
+                now = /time/now ()
+                when now >= target. return .ready
+                tms = remainingMs now target
+                _ = rt_poll_fd2 -1 0 wake_fd tms
+        .fd_read w =>
+            loop do
+                when isCancelled cancel_flag. return .cancelled
+                tms: I64 = if w.deadline is val d.
+                    now = /time/now ()
+                    when now >= d. return .timed_out
+                    remainingMs now d
+                else -1
+                rc = rt_poll_fd2 w.fd POLL_READ wake_fd tms
+                when isCancelled cancel_flag. return .cancelled
+                when rc < 0 or rc band 1 != 0. return .ready
+        .fd_write w =>
+            loop do
+                when isCancelled cancel_flag. return .cancelled
+                tms: I64 = if w.deadline is val d.
+                    now = /time/now ()
+                    when now >= d. return .timed_out
+                    remainingMs now d
+                else -1
+                rc = rt_poll_fd2 w.fd POLL_WRITE wake_fd tms
+                when isCancelled cancel_flag. return .cancelled
+                when rc < 0 or rc band 1 != 0. return .ready
+
+;;; Execute an async computation to completion on the current thread, preserving caller `Affinity` and ambient effects.
+public blockOn = fun
+    body: fun () -> $O with [Async, /time/Clock, ...$Rest]
+-> O
+with [/time/Clock, /host/Interop, ...Rest].
+    do
+        body ()
+    where
+        Async.suspend reason k => do
+            wr = /unsafe/eraseAction (waitReason reason null -1)
+            k wr
+
+private runCancellable = fun
+    cancel_flag: ptr 'C (/thread/Atomic U32)
+    wake_fd: I32
+    body: fun () -> $O with [Async, /time/Clock, ...$Rest]
+-> opt O
+with [/mem/Read 'C, /time/Clock, /host/Interop, ...Rest].
+    do
+        out: opt O = val (body ())
+        out
+    where
+        Async.suspend reason k => do
+            wr = waitReason reason cancel_flag wake_fd
+            if wr is .cancelled. null
+            else k wr
+
+;;; Non-blocking OS pipe with synchronous `try*` and cooperative `Async` read/write helpers.
+public Pipe = newtype private struct {
+    .read_fd: I32 = -1
+    .write_fd: I32 = -1
+} with
+    ;;; Create a new non-blocking OS pipe.
+    init = fun () -> Self with [/host/Interop, /ctrl/Err].
+        fds = local [I32 -1, -1]
+        when rt_pipe_create @fds != 0.
+            unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to create non-blocking pipe" }
+        Self{ .read_fd = fds[0], .write_fd = fds[1] }
+
+    ;;; Close both ends of the pipe if still open.
+    deinit = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /host/Interop].
+        self.closeRead ()
+        self.closeWrite ()
+
+    ;;; Close the read end of the pipe.
+    closeRead = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /host/Interop].
+        when self.read_fd >= 0.
+            rt_fd_close self.read_fd
+            self.read_fd <- -1
+
+    ;;; Close the write end of the pipe.
+    closeWrite = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /host/Interop].
+        when self.write_fd >= 0.
+            rt_fd_close self.write_fd
+            self.write_fd <- -1
+
+    ;;; Return the underlying read file descriptor.
+    readFd = fun self: ptr $R Self -> I32 with [/mem/Read R]. self.read_fd
+
+    ;;; Return the underlying write file descriptor.
+    writeFd = fun self: ptr $R Self -> I32 with [/mem/Read R]. self.write_fd
+
+    ;;; Attempt a non-blocking read into `dst`; returns `null` if no bytes are currently available.
+    tryRead = fun self: ptr $Rp Self, dst: ptr $Rb slice U8 -> opt USize with [
+        /mem/Read Rp
+        /mem/Write Rb
+        /host/Interop
+        /ctrl/Err
+    ].
+        n = local USize 0
+        rc = rt_fd_read self.read_fd dst.ptr dst.len @n
+        if rc == 0. n
+        else if rc == 2. null
+        else unwind /ctrl/Error{ .tag = 'IoError, .msg = "pipe read failed" }
+
+    ;;; Attempt a non-blocking write from `src`; returns `null` if the pipe buffer is currently full.
+    tryWrite = fun self: ptr $Rp Self, src: ptr $Rb slice U8 -> opt USize with [
+        /mem/Read Rp
+        /mem/Read Rb
+        /host/Interop
+        /ctrl/Err
+    ].
+        n = local USize 0
+        rc = rt_fd_write self.write_fd src.ptr src.len @n
+        if rc == 0. n
+        else if rc == 2. null
+        else unwind /ctrl/Error{ .tag = 'IoError, .msg = "pipe write failed" }
+
+    ;;; Cooperatively wait until readable and read bytes into `dst`.
+    readAsync = fun self: ptr $Rp Self, dst: ptr $Rb slice U8 -> USize with [
+        Async
+        /mem/Read Rp
+        /mem/Write Rb
+        /host/Interop
+        /ctrl/Err
+    ].
+        loop do
+            when self.tryRead dst is val n. return n
+            waitReadable self.read_fd
+
+    ;;; Cooperatively wait until writable and write bytes from `src`.
+    writeAsync = fun self: ptr $Rp Self, src: ptr $Rb slice U8 -> USize with [
+        Async
+        /mem/Read Rp
+        /mem/Read Rb
+        /host/Interop
+        /ctrl/Err
+    ].
+        loop do
+            when self.tryWrite src is val n. return n
+            waitWritable self.write_fd
+
+private NurseryShared = struct {
+    .cancel: /thread/Atomic U32 = (/thread/Atomic U32).init 0
+    .wake_read_fd: I32 = -1
+    .wake_write_fd: I32 = -1
+    .first_err: /thread/Mutex (opt ptr 'Constant slice U8) = (/thread/Mutex (opt ptr 'Constant slice U8)).init null
+}
+
+private signalWake = fun sh: ptr 'C NurseryShared -> () with [/mem/ReadWrite 'C, /host/Interop].
+    prev = sh.cancel.swap 1 .acq_rel
+    when prev == 0, sh.wake_write_fd >= 0.
+        b = local [U8 1]
+        n = local USize 0
+        _ = rt_fd_write sh.wake_write_fd (@b[0 ..< 1]).ptr 1 @n
+
+private recordNurseryErr = fun sh: ptr 'C NurseryShared, msg: ptr 'Constant slice U8 -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    sh.first_err.withLock. fun slot.
+        when slot.* == null. slot.* <- msg
+    signalWake sh
+
+private NurseryTaskArg = fun Arg: Type -> Type.
+    struct {
+        .shared: ptr 'C NurseryShared
+        .arg: Arg
+    }
+
+;;; Structured concurrency scope managing concurrent `Async` child tasks with automatic cancellation and join-on-exit.
+public Nursery = fun R: Region -> Type.
+    newtype private struct {
+        .shared: ptr 'C NurseryShared
+        .handles: /mem/ArrayList R (/thread/JoinHandle ()) = (/mem/ArrayList R (/thread/JoinHandle ())).empty
+    } with
+        ;;; Request cancellation of all tasks running in this nursery.
+        cancel = fun self: ptr $Rs Self -> () with [/mem/Read Rs, /mem/ReadWrite 'C, /host/Interop].
+            signalWake self.shared
+
+        ;;; Return `true` if this nursery has been cancelled.
+        isCancelled = fun self: ptr $Rs Self -> Bool with [
+            /mem/Read Rs
+            /mem/Read 'C
+            /host/Interop
+        ].
+            self.shared.cancel.load .acquire != 0
+
+        ;;; Spawn a concurrent `Async` child task inside this nursery.
+        ;;; If the child unwinds with `/ctrl/Err`, all sibling tasks are cancelled immediately and their `unwind defer` blocks run.
+        spawn = fun
+            self: ptr $Rs Self
+            $Arg: Type
+            arg: Arg
+            erase entry: fun Arg -> () with AsyncEffects
+        -> ()
+        with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            task_arg = (NurseryTaskArg Arg){ .shared = self.shared, .arg = arg }
+            jh = /thread/spawn task_arg. fun ta: NurseryTaskArg Arg -> () with /thread/ThreadEffects.
+                sh = ta.shared
+                do
+                    _ = runCancellable (@sh.cancel) sh.wake_read_fd. fun ().
+                        entry ta.arg
+                where
+                    /ctrl/Unwind e => recordNurseryErr sh e.msg
+            self.handles.append jh
+
+        private joinAll = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+        ].
+            sl = self.handles.slice ()
+            i = local USize 0
+            while i < sl.len.
+                hp = @sl[i]
+                _ = (hp.join ()) catch ()
+                i <- i + 1
+            self.handles.deinit ()
+
+;;; Run `body` inside a structured `Nursery R`; waits for all spawned tasks before returning,
+;;; cancelling siblings if `body` or any child unwinds.
+public nursery = fun
+    R: Region
+    body: fun ptr $Rn (Nursery R) -> $O with [/mem/ReadWrite Rn, ...$E]
+-> O
+with [
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+    ...E
+].
+    fds = local [I32 -1, -1]
+    when rt_pipe_create @fds != 0.
+        unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to create nursery wakeup pipe" }
+    raw_opt = /c/malloc (USize (/refl/sizeOf NurseryShared))
+    raw = raw_opt orelse do
+        rt_fd_close fds[0]
+        rt_fd_close fds[1]
+        unwind /ctrl/Error{ .tag = 'OutOfMemory, .msg = "failed to allocate nursery state" }
+    sh: ptr 'C NurseryShared = /unsafe/eraseAction (/refl/bitCast (ptr 'C NurseryShared) raw)
+    sh.* <- NurseryShared{
+        .cancel = (/thread/Atomic U32).init 0
+        .wake_read_fd = fds[0]
+        .wake_write_fd = fds[1]
+        .first_err = (/thread/Mutex (opt ptr 'Constant slice U8)).init null
+    }
+    n = local (Nursery R){
+        .shared = sh
+        .handles = (/mem/ArrayList R (/thread/JoinHandle ())).empty
+    }
+    unwound = local true
+    defer do
+        when unwound. signalWake sh
+        n.joinAll ()
+        rt_fd_close sh.wake_read_fd
+        rt_fd_close sh.wake_write_fd
+        /c/free raw
+    out = body @n
+    unwound <- false
+    n.joinAll ()
+    err_opt = sh.first_err.withLock. fun slot. slot.*
+    when err_opt is val msg. unwind /ctrl/Error{ .tag = 'AsyncError, .msg = msg }
+    out
+
+;;; Winner of a two-way `race` between concurrent async tasks.
+public RaceResult = fun A: Type, B: Type -> Type.
+    union [/attr/tagged] {
+        ;;; The first task completed first.
+        .first: A
+        ;;; The second task completed first.
+        .second: B
+    }
+
+private RaceState = fun A: Type, B: Type -> Type.
+    struct {
+        .shared: NurseryShared
+        ;; 0 = undecided, 1 = first won, 2 = second won.
+        .winner: /thread/Atomic U32 = (/thread/Atomic U32).init 0
+        .res_a: opt A = null
+        .res_b: opt B = null
+    }
+
+private RaceArgA = fun A: Type, B: Type, ArgA: Type -> Type.
+    struct {
+        .state: ptr 'C (RaceState A B)
+        .arg: ArgA
+    }
+
+private RaceArgB = fun A: Type, B: Type, ArgB: Type -> Type.
+    struct {
+        .state: ptr 'C (RaceState A B)
+        .arg: ArgB
+    }
+
+;;; Run two async tasks concurrently, cancelling the loser (running its `unwind defer`) as soon as either finishes.
+public race = fun
+    $ArgA: Type
+    $ArgB: Type
+    $A: Type
+    $B: Type
+    arg_a: ArgA
+    erase task_a: fun ArgA -> A with AsyncEffects
+    arg_b: ArgB
+    erase task_b: fun ArgB -> B with AsyncEffects
+-> RaceResult A B
+with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+    fds = local [I32 -1, -1]
+    when rt_pipe_create @fds != 0.
+        unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to create race wakeup pipe" }
+    raw_opt = /c/malloc (USize (/refl/sizeOf (RaceState A B)))
+    raw = raw_opt orelse do
+        rt_fd_close fds[0]
+        rt_fd_close fds[1]
+        unwind /ctrl/Error{ .tag = 'OutOfMemory, .msg = "failed to allocate race state" }
+    st: ptr 'C (RaceState A B) = /unsafe/eraseAction (/refl/bitCast (ptr 'C (RaceState A B)) raw)
+    st.* <- (RaceState A B){
+        .shared = NurseryShared{
+            .cancel = (/thread/Atomic U32).init 0
+            .wake_read_fd = fds[0]
+            .wake_write_fd = fds[1]
+            .first_err = (/thread/Mutex (opt ptr 'Constant slice U8)).init null
+        }
+        .winner = (/thread/Atomic U32).init 0
+        .res_a = null
+        .res_b = null
+    }
+    defer do
+        rt_fd_close st.shared.wake_read_fd
+        rt_fd_close st.shared.wake_write_fd
+        /c/free raw
+    ja = local /thread/spawn (RaceArgA A B ArgA){ .state = st, .arg = arg_a }. fun ra: RaceArgA A B ArgA -> () with /thread/ThreadEffects.
+        s = ra.state
+        do
+            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd. fun ().
+                task_a ra.arg
+            when r_opt is val v.
+                when s.winner.tryCompareExchange 0 1 .acq_rel .relaxed.
+                    s.res_a <- v
+                    signalWake @s.shared
+        where
+            /ctrl/Unwind e => recordNurseryErr @s.shared e.msg
+    jb = local /thread/spawn (RaceArgB A B ArgB){ .state = st, .arg = arg_b }. fun rb: RaceArgB A B ArgB -> () with /thread/ThreadEffects.
+        s = rb.state
+        do
+            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd. fun ().
+                task_b rb.arg
+            when r_opt is val v.
+                when s.winner.tryCompareExchange 0 2 .acq_rel .relaxed.
+                    s.res_b <- v
+                    signalWake @s.shared
+        where
+            /ctrl/Unwind e => recordNurseryErr @s.shared e.msg
+    _ = (ja.join ()) catch ()
+    _ = (jb.join ()) catch ()
+    w = st.winner.load .acquire
+    if w == 1.
+        match st.res_a.
+            val v => .first v
+            null => unwind /ctrl/Error{ .tag = 'ThreadError, .msg = "race winner missing result" }
+    else if w == 2.
+        match st.res_b.
+            val v => .second v
+            null => unwind /ctrl/Error{ .tag = 'ThreadError, .msg = "race winner missing result" }
+    else
+        err_opt = st.shared.first_err.withLock. fun slot. slot.*
+        match err_opt.
+            val msg => unwind /ctrl/Error{ .tag = 'AsyncError, .msg = msg }
+            null => unwind /ctrl/Error{ .tag = 'Cancelled, .msg = "both raced tasks cancelled" }
+
+private JoinState = fun A: Type, B: Type -> Type.
+    struct {
+        .shared: NurseryShared
+        .res_a: opt A = null
+        .res_b: opt B = null
+    }
+
+private JoinArgA = fun A: Type, B: Type, ArgA: Type -> Type.
+    struct {
+        .state: ptr 'C (JoinState A B)
+        .arg: ArgA
+    }
+
+private JoinArgB = fun A: Type, B: Type, ArgB: Type -> Type.
+    struct {
+        .state: ptr 'C (JoinState A B)
+        .arg: ArgB
+    }
+
+;;; Run two async tasks concurrently and return `(a, b)`; if either unwinds, cancels the sibling immediately.
+public join2 = fun
+    $ArgA: Type
+    $ArgB: Type
+    $A: Type
+    $B: Type
+    arg_a: ArgA
+    erase task_a: fun ArgA -> A with AsyncEffects
+    arg_b: ArgB
+    erase task_b: fun ArgB -> B with AsyncEffects
+-> (A, B)
+with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+    fds = local [I32 -1, -1]
+    when rt_pipe_create @fds != 0.
+        unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to create join2 wakeup pipe" }
+    raw_opt = /c/malloc (USize (/refl/sizeOf (JoinState A B)))
+    raw = raw_opt orelse do
+        rt_fd_close fds[0]
+        rt_fd_close fds[1]
+        unwind /ctrl/Error{ .tag = 'OutOfMemory, .msg = "failed to allocate join2 state" }
+    st: ptr 'C (JoinState A B) = /unsafe/eraseAction (/refl/bitCast (ptr 'C (JoinState A B)) raw)
+    st.* <- (JoinState A B){
+        .shared = NurseryShared{
+            .cancel = (/thread/Atomic U32).init 0
+            .wake_read_fd = fds[0]
+            .wake_write_fd = fds[1]
+            .first_err = (/thread/Mutex (opt ptr 'Constant slice U8)).init null
+        }
+        .res_a = null
+        .res_b = null
+    }
+    defer do
+        rt_fd_close st.shared.wake_read_fd
+        rt_fd_close st.shared.wake_write_fd
+        /c/free raw
+    ja = local /thread/spawn (JoinArgA A B ArgA){ .state = st, .arg = arg_a }. fun ra: JoinArgA A B ArgA -> () with /thread/ThreadEffects.
+        s = ra.state
+        do
+            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd. fun ().
+                task_a ra.arg
+            when r_opt is val v. s.res_a <- v
+        where
+            /ctrl/Unwind e => recordNurseryErr @s.shared e.msg
+    jb = local /thread/spawn (JoinArgB A B ArgB){ .state = st, .arg = arg_b }. fun rb: JoinArgB A B ArgB -> () with /thread/ThreadEffects.
+        s = rb.state
+        do
+            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd. fun ().
+                task_b rb.arg
+            when r_opt is val v. s.res_b <- v
+        where
+            /ctrl/Unwind e => recordNurseryErr @s.shared e.msg
+    _ = (ja.join ()) catch ()
+    _ = (jb.join ()) catch ()
+    err_opt = st.shared.first_err.withLock. fun slot. slot.*
+    when err_opt is val msg.
+        unwind /ctrl/Error{ .tag = 'AsyncError, .msg = msg }
+    a_val = st.res_a orelse unwind /ctrl/Error{ .tag = 'Cancelled, .msg = "join2 first task cancelled" }
+    b_val = st.res_b orelse unwind /ctrl/Error{ .tag = 'Cancelled, .msg = "join2 second task cancelled" }
+    (a_val, b_val)
+
+private PoolJob = struct {
+    .run_fn: ptr 'Constant (fun ptr 'C Opaque -> () with /thread/ThreadEffects)
+    .arg_ptr: ptr 'C Opaque
+}
+
+private poolWorkerLoop = fun ch: ptr 'C (/thread/Channel 'C PoolJob) -> () with /thread/ThreadEffects.
+    loop do
+        job_opt = ch.recv ()
+        match job_opt.
+            null => return ()
+            val job =>
+                _ = (job.run_fn job.arg_ptr) catch ()
+
+;;; Fixed-size OS thread pool backed by a bounded MPMC work channel.
+public ThreadPool = fun R: Region -> Type.
+    newtype private struct {
+        .queue: opt ptr 'C (/thread/Channel 'C PoolJob) = null
+        .workers: /mem/ArrayList R (/thread/JoinHandle ()) = (/mem/ArrayList R (/thread/JoinHandle ())).empty
+    } with
+        ;;; Start a thread pool with `worker_count` OS worker threads (clamped to at least 1).
+        init = fun worker_count: USize, queue_cap: USize -> Self with [
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            nw = if worker_count == 0. USize 1 else worker_count
+            qcap = if queue_cap == 0. nw * 4 else queue_cap
+            ch_ptr = /mem/create 'C (/thread/Channel 'C PoolJob)
+            ch_ptr.* <- (/thread/Channel 'C PoolJob).init qcap
+            ws = local (/mem/ArrayList R (/thread/JoinHandle ())).empty
+            i = local USize 0
+            while i < nw.
+                jh = /thread/spawn ch_ptr poolWorkerLoop
+                ws.append jh
+                i <- i + 1
+            Self{ .queue = ch_ptr, .workers = ws }
+
+        ;;; Submit a job `entry arg` to the thread pool; returns `false` if the pool has been shut down.
+        submit = fun
+            self: ptr $Rp Self
+            $Arg: Type
+            arg: Arg
+            erase entry: fun Arg -> () with /thread/ThreadEffects
+        -> Bool
+        with [/mem/Read Rp, /mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+            ch = self.queue orelse return false
+            sz = USize (/refl/sizeOf Arg)
+            raw_opt = /c/malloc (if sz == 0. USize 1 else sz)
+            raw = raw_opt orelse unwind /ctrl/Error{ .tag = 'OutOfMemory, .msg = "failed to allocate pool job argument" }
+            ap: ptr 'C Arg = /unsafe/eraseAction (/refl/bitCast (ptr 'C Arg) raw)
+            ap.* <- arg
+            runner: ptr 'Constant (fun ptr 'C Opaque -> () with /thread/ThreadEffects) = fun p: ptr 'C Opaque -> () with /thread/ThreadEffects.
+                typed: ptr 'C Arg = /unsafe/eraseAction (/refl/bitCast (ptr 'C Arg) p)
+                val_arg = typed.*
+                /c/free p
+                entry val_arg
+            ok = ch.send PoolJob{ .run_fn = runner, .arg_ptr = raw }
+            unless ok. /c/free raw
+            ok
+
+        ;;; Close the work queue, wait for all queued jobs and worker threads to finish, and free pool resources.
+        deinit = fun self: ptr $Rp Self -> () with [
+            /mem/ReadWrite Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+        ].
+            when self.queue is val ch.
+                ch.close ()
+                sl = self.workers.slice ()
+                i = local USize 0
+                while i < sl.len.
+                    hp = @sl[i]
+                    _ = (hp.join ()) catch ()
+                    i <- i + 1
+                ch.deinit ()
+                /mem/destroy ch
+                self.queue <- null
+            self.workers.deinit ()

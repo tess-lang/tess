@@ -1,0 +1,3878 @@
+;;; Unification and polar algebraic subtyping (`simple-sub`) solver
+
+ids = ~/core/ids
+iop = ~/ir/op
+tm = ~/ir/term
+intern = ~/ir/intern
+sem = ~/sema/tc/sem
+sl = ~/sema/tc/slots
+nbe = ~/sema/tc/nbe
+iv = ~/sema/tc/interval
+lyt = ~/sema/tc/layout
+eops = ~/sema/tc/eval_ops
+cops = ~/sema/tc/convert_ops
+
+public TcStatus = enum [/attr/backing U8] {
+    .ok = 0
+    .skolem_escape = 1
+    .occurs_check = 2
+    .type_mismatch = 3
+    .arity_mismatch = 4
+    .range_mismatch = 5
+}
+
+public TermResult = struct {
+    .status: TcStatus = .ok
+    .term: ids/TermId = ids/TermId.invalid
+}
+
+private isImmutableCodeRegion = fun tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt), reg: ids/TermId -> Bool
+    with [/mem/Read Rt, /mem/Read Rdb, /mem/Read Rd].
+        when tc.isConstantRegion reg. return true
+        when tc.pool.asBuiltinApp reg is val ba.
+            when ba.builtin == .symbol and ba.args.len == 1.
+                when tc.pool.asIdent ba.args[0] is val nm.
+                    return /str/eql (tc.interner.get nm) "C"
+        false
+
+private SubPair = struct {
+    .lhs: ids/TermId = ids/TermId.invalid
+    .rhs: ids/TermId = ids/TermId.invalid
+}
+
+private ExtrudeEntry = struct {
+    .meta: ids/TermId = ids/TermId.invalid
+    .pol: Bool = false
+    .val_term: ids/TermId = ids/TermId.invalid
+}
+
+private ClonePair = struct {
+    .old_m: ids/TermId = ids/TermId.invalid
+    .new_m: ids/TermId = ids/TermId.invalid
+}
+
+private arrayContainsTerm = fun pool: ptr $Rp (intern/TermPool $Rd), arr_id: ids/TermId, item: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        xs = pool.arraySlice arr_id
+        i = local USize 0
+        while i < xs.len.
+            when xs[i] == item. return true
+            i <- i + 1
+        false
+
+private setRemoveTerm = fun pool: ptr $Rp (intern/TermPool $Rd), set_id: ids/TermId, item: ids/TermId -> ids/TermId
+    with [/mem/ReadWrite Rp, /mem/ReadWrite Rd, /mem/Alloc Rd, /ctrl/Err].
+        one = local (array 1 ids/TermId) [item]
+        pool.setDiff set_id (pool.makeSet one[0 ..< 1])
+
+private quoteRowTerm = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    row_id: ids/TermId
+-> ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    nbe/quote tc env depth (nbe/eval tc env depth row_id)
+
+private isVariadicParam = fun pool: ptr $Rp (intern/TermPool $Rd), ty: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        ba = pool.asBuiltinApp ty orelse return false
+        ba.builtin == .variadic and ba.args.len == 1
+
+private countLeadingImplicitPrefix = fun pool: ptr $Rp (intern/TermPool $Rd), inputs: ids/IdRange, limit: USize -> USize
+    with [/mem/Read Rp, /mem/Read Rd].
+        ins = pool.getArgs inputs
+        c = local USize 0
+        while c < limit and c < ins.len.
+            match pool.asVar ins[c].
+                val vd => if vd.has_config and vd.implicity == .implicit. c <- c + 1 else break
+                null => break
+        c
+
+private varBoundCfgEq = fun a: tm/VarData, b: tm/VarData -> Bool.
+    when a.has_config != b.has_config. return false
+    unless a.has_config. return true
+    a.stage == b.stage and a.implicity == b.implicity
+
+private getElementHead = fun pool: ptr $Rp (intern/TermPool $Rd), v: ids/TermId -> opt ids/TermId
+    with [/mem/Read Rp, /mem/Read Rd].
+        match pool.getNode v.
+            .app ad => ad.callee
+            .iface _ | .builtin _ => v
+            _ => null
+
+private sameElementHead = fun pool: ptr $Rp (intern/TermPool $Rd), a: ids/TermId, b: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        ba = pool.asBuiltinApp a
+        bb = pool.asBuiltinApp b
+        when ba is val ab and ab.builtin == .attr and ab.args.len == 2.
+            return match bb.
+                val xb => xb.builtin == .attr and xb.args.len == 2 and ab.args[0] == xb.args[0]
+                null => false
+        when bb is val xb and xb.builtin == .attr and xb.args.len == 2.
+            return false
+        ha = getElementHead pool a orelse return false
+        hb = getElementHead pool b orelse return false
+        ha == hb
+
+private isUnitPayloadApp = fun pool: ptr $Rp (intern/TermPool $Rd), v: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        match pool.getNode v.
+            .app ad => do
+                xs = pool.getArgs ad.args
+                xs.len == 1 and xs[0] == pool.builtinTerm .unit
+            _ => false
+
+private closedPackOrArraySlice = fun pool: ptr $Rp (intern/TermPool $Rd), id: ids/TermId -> opt ptr Rd slice ids/TermId
+    with [/mem/Read Rp, /mem/Read Rd].
+        match pool.getNode id.
+            .pack pd => if pd.splice_count == 0. pool.getArgs pd.elems else null
+            .array rng => pool.getArgs rng
+            _ => null
+
+private collapsePackType = fun pool: ptr $Rp (intern/TermPool $Rd), pack_id: ids/TermId -> ids/TermId
+    with [/mem/ReadWrite Rp, /mem/ReadWrite Rd, /mem/Alloc Rd, /ctrl/Err].
+        xs = closedPackOrArraySlice pool pack_id orelse return pool.builtinTerm .unit
+        when xs.len == 0. return pool.builtinTerm .unit
+        ks = local (/mem/ArrayList Rd ids/TermId).empty
+        defer ks.deinit ()
+        i = local USize 0
+        while i < xs.len.
+            ks.append (pool.makeIntI64 (/instr/castWrap I64 i))
+            i <- i + 1
+        tbl = pool.makeTable (ks.slice ()) xs
+        args = local (array 3 ids/TermId) [pool.term_empty_row, tbl, pool.term_empty_table]
+        pool.makeBuiltinApp .struct_ty args[0 ..< 3]
+
+public markNumericClosed = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    meta_term: ids/TermId
+-> () with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when tc.ownMetaSlot meta_term is val idx.
+        when USize idx < tc.slots.len ().
+            tc.setSlotNumericClosed idx true
+
+public hasUnsolvedMeta = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    val_in: ids/TermId
+-> Bool with [/mem/Read Rt, /mem/Read Rdb, /mem/Read Rd, /mem/Read Re].
+    z = tc.zonk val_in
+    when (tc.pool.getFlags z).meta == 0. return false
+    match tc.pool.getNode z.
+        .variable v => v.scope == .meta and USize v.slot < tc.slots.len () and tc.slots[USize v.slot].solved == null
+        .app ad => do
+            when hasUnsolvedMeta tc ad.callee. return true
+            xs = tc.pool.getArgs ad.args
+            i = local USize 0
+            while i < xs.len.
+                when hasUnsolvedMeta tc xs[i]. return true
+                i <- i + 1
+            false
+        .pi pd => do
+            its = tc.pool.getArgs pd.input_types
+            i = local USize 0
+            while i < its.len.
+                when hasUnsolvedMeta tc its[i]. return true
+                i <- i + 1
+            hasUnsolvedMeta tc pd.context or hasUnsolvedMeta tc pd.result
+        .func fd => hasUnsolvedMeta tc fd.ty or hasUnsolvedMeta tc fd.body
+        .rec_group rg => do
+            ts = tc.pool.getArgs rg.types
+            bs = tc.pool.getArgs rg.bodies
+            i = local USize 0
+            while i < ts.len.
+                when hasUnsolvedMeta tc ts[i]. return true
+                i <- i + 1
+            j = local USize 0
+            while j < bs.len.
+                when hasUnsolvedMeta tc bs[j]. return true
+                j <- j + 1
+            false
+        .fix fx => hasUnsolvedMeta tc fx.group
+        .array rng => do
+            xs = tc.pool.getArgs rng
+            i = local USize 0
+            while i < xs.len.
+                when hasUnsolvedMeta tc xs[i]. return true
+                i <- i + 1
+            false
+        .set rng => do
+            xs = tc.pool.getArgs rng
+            i = local USize 0
+            while i < xs.len.
+                when hasUnsolvedMeta tc xs[i]. return true
+                i <- i + 1
+            false
+        .map rng => do
+            kvs = tc.pool.getKvs rng
+            i = local USize 0
+            while i < kvs.len.
+                when hasUnsolvedMeta tc kvs[i].key or hasUnsolvedMeta tc kvs[i].val. return true
+                i <- i + 1
+            false
+        .row rd => hasUnsolvedMeta tc rd.elements or hasUnsolvedMeta tc rd.tails
+        .table td => do
+            ks = tc.pool.getArgs td.keys
+            vs = tc.pool.getArgs td.vals
+            i = local USize 0
+            while i < ks.len.
+                when hasUnsolvedMeta tc ks[i] or hasUnsolvedMeta tc vs[i]. return true
+                i <- i + 1
+            false
+        .pack pd => do
+            es = tc.pool.getArgs pd.elems
+            i = local USize 0
+            while i < es.len.
+                when hasUnsolvedMeta tc es[i]. return true
+                i <- i + 1
+            false
+        .sequence sd => do
+            ts = tc.pool.getArgs sd.types
+            es = tc.pool.getArgs sd.exprs
+            i = local USize 0
+            while i < ts.len.
+                when hasUnsolvedMeta tc ts[i] or hasUnsolvedMeta tc es[i]. return true
+                i <- i + 1
+            hasUnsolvedMeta tc sd.result
+        .branch br => hasUnsolvedMeta tc br.cond or hasUnsolvedMeta tc br.then_br or hasUnsolvedMeta tc br.else_br or hasUnsolvedMeta tc br.result_ty
+        .block bl => hasUnsolvedMeta tc bl.body or hasUnsolvedMeta tc bl.context or hasUnsolvedMeta tc bl.handlers or hasUnsolvedMeta tc bl.result_ty
+        .newtype_val idx => do
+            nt = tc.pool.getNewtype idx
+            tas = tc.pool.getArgs nt.type_args
+            i = local USize 0
+            while i < tas.len.
+                when hasUnsolvedMeta tc tas[i]. return true
+                i <- i + 1
+            hasUnsolvedMeta tc nt.body
+        _ => false
+
+public isPackVar = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    pack_val: ids/TermId
+-> Bool with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    vd = tc.pool.asVar pack_val orelse return false
+    raw_ty = match vd.scope.
+        .meta => if USize vd.slot < tc.slots.len (). tc.slots[USize vd.slot].expected_type else return false
+        .level => tc.rigidExpectedType vd.level vd.slot
+        .index => return false
+    ty = nbe/whnf tc env depth (tc.deepZonk raw_ty)
+    ty == tc.pool.builtinTerm .pack
+
+private sanitizeMetaRhs = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    target_meta: ids/TermId
+    max_lvl: U32
+    rhs: ids/TermId
+-> TermResult with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    err = local TcStatus .ok
+    clean = tc.pool.mapTerm rhs (fun fl, _d. fl.meta != 0 or tm/maskHasLevelAtOrAbove max_lvl fl.level) (fun _p, _d, v.
+        when err != .ok. return v
+        match tc.pool.asVar v.
+            null => null
+            val vd => match vd.scope.
+                .index => v
+                .level => do
+                    when vd.level >= max_lvl. err <- .skolem_escape
+                    v
+                .meta => do
+                    zv = tc.zonk v
+                    when zv == target_meta.
+                        err <- .occurs_check
+                        return v
+                    when zv != v.
+                        sub_r = sanitizeMetaRhs tc target_meta max_lvl zv
+                        when sub_r.status != .ok. err <- sub_r.status
+                        return sub_r.term
+                    when vd.level > max_lvl and USize vd.slot < tc.slots.len ().
+                        old_exp = tc.slots[USize vd.slot].expected_type
+                        pr_r = sanitizeMetaRhs tc target_meta max_lvl old_exp
+                        when pr_r.status != .ok.
+                            err <- pr_r.status
+                            return v
+                        promoted = tc.freshMeta max_lvl pr_r.term
+                        tc.setSlotSolved vd.slot promoted
+                        return promoted
+                    v
+    )
+    TermResult{ .status = err, .term = clean }
+
+public solveMeta = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    meta_term: ids/TermId
+    rhs_sem_in: ids/SemId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    rhs_sem = nbe/forceSem tc env depth rhs_sem_in
+    match tc.sem_pool.get rhs_sem.
+        .neutral n => when n.spine.len == 0.
+            match n.head.
+                .meta m2 => when m2 == meta_term. return .ok
+                _ => ()
+        _ => ()
+
+    mv = tc.ownMetaVar meta_term orelse return .type_mismatch
+    rhs_term = nbe/quote tc env depth rhs_sem
+    when rhs_term == meta_term. return .ok
+
+    snap = tc.saveSlots ()
+    san = sanitizeMetaRhs tc meta_term mv.level rhs_term
+    when san.status != .ok.
+        tc.restoreSlots snap
+        return san.status
+
+    clean_rhs = san.term
+    existing_lowers = tc.slots[USize mv.slot].lowers
+    existing_uppers = tc.slots[USize mv.slot].uppers
+    tc.setSlotSolved mv.slot clean_rhs
+
+    ;; re-check accumulated directional subtyping bounds
+    ls = tc.pool.arraySlice existing_lowers
+    li = local USize 0
+    while li < ls.len.
+        st = constrain tc env depth ls[li] clean_rhs
+        when st != .ok.
+            tc.restoreSlots snap
+            return st
+        li <- li + 1
+
+    us = tc.pool.arraySlice existing_uppers
+    ui = local USize 0
+    while ui < us.len.
+        st = constrain tc env depth clean_rhs us[ui]
+        when st != .ok.
+            tc.restoreSlots snap
+            return st
+        ui <- ui + 1
+
+    .ok
+
+public unify = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    a: ids/TermId
+    b: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    sa = nbe/eval tc env depth a
+    sb = nbe/eval tc env depth b
+    unifySem tc env depth sa sb
+
+private semEnvFramesIdenticalForMask = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    fa: ids/IdRange
+    fb: ids/IdRange
+    idx_mask: U64
+-> Bool with [/mem/Read Rt, /mem/Read Re].
+    when idx_mask == 0. return true
+    when idx_mask band tm/overflow_mask != 0. return false
+    frs_a = tc.sem_pool.getFrames fa
+    frs_b = tc.sem_pool.getFrames fb
+    mask = local idx_mask
+    while mask != 0.
+        idx = USize (/instr/castWrap U32 (/instr/ctz U64 mask))
+        mask <- mask band (mask - 1)
+        when idx >= frs_a.len or idx >= frs_b.len. return false
+        xa = tc.sem_pool.getArgs frs_a[frs_a.len - 1 - idx]
+        xb = tc.sem_pool.getArgs frs_b[frs_b.len - 1 - idx]
+        when xa.len != xb.len. return false
+        k = local USize 0
+        while k < xa.len.
+            sa = xa[k]
+            sb = xb[k]
+            when sa != sb.
+                eq = match tc.sem_pool.get sa.
+                    .val va => match tc.sem_pool.get sb.
+                        .val vb => va == vb
+                        _ => false
+                    .neutral na => if na.spine.len != 0. false
+                    else match tc.sem_pool.get sb.
+                        .neutral nb => if nb.spine.len != 0. false
+                        else match na.head.
+                            .rigid ra => match nb.head.
+                                .rigid rb => ra.level == rb.level and ra.slot == rb.slot
+                                _ => false
+                            .meta ma => match nb.head.
+                                .meta mb => ma == mb
+                                _ => false
+                            _ => false
+                        _ => false
+                    _ => false
+                unless eq. return false
+            k <- k + 1
+    true
+
+public unifySem = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    a_in: ids/SemId
+    b_in: ids/SemId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    a = nbe/forceSem tc env depth a_in
+    b = nbe/forceSem tc env depth b_in
+    when a == b. return .ok
+
+    ;; unsolved meta with empty spine
+    match tc.sem_pool.get a.
+        .neutral na => when na.spine.len == 0.
+            match na.head.
+                .meta ma => return solveMeta tc env depth ma b
+                _ => ()
+        _ => ()
+    match tc.sem_pool.get b.
+        .neutral nb => when nb.spine.len == 0.
+            match nb.head.
+                .meta mb => return solveMeta tc env depth mb a
+                _ => ()
+        _ => ()
+
+    ;; builtin apps
+    match tc.sem_pool.get a.
+        .builtin_app ba => match tc.sem_pool.get b.
+            .builtin_app bb => do
+                when ba.builtin != bb.builtin. return .type_mismatch
+                aa = tc.sem_pool.getArgs ba.args
+                ab = tc.sem_pool.getArgs bb.args
+                when aa.len != ab.len. return .arity_mismatch
+                i = local USize 0
+                while i < aa.len.
+                    st = unifySem tc env depth aa[i] ab[i]
+                    when st != .ok. return st
+                    i <- i + 1
+                return .ok
+            _ => return .type_mismatch
+        _ => ()
+
+    ;; semantic Pi types (including leading implicit & variadic pack unification)
+    when nbe/asSemPi tc a is val pa.
+        pb = nbe/asSemPi tc b orelse return .type_mismatch
+        return unifySemPi tc env depth pa pb
+
+    ;; semantic functions (alpha-equivalence)
+    when nbe/asSemFunc tc a is val fa.
+        fb = nbe/asSemFunc tc b orelse return .type_mismatch
+        match tc.pool.getNode fa.term.
+            .func fda => match tc.pool.getNode fb.term.
+                .func fdb => match tc.pool.getNode fda.ty.
+                    .pi pia => match tc.pool.getNode fdb.ty.
+                        .pi pib => do
+                            when pia.inputs.len != pib.inputs.len. return .arity_mismatch
+                            n = USize pia.inputs.len
+                            frame = local (/mem/ArrayList Re ids/SemId).empty
+                            defer frame.deinit ()
+                            i = local USize 0
+                            while i < n.
+                                frame.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 i))
+                                i <- i + 1
+                            full_a = tc.sem_pool.pushFrame fa.env (frame.slice ())
+                            full_b = tc.sem_pool.pushFrame fb.env (frame.slice ())
+                            return unifySem tc env (depth + 1) (nbe/eval tc full_a (depth + 1) fda.body) (nbe/eval tc full_b (depth + 1) fdb.body)
+                        _ => return .type_mismatch
+                    _ => return .type_mismatch
+                _ => return .type_mismatch
+            _ => return .type_mismatch
+
+    ;; semantic Fix groups
+    when nbe/asSemFix tc a is val fxa.
+        fxb = nbe/asSemFix tc b orelse return .type_mismatch
+        when
+            fxa.term == fxb.term
+            fxa.env.active_instances == fxb.env.active_instances
+        .
+            when (fxa.env.frames.len == 0 and fxb.env.frames.len == 0) or semEnvFramesIdenticalForMask tc fxa.env.frames fxb.env.frames (tc.pool.getFlags fxa.term).index.
+                return .ok
+        match tc.pool.getNode fxa.term.
+            .fix da => match tc.pool.getNode fxb.term.
+                .fix db => do
+                    when da.index != db.index. return .type_mismatch
+                    match tc.pool.getNode da.group.
+                        .rec_group rga => match tc.pool.getNode db.group.
+                            .rec_group rgb => do
+                                when rga.bodies.len != rgb.bodies.len. return .arity_mismatch
+                                k = USize rga.bodies.len
+                                frame = local (/mem/ArrayList Re ids/SemId).empty
+                                defer frame.deinit ()
+                                j = local USize 0
+                                while j < k.
+                                    frame.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 j))
+                                    j <- j + 1
+                                full_a = tc.sem_pool.pushFrame fxa.env (frame.slice ())
+                                full_b = tc.sem_pool.pushFrame fxb.env (frame.slice ())
+                                ta = tc.pool.getArgs rga.types
+                                tb = tc.pool.getArgs rgb.types
+                                ba = tc.pool.getArgs rga.bodies
+                                bb = tc.pool.getArgs rgb.bodies
+                                m = local USize 0
+                                while m < k.
+                                    st1 = unifySem tc env (depth + 1) (nbe/eval tc full_a (depth + 1) ta[m]) (nbe/eval tc full_b (depth + 1) tb[m])
+                                    when st1 != .ok. return st1
+                                    st2 = unifySem tc env (depth + 1) (nbe/eval tc full_a (depth + 1) ba[m]) (nbe/eval tc full_b (depth + 1) bb[m])
+                                    when st2 != .ok. return st2
+                                    m <- m + 1
+                                return .ok
+                            _ => return .type_mismatch
+                        _ => return .type_mismatch
+                _ => return .type_mismatch
+            _ => return .type_mismatch
+
+    ;; nominal newtypes: O(1) id check + unify type_args and body
+    when nbe/asSemNewtype tc a is val nta.
+        ntb = nbe/asSemNewtype tc b orelse return .type_mismatch
+        same_insts = nta.env.active_instances == ntb.env.active_instances
+        when
+            nta.term == ntb.term
+            nta.env.frames.len == 0
+            ntb.env.frames.len == 0
+            same_insts
+        .
+            return .ok
+        match tc.pool.getNode nta.term.
+            .newtype_val ia => match tc.pool.getNode ntb.term.
+                .newtype_val ib => do
+                    da = tc.pool.getNewtype ia
+                    db = tc.pool.getNewtype ib
+                    when da.id != db.id. return .type_mismatch
+                    aa = tc.pool.getArgs da.type_args
+                    ab = tc.pool.getArgs db.type_args
+                    when aa.len != ab.len. return .arity_mismatch
+                    i = local USize 0
+                    while i < aa.len.
+                        st = unifySem tc env depth (nbe/eval tc nta.env depth aa[i]) (nbe/eval tc ntb.env depth ab[i])
+                        when st != .ok. return st
+                        i <- i + 1
+                    when da.type_args_complete and db.type_args_complete. return .ok
+                    tc.quoting_newtype_depth <- tc.quoting_newtype_depth + 1
+                    defer (tc.quoting_newtype_depth <- tc.quoting_newtype_depth - 1)
+                    return unifySem tc env depth (nbe/eval tc nta.env depth da.body) (nbe/eval tc ntb.env depth db.body)
+                _ => return .type_mismatch
+            _ => return .type_mismatch
+
+    ;; lazy symbolic branches
+    match tc.sem_pool.get a.
+        .branch bra => match tc.sem_pool.get b.
+            .branch brb => do
+                st_c = unifySem tc env depth bra.cond brb.cond
+                when st_c != .ok. return st_c
+                tc.stuck_branch_depth <- tc.stuck_branch_depth + 1
+                defer tc.stuck_branch_depth <- tc.stuck_branch_depth - 1
+                st_t = unifySem tc env depth (nbe/eval tc bra.env depth bra.then_br) (nbe/eval tc brb.env depth brb.then_br)
+                when st_t != .ok. return st_t
+                return unifySem tc env depth (nbe/eval tc bra.env depth bra.else_br) (nbe/eval tc brb.env depth brb.else_br)
+            _ => return .type_mismatch
+        _ => ()
+
+    ;; neutral spines
+    match tc.sem_pool.get a.
+        .neutral na => match tc.sem_pool.get b.
+            .neutral nb => do
+                when na.spine.len != nb.spine.len. return .arity_mismatch
+                match na.head.
+                    .rigid ra => match nb.head.
+                        .rigid rb => when ra.level != rb.level or ra.slot != rb.slot. return .type_mismatch
+                        _ => return .type_mismatch
+                    .meta ma => match nb.head.
+                        .meta mb => when ma != mb. return .type_mismatch
+                        _ => return .type_mismatch
+                    .op oa => match nb.head.
+                        .op ob => when oa != ob. return .type_mismatch
+                        _ => return .type_mismatch
+                    .stuck_callee ca => match nb.head.
+                        .stuck_callee cb => do
+                            st = unifySem tc env depth ca cb
+                            when st != .ok. return st
+                        _ => return .type_mismatch
+                sa_elims = tc.sem_pool.getElims na.spine
+                sb_elims = tc.sem_pool.getElims nb.spine
+                i = local USize 0
+                while i < sa_elims.len.
+                    match sa_elims[i].
+                        .app xa => match sb_elims[i].
+                            .app xb => do
+                                ga = tc.sem_pool.getArgs xa
+                                gb = tc.sem_pool.getArgs xb
+                                when ga.len != gb.len. return .arity_mismatch
+                                j = local USize 0
+                                while j < ga.len.
+                                    st = unifySem tc env depth ga[j] gb[j]
+                                    when st != .ok. return st
+                                    j <- j + 1
+                            _ => return .type_mismatch
+                        .select_member ka => match sb_elims[i].
+                            .select_member kb => when ka != kb. return .type_mismatch
+                            _ => return .type_mismatch
+                        .select_expr ia => match sb_elims[i].
+                            .select_expr ib => do
+                                st = unifySem tc env depth ia ib
+                                when st != .ok. return st
+                            _ => return .type_mismatch
+                    i <- i + 1
+                return .ok
+            _ => return .type_mismatch
+        _ => ()
+
+    ;; ground / container `.val` terms
+    qa = nbe/quote tc env depth a
+    qb = nbe/quote tc env depth b
+    when qa == qb. return .ok
+
+    match tc.pool.getNode qa.
+        .iface ia => match tc.pool.getNode qb.
+            .iface ib => if (tc.pool.getIface ia).id == (tc.pool.getIface ib).id. .ok else .type_mismatch
+            _ => .type_mismatch
+        .newtype_val ia => match tc.pool.getNode qb.
+            .newtype_val ib => do
+                da = tc.pool.getNewtype ia
+                db = tc.pool.getNewtype ib
+                when da.id != db.id. return .type_mismatch
+                aa = tc.pool.getArgs da.type_args
+                ab = tc.pool.getArgs db.type_args
+                when aa.len != ab.len. return .arity_mismatch
+                i = local USize 0
+                while i < aa.len.
+                    st = unify tc env depth aa[i] ab[i]
+                    when st != .ok. return st
+                    i <- i + 1
+                when da.type_args_complete and db.type_args_complete. return .ok
+                when aa.len > 0 and da.body == db.body. return .ok
+                tc.quoting_newtype_depth <- tc.quoting_newtype_depth + 1
+                defer (tc.quoting_newtype_depth <- tc.quoting_newtype_depth - 1)
+                unify tc env depth da.body db.body
+            _ => .type_mismatch
+        .array ra => match tc.pool.getNode qb.
+            .array rb => do
+                xa = tc.pool.getArgs ra
+                xb = tc.pool.getArgs rb
+                when xa.len != xb.len. return .arity_mismatch
+                i = local USize 0
+                while i < xa.len.
+                    st = unify tc env depth xa[i] xb[i]
+                    when st != .ok. return st
+                    i <- i + 1
+                .ok
+            _ => .type_mismatch
+        .table _ => match tc.pool.getNode qb.
+            .table _ => unifyTables tc env depth qa qb
+            _ => .type_mismatch
+        .pack _ => match tc.pool.getNode qb.
+            .pack _ => unifyPacks tc env depth qa qb
+            _ => .type_mismatch
+        .row _ => match tc.pool.getNode qb.
+            .row _ => unifyRows tc env depth qa qb
+            _ => .type_mismatch
+        .map ra => match tc.pool.getNode qb.
+            .map rb => do
+                ka = tc.pool.getKvs ra
+                kb = tc.pool.getKvs rb
+                when ka.len != kb.len. return .type_mismatch
+                i = local USize 0
+                while i < ka.len.
+                    vb = tc.pool.mapGet qb ka[i].key orelse return .type_mismatch
+                    st = unify tc env depth ka[i].val vb
+                    when st != .ok. return st
+                    i <- i + 1
+                .ok
+            _ => .type_mismatch
+        .set _ => match tc.pool.getNode qb.
+            .set _ => do
+                only_a = tc.pool.setDiff qa qb
+                only_b = tc.pool.setDiff qb qa
+                sa = tc.pool.setSlice only_a
+                sb = tc.pool.setSlice only_b
+                when sa.len == 0 and sb.len == 0. return .ok
+                when sa.len == sb.len. return unifySetDiff tc env depth only_a only_b
+                .type_mismatch
+            _ => .type_mismatch
+        _ => .type_mismatch
+
+private unifySemPi = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    pa: nbe/SemClosureView
+    pb: nbe/SemClosureView
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    pia = match tc.pool.getNode pa.term.
+        .pi d => d
+        _ => return .type_mismatch
+    pib = match tc.pool.getNode pb.term.
+        .pi d => d
+        _ => return .type_mismatch
+    ina = tc.pool.getArgs pia.inputs
+    inb = tc.pool.getArgs pib.inputs
+    tya = tc.pool.getArgs pia.input_types
+    tyb = tc.pool.getArgs pib.input_types
+    na = ina.len
+    nb = inb.len
+
+    frame_a = local (/mem/ArrayList Re ids/SemId).empty
+    defer frame_a.deinit ()
+    frame_b = local (/mem/ArrayList Re ids/SemId).empty
+    defer frame_b.deinit ()
+
+    pb_var = nb > 0 and isVariadicParam tc.pool tyb[nb - 1]
+    pa_var = na > 0 and isVariadicParam tc.pool tya[na - 1]
+
+    if pb_var and (not pa_var or na != nb).
+        fixed = nb - 1
+        pa_impl = countLeadingImplicitPrefix tc.pool pia.inputs na
+        pb_impl = countLeadingImplicitPrefix tc.pool pib.inputs fixed
+        extra_impl: USize = if pa_impl > pb_impl. pa_impl - pb_impl else 0
+        when na < extra_impl + fixed. return .arity_mismatch
+
+        i0 = local USize 0
+        while i0 < extra_impl.
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            in_q = nbe/quote tc env depth (nbe/eval tc env_a depth tya[i0])
+            m = tc.freshMeta depth in_q
+            frame_a.append (tc.sem_pool.makeMeta m)
+            i0 <- i0 + 1
+        i1 = local USize 0
+        while i1 < fixed.
+            va = tc.pool.asVar ina[extra_impl + i1] orelse return .type_mismatch
+            vb = tc.pool.asVar inb[i1] orelse return .type_mismatch
+            unless varBoundCfgEq va vb. return .type_mismatch
+            pd: U32 = if i1 == 0. depth else depth + 1
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            env_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+            st = unifySem tc env pd (nbe/eval tc env_a pd tya[extra_impl + i1]) (nbe/eval tc env_b pd tyb[i1])
+            when st != .ok. return st
+            r = tc.sem_pool.makeRigid depth (/instr/castWrap U32 (extra_impl + i1))
+            frame_a.append r
+            frame_b.append r
+            i1 <- i1 + 1
+        pfd: U32 = if fixed == 0. depth else depth + 1
+        env_bl = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+        var_sem = nbe/forceSem tc env pfd (nbe/eval tc env_bl pfd tyb[fixed])
+        pack_sem = match tc.sem_pool.get var_sem.
+            .builtin_app vb => (tc.sem_pool.getArgs vb.args)[0]
+            _ => return .type_mismatch
+        cpack = local (/mem/ArrayList Rd ids/TermId).empty
+        defer cpack.deinit ()
+        i2 = local extra_impl + fixed
+        while i2 < na.
+            pd: U32 = if i2 == extra_impl. depth else depth + 1
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            in_q = nbe/quote tc env pd (nbe/eval tc env_a pd tya[i2])
+            is_imp = match tc.pool.asVar ina[i2].
+                val va => va.has_config and va.implicity == .implicit
+                null => false
+            if is_imp.
+                m = tc.freshMeta depth in_q
+                frame_a.append (tc.sem_pool.makeMeta m)
+            else
+                cpack.append in_q
+                frame_a.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 i2))
+            i2 <- i2 + 1
+        frame_b.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 fixed))
+        cpack_id = tc.pool.makeClosedPack (cpack.slice ())
+        st_p = unifySem tc env (depth + 1) pack_sem (tc.sem_pool.fromVal cpack_id)
+        when st_p != .ok. return st_p
+    else if pa_var and (not pb_var or na != nb).
+        fixed = na - 1
+        pb_impl = countLeadingImplicitPrefix tc.pool pib.inputs nb
+        pa_impl = countLeadingImplicitPrefix tc.pool pia.inputs fixed
+        extra_impl: USize = if pb_impl > pa_impl. pb_impl - pa_impl else 0
+        when nb < extra_impl + fixed. return .arity_mismatch
+
+        i0 = local USize 0
+        while i0 < extra_impl.
+            env_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+            in_q = nbe/quote tc env depth (nbe/eval tc env_b depth tyb[i0])
+            m = tc.freshMeta depth in_q
+            frame_b.append (tc.sem_pool.makeMeta m)
+            i0 <- i0 + 1
+        i1 = local USize 0
+        while i1 < fixed.
+            va = tc.pool.asVar ina[i1] orelse return .type_mismatch
+            vb = tc.pool.asVar inb[extra_impl + i1] orelse return .type_mismatch
+            unless varBoundCfgEq va vb. return .type_mismatch
+            pd: U32 = if i1 == 0. depth else depth + 1
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            env_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+            st = unifySem tc env pd (nbe/eval tc env_a pd tya[i1]) (nbe/eval tc env_b pd tyb[extra_impl + i1])
+            when st != .ok. return st
+            r = tc.sem_pool.makeRigid depth (/instr/castWrap U32 (extra_impl + i1))
+            frame_a.append r
+            frame_b.append r
+            i1 <- i1 + 1
+        pfd: U32 = if fixed == 0. depth else depth + 1
+        env_al = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+        var_sem = nbe/forceSem tc env pfd (nbe/eval tc env_al pfd tya[fixed])
+        pack_sem = match tc.sem_pool.get var_sem.
+            .builtin_app vb => (tc.sem_pool.getArgs vb.args)[0]
+            _ => return .type_mismatch
+        cpack = local (/mem/ArrayList Rd ids/TermId).empty
+        defer cpack.deinit ()
+        i2 = local extra_impl + fixed
+        while i2 < nb.
+            pd: U32 = if i2 == extra_impl. depth else depth + 1
+            env_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+            in_q = nbe/quote tc env pd (nbe/eval tc env_b pd tyb[i2])
+            is_imp = match tc.pool.asVar inb[i2].
+                val vb => vb.has_config and vb.implicity == .implicit
+                null => false
+            if is_imp.
+                m = tc.freshMeta depth in_q
+                frame_b.append (tc.sem_pool.makeMeta m)
+            else
+                cpack.append in_q
+                frame_b.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 i2))
+            i2 <- i2 + 1
+        frame_a.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 fixed))
+        cpack_id = tc.pool.makeClosedPack (cpack.slice ())
+        st_p = unifySem tc env (depth + 1) pack_sem (tc.sem_pool.fromVal cpack_id)
+        when st_p != .ok. return st_p
+    else
+        when na != nb. return .arity_mismatch
+        rigid_undos = local (/mem/ArrayList Re sl/RigidTypeUndo).empty
+        defer do
+            us = rigid_undos.slice ()
+            ui = local us.len
+            while ui > 0.
+                ui <- ui - 1
+                (tc.restoreRigidType us[ui]) catch ()
+            rigid_undos.deinit ()
+        i = local USize 0
+        while i < na.
+            va = tc.pool.asVar ina[i] orelse return .type_mismatch
+            vb = tc.pool.asVar inb[i] orelse return .type_mismatch
+            unless varBoundCfgEq va vb. return .type_mismatch
+            pd: U32 = if i == 0. depth else depth + 1
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            env_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+            tya_s = nbe/eval tc env_a pd tya[i]
+            tyb_s = nbe/eval tc env_b pd tyb[i]
+            st = unifySem tc env pd tya_s tyb_s
+            when st != .ok. return st
+            slot_i = /instr/castWrap U32 i
+            rigid_undos.append (tc.pushRigidType depth slot_i (nbe/quote tc env pd tya_s))
+            r = tc.sem_pool.makeRigid depth slot_i
+            frame_a.append r
+            frame_b.append r
+            i <- i + 1
+
+        full_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+        full_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+        res_a = nbe/forceSem tc env (depth + 1) (nbe/eval tc full_a (depth + 1) pia.result)
+        res_b = nbe/forceSem tc env (depth + 1) (nbe/eval tc full_b (depth + 1) pib.result)
+        st_r = unifySem tc env (depth + 1) res_a res_b
+        when st_r != .ok. return st_r
+
+        ca = quoteRowTerm tc full_a (depth + 1) pia.context
+        cb = quoteRowTerm tc full_b (depth + 1) pib.context
+        return unifyRows tc env (depth + 1) ca cb
+
+    full_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+    full_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+    res_a = nbe/forceSem tc env (depth + 1) (nbe/eval tc full_a (depth + 1) pia.result)
+    res_b = nbe/forceSem tc env (depth + 1) (nbe/eval tc full_b (depth + 1) pib.result)
+    st_r = unifySem tc env (depth + 1) res_a res_b
+    when st_r != .ok. return st_r
+
+    ca = quoteRowTerm tc full_a (depth + 1) pia.context
+    cb = quoteRowTerm tc full_b (depth + 1) pib.context
+    unifyRows tc env (depth + 1) ca cb
+
+private unifySetDiff = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    only_a: ids/TermId
+    only_b: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    sa = tc.pool.setSlice only_a
+    sb = tc.pool.setSlice only_b
+    when sa.len == 0 and sb.len == 0. return .ok
+    when sa.len != sb.len. return .type_mismatch
+
+    ea = sa[0]
+    rest_a = setRemoveTerm tc.pool only_a ea
+    when sb.len == 1. return unify tc env depth ea sb[0]
+
+    i = local USize 0
+    while i < sb.len.
+        eb = sb[i]
+        snap = tc.saveSlots ()
+        when unify tc env depth ea eb == .ok.
+            rest_b = setRemoveTerm tc.pool only_b eb
+            qa = nbe/quote tc env depth (nbe/eval tc env depth rest_a)
+            qb = nbe/quote tc env depth (nbe/eval tc env depth rest_b)
+            na = tc.pool.setDiff qa qb
+            nb = tc.pool.setDiff qb qa
+            when unifySetDiff tc env depth na nb == .ok.
+                return .ok
+        tc.restoreSlots snap
+        i <- i + 1
+    .type_mismatch
+
+public unifyTables = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    tbl_a: ids/TermId
+    tbl_b: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when tbl_a == tbl_b. return .ok
+    da = match tc.pool.getNode tbl_a.
+        .table d => d
+        _ => return .type_mismatch
+    db = match tc.pool.getNode tbl_b.
+        .table d => d
+        _ => return .type_mismatch
+
+    ;; closed vs closed
+    when da.splice_count == 0 and db.splice_count == 0.
+        when da.keys.len != db.keys.len. return .arity_mismatch
+        ka = tc.pool.getArgs da.keys
+        va = tc.pool.getArgs da.vals
+        kb = tc.pool.getArgs db.keys
+        vb = tc.pool.getArgs db.vals
+        i = local USize 0
+        while i < ka.len.
+            st1 = unify tc env depth ka[i] kb[i]
+            when st1 != .ok. return st1
+            st2 = unify tc env depth va[i] vb[i]
+            when st2 != .ok. return st2
+            i <- i + 1
+        return .ok
+
+    when da.splice_count == 1 and db.splice_count == 0.
+        return unifyOpenTableWithClosed tc env depth tbl_a tbl_b
+    when db.splice_count == 1 and da.splice_count == 0.
+        return unifyOpenTableWithClosed tc env depth tbl_b tbl_a
+
+    when da.splice_count == 1 and db.splice_count == 1 and da.keys.len == db.keys.len.
+        ka = tc.pool.getArgs da.keys
+        va = tc.pool.getArgs da.vals
+        kb = tc.pool.getArgs db.keys
+        vb = tc.pool.getArgs db.vals
+        i = local USize 0
+        while i < ka.len.
+            sp_a = ka[i] == tc.pool.term_undef
+            sp_b = kb[i] == tc.pool.term_undef
+            when sp_a != sp_b. return .type_mismatch
+            unless sp_a.
+                st1 = unify tc env depth ka[i] kb[i]
+                when st1 != .ok. return st1
+            st2 = unify tc env depth va[i] vb[i]
+            when st2 != .ok. return st2
+            i <- i + 1
+        return .ok
+
+    .type_mismatch
+
+public unifyOpenTableWithClosed = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    open_tbl: ids/TermId
+    closed_tbl: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    do_d = match tc.pool.getNode open_tbl.
+        .table d => d
+        _ => return .type_mismatch
+    dc_d = match tc.pool.getNode closed_tbl.
+        .table d => d
+        _ => return .type_mismatch
+    ko = tc.pool.getArgs do_d.keys
+    vo = tc.pool.getArgs do_d.vals
+    kc = tc.pool.getArgs dc_d.keys
+    vc = tc.pool.getArgs dc_d.vals
+
+    open_len = ko.len
+    closed_len = kc.len
+    concrete_cnt = open_len - 1
+    when closed_len < concrete_cnt. return .arity_mismatch
+
+    splice_idx = local USize 0
+    while splice_idx < open_len.
+        when ko[splice_idx] == tc.pool.term_undef. break
+        splice_idx <- splice_idx + 1
+    when splice_idx >= open_len. return .type_mismatch
+
+    suffix_len = open_len - 1 - splice_idx
+    closed_suffix_start = closed_len - suffix_len
+
+    i = local USize 0
+    while i < splice_idx.
+        st1 = unify tc env depth ko[i] kc[i]
+        when st1 != .ok. return st1
+        st2 = unify tc env depth vo[i] vc[i]
+        when st2 != .ok. return st2
+        i <- i + 1
+
+    s = local USize 0
+    while s < suffix_len.
+        st1 = unify tc env depth ko[splice_idx + 1 + s] kc[closed_suffix_start + s]
+        when st1 != .ok. return st1
+        st2 = unify tc env depth vo[splice_idx + 1 + s] vc[closed_suffix_start + s]
+        when st2 != .ok. return st2
+        s <- s + 1
+
+    mid = tc.pool.makeTable kc[splice_idx ..< closed_suffix_start] vc[splice_idx ..< closed_suffix_start]
+    unify tc env depth vo[splice_idx] mid
+
+public unifyPacks = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    pack_a: ids/TermId
+    pack_b: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when pack_a == pack_b. return .ok
+    da = match tc.pool.getNode pack_a.
+        .pack d => d
+        _ => return .type_mismatch
+    db = match tc.pool.getNode pack_b.
+        .pack d => d
+        _ => return .type_mismatch
+
+    ;; closed vs closed
+    when da.splice_count == 0 and db.splice_count == 0.
+        ea = tc.pool.getArgs da.elems
+        eb = tc.pool.getArgs db.elems
+        when ea.len != eb.len. return .arity_mismatch
+        i = local USize 0
+        while i < ea.len.
+            st = unify tc env depth ea[i] eb[i]
+            when st != .ok. return st
+            i <- i + 1
+        return .ok
+
+    when da.splice_count == 1 and db.splice_count == 0.
+        return unifyOpenPackWithClosed tc env depth pack_a pack_b
+    when db.splice_count == 1 and da.splice_count == 0.
+        return unifyOpenPackWithClosed tc env depth pack_b pack_a
+
+    when da.splice_count == 1 and db.splice_count == 1 and da.elems.len == db.elems.len.
+        ea = tc.pool.getArgs da.elems
+        eb = tc.pool.getArgs db.elems
+        i = local USize 0
+        while i < ea.len.
+            sa = tc.pool.asPackSplat ea[i]
+            sb = tc.pool.asPackSplat eb[i]
+            match sa.
+                val ina => match sb.
+                    val inb => do
+                        st = unify tc env depth ina inb
+                        when st != .ok. return st
+                    null => return .type_mismatch
+                null => match sb.
+                    val _ => return .type_mismatch
+                    null => do
+                        st = unify tc env depth ea[i] eb[i]
+                        when st != .ok. return st
+            i <- i + 1
+        return .ok
+
+    .type_mismatch
+
+public unifyOpenPackWithClosed = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    open_pack: ids/TermId
+    closed_pack: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    do_d = match tc.pool.getNode open_pack.
+        .pack d => d
+        _ => return .type_mismatch
+    dc_d = match tc.pool.getNode closed_pack.
+        .pack d => d
+        _ => return .type_mismatch
+    eo = tc.pool.getArgs do_d.elems
+    ec = tc.pool.getArgs dc_d.elems
+
+    open_len = eo.len
+    closed_len = ec.len
+    concrete_cnt = open_len - 1
+    when closed_len < concrete_cnt. return .arity_mismatch
+
+    splice_idx = local USize 0
+    splice_inner = local ids/TermId.invalid
+    while splice_idx < open_len.
+        when tc.pool.asPackSplat eo[splice_idx] is val inn.
+            splice_inner <- inn
+            break
+        splice_idx <- splice_idx + 1
+    when splice_idx >= open_len or not splice_inner.isValid (). return .type_mismatch
+
+    suffix_len = open_len - 1 - splice_idx
+    closed_suffix_start = closed_len - suffix_len
+
+    i = local USize 0
+    while i < splice_idx.
+        st = unify tc env depth eo[i] ec[i]
+        when st != .ok. return st
+        i <- i + 1
+
+    s = local USize 0
+    while s < suffix_len.
+        st = unify tc env depth eo[splice_idx + 1 + s] ec[closed_suffix_start + s]
+        when st != .ok. return st
+        s <- s + 1
+
+    mid = tc.pool.makeClosedPack ec[splice_idx ..< closed_suffix_start]
+    unify tc env depth splice_inner mid
+
+public unifyRows = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    row_a_in: ids/TermId
+    row_b_in: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    row_a = quoteRowTerm tc env depth row_a_in
+    row_b = quoteRowTerm tc env depth row_b_in
+
+    ra = match tc.pool.getNode row_a.
+        .row d => d
+        _ => return if row_a == row_b. .ok else .type_mismatch
+    rb = match tc.pool.getNode row_b.
+        .row d => d
+        _ => return .type_mismatch
+
+    ;; reject illegal `/mem/Write 'Constant` before fast-path equality check
+    eas = tc.pool.setSlice ra.elements
+    ia0 = local USize 0
+    while ia0 < eas.len.
+        when tc.isConstantWriteEffect (nbe/whnf tc env depth eas[ia0]). return .type_mismatch
+        ia0 <- ia0 + 1
+    when row_a == row_b. return .ok
+
+    rem_a = local tc.pool.setDiff ra.elements rb.elements
+    rem_b = local tc.pool.setDiff rb.elements ra.elements
+
+    ;; auto-discharge `/mem/Read 'Constant` and reject illegal `/mem/Write 'Constant`
+    ia = local USize 0
+    while ia < eas.len.
+        nea = nbe/whnf tc env depth eas[ia]
+        when tc.isPureConstantReadEffect nea. rem_a <- setRemoveTerm tc.pool rem_a eas[ia]
+        ia <- ia + 1
+    ebs = tc.pool.setSlice rb.elements
+    ib = local USize 0
+    while ib < ebs.len.
+        neb = nbe/whnf tc env depth ebs[ib]
+        when tc.isConstantWriteEffect neb. return .type_mismatch
+        when tc.isPureConstantReadEffect neb. rem_b <- setRemoveTerm tc.pool rem_b ebs[ib]
+        ib <- ib + 1
+
+    rem_ta = local tc.pool.setDiff ra.tails rb.tails
+    rem_tb = local tc.pool.setDiff rb.tails ra.tails
+
+    ;; match non-meta projected tails
+    tas = tc.pool.setSlice rem_ta
+    it_a = local USize 0
+    while it_a < tas.len.
+        ta = tas[it_a]
+        when tc.ownMetaSlot ta == null.
+            tbs = tc.pool.setSlice rem_tb
+            it_b = local USize 0
+            while it_b < tbs.len.
+                tb = tbs[it_b]
+                when tc.ownMetaSlot tb == null.
+                    snap = tc.saveSlots ()
+                    if unify tc env depth ta tb == .ok.
+                        rem_ta <- setRemoveTerm tc.pool rem_ta ta
+                        rem_tb <- setRemoveTerm tc.pool rem_tb tb
+                        break
+                    else
+                        tc.restoreSlots snap
+                it_b <- it_b + 1
+        it_a <- it_a + 1
+
+    unifyRowsMatchAndFinish tc env depth rem_a rem_b rem_ta rem_tb
+
+private unifyRowsMatchAndFinish = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    rem_a_in: ids/TermId
+    rem_b_in: ids/TermId
+    rem_ta: ids/TermId
+    rem_tb: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    rem_a = local rem_a_in
+    rem_b = local rem_b_in
+
+    ;; two-pass loop: non-unit-payload elements before unit-payload elements
+    pass = local U8 0
+    while pass < 2.
+        want_unit = pass == 1
+        as_slice = tc.pool.setSlice rem_a
+        ai = local USize 0
+        while ai < as_slice.len.
+            ea = as_slice[ai]
+            when isUnitPayloadApp tc.pool ea == want_unit.
+                non_unit = local (/mem/ArrayList Re ids/TermId).empty
+                defer non_unit.deinit ()
+                unit_c = local (/mem/ArrayList Re ids/TermId).empty
+                defer unit_c.deinit ()
+                first_head = local (opt ids/TermId) null
+
+                bs_slice = tc.pool.setSlice rem_b
+                bi = local USize 0
+                while bi < bs_slice.len.
+                    eb = bs_slice[bi]
+                    when sameElementHead tc.pool ea eb.
+                        when first_head == null. first_head <- eb
+                        snap = tc.saveSlots ()
+                        ok = unify tc env depth ea eb == .ok
+                        tc.restoreSlots snap
+                        when ok.
+                            if isUnitPayloadApp tc.pool eb and hasUnsolvedMeta tc ea.
+                                unit_c.append eb
+                            else
+                                non_unit.append eb
+                    bi <- bi + 1
+
+                total = non_unit.len () + unit_c.len ()
+                when total > 1.
+                    nu = non_unit.slice ()
+                    k0 = local USize 0
+                    while k0 < nu.len.
+                        snap = tc.saveSlots ()
+                        when unify tc env depth ea nu[k0] == .ok.
+                            na = setRemoveTerm tc.pool rem_a ea
+                            nb = setRemoveTerm tc.pool rem_b nu[k0]
+                            when unifyRowsMatchAndFinish tc env depth na nb rem_ta rem_tb == .ok.
+                                return .ok
+                        tc.restoreSlots snap
+                        k0 <- k0 + 1
+                    uc = unit_c.slice ()
+                    k1 = local USize 0
+                    while k1 < uc.len.
+                        snap = tc.saveSlots ()
+                        when unify tc env depth ea uc[k1] == .ok.
+                            na = setRemoveTerm tc.pool rem_a ea
+                            nb = setRemoveTerm tc.pool rem_b uc[k1]
+                            when unifyRowsMatchAndFinish tc env depth na nb rem_ta rem_tb == .ok.
+                                return .ok
+                        tc.restoreSlots snap
+                        k1 <- k1 + 1
+                    return .type_mismatch
+
+                chosen: opt ids/TermId = if non_unit.len () == 1.
+                    (non_unit.slice ())[0]
+                else if unit_c.len () == 1.
+                    (unit_c.slice ())[0]
+                else
+                    first_head
+                when chosen is val eb.
+                    st = unify tc env depth ea eb
+                    when st != .ok. return st
+                    rem_a <- setRemoveTerm tc.pool rem_a ea
+                    rem_b <- setRemoveTerm tc.pool rem_b eb
+            ai <- ai + 1
+        pass <- pass + 1
+
+    ra_s = tc.pool.setSlice rem_a
+    rb_s = tc.pool.setSlice rem_b
+    ta_s = tc.pool.setSlice rem_ta
+    tb_s = tc.pool.setSlice rem_tb
+
+    when ra_s.len == 0 and rb_s.len == 0 and ta_s.len == 0 and tb_s.len == 0. return .ok
+
+    ;; one-sided open row
+    when ta_s.len == 1 and ra_s.len == 0.
+        when tc.ownMetaSlot ta_s[0] != null.
+            sol = tc.pool.makeRow rem_b rem_tb
+            return solveMeta tc env depth ta_s[0] (tc.sem_pool.fromVal sol)
+    when tb_s.len == 1 and rb_s.len == 0.
+        when tc.ownMetaSlot tb_s[0] != null.
+            sol = tc.pool.makeRow rem_a rem_ta
+            return solveMeta tc env depth tb_s[0] (tc.sem_pool.fromVal sol)
+
+    ;; two-sided open rows with single meta tail on each side
+    when ta_s.len == 1 and tb_s.len == 1.
+        when tc.ownMetaVar ta_s[0] is val ma and tc.ownMetaVar tb_s[0] is val mb.
+            shared_lvl = if ma.level < mb.level. ma.level else mb.level
+            rest_ty = tc.metaExpectedType ta_s[0]
+            rest_v = tc.freshMeta shared_lvl rest_ty
+            rest_set = tc.pool.setPut tc.pool.term_empty_set rest_v
+            sol_a = tc.pool.makeRow rem_b rest_set
+            sol_b = tc.pool.makeRow rem_a rest_set
+            st1 = solveMeta tc env depth ta_s[0] (tc.sem_pool.fromVal sol_a)
+            when st1 != .ok. return st1
+            return solveMeta tc env depth tb_s[0] (tc.sem_pool.fromVal sol_b)
+
+    .type_mismatch
+
+public checkRowSubsumes = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    sub_row_in: ids/TermId
+    sup_row_in: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    sub_norm = quoteRowTerm tc env depth sub_row_in
+    sup_norm = quoteRowTerm tc env depth sup_row_in
+
+    rsub = match tc.pool.getNode sub_norm.
+        .row d => d
+        _ => return if sub_norm == sup_norm. .ok else .type_mismatch
+    rsup = match tc.pool.getNode sup_norm.
+        .row d => d
+        _ => return .type_mismatch
+
+    ;; reject illegal `/mem/Write 'Constant` before fast-path equality check
+    sub_es = tc.pool.setSlice rsub.elements
+    i0c = local USize 0
+    while i0c < sub_es.len.
+        when tc.isConstantWriteEffect (nbe/whnf tc env depth sub_es[i0c]). return .type_mismatch
+        i0c <- i0c + 1
+    when sub_norm == sup_norm. return .ok
+
+    rem_sub = local tc.pool.setDiff rsub.elements rsup.elements
+    i0 = local USize 0
+    while i0 < sub_es.len.
+        nea = nbe/whnf tc env depth sub_es[i0]
+        when tc.isPureConstantReadEffect nea. rem_sub <- setRemoveTerm tc.pool rem_sub sub_es[i0]
+        i0 <- i0 + 1
+    sup_es = tc.pool.setSlice rsup.elements
+    i1 = local USize 0
+    while i1 < sup_es.len.
+        when tc.isConstantWriteEffect (nbe/whnf tc env depth sup_es[i1]). return .type_mismatch
+        i1 <- i1 + 1
+
+    rem_tsub = tc.pool.setDiff rsub.tails rsup.tails
+    rem_tsup = tc.pool.setDiff rsup.tails rsub.tails
+
+    ;; match remaining elements in sub against sup sharing same head
+    rsub_s = tc.pool.setSlice rem_sub
+    j = local USize 0
+    while j < rsub_s.len.
+        ea = rsub_s[j]
+        matched = local false
+        k = local USize 0
+        while k < sup_es.len.
+            eb = sup_es[k]
+            when sameElementHead tc.pool ea eb.
+                snap = tc.saveSlots ()
+                if unify tc env depth ea eb == .ok.
+                    matched <- true
+                    break
+                else
+                    tc.restoreSlots snap
+            k <- k + 1
+        when not matched.
+            when iv/proveBoolPredicateWithExtra tc env depth ea sup_es.
+                matched <- true
+        when matched. rem_sub <- setRemoveTerm tc.pool rem_sub ea
+        j <- j + 1
+
+    ;; unsolved meta tails in rem_tsub instantiate to empty row
+    unres_tsub = local tc.pool.term_empty_set
+    tsub_s = tc.pool.setSlice rem_tsub
+    ti = local USize 0
+    while ti < tsub_s.len.
+        t = tsub_s[ti]
+        if tc.ownMetaSlot t != null.
+            st = solveMeta tc env depth t (tc.sem_pool.fromVal tc.pool.term_empty_row)
+            when st != .ok. return st
+        else
+            unres_tsub <- tc.pool.setPut unres_tsub t
+        ti <- ti + 1
+
+    when (tc.pool.setSlice rem_sub).len == 0 and (tc.pool.setSlice unres_tsub).len == 0. return .ok
+
+    ;; Check scoped sub-row assumptions (`sub_row_facts`) and `erase while` mapped-row entailment
+    when tc.sub_row_facts.len () > 0 and tc.rec_depth < sl/max_rec_depth.
+        sfs = tc.sub_row_facts.slice ()
+        sfi = local sfs.len
+        while sfi > 0.
+            sfi <- sfi - 1
+            sf = sfs[sfi]
+            ;; If the entire sub_row matches a known `sf.sub`, check `sf.sup <= sup_norm`
+            when sf.sub == sub_norm or sf.sub == sub_row_in.
+                tc.rec_depth <- tc.rec_depth + 1
+                defer tc.rec_depth <- tc.rec_depth - 1
+                when checkRowSubsumes tc env depth sf.sup sup_norm == .ok. return .ok
+            ;; If a remaining tail in `unres_tsub` matches `sf.sub`, replace it with `sf.sup` and re-check
+            ut_s = tc.pool.setSlice unres_tsub
+            uti = local USize 0
+            while uti < ut_s.len.
+                when ut_s[uti] == sf.sub or nbe/whnf tc env depth ut_s[uti] == sf.sub.
+                    new_tails = setRemoveTerm tc.pool unres_tsub ut_s[uti]
+                    new_sub = tc.pool.rowUnion (tc.pool.makeRow rem_sub new_tails) sf.sup
+                    tc.rec_depth <- tc.rec_depth + 1
+                    defer tc.rec_depth <- tc.rec_depth - 1
+                    when checkRowSubsumes tc env depth new_sub sup_norm == .ok. return .ok
+                uti <- uti + 1
+
+    when tc.active_comptime_iters.len () > 0.
+        sup_ts = tc.pool.setSlice rsup.tails
+        cits = tc.active_comptime_iters.slice ()
+        ;; Discharge any remaining elements or tails covered by `Op.map_row(pack, pred)` in `rsup.tails`
+        rem_sub_mut = local rem_sub
+        unres_tsub_mut = local unres_tsub
+        si = local USize 0
+        while si < sup_ts.len.
+            when tc.pool.asOpApp (nbe/whnf tc env depth sup_ts[si]) is val moa.
+                when moa.op == .map_row and moa.args.len == 2.
+                    ci = local USize 0
+                    while ci < cits.len.
+                        when cits[ci].pack == moa.args[0] or nbe/whnf tc env depth cits[ci].pack == nbe/whnf tc env depth moa.args[0].
+                            elem_arg = local (array 1 ids/SemId) [nbe/eval tc env depth cits[ci].elem]
+                            pred_sem = nbe/applySem tc env depth (nbe/eval tc env depth moa.args[1]) elem_arg[0 ..< 1]
+                            pred_q = nbe/quote tc env depth pred_sem
+                            ;; Match against remaining elements
+                            rse = tc.pool.setSlice rem_sub_mut
+                            rei = local USize 0
+                            while rei < rse.len.
+                                snap = tc.saveSlots ()
+                                if unify tc env depth rse[rei] pred_q == .ok.
+                                    rem_sub_mut <- setRemoveTerm tc.pool rem_sub_mut rse[rei]
+                                else
+                                    tc.restoreSlots snap
+                                rei <- rei + 1
+                            ;; Match against remaining tails
+                            rst = tc.pool.setSlice unres_tsub_mut
+                            rti = local USize 0
+                            while rti < rst.len.
+                                snap = tc.saveSlots ()
+                                if unify tc env depth rst[rti] pred_q == .ok.
+                                    unres_tsub_mut <- setRemoveTerm tc.pool unres_tsub_mut rst[rti]
+                                else
+                                    tc.restoreSlots snap
+                                rti <- rti + 1
+                        ci <- ci + 1
+            si <- si + 1
+        rem_sub <- rem_sub_mut
+        unres_tsub <- unres_tsub_mut
+        when
+            (tc.pool.setSlice rem_sub).len == 0
+            (tc.pool.setSlice unres_tsub).len == 0
+        .
+            return .ok
+
+    ;; Pointwise subsumption for mapped row tails:
+    ;; `Op.map_row(P1, F1) <= Op.map_row(P2, F2)` when `P1 == P2` and `∀x. F1(x) <= F2(x)`
+    when (tc.pool.setSlice unres_tsub).len > 0 and tc.rec_depth < sl/max_rec_depth.
+        sup_ts2 = tc.pool.setSlice rsup.tails
+        unres_tsub2 = local unres_tsub
+        ut_s2 = tc.pool.setSlice unres_tsub
+        ui2 = local USize 0
+        while ui2 < ut_s2.len.
+            sub_t = ut_s2[ui2]
+            when tc.pool.asOpApp (nbe/whnf tc env depth sub_t) is val sub_moa.
+                when sub_moa.op == .map_row and sub_moa.args.len == 2.
+                    sub_pk = nbe/whnf tc env depth sub_moa.args[0]
+                    si2 = local USize 0
+                    while si2 < sup_ts2.len.
+                        when tc.pool.asOpApp (nbe/whnf tc env depth sup_ts2[si2]) is val sup_moa.
+                            when sup_moa.op == .map_row and sup_moa.args.len == 2.
+                                sup_pk = nbe/whnf tc env depth sup_moa.args[0]
+                                when sub_pk == sup_pk.
+                                    elem_ty = match tc.pool.getNode sub_moa.args[1].
+                                        .func fd => match tc.pool.getNode fd.ty.
+                                            .pi pd => do
+                                                ity_s = tc.pool.getArgs pd.input_types
+                                                if ity_s.len >= 1. ity_s[0] else tc.pool.builtinTerm .any
+                                            _ => tc.pool.builtinTerm .any
+                                        _ => tc.pool.builtinTerm .any
+                                    rv = tc.freshRigid depth 0 elem_ty
+                                    one_a = local (array 1 ids/SemId) [nbe/eval tc env (depth + 1) rv]
+                                    sub_body = nbe/quote tc env (depth + 1) (nbe/applySem tc env (depth + 1) (nbe/eval tc env (depth + 1) sub_moa.args[1]) one_a[0 ..< 1])
+                                    sup_body = nbe/quote tc env (depth + 1) (nbe/applySem tc env (depth + 1) (nbe/eval tc env (depth + 1) sup_moa.args[1]) one_a[0 ..< 1])
+                                    sub_as_row = match tc.pool.getNode sub_body.
+                                        .row _ => sub_body
+                                        _ => tc.pool.rowPutTail tc.pool.term_empty_row sub_body
+                                    sup_as_row = match tc.pool.getNode sup_body.
+                                        .row _ => sup_body
+                                        _ => tc.pool.rowPutTail tc.pool.term_empty_row sup_body
+                                    tc.rec_depth <- tc.rec_depth + 1
+                                    snap_mr = tc.saveSlots ()
+                                    mr_st = checkRowSubsumes tc env (depth + 1) sub_as_row sup_as_row
+                                    tc.rec_depth <- tc.rec_depth - 1
+                                    if mr_st == .ok.
+                                        unres_tsub2 <- setRemoveTerm tc.pool unres_tsub2 sub_t
+                                        break
+                                    else
+                                        tc.restoreSlots snap_mr
+                        si2 <- si2 + 1
+            ui2 <- ui2 + 1
+        unres_tsub <- unres_tsub2
+        when
+            (tc.pool.setSlice rem_sub).len == 0
+            (tc.pool.setSlice unres_tsub).len == 0
+        .
+            return .ok
+
+    ;; absorb missing effects into single unsolved meta tail of sup
+    tsup_s = tc.pool.setSlice rem_tsup
+    when tsup_s.len == 1.
+        when tc.ownMetaVar tsup_s[0] is val ms.
+            rest_v = tc.freshMeta ms.level (tc.metaExpectedType tsup_s[0])
+            rest_tails = tc.pool.setPut unres_tsub rest_v
+            sol = tc.pool.makeRow rem_sub rest_tails
+            return solveMeta tc env depth tsup_s[0] (tc.sem_pool.fromVal sol)
+
+    .type_mismatch
+
+private subCacheHasOrInsert = fun pairs: ptr $Rc (/mem/ArrayList $Re SubPair), lhs: ids/TermId, rhs: ids/TermId -> Bool
+    with [/mem/ReadWrite Rc, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+        ps = pairs.slice ()
+        i = local USize 0
+        while i < ps.len.
+            when ps[i].lhs == lhs and ps[i].rhs == rhs. return true
+            i <- i + 1
+        pairs.append SubPair{ .lhs = lhs, .rhs = rhs }
+        false
+
+private extrudeCacheGet = fun entries: ptr $Rc (/mem/ArrayList $Re ExtrudeEntry), m: ids/TermId, pol: Bool -> opt ids/TermId
+    with [/mem/Read Rc, /mem/Read Re].
+        es = entries.slice ()
+        i = local USize 0
+        while i < es.len.
+            when es[i].meta == m and es[i].pol == pol. return es[i].val_term
+            i <- i + 1
+        null
+
+private isOptionalSem = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    s_in: ids/SemId
+-> Bool with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    s = nbe/forceSem tc env depth s_in
+    match tc.sem_pool.get s.
+        .builtin_app ba => ba.builtin == .optional and ba.args.len == 1
+        .val v => match tc.pool.asBuiltinApp v.
+            val ba => ba.builtin == .optional and ba.args.len == 1
+            null => false
+        _ => false
+
+public constrain = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    lhs: ids/TermId
+    rhs: ids/TermId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    snap = tc.saveSlots ()
+    cache = local (/mem/ArrayList Re SubPair).empty
+    defer cache.deinit ()
+    sa = nbe/eval tc env depth lhs
+    sb = nbe/eval tc env depth rhs
+    st = constrainSemInner tc env depth sa sb @cache
+    when st != .ok. tc.restoreSlots snap
+    st
+
+public constrainSem = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    lhs: ids/SemId
+    rhs: ids/SemId
+-> TcStatus with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    snap = tc.saveSlots ()
+    cache = local (/mem/ArrayList Re SubPair).empty
+    defer cache.deinit ()
+    st = constrainSemInner tc env depth lhs rhs @cache
+    when st != .ok. tc.restoreSlots snap
+    st
+
+private constrainSemInner = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    a_in: ids/SemId
+    b_in: ids/SemId
+    cache: ptr $Rc (/mem/ArrayList Re SubPair)
+-> TcStatus with [
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    a = nbe/forceSem tc env depth a_in
+    b = nbe/forceSem tc env depth b_in
+    when a == b. return .ok
+
+    ;; bottom (`never <: T`), top (`T <: any`), `Symbol <: Region`
+    match tc.sem_pool.get a.
+        .val va => do
+            when va == tc.pool.builtinTerm .never. return .ok
+            when va == tc.pool.builtinTerm .symbol.
+                match tc.sem_pool.get b.
+                    .val vb => when vb == tc.pool.builtinTerm .region. return .ok
+                    _ => ()
+        _ => ()
+    match tc.sem_pool.get b.
+        .val vb => when vb == tc.pool.builtinTerm .any. return .ok
+        _ => ()
+
+    ;; comptime union on LHS: (A1 | A2) <: B iff Ai <: B for all i
+    match tc.sem_pool.get a.
+        .builtin_app ba => when ba.builtin == .type_union and ba.args.len == 1.
+            set_v = nbe/quote tc env depth (tc.sem_pool.getArgs ba.args)[0]
+            ms = tc.pool.setSlice set_v
+            i = local USize 0
+            while i < ms.len.
+                st = constrainSemInner tc env depth (nbe/eval tc env depth ms[i]) b cache
+                when st != .ok. return st
+                i <- i + 1
+            return .ok
+        _ => ()
+
+    ;; comptime intersection on RHS: A <: (B1 & B2) iff A <: Bi for all i
+    match tc.sem_pool.get b.
+        .builtin_app bb => when bb.builtin == .type_inter and bb.args.len == 1.
+            set_v = nbe/quote tc env depth (tc.sem_pool.getArgs bb.args)[0]
+            ms = tc.pool.setSlice set_v
+            i = local USize 0
+            while i < ms.len.
+                st = constrainSemInner tc env depth a (nbe/eval tc env depth ms[i]) cache
+                when st != .ok. return st
+                i <- i + 1
+            return .ok
+        _ => ()
+
+    ;; unsolved meta on LHS: ?m <: rhs
+    match tc.sem_pool.get a.
+        .neutral na => when na.spine.len == 0.
+            match na.head.
+                .meta m => do
+                    match tc.sem_pool.get b.
+                        .neutral nb => when nb.spine.len == 0.
+                            match nb.head.
+                                .meta m2 => when m2 == m. return .ok
+                                _ => ()
+                        _ => ()
+                    rhs_val = nbe/quote tc env depth b
+                    when subCacheHasOrInsert cache m rhs_val. return .ok
+                    m_exp = nbe/whnf tc env depth (tc.metaExpectedType m)
+                    when m_exp != tc.pool.builtinTerm .ty and m_exp != tc.pool.builtinTerm .row.
+                        return solveMeta tc env depth m b
+                    mv = tc.ownMetaVar m orelse return .type_mismatch
+                    ext_cache = local (/mem/ArrayList Re ExtrudeEntry).empty
+                    defer ext_cache.deinit ()
+                    ext_r = extrude tc env depth rhs_val true mv.level @ext_cache
+                    when ext_r.status != .ok. return ext_r.status
+                    ext_rhs = ext_r.term
+                    when tc.ownMetaVar ext_rhs is val m2v.
+                        when tc.slots[USize mv.slot].numeric_closed.
+                            tc.setSlotNumericClosed m2v.slot true
+                        when mv.level <= m2v.level.
+                            m2_low = tc.slots[USize m2v.slot].lowers
+                            unless arrayContainsTerm tc.pool m2_low m.
+                                tc.setSlotLowers m2v.slot (tc.pool.arrayAppend m2_low m)
+                    cur_up = tc.slots[USize mv.slot].uppers
+                    unless arrayContainsTerm tc.pool cur_up ext_rhs.
+                        tc.setSlotUppers mv.slot (tc.pool.arrayAppend cur_up ext_rhs)
+                    ls = tc.pool.arraySlice tc.slots[USize mv.slot].lowers
+                    li = local USize 0
+                    while li < ls.len.
+                        st = constrainSemInner tc env depth (nbe/eval tc env depth ls[li]) (nbe/eval tc env depth ext_rhs) cache
+                        when st != .ok. return st
+                        li <- li + 1
+                    return .ok
+                _ => ()
+        _ => ()
+
+    ;; unsolved meta on RHS: lhs <: ?m
+    match tc.sem_pool.get b.
+        .neutral nb => when nb.spine.len == 0.
+            match nb.head.
+                .meta m => do
+                    lhs_val = nbe/quote tc env depth a
+                    when subCacheHasOrInsert cache lhs_val m. return .ok
+                    m_exp = nbe/whnf tc env depth (tc.metaExpectedType m)
+                    when m_exp != tc.pool.builtinTerm .ty and m_exp != tc.pool.builtinTerm .row.
+                        return solveMeta tc env depth m a
+                    mv = tc.ownMetaVar m orelse return .type_mismatch
+                    ext_cache = local (/mem/ArrayList Re ExtrudeEntry).empty
+                    defer ext_cache.deinit ()
+                    ext_r = extrude tc env depth lhs_val false mv.level @ext_cache
+                    when ext_r.status != .ok. return ext_r.status
+                    ext_lhs = ext_r.term
+                    when tc.ownMetaVar ext_lhs is val m1v.
+                        when tc.slots[USize m1v.slot].numeric_closed.
+                            tc.setSlotNumericClosed mv.slot true
+                    cur_low = tc.slots[USize mv.slot].lowers
+                    unless arrayContainsTerm tc.pool cur_low ext_lhs.
+                        tc.setSlotLowers mv.slot (tc.pool.arrayAppend cur_low ext_lhs)
+                    us = tc.pool.arraySlice tc.slots[USize mv.slot].uppers
+                    ui = local USize 0
+                    while ui < us.len.
+                        st = constrainSemInner tc env depth (nbe/eval tc env depth ext_lhs) (nbe/eval tc env depth us[ui]) cache
+                        when st != .ok. return st
+                        ui <- ui + 1
+                    return .ok
+                _ => ()
+        _ => ()
+
+    ;; union on RHS: A <: (B1 | B2) succeeds if A <: Bi for some i
+    match tc.sem_pool.get b.
+        .builtin_app bb => when bb.builtin == .type_union and bb.args.len == 1.
+            set_v = nbe/quote tc env depth (tc.sem_pool.getArgs bb.args)[0]
+            ms = tc.pool.setSlice set_v
+            last_err = local TcStatus .type_mismatch
+            i = local USize 0
+            while i < ms.len.
+                snap = tc.saveSlots ()
+                st = constrainSemInner tc env depth a (nbe/eval tc env depth ms[i]) cache
+                when st == .ok. return .ok
+                tc.restoreSlots snap
+                last_err <- st
+                i <- i + 1
+            return last_err
+        _ => ()
+
+    ;; intersection on LHS: (A1 & A2) <: B succeeds if Ai <: B for some i
+    match tc.sem_pool.get a.
+        .builtin_app ba => when ba.builtin == .type_inter and ba.args.len == 1.
+            set_v = nbe/quote tc env depth (tc.sem_pool.getArgs ba.args)[0]
+            ms = tc.pool.setSlice set_v
+            last_err = local TcStatus .type_mismatch
+            i = local USize 0
+            while i < ms.len.
+                snap = tc.saveSlots ()
+                st = constrainSemInner tc env depth (nbe/eval tc env depth ms[i]) b cache
+                when st == .ok. return .ok
+                tc.restoreSlots snap
+                last_err <- st
+                i <- i + 1
+            return last_err
+        _ => ()
+
+    ;; Pi subtyping (+ single-level opt coercion & invariant thin function pointer coercion)
+    when nbe/asSemPi tc a is val pa.
+        match nbe/asSemPi tc b.
+            val pb => return constrainSemPi tc env depth pa pb cache
+            null => match tc.sem_pool.get b.
+                .builtin_app bb => do
+                    bargs = tc.sem_pool.getArgs bb.args
+                    when bb.builtin == .optional and bargs.len == 1.
+                        when isOptionalSem tc env depth bargs[0]. return .type_mismatch
+                        return constrainSemInner tc env depth a bargs[0] cache
+                    when bb.builtin == .ptr and bargs.len == 3.
+                        attr_v = nbe/whnf tc env depth (nbe/quote tc env depth bargs[1])
+                        match tc.pool.getNode attr_v.
+                            .row rd => when
+                                (tc.pool.setSlice rd.tails).len == 0
+                                lyt/getAttr tc.pool tc.interner attr_v "host" == null
+                                lyt/getAttr tc.pool tc.interner attr_v "bitSize" == null
+                                lyt/getAttr tc.pool tc.interner attr_v "align" == null
+                            .
+                                pt_s = nbe/forceSem tc env depth bargs[2]
+                                when nbe/asSemPi tc pt_s != null.
+                                    reg_q = nbe/whnf tc env depth (nbe/quote tc env depth bargs[0])
+                                    reg_ok = if isImmutableCodeRegion tc reg_q.
+                                        true
+                                    else if tc.ownMetaSlot reg_q != null.
+                                        unifySem tc env depth bargs[0] (tc.sem_pool.fromVal tc.prelude.constant_region) == .ok
+                                    else false
+                                    when reg_ok.
+                                        return unifySem tc env depth a pt_s
+                            _ => ()
+                    return .type_mismatch
+                _ => return .type_mismatch
+
+    ;; Builtin subtyping rules
+    ba_opt: opt sem/BuiltinAppSem = match tc.sem_pool.get a.
+        .builtin_app x => x
+        _ => null
+    bb_opt: opt sem/BuiltinAppSem = match tc.sem_pool.get b.
+        .builtin_app x => x
+        _ => null
+
+    ;; A <: optional(B) (single-level implicit wrapping/lifting only; null <: opt B always allowed)
+    when bb_opt is val bb.
+        bargs = tc.sem_pool.getArgs bb.args
+        when bb.builtin == .optional and bargs.len == 1.
+            when ba_opt is val ba.
+                aargs = tc.sem_pool.getArgs ba.args
+                when ba.builtin == .enumerant and aargs.len == 1.
+                    q_arg = nbe/quote tc env depth aargs[0]
+                    when tc.pool.asIdent q_arg is val nm.
+                        when /str/eql (tc.interner.get nm) "null". return .ok
+                when ba.builtin == .optional and aargs.len == 1.
+                    when isOptionalSem tc env depth aargs[0] or isOptionalSem tc env depth bargs[0].
+                        return unifySem tc env depth aargs[0] bargs[0]
+                    return constrainSemInner tc env depth aargs[0] bargs[0] cache
+            when isOptionalSem tc env depth bargs[0]. return .type_mismatch
+            return constrainSemInner tc env depth a bargs[0] cache
+
+    when ba_opt is val ba and bb_opt is val bb.
+        aargs = tc.sem_pool.getArgs ba.args
+        bargs = tc.sem_pool.getArgs bb.args
+
+        ;; range_int <: range_int
+        when
+            ba.builtin == .range_int
+            bb.builtin == .range_int
+            aargs.len == 2
+            bargs.len == 2
+        .
+            qa0 = nbe/quote tc env depth aargs[0]
+            qa1 = nbe/quote tc env depth aargs[1]
+            qb0 = nbe/quote tc env depth bargs[0]
+            qb1 = nbe/quote tc env depth bargs[1]
+            when
+                tc.pool.asInt qa0 is val v0
+                tc.pool.asInt qa1 is val v1
+                tc.pool.asInt qb0 is val w0
+                tc.pool.asInt qb1 is val w1
+            .
+                return if v0 >= w0 and v1 <= w1. .ok else .range_mismatch
+
+        ;; range_int <: bit_int
+        when
+            ba.builtin == .range_int
+            bb.builtin == .bit_int
+            aargs.len == 2
+            bargs.len >= 2
+        .
+            ra = local (array 2 ids/TermId) [nbe/quote tc env depth aargs[0], nbe/quote tc env depth aargs[1]]
+            rb = local (array 2 ids/TermId) [nbe/quote tc env depth bargs[0], nbe/quote tc env depth bargs[1]]
+            return if cops/checkRangeFitsBitInt tc.pool ra[0 ..< 2] rb[0 ..< 2] == .fits. .ok else .range_mismatch
+
+        ;; bit_int <: range_int (excluding U256 whose upper bound exceeds I256)
+        when
+            ba.builtin == .bit_int
+            bb.builtin == .range_int
+            aargs.len >= 2
+            bargs.len == 2
+        .
+            qa = nbe/quote tc env depth a
+            qb0 = nbe/quote tc env depth bargs[0]
+            qb1 = nbe/quote tc env depth bargs[1]
+            when
+                eops/bitIntBoundsFromTerm tc.pool qa is val bd
+                tc.pool.asInt qb0 is val w0
+                tc.pool.asInt qb1 is val w1
+            .
+                when not bd.signed and bd.bits == 256. return .range_mismatch
+                return if bd.lo >= w0 and bd.hi <= w1. .ok else .range_mismatch
+
+        ;; bit_int <: bit_int
+        when
+            ba.builtin == .bit_int
+            bb.builtin == .bit_int
+            aargs.len >= 2
+            bargs.len >= 2
+        .
+            qa_buf = local (/mem/ArrayList Re ids/TermId).empty
+            defer qa_buf.deinit ()
+            i = local USize 0
+            while i < aargs.len.
+                qa_buf.append (nbe/quote tc env depth aargs[i])
+                i <- i + 1
+            qb_buf = local (/mem/ArrayList Re ids/TermId).empty
+            defer qb_buf.deinit ()
+            j = local USize 0
+            while j < bargs.len.
+                qb_buf.append (nbe/quote tc env depth bargs[j])
+                j <- j + 1
+            return if cops/bitIntCanWiden tc.pool (qa_buf.slice ()) (qb_buf.slice ()). .ok else .type_mismatch
+
+        ;; range_float <: range_float
+        when
+            ba.builtin == .range_float
+            bb.builtin == .range_float
+            aargs.len == 2
+            bargs.len == 2
+        .
+            qa0 = nbe/quote tc env depth aargs[0]
+            qa1 = nbe/quote tc env depth aargs[1]
+            qb0 = nbe/quote tc env depth bargs[0]
+            qb1 = nbe/quote tc env depth bargs[1]
+            when
+                tc.pool.asFloat qa0 is val v0
+                tc.pool.asFloat qa1 is val v1
+                tc.pool.asFloat qb0 is val w0
+                tc.pool.asFloat qb1 is val w1
+            .
+                return if v0 >= w0 and v1 <= w1. .ok else .range_mismatch
+
+        ;; range_float <: bit_float, range_int <: bit_float, bit_float <: bit_float
+        when ba.builtin == .range_float and bb.builtin == .bit_float. return .ok
+        when
+            ba.builtin == .range_int
+            bb.builtin == .bit_float
+            aargs.len == 2
+            bargs.len == 1
+        .
+            ra = local (array 2 ids/TermId) [nbe/quote tc env depth aargs[0], nbe/quote tc env depth aargs[1]]
+            rb = local (array 1 ids/TermId) [nbe/quote tc env depth bargs[0]]
+            return if cops/checkRangeIntFitsBitFloat tc.pool ra[0 ..< 2] rb[0 ..< 1]. .ok else .range_mismatch
+        when
+            ba.builtin == .bit_float
+            bb.builtin == .bit_float
+            aargs.len == 1
+            bargs.len == 1
+        .
+            qa0 = nbe/quote tc env depth aargs[0]
+            qb0 = nbe/quote tc env depth bargs[0]
+            when tc.pool.asInt qa0 is val w1 and tc.pool.asInt qb0 is val w2.
+                return if w1 > 0 and w2 >= w1. .ok else .type_mismatch
+
+        ;; enum <: bit_int
+        when
+            ba.builtin == .enum_ty
+            bb.builtin == .bit_int
+            aargs.len == 2
+            bargs.len >= 2
+        .
+            qa = nbe/quote tc env depth a
+            qb = nbe/quote tc env depth b
+            return if cops/canConvertStructural tc env depth qa qb. .ok else .type_mismatch
+
+        ;; .foo <: enum
+        when
+            ba.builtin == .enumerant
+            bb.builtin == .enum_ty
+            aargs.len == 1
+            bargs.len == 2
+        .
+            key = nbe/quote tc env depth aargs[0]
+            tbl_v = nbe/quote tc env depth bargs[1]
+            return if tc.pool.tableGet tbl_v key != null. .ok else .type_mismatch
+
+        ;; Pattern(In1, Out1, Eff1) <: Pattern(In2, Out2, Eff2)
+        when
+            ba.builtin == .pattern
+            bb.builtin == .pattern
+            aargs.len == 3
+            bargs.len == 3
+        .
+            st0 = constrainSemInner tc env depth bargs[0] aargs[0] cache
+            when st0 != .ok. return st0
+            st1 = constrainSemInner tc env depth aargs[1] bargs[1] cache
+            when st1 != .ok. return st1
+            ea_v = nbe/whnf tc env depth (nbe/quote tc env depth aargs[2])
+            eb_v = nbe/whnf tc env depth (nbe/quote tc env depth bargs[2])
+            row_a = match tc.pool.getNode ea_v.
+                .row _ => ea_v
+                _ => tc.pool.makeRow tc.pool.term_empty_set (tc.pool.setPut tc.pool.term_empty_set ea_v)
+            row_b = match tc.pool.getNode eb_v.
+                .row _ => eb_v
+                _ => tc.pool.makeRow tc.pool.term_empty_set (tc.pool.setPut tc.pool.term_empty_set eb_v)
+            return checkRowSubsumes tc env depth row_a row_b
+
+        ;; Range A <: Range B
+        when ba.builtin == .range and bb.builtin == .range and aargs.len == 1 and bargs.len == 1.
+            return constrainSemInner tc env depth aargs[0] bargs[0] cache
+
+        ;; ptr subtyping
+        when ba.builtin == .ptr and bb.builtin == .ptr and aargs.len == 3 and bargs.len == 3.
+            return constrainPtr tc env depth aargs bargs cache
+
+        ;; variadic vs variadic
+        when
+            ba.builtin == .variadic
+            bb.builtin == .variadic
+            aargs.len == 1
+            bargs.len == 1
+        .
+            qa_p = nbe/quote tc env depth aargs[0]
+            qb_p = nbe/quote tc env depth bargs[0]
+            qa_pv = isPackVar tc env depth qa_p
+            qb_pv = isPackVar tc env depth qb_p
+            a_closed = closedPackOrArraySlice tc.pool qa_p
+            b_closed = closedPackOrArraySlice tc.pool qb_p
+            a_open_pack = match tc.pool.getNode qa_p.
+                .pack pd => pd.splice_count > 0
+                _ => false
+            b_open_pack = match tc.pool.getNode qb_p.
+                .pack pd => pd.splice_count > 0
+                _ => false
+            when a_closed is val xa and b_closed is val xb.
+                when xa.len != xb.len. return .arity_mismatch
+                j = local USize 0
+                while j < xa.len.
+                    st = constrainSemInner tc env depth (nbe/eval tc env depth xa[j]) (nbe/eval tc env depth xb[j]) cache
+                    when st != .ok. return st
+                    j <- j + 1
+                return .ok
+            when a_closed is val xa and not qb_pv and b_closed == null and not b_open_pack.
+                j = local USize 0
+                while j < xa.len.
+                    st = constrainSemInner tc env depth (nbe/eval tc env depth xa[j]) bargs[0] cache
+                    when st != .ok. return st
+                    j <- j + 1
+                return .ok
+            when
+                not qa_pv
+                not qb_pv
+                a_closed == null
+                b_closed == null
+                not a_open_pack
+                not b_open_pack
+            .
+                return constrainSemInner tc env depth aargs[0] bargs[0] cache
+            when qa_pv or qb_pv or a_open_pack or b_open_pack.
+                when a_closed != null or b_closed != null or a_open_pack or b_open_pack or (qa_pv and qb_pv).
+                    return unifySem tc env depth aargs[0] bargs[0]
+                return .type_mismatch
+            return .type_mismatch
+
+    ;; .foo <: Enumerant, or .foo <: Newtype(enum ...) or Fix(Newtype)
+    when ba_opt is val ba.
+        aargs = tc.sem_pool.getArgs ba.args
+        when ba.builtin == .enumerant and aargs.len == 1.
+            qb = nbe/quote tc env depth b
+            when qb == tc.pool.builtinTerm .enumerant. return .ok
+            match tc.pool.getNode qb.
+                .newtype_val idx => do
+                    nt = tc.pool.getNewtype idx
+                    return constrainSemInner tc env depth a (nbe/eval tc env depth nt.body) cache
+                .fix _ => when tc.unfoldFixNewtypeBody qb is val body.
+                    return constrainSemInner tc env depth a (nbe/eval tc env depth body) cache
+                _ => ()
+
+    ;; variadic vs splat_type / collapsed concrete pack
+    when ba_opt is val ba.
+        aargs = tc.sem_pool.getArgs ba.args
+        when ba.builtin == .variadic and aargs.len == 1.
+            match tc.sem_pool.get b.
+                .neutral nb => when nb.spine.len == 1.
+                    match nb.head.
+                        .op o => when o == .splat_type.
+                            match (tc.sem_pool.getElims nb.spine)[0].
+                                .app xs => when xs.len == 1.
+                                    return unifySem tc env depth aargs[0] (tc.sem_pool.getArgs xs)[0]
+                                _ => ()
+                        _ => ()
+                _ => ()
+            pv = nbe/quote tc env depth aargs[0]
+            when closedPackOrArraySlice tc.pool pv != null.
+                col = collapsePackType tc.pool pv
+                return constrainSemInner tc env depth (nbe/eval tc env depth col) b cache
+    when bb_opt is val bb.
+        bargs = tc.sem_pool.getArgs bb.args
+        when bb.builtin == .variadic and bargs.len == 1.
+            match tc.sem_pool.get a.
+                .neutral na => when na.spine.len == 1.
+                    match na.head.
+                        .op o => when o == .splat_type.
+                            match (tc.sem_pool.getElims na.spine)[0].
+                                .app xs => when xs.len == 1.
+                                    return unifySem tc env depth (tc.sem_pool.getArgs xs)[0] bargs[0]
+                                _ => ()
+                        _ => ()
+                _ => ()
+            pv = nbe/quote tc env depth bargs[0]
+            when closedPackOrArraySlice tc.pool pv != null.
+                col = collapsePackType tc.pool pv
+                return constrainSemInner tc env depth a (nbe/eval tc env depth col) cache
+
+    ;; fallback: invariant equality unification
+    unifySem tc env depth a b
+
+private constrainSemPi = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    pa: nbe/SemClosureView
+    pb: nbe/SemClosureView
+    cache: ptr $Rc (/mem/ArrayList Re SubPair)
+-> TcStatus with [
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    pia = match tc.pool.getNode pa.term.
+        .pi d => d
+        _ => return .type_mismatch
+    pib = match tc.pool.getNode pb.term.
+        .pi d => d
+        _ => return .type_mismatch
+    ina = tc.pool.getArgs pia.inputs
+    inb = tc.pool.getArgs pib.inputs
+    tya = tc.pool.getArgs pia.input_types
+    tyb = tc.pool.getArgs pib.input_types
+    na = ina.len
+    nb = inb.len
+
+    frame_a = local (/mem/ArrayList Re ids/SemId).empty
+    defer frame_a.deinit ()
+    frame_b = local (/mem/ArrayList Re ids/SemId).empty
+    defer frame_b.deinit ()
+
+    pb_var = nb > 0 and isVariadicParam tc.pool tyb[nb - 1]
+    pa_var = na > 0 and isVariadicParam tc.pool tya[na - 1]
+
+    if pb_var and (not pa_var or na != nb).
+        fixed = nb - 1
+        pa_impl = countLeadingImplicitPrefix tc.pool pia.inputs na
+        pb_impl = countLeadingImplicitPrefix tc.pool pib.inputs fixed
+        extra_impl: USize = if pa_impl > pb_impl. pa_impl - pb_impl else 0
+        when na < extra_impl + fixed. return .arity_mismatch
+
+        i0 = local USize 0
+        while i0 < extra_impl.
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            in_q = nbe/quote tc env depth (nbe/eval tc env_a depth tya[i0])
+            frame_a.append (tc.sem_pool.makeMeta (tc.freshMeta depth in_q))
+            i0 <- i0 + 1
+        i1 = local USize 0
+        while i1 < fixed.
+            va = tc.pool.asVar ina[extra_impl + i1] orelse return .type_mismatch
+            vb = tc.pool.asVar inb[i1] orelse return .type_mismatch
+            unless varBoundCfgEq va vb. return .type_mismatch
+            pd: U32 = if i1 == 0. depth else depth + 1
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            env_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+            st = constrainSemInner tc env pd (nbe/eval tc env_b pd tyb[i1]) (nbe/eval tc env_a pd tya[extra_impl + i1]) cache
+            when st != .ok. return st
+            r = tc.sem_pool.makeRigid depth (/instr/castWrap U32 (extra_impl + i1))
+            frame_a.append r
+            frame_b.append r
+            i1 <- i1 + 1
+        pfd: U32 = if fixed == 0. depth else depth + 1
+        env_bl = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+        var_sem = nbe/forceSem tc env pfd (nbe/eval tc env_bl pfd tyb[fixed])
+        pack_sem = match tc.sem_pool.get var_sem.
+            .builtin_app vb => (tc.sem_pool.getArgs vb.args)[0]
+            _ => return .type_mismatch
+        pack_val = nbe/quote tc env pfd pack_sem
+        cpack = local (/mem/ArrayList Rd ids/TermId).empty
+        defer cpack.deinit ()
+        i2 = local extra_impl + fixed
+        while i2 < na.
+            pd: U32 = if i2 == extra_impl. depth else depth + 1
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            in_q = nbe/quote tc env pd (nbe/eval tc env_a pd tya[i2])
+            is_imp = match tc.pool.asVar ina[i2].
+                val va => va.has_config and va.implicity == .implicit
+                null => false
+            if is_imp.
+                frame_a.append (tc.sem_pool.makeMeta (tc.freshMeta depth in_q))
+            else
+                cpack.append in_q
+                frame_a.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 i2))
+            i2 <- i2 + 1
+        frame_b.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 fixed))
+        cpack_id = tc.pool.makeClosedPack (cpack.slice ())
+        if closedPackOrArraySlice tc.pool pack_val is val ea.
+            ca = tc.pool.closedPackSlice cpack_id orelse unreachable
+            when ea.len != ca.len. return .arity_mismatch
+            j = local USize 0
+            while j < ea.len.
+                st = constrainSemInner tc env (depth + 1) (nbe/eval tc env (depth + 1) ea[j]) (nbe/eval tc env (depth + 1) ca[j]) cache
+                when st != .ok. return st
+                j <- j + 1
+        else if tc.pool.getNode pack_val is .pack _.
+            st = unifyPacks tc env (depth + 1) pack_val cpack_id
+            when st != .ok. return st
+        else if isPackVar tc env (depth + 1) pack_val.
+            st = unifySem tc env (depth + 1) pack_sem (tc.sem_pool.fromVal cpack_id)
+            when st != .ok. return st
+        else
+            return .type_mismatch
+    else if pa_var and (not pb_var or na != nb).
+        fixed = na - 1
+        when nb < fixed. return .arity_mismatch
+        i1 = local USize 0
+        while i1 < fixed.
+            va = tc.pool.asVar ina[i1] orelse return .type_mismatch
+            vb = tc.pool.asVar inb[i1] orelse return .type_mismatch
+            unless varBoundCfgEq va vb. return .type_mismatch
+            pd: U32 = if i1 == 0. depth else depth + 1
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            env_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+            st = constrainSemInner tc env pd (nbe/eval tc env_b pd tyb[i1]) (nbe/eval tc env_a pd tya[i1]) cache
+            when st != .ok. return st
+            r = tc.sem_pool.makeRigid depth (/instr/castWrap U32 i1)
+            frame_a.append r
+            frame_b.append r
+            i1 <- i1 + 1
+        pfd: U32 = if fixed == 0. depth else depth + 1
+        env_al = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+        var_sem = nbe/forceSem tc env pfd (nbe/eval tc env_al pfd tya[fixed])
+        pack_sem = match tc.sem_pool.get var_sem.
+            .builtin_app vb => (tc.sem_pool.getArgs vb.args)[0]
+            _ => return .type_mismatch
+        pack_val = nbe/quote tc env pfd pack_sem
+        cpack = local (/mem/ArrayList Rd ids/TermId).empty
+        defer cpack.deinit ()
+        i2 = local fixed
+        while i2 < nb.
+            pd: U32 = if i2 == 0. depth else depth + 1
+            env_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+            in_q = nbe/quote tc env pd (nbe/eval tc env_b pd tyb[i2])
+            cpack.append in_q
+            frame_b.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 i2))
+            i2 <- i2 + 1
+        frame_a.append (tc.sem_pool.makeRigid depth (/instr/castWrap U32 fixed))
+        cpack_id = tc.pool.makeClosedPack (cpack.slice ())
+        if closedPackOrArraySlice tc.pool pack_val is val aa.
+            ca = tc.pool.closedPackSlice cpack_id orelse unreachable
+            when aa.len != ca.len. return .arity_mismatch
+            j = local USize 0
+            while j < aa.len.
+                st = constrainSemInner tc env (depth + 1) (nbe/eval tc env (depth + 1) ca[j]) (nbe/eval tc env (depth + 1) aa[j]) cache
+                when st != .ok. return st
+                j <- j + 1
+        else if tc.pool.getNode pack_val is .pack _.
+            st = unifyPacks tc env (depth + 1) pack_val cpack_id
+            when st != .ok. return st
+        else if isPackVar tc env (depth + 1) pack_val.
+            st = unifySem tc env (depth + 1) pack_sem (tc.sem_pool.fromVal cpack_id)
+            when st != .ok. return st
+        else
+            ca = tc.pool.closedPackSlice cpack_id orelse unreachable
+            j = local USize 0
+            while j < ca.len.
+                st = constrainSemInner tc env (depth + 1) (nbe/eval tc env (depth + 1) ca[j]) pack_sem cache
+                when st != .ok. return st
+                j <- j + 1
+    else
+        when na != nb. return .arity_mismatch
+        rigid_undos = local (/mem/ArrayList Re sl/RigidTypeUndo).empty
+        defer do
+            us = rigid_undos.slice ()
+            ui = local us.len
+            while ui > 0.
+                ui <- ui - 1
+                (tc.restoreRigidType us[ui]) catch ()
+            rigid_undos.deinit ()
+        i = local USize 0
+        while i < na.
+            va = tc.pool.asVar ina[i] orelse return .type_mismatch
+            vb = tc.pool.asVar inb[i] orelse return .type_mismatch
+            unless varBoundCfgEq va vb. return .type_mismatch
+            pd: U32 = if i == 0. depth else depth + 1
+            env_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+            env_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+            tyb_s = nbe/eval tc env_b pd tyb[i]
+            tya_s = nbe/eval tc env_a pd tya[i]
+            st = constrainSemInner tc env pd tyb_s tya_s cache
+            when st != .ok. return st
+            slot_i = /instr/castWrap U32 i
+            rigid_undos.append (tc.pushRigidType depth slot_i (nbe/quote tc env pd tyb_s))
+            r = tc.sem_pool.makeRigid depth slot_i
+            frame_a.append r
+            frame_b.append r
+            i <- i + 1
+
+        full_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+        full_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+        res_a = nbe/forceSem tc env (depth + 1) (nbe/eval tc full_a (depth + 1) pia.result)
+        res_b = nbe/forceSem tc env (depth + 1) (nbe/eval tc full_b (depth + 1) pib.result)
+        st_r = constrainSemInner tc env (depth + 1) res_a res_b cache
+        when st_r != .ok. return st_r
+
+        ca = quoteRowTerm tc full_a (depth + 1) pia.context
+        cb = quoteRowTerm tc full_b (depth + 1) pib.context
+        row_snap = tc.saveSlots ()
+        st_u = unifyRows tc env (depth + 1) ca cb
+        when st_u == .ok. return .ok
+        tc.restoreSlots row_snap
+        return checkRowSubsumes tc env (depth + 1) ca cb
+
+    full_a = tc.sem_pool.pushFrame pa.env (frame_a.slice ())
+    full_b = tc.sem_pool.pushFrame pb.env (frame_b.slice ())
+    res_a = nbe/forceSem tc env (depth + 1) (nbe/eval tc full_a (depth + 1) pia.result)
+    res_b = nbe/forceSem tc env (depth + 1) (nbe/eval tc full_b (depth + 1) pib.result)
+    st_r = constrainSemInner tc env (depth + 1) res_a res_b cache
+    when st_r != .ok. return st_r
+
+    ca = quoteRowTerm tc full_a (depth + 1) pia.context
+    cb = quoteRowTerm tc full_b (depth + 1) pib.context
+    row_snap = tc.saveSlots ()
+    st_u = unifyRows tc env (depth + 1) ca cb
+    when st_u == .ok. return .ok
+    tc.restoreSlots row_snap
+    checkRowSubsumes tc env (depth + 1) ca cb
+
+private semIsSpecialPtrPointee = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    s: ids/SemId
+-> Bool with [/mem/Read Rt, /mem/Read Rdb, /mem/Read Rd, /mem/Read Re].
+    match tc.sem_pool.get s.
+        .builtin_app ba => ba.builtin == .slice or ba.builtin == .buffer or ba.builtin == .array
+        .val v => do
+            when v == tc.pool.builtinTerm .opaque_ty. return true
+            match tc.pool.asBuiltinApp v.
+                val ba => ba.builtin == .slice or ba.builtin == .buffer or ba.builtin == .array
+                null => false
+        _ => false
+
+private constrainPtr = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    aargs: ptr $Ra slice ids/SemId
+    bargs: ptr $Rb slice ids/SemId
+    cache: ptr $Rc (/mem/ArrayList Re SubPair)
+-> TcStatus with [
+    /mem/Read Ra
+    /mem/Read Rb
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    pt1_s = nbe/forceSem tc env depth aargs[2]
+    pt2_s = nbe/forceSem tc env depth bargs[2]
+    both_fn = nbe/asSemPi tc pt1_s != null and nbe/asSemPi tc pt2_s != null
+
+    if both_fn.
+        r1_q = nbe/whnf tc env depth (nbe/quote tc env depth aargs[0])
+        r2_q = nbe/whnf tc env depth (nbe/quote tc env depth bargs[0])
+        if tc.isConstantRegion r1_q and isImmutableCodeRegion tc r2_q.
+            ()
+        else if tc.isConstantRegion r1_q and tc.ownMetaSlot r2_q != null.
+            st = unifySem tc env depth aargs[0] bargs[0]
+            when st != .ok. return st
+        else
+            st = unifySem tc env depth aargs[0] bargs[0]
+            when st != .ok. return st
+    else
+        st = unifySem tc env depth aargs[0] bargs[0]
+        when st != .ok. return st
+
+    a1_sem = nbe/forceSem tc env depth aargs[1]
+    a2_sem = nbe/forceSem tc env depth bargs[1]
+    a1_empty = match tc.sem_pool.get a1_sem.
+        .val v => v == tc.pool.term_empty_row
+        _ => false
+    a2_empty = match tc.sem_pool.get a2_sem.
+        .val v => v == tc.pool.term_empty_row
+        _ => false
+    both_empty_attrs = a1_empty and a2_empty
+
+    ;; Fast path for invariant non-coercible pointees (e.g. `ptr R [] (ElabCtx ...)`):
+    ;; avoid quoting large pointee closures and avoid redundant `computeTypeLayout` checks
+    ;; when the pointees unify identically and neither pointer carries explicit `align` attrs.
+    when
+        not both_fn
+        not semIsSpecialPtrPointee tc pt1_s
+        not semIsSpecialPtrPointee tc pt2_s
+    .
+        when both_empty_attrs.
+            return unifySem tc env depth pt1_s pt2_s
+        fa1 = nbe/whnf tc env depth (nbe/quote tc env depth a1_sem)
+        fa2 = nbe/whnf tc env depth (nbe/quote tc env depth a2_sem)
+        fc1 = match tc.pool.getNode fa1.
+            .row r => (tc.pool.setSlice r.tails).len == 0
+            _ => false
+        fc2 = match tc.pool.getNode fa2.
+            .row r => (tc.pool.setSlice r.tails).len == 0
+            _ => false
+        fptr_closed = fc1 and fc2
+        if not fptr_closed.
+            st_a = unifySem tc env depth a1_sem a2_sem
+            when st_a != .ok. return st_a
+        else
+            fbs1 = lyt/getAttr tc.pool tc.interner fa1 "bitSize"
+            fbs2 = lyt/getAttr tc.pool tc.interner fa2 "bitSize"
+            match fbs1.
+                val x1 => match fbs2.
+                    val x2 => do
+                        st_b = unify tc env depth x1 x2
+                        when st_b != .ok. return st_b
+                    null => return .type_mismatch
+                null => when fbs2 != null. return .type_mismatch
+            fh1 = lyt/getAttr tc.pool tc.interner fa1 "host"
+            fh2 = lyt/getAttr tc.pool tc.interner fa2 "host"
+            match fh1.
+                val x1 => match fh2.
+                    val x2 => do
+                        st_h = unify tc env depth x1 x2
+                        when st_h != .ok. return st_h
+                    null => return .type_mismatch
+                null => when fh2 != null. return .type_mismatch
+        st_pt = unifySem tc env depth pt1_s pt2_s
+        when st_pt != .ok. return st_pt
+        unless fptr_closed. return .ok
+        when
+            lyt/getAttr tc.pool tc.interner fa1 "align" == null
+            lyt/getAttr tc.pool tc.interner fa2 "align" == null
+        .
+            return .ok
+
+    a1 = if both_empty_attrs. tc.pool.term_empty_row else nbe/whnf tc env depth (nbe/quote tc env depth a1_sem)
+    a2 = if both_empty_attrs. tc.pool.term_empty_row else nbe/whnf tc env depth (nbe/quote tc env depth a2_sem)
+    p1 = nbe/whnf tc env depth (nbe/quote tc env depth pt1_s)
+    p2 = nbe/whnf tc env depth (nbe/quote tc env depth pt2_s)
+
+    c1 = match tc.pool.getNode a1.
+        .row r => (tc.pool.setSlice r.tails).len == 0
+        _ => false
+    c2 = match tc.pool.getNode a2.
+        .row r => (tc.pool.setSlice r.tails).len == 0
+        _ => false
+    ptr_closed = c1 and c2
+
+    has_host = local false
+    if not ptr_closed.
+        st = unifySem tc env depth aargs[1] bargs[1]
+        when st != .ok. return st
+        has_host <- lyt/getAttr tc.pool tc.interner a1 "host" != null or lyt/getAttr tc.pool tc.interner a2 "host" != null
+    else
+        bs1 = lyt/getAttr tc.pool tc.interner a1 "bitSize"
+        bs2 = lyt/getAttr tc.pool tc.interner a2 "bitSize"
+        match bs1.
+            val x1 => match bs2.
+                val x2 => do
+                    st = unify tc env depth x1 x2
+                    when st != .ok. return st
+                null => return .type_mismatch
+            null => when bs2 != null. return .type_mismatch
+        h1 = lyt/getAttr tc.pool tc.interner a1 "host"
+        h2 = lyt/getAttr tc.pool tc.interner a2 "host"
+        match h1.
+            val x1 => match h2.
+                val x2 => do
+                    st = unify tc env depth x1 x2
+                    when st != .ok. return st
+                    has_host <- true
+                null => return .type_mismatch
+            null => when h2 != null. return .type_mismatch
+
+    align_ref1 = local p1
+    align_ref2 = local p2
+    pb1 = tc.pool.asBuiltinApp p1
+    pb2 = tc.pool.asBuiltinApp p2
+    handled = local false
+
+    ;; slice/buffer -> slice/buffer
+    when pb1 is val q1 and pb2 is val q2.
+        when
+            q1.builtin == q2.builtin
+            q1.builtin == .slice or q1.builtin == .buffer
+            q1.args.len == 2
+            q2.args.len == 2
+        .
+            handled <- true
+            st = unify tc env depth q1.args[1] q2.args[1]
+            when st != .ok. return st
+            sa1 = nbe/whnf tc env depth q1.args[0]
+            sa2 = nbe/whnf tc env depth q2.args[0]
+            sc1 = match tc.pool.getNode sa1.
+                .row r => (tc.pool.setSlice r.tails).len == 0
+                _ => false
+            sc2 = match tc.pool.getNode sa2.
+                .row r => (tc.pool.setSlice r.tails).len == 0
+                _ => false
+            if not sc1 or not sc2.
+                st2 = unify tc env depth sa1 sa2
+                when st2 != .ok. return st2
+            else
+                lbs1 = lyt/getAttr tc.pool tc.interner sa1 "bitSize"
+                lbs2 = lyt/getAttr tc.pool tc.interner sa2 "bitSize"
+                match lbs1.
+                    val l1 => match lbs2.
+                        val l2 => do
+                            st3 = unify tc env depth l1 l2
+                            when st3 != .ok. return st3
+                        null => return .type_mismatch
+                    null => when lbs2 != null. return .type_mismatch
+                when lyt/getAttr tc.pool tc.interner sa2 "sentinel" is val s2.
+                    s1 = lyt/getAttr tc.pool tc.interner sa1 "sentinel" orelse return .type_mismatch
+                    st4 = unify tc env depth s1 s2
+                    when st4 != .ok. return st4
+            align_ref1 <- q1.args[1]
+            align_ref2 <- q2.args[1]
+
+        ;; array -> slice
+        when
+            not handled
+            not has_host
+            q1.builtin == .array
+            q1.args.len == 3
+            q2.builtin == .slice
+            q2.args.len == 2
+        .
+            handled <- true
+            st = unify tc env depth q1.args[2] q2.args[1]
+            when st != .ok. return st
+            aa1 = nbe/whnf tc env depth q1.args[1]
+            sa2 = nbe/whnf tc env depth q2.args[0]
+            sc2 = match tc.pool.getNode sa2.
+                .row r => (tc.pool.setSlice r.tails).len == 0
+                _ => false
+            unless sc2. return .type_mismatch
+            when lyt/getAttr tc.pool tc.interner sa2 "sentinel" is val s2.
+                s1 = lyt/getAttr tc.pool tc.interner aa1 "sentinel" orelse return .type_mismatch
+                st2 = unify tc env depth s1 s2
+                when st2 != .ok. return st2
+            when lyt/getAttr tc.pool tc.interner sa2 "bitSize" is val bs_raw.
+                bs_v = nbe/whnf tc env depth bs_raw
+                when tc.pool.asInt bs_v is val bsi.
+                    when bsi < 1 or bsi > 64. return .type_mismatch
+                    bits = /instr/castWrap U16 bsi
+                    len_v = nbe/whnf tc env depth q1.args[0]
+                    match tc.pool.asInt len_v.
+                        val nv => do
+                            when nv < 0. return .type_mismatch
+                            when bits < 64.
+                                max_len = ((I256 1) bshl (/instr/castWrap U8 bits)) - I256 1
+                                when nv > max_len. return .type_mismatch
+                        null => when bits < tc.target.layout.ptr_bits. return .type_mismatch
+            align_ref1 <- p1
+            align_ref2 <- q2.args[1]
+
+        ;; array -> array
+        when
+            not handled
+            q1.builtin == .array
+            q1.args.len == 3
+            q2.builtin == .array
+            q2.args.len == 3
+        .
+            handled <- true
+            st0 = unify tc env depth q1.args[0] q2.args[0]
+            when st0 != .ok. return st0
+            st1 = unify tc env depth q1.args[2] q2.args[2]
+            when st1 != .ok. return st1
+            aa1 = nbe/whnf tc env depth q1.args[1]
+            aa2 = nbe/whnf tc env depth q2.args[1]
+            ac1 = match tc.pool.getNode aa1.
+                .row r => (tc.pool.setSlice r.tails).len == 0
+                _ => false
+            ac2 = match tc.pool.getNode aa2.
+                .row r => (tc.pool.setSlice r.tails).len == 0
+                _ => false
+            if not ac1 or not ac2.
+                st2 = unify tc env depth aa1 aa2
+                when st2 != .ok. return st2
+            else
+                al1 = lyt/getAttr tc.pool tc.interner aa1 "align"
+                al2 = lyt/getAttr tc.pool tc.interner aa2 "align"
+                match al1.
+                    val x1 => match al2.
+                        val x2 => do
+                            st3 = unify tc env depth x1 x2
+                            when st3 != .ok. return st3
+                        null => return .type_mismatch
+                    null => when al2 != null. return .type_mismatch
+                when lyt/getAttr tc.pool tc.interner aa2 "sentinel" is val s2.
+                    s1 = lyt/getAttr tc.pool tc.interner aa1 "sentinel" orelse return .type_mismatch
+                    st4 = unify tc env depth s1 s2
+                    when st4 != .ok. return st4
+
+        ;; array -> buffer (preserving sentinel on buffer requires read-only 'Constant)
+        when
+            not handled
+            not has_host
+            q1.builtin == .array
+            q1.args.len == 3
+            q2.builtin == .buffer
+            q2.args.len == 2
+        .
+            handled <- true
+            st = unify tc env depth q1.args[2] q2.args[1]
+            when st != .ok. return st
+            aa1 = nbe/whnf tc env depth q1.args[1]
+            ba2 = nbe/whnf tc env depth q2.args[0]
+            when lyt/getAttr tc.pool tc.interner ba2 "sentinel" is val s2.
+                reg_q = nbe/whnf tc env depth (nbe/quote tc env depth aargs[0])
+                unless tc.isConstantRegion reg_q. return .type_mismatch
+                s1 = lyt/getAttr tc.pool tc.interner aa1 "sentinel" orelse return .type_mismatch
+                st2 = unify tc env depth s1 s2
+                when st2 != .ok. return st2
+            align_ref1 <- p1
+            align_ref2 <- q2.args[1]
+
+    ;; thin-ptr -> Opaque
+    when
+        not handled
+        not has_host
+        cops/isOpaqueType tc.pool p2
+        not cops/isFatSlicePointee tc.pool p1
+    .
+        handled <- true
+        when pb1 is val q1 and q1.builtin == .buffer and q1.args.len == 2.
+            align_ref1 <- q1.args[1]
+
+    unless handled.
+        st = unifySem tc env depth aargs[2] bargs[2]
+        when st != .ok. return st
+
+    unless ptr_closed. return .ok
+
+    ;; alignment weakening: effAlign(A1, P1) >= effAlign(A2, P2)
+    al1_opt = lyt/getAttr tc.pool tc.interner a1 "align"
+    al2_opt = lyt/getAttr tc.pool tc.interner a2 "align"
+    when al1_opt != null or al2_opt != null or align_ref1 != align_ref2.
+        eff1: opt iop/Alignment = match al1_opt.
+            val v1 => lyt/resolveAlignAttr tc.pool tc.interner (nbe/whnf tc env depth v1)
+            null => if cops/isOpaqueType tc.pool align_ref1.
+                iop/Alignment.one
+            else match lyt/computeTypeLayout tc env depth align_ref1.
+                val l1 => l1.align
+                null => null
+        eff2: opt iop/Alignment = match al2_opt.
+            val v2 => lyt/resolveAlignAttr tc.pool tc.interner (nbe/whnf tc env depth v2)
+            null => if cops/isOpaqueType tc.pool align_ref2.
+                iop/Alignment.one
+            else match lyt/computeTypeLayout tc env depth align_ref2.
+                val l2 => l2.align
+                null => null
+        if eff1 is val e1 and eff2 is val e2.
+            when e1 < e2. return .type_mismatch
+        else if eff2 is val e2 and e2 == iop/Alignment.one.
+            ()
+        else if al1_opt is val v1 and al2_opt is val v2.
+            n1 = nbe/whnf tc env depth v1
+            n2 = nbe/whnf tc env depth v2
+            sym_ge = match tc.pool.asOpApp n2.
+                val ma => ma.op == .min and ma.args.len == 2 and (n1 == ma.args[0] or n1 == ma.args[1])
+                null => false
+            unless sym_ge.
+                st = unify tc env depth n1 n2
+                when st != .ok. return st
+        else if eff1 is val e1 and al2_opt is val v2.
+            n2 = nbe/whnf tc env depth v2
+            ok = match tc.pool.asOpApp n2.
+                val ma => if ma.op == .min and ma.args.len == 2. do
+                    ok0 = match lyt/resolveAlignAttr tc.pool tc.interner ma.args[0].
+                        val a0 => e1 >= a0
+                        null => false
+                    ok1 = match lyt/resolveAlignAttr tc.pool tc.interner ma.args[1].
+                        val a1x => e1 >= a1x
+                        null => false
+                    ok0 or ok1
+                else false
+                null => false
+            unless ok. return .type_mismatch
+        else when al1_opt != null or al2_opt != null.
+            return .type_mismatch
+    .ok
+
+private extrude = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    val_in: ids/TermId
+    pol: Bool
+    target_lvl: U32
+    cache: ptr $Rc (/mem/ArrayList Re ExtrudeEntry)
+-> TermResult with [
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    val_t = tc.zonk val_in
+    fl = tc.pool.getFlags val_t
+    when
+        not tm/maskHasLevelAtOrAbove target_lvl fl.level
+        not tm/maskHasHigherLevel target_lvl fl.meta
+    .
+        return TermResult{ .status = .ok, .term = val_t }
+
+    match tc.pool.getNode val_t.
+        .variable vd => match vd.scope.
+            .index => TermResult{ .status = .ok, .term = val_t }
+            .level => if vd.level >= target_lvl. TermResult{ .status = .skolem_escape, .term = val_t } else TermResult{ .status = .ok, .term = val_t }
+            .meta => do
+                when vd.level <= target_lvl or USize vd.slot >= tc.slots.len (). return TermResult{ .status = .ok, .term = val_t }
+                when extrudeCacheGet cache val_t pol is val cached.
+                    return TermResult{ .status = .ok, .term = cached }
+                old_exp = tc.slots[USize vd.slot].expected_type
+                pe_r = extrude tc env depth old_exp pol target_lvl cache
+                when pe_r.status != .ok. return pe_r
+                fresh_v = tc.freshMeta target_lvl pe_r.term
+                f_slot = tc.ownMetaSlot fresh_v orelse 0
+                tc.setSlotNumericClosed f_slot tc.slots[USize vd.slot].numeric_closed
+                cache.append ExtrudeEntry{ .meta = val_t, .pol = pol, .val_term = fresh_v }
+                if pol.
+                    v_low = tc.slots[USize vd.slot].lowers
+                    unless arrayContainsTerm tc.pool v_low fresh_v.
+                        tc.setSlotLowers vd.slot (tc.pool.arrayAppend v_low fresh_v)
+                    us = tc.pool.arraySlice tc.slots[USize vd.slot].uppers
+                    i = local USize 0
+                    while i < us.len.
+                        er = extrude tc env depth us[i] true target_lvl cache
+                        when er.status != .ok. return er
+                        cur = tc.slots[USize f_slot].uppers
+                        unless arrayContainsTerm tc.pool cur er.term.
+                            tc.setSlotUppers f_slot (tc.pool.arrayAppend cur er.term)
+                        i <- i + 1
+                else
+                    v_up = tc.slots[USize vd.slot].uppers
+                    unless arrayContainsTerm tc.pool v_up fresh_v.
+                        tc.setSlotUppers vd.slot (tc.pool.arrayAppend v_up fresh_v)
+                    ls = tc.pool.arraySlice tc.slots[USize vd.slot].lowers
+                    i = local USize 0
+                    while i < ls.len.
+                        er = extrude tc env depth ls[i] false target_lvl cache
+                        when er.status != .ok. return er
+                        cur = tc.slots[USize f_slot].lowers
+                        unless arrayContainsTerm tc.pool cur er.term.
+                            tc.setSlotLowers f_slot (tc.pool.arrayAppend cur er.term)
+                        i <- i + 1
+                TermResult{ .status = .ok, .term = fresh_v }
+        .pi pd => do
+            its = tc.pool.getArgs pd.input_types
+            new_in = local (/mem/ArrayList Rd ids/TermId).empty
+            defer new_in.deinit ()
+            changed = local false
+            i = local USize 0
+            while i < its.len.
+                er = extrude tc env depth its[i] (not pol) target_lvl cache
+                when er.status != .ok. return er
+                when er.term != its[i]. changed <- true
+                new_in.append er.term
+                i <- i + 1
+            res_r = extrude tc env depth pd.result pol target_lvl cache
+            when res_r.status != .ok. return res_r
+            when res_r.term != pd.result. changed <- true
+            ctx_r = extrude tc env depth pd.context pol target_lvl cache
+            when ctx_r.status != .ok. return ctx_r
+            when ctx_r.term != pd.context. changed <- true
+            unless changed. return TermResult{ .status = .ok, .term = val_t }
+            TermResult{ .status = .ok, .term = tc.pool.makePi (tc.pool.getArgs pd.inputs) (new_in.slice ()) ctx_r.term res_r.term }
+        .app ad => do
+            when tc.pool.asBuiltinApp val_t is val ba.
+                when (ba.builtin == .optional or ba.builtin == .variadic) and ba.args.len == 1.
+                    er = extrude tc env depth ba.args[0] pol target_lvl cache
+                    when er.status != .ok. return er
+                    when er.term == ba.args[0]. return TermResult{ .status = .ok, .term = val_t }
+                    xs = local (array 1 ids/TermId) [er.term]
+                    return TermResult{ .status = .ok, .term = tc.pool.makeBuiltinApp ba.builtin xs[0 ..< 1] }
+                when ba.builtin == .pattern and ba.args.len == 3.
+                    r0 = extrude tc env depth ba.args[0] (not pol) target_lvl cache
+                    when r0.status != .ok. return r0
+                    r1 = extrude tc env depth ba.args[1] pol target_lvl cache
+                    when r1.status != .ok. return r1
+                    r2 = extrude tc env depth ba.args[2] pol target_lvl cache
+                    when r2.status != .ok. return r2
+                    when r0.term == ba.args[0] and r1.term == ba.args[1] and r2.term == ba.args[2].
+                        return TermResult{ .status = .ok, .term = val_t }
+                    xs = local (array 3 ids/TermId) [r0.term, r1.term, r2.term]
+                    return TermResult{ .status = .ok, .term = tc.pool.makeBuiltinApp .pattern xs[0 ..< 3] }
+                when (ba.builtin == .type_union or ba.builtin == .type_inter) and ba.args.len == 1.
+                    ms = tc.pool.setSlice ba.args[0]
+                    out = local (/mem/ArrayList Re ids/TermId).empty
+                    defer out.deinit ()
+                    i = local USize 0
+                    while i < ms.len.
+                        er = extrude tc env depth ms[i] pol target_lvl cache
+                        when er.status != .ok. return er
+                        out.append er.term
+                        i <- i + 1
+                    res_u = if ba.builtin == .type_union.
+                        makeTypeUnion tc (out.slice ())
+                    else
+                        makeTypeInter tc (out.slice ())
+                    return TermResult{ .status = .ok, .term = res_u }
+            extrudeInvariant tc env depth val_t target_lvl cache
+        .row rd => do
+            es = tc.pool.setSlice rd.elements
+            ts = tc.pool.setSlice rd.tails
+            ebuf = local (/mem/ArrayList Rd ids/TermId).empty
+            defer ebuf.deinit ()
+            i = local USize 0
+            while i < es.len.
+                er = extrude tc env depth es[i] pol target_lvl cache
+                when er.status != .ok. return er
+                ebuf.append er.term
+                i <- i + 1
+            tbuf = local (/mem/ArrayList Rd ids/TermId).empty
+            defer tbuf.deinit ()
+            j = local USize 0
+            while j < ts.len.
+                er = extrude tc env depth ts[j] pol target_lvl cache
+                when er.status != .ok. return er
+                tbuf.append er.term
+                j <- j + 1
+            TermResult{ .status = .ok, .term = tc.pool.makeRow (tc.pool.makeSet (ebuf.slice ())) (tc.pool.makeSet (tbuf.slice ())) }
+        .pack pd => do
+            es = tc.pool.getArgs pd.elems
+            pbuf = local (/mem/ArrayList Rd ids/TermId).empty
+            defer pbuf.deinit ()
+            i = local USize 0
+            while i < es.len.
+                match tc.pool.asPackSplat es[i].
+                    val inn => do
+                        er = extrude tc env depth inn pol target_lvl cache
+                        when er.status != .ok. return er
+                        sp = local (array 1 ids/TermId) [er.term]
+                        pbuf.append (tc.pool.makeOpApp .splat sp[0 ..< 1])
+                    null => do
+                        er = extrude tc env depth es[i] pol target_lvl cache
+                        when er.status != .ok. return er
+                        pbuf.append er.term
+                i <- i + 1
+            TermResult{ .status = .ok, .term = tc.pool.makePack (pbuf.slice ()) }
+        _ => extrudeInvariant tc env depth val_t target_lvl cache
+
+private extrudeInvariant = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    val_in: ids/TermId
+    target_lvl: U32
+    cache: ptr $Rc (/mem/ArrayList Re ExtrudeEntry)
+-> TermResult with [
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    val_t = tc.zonk val_in
+    fl = tc.pool.getFlags val_t
+    when
+        not tm/maskHasLevelAtOrAbove target_lvl fl.level
+        not tm/maskHasHigherLevel target_lvl fl.meta
+    .
+        return TermResult{ .status = .ok, .term = val_t }
+
+    err = local TcStatus .ok
+    res = tc.pool.mapTerm val_t (fun f, _d. tm/maskHasLevelAtOrAbove target_lvl f.level or tm/maskHasHigherLevel target_lvl f.meta) (fun _p, _d, v.
+        when err != .ok. return v
+        match tc.pool.asVar v.
+            null => null
+            val vd => match vd.scope.
+                .index => v
+                .level => do
+                    when vd.level >= target_lvl. err <- .skolem_escape
+                    v
+                .meta => do
+                    zv = tc.zonk v
+                    when zv != v.
+                        sr = extrudeInvariant tc env depth zv target_lvl cache
+                        when sr.status != .ok. err <- sr.status
+                        return sr.term
+                    when vd.level <= target_lvl or USize vd.slot >= tc.slots.len (). return v
+                    old_exp = tc.slots[USize vd.slot].expected_type
+                    pe_r = extrudeInvariant tc env depth old_exp target_lvl cache
+                    when pe_r.status != .ok.
+                        err <- pe_r.status
+                        return v
+                    fresh_v = tc.freshMeta target_lvl pe_r.term
+                    f_slot = tc.ownMetaSlot fresh_v orelse 0
+                    tc.setSlotNumericClosed f_slot tc.slots[USize vd.slot].numeric_closed
+                    tc.setSlotSolved vd.slot fresh_v
+                    cache.append ExtrudeEntry{ .meta = v, .pol = true, .val_term = fresh_v }
+                    cache.append ExtrudeEntry{ .meta = v, .pol = false, .val_term = fresh_v }
+
+                    us = tc.pool.arraySlice tc.slots[USize vd.slot].uppers
+                    ui = local USize 0
+                    while ui < us.len.
+                        eu = extrude tc env depth us[ui] true target_lvl cache
+                        when eu.status != .ok.
+                            err <- eu.status
+                            return v
+                        cur = tc.slots[USize f_slot].uppers
+                        unless arrayContainsTerm tc.pool cur eu.term.
+                            tc.setSlotUppers f_slot (tc.pool.arrayAppend cur eu.term)
+                        ui <- ui + 1
+
+                    ls = tc.pool.arraySlice tc.slots[USize vd.slot].lowers
+                    li = local USize 0
+                    while li < ls.len.
+                        el = extrude tc env depth ls[li] false target_lvl cache
+                        when el.status != .ok.
+                            err <- el.status
+                            return v
+                        cur = tc.slots[USize f_slot].lowers
+                        unless arrayContainsTerm tc.pool cur el.term.
+                            tc.setSlotLowers f_slot (tc.pool.arrayAppend cur el.term)
+                        li <- li + 1
+                    fresh_v
+    )
+    TermResult{ .status = err, .term = res }
+
+private unwrapEnumTableForJoin = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    ty_in: ids/TermId
+-> opt ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    cur = local tc.zonk ty_in
+    e0 = tc.emptyEnv ()
+    guard = local USize 0
+    while guard < 16.
+        when tc.pool.asBuiltinApp cur is val b.
+            when b.builtin == .enum_ty and b.args.len == 2. return b.args[1]
+            return null
+        match tc.pool.getNode cur.
+            .newtype_val idx => do
+                cur <- nbe/whnf tc e0 0 (tc.pool.getNewtype idx).body
+                guard <- guard + 1
+            .fix _ => match tc.unfoldFixNewtypeBody cur.
+                val body => do
+                    cur <- nbe/whnf tc e0 0 body
+                    guard <- guard + 1
+                null => break
+            _ => break
+    null
+
+private tryJoinPair = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    a: ids/TermId
+    b: ids/TermId
+-> opt ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ba_opt = tc.pool.asBuiltinApp a
+    bb_opt = tc.pool.asBuiltinApp b
+
+    when ba_opt is val ba and bb_opt is val bb.
+        when
+            ba.builtin == .range_int
+            bb.builtin == .range_int
+            ba.args.len == 2
+            bb.args.len == 2
+        .
+            when
+                tc.pool.asInt ba.args[0] is val a0
+                tc.pool.asInt ba.args[1] is val a1
+                tc.pool.asInt bb.args[0] is val b0
+                tc.pool.asInt bb.args[1] is val b1
+            .
+                lo = if a0 < b0. a0 else b0
+                hi = if a1 > b1. a1 else b1
+                xs = local (array 2 ids/TermId) [tc.pool.makeInt lo, tc.pool.makeInt hi]
+                return tc.pool.makeBuiltinApp .range_int xs[0 ..< 2]
+        when ba.builtin == .range_int and bb.builtin == .bit_int.
+            when cops/checkRangeFitsBitInt tc.pool ba.args bb.args == .fits. return b
+        when bb.builtin == .range_int and ba.builtin == .bit_int.
+            when cops/checkRangeFitsBitInt tc.pool bb.args ba.args == .fits. return a
+        when
+            ba.builtin == .range_float
+            bb.builtin == .range_float
+            ba.args.len == 2
+            bb.args.len == 2
+        .
+            when
+                tc.pool.asFloat ba.args[0] is val a0
+                tc.pool.asFloat ba.args[1] is val a1
+                tc.pool.asFloat bb.args[0] is val b0
+                tc.pool.asFloat bb.args[1] is val b1
+            .
+                lo = if a0 < b0. a0 else b0
+                hi = if a1 > b1. a1 else b1
+                xs = local (array 2 ids/TermId) [tc.pool.makeFloat lo, tc.pool.makeFloat hi]
+                return tc.pool.makeBuiltinApp .range_float xs[0 ..< 2]
+        when ba.builtin == .range_float and bb.builtin == .bit_float. return b
+        when bb.builtin == .range_float and ba.builtin == .bit_float. return a
+        when ba.builtin == .range_int and bb.builtin == .bit_float.
+            when cops/checkRangeIntFitsBitFloat tc.pool ba.args bb.args. return b
+        when bb.builtin == .range_int and ba.builtin == .bit_float.
+            when cops/checkRangeIntFitsBitFloat tc.pool bb.args ba.args. return a
+
+        when
+            ba.builtin == .optional
+            ba.args.len == 1
+            bb.builtin == .optional
+            bb.args.len == 1
+        .
+            pair = local (array 2 ids/TermId) [ba.args[0], bb.args[0]]
+            inner = makeTypeUnion tc pair[0 ..< 2]
+            xs = local (array 1 ids/TermId) [inner]
+            return tc.pool.makeBuiltinApp .optional xs[0 ..< 1]
+        when ba.builtin == .optional and ba.args.len == 1.
+            when cops/isNullEnumerant tc.pool tc.interner b. return a
+            pair = local (array 2 ids/TermId) [ba.args[0], b]
+            inner = makeTypeUnion tc pair[0 ..< 2]
+            xs = local (array 1 ids/TermId) [inner]
+            return tc.pool.makeBuiltinApp .optional xs[0 ..< 1]
+        when bb.builtin == .optional and bb.args.len == 1.
+            when cops/isNullEnumerant tc.pool tc.interner a. return b
+            pair = local (array 2 ids/TermId) [a, bb.args[0]]
+            inner = makeTypeUnion tc pair[0 ..< 2]
+            xs = local (array 1 ids/TermId) [inner]
+            return tc.pool.makeBuiltinApp .optional xs[0 ..< 1]
+
+        when
+            ba.builtin == .enumerant
+            bb.builtin == .enum_ty
+            ba.args.len == 1
+            bb.args.len == 2
+        .
+            when tc.pool.tableGet bb.args[1] ba.args[0] != null. return b
+        when
+            bb.builtin == .enumerant
+            ba.builtin == .enum_ty
+            bb.args.len == 1
+            ba.args.len == 2
+        .
+            when tc.pool.tableGet ba.args[1] bb.args[0] != null. return a
+
+    when ba_opt is val ba and ba.builtin == .enumerant and ba.args.len == 1.
+        when unwrapEnumTableForJoin tc b is val vt.
+            when tc.pool.tableGet vt ba.args[0] != null. return b
+    when bb_opt is val bb and bb.builtin == .enumerant and bb.args.len == 1.
+        when unwrapEnumTableForJoin tc a is val vt.
+            when tc.pool.tableGet vt bb.args[0] != null. return a
+
+    when cops/isNullEnumerant tc.pool tc.interner a.
+        b_is_enum = match bb_opt.
+            val bb => bb.builtin == .enumerant
+            null => false
+        unless b_is_enum.
+            xs = local (array 1 ids/TermId) [b]
+            return tc.pool.makeBuiltinApp .optional xs[0 ..< 1]
+    when cops/isNullEnumerant tc.pool tc.interner b.
+        a_is_enum = match ba_opt.
+            val ba => ba.builtin == .enumerant
+            null => false
+        unless a_is_enum.
+            xs = local (array 1 ids/TermId) [a]
+            return tc.pool.makeBuiltinApp .optional xs[0 ..< 1]
+
+    null
+
+private appendUnionMember = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    list: ptr $Rl (/mem/ArrayList Re ids/TermId)
+    cand_in: ids/TermId
+-> () with [
+    /mem/ReadWrite Rl
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    cand = local tc.zonk cand_in
+    when cand == tc.pool.builtinTerm .never. return
+
+    i = local USize 0
+    while i < list.len ().
+        existing = (list.slice ())[i]
+        when existing == cand. return
+        match tryJoinPair tc existing cand.
+            val joined => do
+                ;; remove element i preserving order
+                slc = list.slice ()
+                k = local i
+                while k + 1 < slc.len.
+                    slc[k] <- slc[k + 1]
+                    k <- k + 1
+                list.truncate (slc.len - 1)
+                cand <- joined
+                i <- 0
+            null => i <- i + 1
+    list.append cand
+
+public makeTypeUnion = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    raw_members: ptr $Rm slice ids/TermId
+-> ids/TermId with [
+    /mem/Read Rm
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    flat = local (/mem/ArrayList Re ids/TermId).empty
+    defer flat.deinit ()
+    i = local USize 0
+    while i < raw_members.len.
+        z = tc.zonk raw_members[i]
+        when z == tc.pool.builtinTerm .never.
+            i <- i + 1
+            continue
+        when z == tc.pool.builtinTerm .any. return tc.pool.builtinTerm .any
+        matched_u = local false
+        when tc.pool.asBuiltinApp z is val ba.
+            when ba.builtin == .type_union and ba.args.len == 1.
+                matched_u <- true
+                inner = tc.pool.setSlice ba.args[0]
+                j = local USize 0
+                while j < inner.len.
+                    appendUnionMember tc @flat inner[j]
+                    j <- j + 1
+        unless matched_u. appendUnionMember tc @flat z
+        i <- i + 1
+
+    fs = flat.slice ()
+    when fs.len == 0. return tc.pool.builtinTerm .never
+    when fs.len == 1. return fs[0]
+    out_set = tc.pool.makeSet fs
+    os = tc.pool.setSlice out_set
+    when os.len == 1. return os[0]
+    xs = local (array 1 ids/TermId) [out_set]
+    tc.pool.makeBuiltinApp .type_union xs[0 ..< 1]
+
+private tryMeetPair = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    a: ids/TermId
+    b: ids/TermId
+-> opt ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ba = tc.pool.asBuiltinApp a orelse return null
+    bb = tc.pool.asBuiltinApp b orelse return null
+    when
+        ba.builtin == .range_int
+        bb.builtin == .range_int
+        ba.args.len == 2
+        bb.args.len == 2
+    .
+        when
+            tc.pool.asInt ba.args[0] is val a0
+            tc.pool.asInt ba.args[1] is val a1
+            tc.pool.asInt bb.args[0] is val b0
+            tc.pool.asInt bb.args[1] is val b1
+        .
+            lo = if a0 > b0. a0 else b0
+            hi = if a1 < b1. a1 else b1
+            when lo > hi. return tc.pool.builtinTerm .never
+            xs = local (array 2 ids/TermId) [tc.pool.makeInt lo, tc.pool.makeInt hi]
+            return tc.pool.makeBuiltinApp .range_int xs[0 ..< 2]
+    when ba.builtin == .range_int and bb.builtin == .bit_int.
+        when cops/checkRangeFitsBitInt tc.pool ba.args bb.args == .fits. return a
+    when bb.builtin == .range_int and ba.builtin == .bit_int.
+        when cops/checkRangeFitsBitInt tc.pool bb.args ba.args == .fits. return b
+    when
+        ba.builtin == .bit_int
+        bb.builtin == .bit_int
+        ba.args.len >= 2
+        bb.args.len >= 2
+    .
+        when cops/bitIntCanWiden tc.pool ba.args bb.args. return a
+        when cops/bitIntCanWiden tc.pool bb.args ba.args. return b
+    when
+        ba.builtin == .bit_float
+        bb.builtin == .bit_float
+        ba.args.len == 1
+        bb.args.len == 1
+    .
+        when tc.pool.asInt ba.args[0] is val w1 and tc.pool.asInt bb.args[0] is val w2.
+            return if w1 <= w2. a else b
+    when
+        ba.builtin == .range_float
+        bb.builtin == .range_float
+        ba.args.len == 2
+        bb.args.len == 2
+    .
+        when
+            tc.pool.asFloat ba.args[0] is val a0
+            tc.pool.asFloat ba.args[1] is val a1
+            tc.pool.asFloat bb.args[0] is val b0
+            tc.pool.asFloat bb.args[1] is val b1
+        .
+            lo = if a0 > b0. a0 else b0
+            hi = if a1 < b1. a1 else b1
+            when lo > hi. return tc.pool.builtinTerm .never
+            xs = local (array 2 ids/TermId) [tc.pool.makeFloat lo, tc.pool.makeFloat hi]
+            return tc.pool.makeBuiltinApp .range_float xs[0 ..< 2]
+    when ba.builtin == .range_float and bb.builtin == .bit_float. return a
+    when bb.builtin == .range_float and ba.builtin == .bit_float. return b
+    when
+        ba.builtin == .enumerant
+        bb.builtin == .enum_ty
+        ba.args.len == 1
+        bb.args.len == 2
+    .
+        when tc.pool.tableGet bb.args[1] ba.args[0] != null. return a
+    when
+        bb.builtin == .enumerant
+        ba.builtin == .enum_ty
+        bb.args.len == 1
+        ba.args.len == 2
+    .
+        when tc.pool.tableGet ba.args[1] bb.args[0] != null. return b
+    when
+        ba.builtin == .optional
+        ba.args.len == 1
+        bb.builtin == .optional
+        bb.args.len == 1
+    .
+        pair = local (array 2 ids/TermId) [ba.args[0], bb.args[0]]
+        inner = makeTypeInter tc pair[0 ..< 2]
+        xs = local (array 1 ids/TermId) [inner]
+        return tc.pool.makeBuiltinApp .optional xs[0 ..< 1]
+    null
+
+private appendInterMember = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    list: ptr $Rl (/mem/ArrayList Re ids/TermId)
+    cand_in: ids/TermId
+-> () with [
+    /mem/ReadWrite Rl
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    cand = local tc.zonk cand_in
+    when cand == tc.pool.builtinTerm .any. return
+
+    i = local USize 0
+    while i < list.len ().
+        existing = (list.slice ())[i]
+        when existing == cand. return
+        match tryMeetPair tc existing cand.
+            val met => do
+                slc = list.slice ()
+                k = local i
+                while k + 1 < slc.len.
+                    slc[k] <- slc[k + 1]
+                    k <- k + 1
+                list.truncate (slc.len - 1)
+                cand <- met
+                i <- 0
+            null => i <- i + 1
+    list.append cand
+
+public makeTypeInter = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    raw_members: ptr $Rm slice ids/TermId
+-> ids/TermId with [
+    /mem/Read Rm
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    flat = local (/mem/ArrayList Re ids/TermId).empty
+    defer flat.deinit ()
+    i = local USize 0
+    while i < raw_members.len.
+        z = tc.zonk raw_members[i]
+        when z == tc.pool.builtinTerm .any.
+            i <- i + 1
+            continue
+        when z == tc.pool.builtinTerm .never. return tc.pool.builtinTerm .never
+        matched_i = local false
+        when tc.pool.asBuiltinApp z is val ba.
+            when ba.builtin == .type_inter and ba.args.len == 1.
+                matched_i <- true
+                inner = tc.pool.setSlice ba.args[0]
+                j = local USize 0
+                while j < inner.len.
+                    appendInterMember tc @flat inner[j]
+                    j <- j + 1
+        unless matched_i. appendInterMember tc @flat z
+        i <- i + 1
+
+    fs = flat.slice ()
+    when fs.len == 0. return tc.pool.builtinTerm .any
+    when fs.len == 1. return fs[0]
+    k = local USize 0
+    while k < fs.len.
+        when fs[k] == tc.pool.builtinTerm .never. return tc.pool.builtinTerm .never
+        k <- k + 1
+    out_set = tc.pool.makeSet fs
+    os = tc.pool.setSlice out_set
+    when os.len == 1. return os[0]
+    xs = local (array 1 ids/TermId) [out_set]
+    tc.pool.makeBuiltinApp .type_inter xs[0 ..< 1]
+
+public coalesceType = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    val_in: ids/TermId
+    pol: Bool
+-> ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    in_proc = local (/mem/ArrayList Re ExtrudeEntry).empty
+    defer in_proc.deinit ()
+    coalesceInner tc val_in pol @in_proc
+
+private coalesceInner = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    val_in: ids/TermId
+    pol: Bool
+    in_proc: ptr $Rp (/mem/ArrayList Re ExtrudeEntry)
+-> ids/TermId with [
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    val_t = tc.zonk val_in
+    when (tc.pool.getFlags val_t).meta == 0. return val_t
+
+    match tc.pool.getNode val_t.
+        .variable vd => do
+            when vd.scope != .meta or USize vd.slot >= tc.slots.len (). return val_t
+            when extrudeCacheGet in_proc val_t pol != null. return val_t
+            in_proc.append ExtrudeEntry{ .meta = val_t, .pol = pol, .val_term = val_t }
+            defer in_proc.truncate (in_proc.len () - 1)
+            bounds = if pol. tc.slots[USize vd.slot].lowers else tc.slots[USize vd.slot].uppers
+            bs = tc.pool.arraySlice bounds
+            when bs.len == 0. return val_t
+            parts = local (/mem/ArrayList Re ids/TermId).empty
+            defer parts.deinit ()
+            i = local USize 0
+            while i < bs.len.
+                cb = coalesceInner tc bs[i] pol in_proc
+                when cb != val_t. parts.append cb
+                i <- i + 1
+            when parts.len () == 0. return val_t
+            if pol. makeTypeUnion tc (parts.slice ()) else makeTypeInter tc (parts.slice ())
+        .pi pd => do
+            its = tc.pool.getArgs pd.input_types
+            new_in = local (/mem/ArrayList Rd ids/TermId).empty
+            defer new_in.deinit ()
+            changed = local false
+            i = local USize 0
+            while i < its.len.
+                ni = coalesceInner tc its[i] (not pol) in_proc
+                when ni != its[i]. changed <- true
+                new_in.append ni
+                i <- i + 1
+            nr = coalesceInner tc pd.result pol in_proc
+            when nr != pd.result. changed <- true
+            nc = coalesceInner tc pd.context pol in_proc
+            when nc != pd.context. changed <- true
+            unless changed. return val_t
+            tc.pool.makePi (tc.pool.getArgs pd.inputs) (new_in.slice ()) nc nr
+        .app ad => do
+            when tc.pool.asBuiltinApp val_t is val ba.
+                when ba.builtin == .pattern and ba.args.len == 3.
+                    n0 = coalesceInner tc ba.args[0] (not pol) in_proc
+                    n1 = coalesceInner tc ba.args[1] pol in_proc
+                    n2 = coalesceInner tc ba.args[2] pol in_proc
+                    when n0 == ba.args[0] and n1 == ba.args[1] and n2 == ba.args[2]. return val_t
+                    xs = local (array 3 ids/TermId) [n0, n1, n2]
+                    return tc.pool.makeBuiltinApp .pattern xs[0 ..< 3]
+                when (ba.builtin == .optional or ba.builtin == .variadic) and ba.args.len == 1.
+                    n0 = coalesceInner tc ba.args[0] pol in_proc
+                    when n0 == ba.args[0]. return val_t
+                    xs = local (array 1 ids/TermId) [n0]
+                    return tc.pool.makeBuiltinApp ba.builtin xs[0 ..< 1]
+                when (ba.builtin == .type_union or ba.builtin == .type_inter) and ba.args.len == 1.
+                    ms = tc.pool.setSlice ba.args[0]
+                    out = local (/mem/ArrayList Re ids/TermId).empty
+                    defer out.deinit ()
+                    i = local USize 0
+                    while i < ms.len.
+                        out.append (coalesceInner tc ms[i] pol in_proc)
+                        i <- i + 1
+                    return if ba.builtin == .type_union. makeTypeUnion tc (out.slice ()) else makeTypeInter tc (out.slice ())
+            xs = tc.pool.getArgs ad.args
+            na = local (/mem/ArrayList Rd ids/TermId).empty
+            defer na.deinit ()
+            changed = local false
+            i = local USize 0
+            while i < xs.len.
+                nx = coalesceInner tc xs[i] pol in_proc
+                when nx != xs[i]. changed <- true
+                na.append nx
+                i <- i + 1
+            unless changed. return val_t
+            tc.pool.makeApp ad.callee (na.slice ())
+        .row rd => do
+            es = tc.pool.setSlice rd.elements
+            ts = tc.pool.setSlice rd.tails
+            eb = local (/mem/ArrayList Rd ids/TermId).empty
+            defer eb.deinit ()
+            i = local USize 0
+            while i < es.len.
+                eb.append (coalesceInner tc es[i] pol in_proc)
+                i <- i + 1
+            tb = local (/mem/ArrayList Rd ids/TermId).empty
+            defer tb.deinit ()
+            j = local USize 0
+            while j < ts.len.
+                tb.append (coalesceInner tc ts[j] pol in_proc)
+                j <- j + 1
+            tc.pool.makeRow (tc.pool.makeSet (eb.slice ())) (tc.pool.makeSet (tb.slice ()))
+        .table td => do
+            ks = tc.pool.getArgs td.keys
+            vs = tc.pool.getArgs td.vals
+            nv = local (/mem/ArrayList Rd ids/TermId).empty
+            defer nv.deinit ()
+            changed = local false
+            i = local USize 0
+            while i < vs.len.
+                v2 = coalesceInner tc vs[i] pol in_proc
+                when v2 != vs[i]. changed <- true
+                nv.append v2
+                i <- i + 1
+            unless changed. return val_t
+            tc.pool.makeTable ks (nv.slice ())
+        .pack pd => do
+            es = tc.pool.getArgs pd.elems
+            ne = local (/mem/ArrayList Rd ids/TermId).empty
+            defer ne.deinit ()
+            changed = local false
+            i = local USize 0
+            while i < es.len.
+                match tc.pool.asPackSplat es[i].
+                    val inn => do
+                        n_inn = coalesceInner tc inn pol in_proc
+                        if n_inn != inn.
+                            changed <- true
+                            sp = local (array 1 ids/TermId) [n_inn]
+                            ne.append (tc.pool.makeOpApp .splat sp[0 ..< 1])
+                        else
+                            ne.append es[i]
+                    null => do
+                        n_e = coalesceInner tc es[i] pol in_proc
+                        when n_e != es[i]. changed <- true
+                        ne.append n_e
+                i <- i + 1
+            unless changed. return val_t
+            tc.pool.makePack (ne.slice ())
+        _ => val_t
+
+private findClonePair = fun map: ptr $Rm (/mem/ArrayList $Re ClonePair), old_m: ids/TermId -> opt ids/TermId
+    with [/mem/Read Rm, /mem/Read Re].
+        ps = map.slice ()
+        i = local USize 0
+        while i < ps.len.
+            when ps[i].old_m == old_m. return ps[i].new_m
+            i <- i + 1
+        null
+
+private instantiateRec = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    ty: ids/TermId
+    min_lvl: U32
+    target_lvl: U32
+    cmap: ptr $Rm (/mem/ArrayList Re ClonePair)
+-> ids/TermId with [
+    /mem/ReadWrite Rm
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    tc.pool.mapTerm ty (fun fl, _d. tm/maskHasLevelAtOrAbove min_lvl fl.meta) (fun _p, _d, v.
+        vd = tc.ownMetaVar v orelse return null
+        z = tc.zonk v
+        when z != v. return instantiateRec tc z min_lvl target_lvl cmap
+        when vd.level < min_lvl. return v
+        when findClonePair cmap v is val existing. return existing
+        old_exp = tc.slots[USize vd.slot].expected_type
+        new_exp = instantiateRec tc old_exp min_lvl target_lvl cmap
+        fresh_v = tc.freshMeta target_lvl new_exp
+        f_slot = tc.ownMetaSlot fresh_v orelse 0
+        tc.setSlotNumericClosed f_slot tc.slots[USize vd.slot].numeric_closed
+        cmap.append ClonePair{ .old_m = v, .new_m = fresh_v }
+
+        ls = tc.pool.arraySlice tc.slots[USize vd.slot].lowers
+        li = local USize 0
+        while li < ls.len.
+            cl = instantiateRec tc ls[li] min_lvl target_lvl cmap
+            cur = tc.slots[USize f_slot].lowers
+            unless arrayContainsTerm tc.pool cur cl.
+                tc.setSlotLowers f_slot (tc.pool.arrayAppend cur cl)
+            li <- li + 1
+
+        us = tc.pool.arraySlice tc.slots[USize vd.slot].uppers
+        ui = local USize 0
+        while ui < us.len.
+            cu = instantiateRec tc us[ui] min_lvl target_lvl cmap
+            cur = tc.slots[USize f_slot].uppers
+            unless arrayContainsTerm tc.pool cur cu.
+                tc.setSlotUppers f_slot (tc.pool.arrayAppend cur cu)
+            ui <- ui + 1
+        fresh_v
+    )
+
+public instantiateType = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    ty: ids/TermId
+    min_lvl: U32
+    target_lvl: U32
+-> ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    unless tm/maskHasLevelAtOrAbove min_lvl (tc.pool.getFlags ty).meta. return ty
+    cmap = local (/mem/ArrayList Re ClonePair).empty
+    defer cmap.deinit ()
+    instantiateRec tc ty min_lvl target_lvl @cmap
+
+private listHasTerm = fun list: ptr $Rl (/mem/ArrayList $Re ids/TermId), item: ids/TermId -> Bool
+    with [/mem/Read Rl, /mem/Read Re].
+        xs = list.slice ()
+        i = local USize 0
+        while i < xs.len.
+            when xs[i] == item. return true
+            i <- i + 1
+        false
+
+private collectMetas = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    val_t: ids/TermId
+    min_lvl: U32
+    out: ptr $Ro (/mem/ArrayList Re ids/TermId)
+-> () with [
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    _ = tc.pool.mapTerm val_t (fun fl, _d. tm/maskHasLevelAtOrAbove min_lvl fl.meta) (fun _p, _d, v.
+        vd = tc.ownMetaVar v orelse return null
+        z = tc.zonk v
+        when z != v.
+            collectMetas tc z min_lvl out
+            return v
+        when vd.level >= min_lvl and not listHasTerm out v.
+            out.append v
+        v
+    )
+
+private gatherLowerClosure = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    m: ids/TermId
+    min_lvl: U32
+    visited: ptr $Rv (/mem/ArrayList Re ids/TermId)
+    concrete_out: ptr $Ro (/mem/ArrayList Re ids/TermId)
+    any_num_closed: ptr $Rb Bool
+    has_free_src: ptr Rb Bool
+-> () with [
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rb
+    /mem/Read Rt
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when listHasTerm visited m. return
+    visited.append m
+    mv = tc.ownMetaVar m orelse return
+    when tc.slots[USize mv.slot].numeric_closed. any_num_closed.* <- true
+    ls = tc.pool.arraySlice tc.slots[USize mv.slot].lowers
+    when ls.len == 0.
+        when mv.level < min_lvl or visited.len () > 1. has_free_src.* <- true
+        return
+    i = local USize 0
+    while i < ls.len.
+        lb = tc.zonk ls[i]
+        if tc.ownMetaSlot lb != null.
+            gatherLowerClosure tc lb min_lvl visited concrete_out any_num_closed has_free_src
+        else
+            concrete_out.append lb
+        i <- i + 1
+
+private gatherUpperClosure = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    m: ids/TermId
+    visited: ptr $Rv (/mem/ArrayList Re ids/TermId)
+    concrete_out: ptr $Ro (/mem/ArrayList Re ids/TermId)
+-> () with [
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Ro
+    /mem/Read Rt
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when listHasTerm visited m. return
+    visited.append m
+    mv = tc.ownMetaVar m orelse return
+    us = tc.pool.arraySlice tc.slots[USize mv.slot].uppers
+    i = local USize 0
+    while i < us.len.
+        ub = tc.zonk us[i]
+        if tc.ownMetaSlot ub != null.
+            gatherUpperClosure tc ub visited concrete_out
+        else
+            concrete_out.append ub
+        i <- i + 1
+
+private tryResolveBoundedMeta = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    m: ids/TermId
+    min_lvl: U32
+-> Bool with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    mv = tc.ownMetaVar m orelse return false
+    vis_l = local (/mem/ArrayList Re ids/TermId).empty
+    defer vis_l.deinit ()
+    conc_l = local (/mem/ArrayList Re ids/TermId).empty
+    defer conc_l.deinit ()
+    any_nc = local false
+    has_free = local false
+    gatherLowerClosure tc m min_lvl @vis_l @conc_l @any_nc @has_free
+
+    vis_u = local (/mem/ArrayList Re ids/TermId).empty
+    defer vis_u.deinit ()
+    conc_u = local (/mem/ArrayList Re ids/TermId).empty
+    defer conc_u.deinit ()
+    gatherUpperClosure tc m @vis_u @conc_u
+
+    ;; Case A: concrete upper bound (avoid solving runtime metas to comptime-only `type_inter`)
+    when conc_u.len () > 0.
+        met = makeTypeInter tc (conc_u.slice ())
+        is_inter = match tc.pool.asBuiltinApp met. val ba => ba.builtin == .type_inter; null => false
+        when met != tc.pool.builtinTerm .any and not hasUnsolvedMeta tc met and not is_inter.
+            when conc_l.len () == 0 or any_nc.
+                when solveMeta tc (tc.emptyEnv ()) mv.level m (tc.sem_pool.fromVal met) == .ok.
+                    return true
+
+    ;; Case B: concrete lower bounds with no free source (avoid `type_union`; default numeric-closed `range_float` to F32)
+    when not has_free and conc_l.len () > 0.
+        joined = makeTypeUnion tc (conc_l.slice ())
+        is_union = match tc.pool.asBuiltinApp joined. val ba => ba.builtin == .type_union; null => false
+        unless hasUnsolvedMeta tc joined or is_union.
+            jb = tc.pool.asBuiltinApp joined
+            is_ri = match jb. val ba => ba.builtin == .range_int; null => false
+            is_rf = match jb. val ba => ba.builtin == .range_float; null => false
+            if any_nc and is_rf.
+                when solveMeta tc (tc.emptyEnv ()) mv.level m (tc.sem_pool.fromVal tc.prelude.f32_ty) == .ok.
+                    return true
+            else when not any_nc or (not is_ri and not is_rf).
+                when solveMeta tc (tc.emptyEnv ()) mv.level m (tc.sem_pool.fromVal joined) == .ok.
+                    return true
+
+    false
+
+public finalizeMetas = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    val_t: ids/TermId
+    min_lvl: U32
+-> ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    unless tm/maskHasLevelAtOrAbove min_lvl (tc.pool.getFlags val_t).meta. return val_t
+    metas = local (/mem/ArrayList Re ids/TermId).empty
+    defer metas.deinit ()
+    collectMetas tc val_t min_lvl @metas
+
+    progress = local true
+    while progress.
+        progress <- false
+        ms = metas.slice ()
+        i = local USize 0
+        while i < ms.len.
+            z = tc.zonk ms[i]
+            when tc.ownMetaVar z is val mv.
+                when mv.level >= min_lvl and tryResolveBoundedMeta tc z min_lvl.
+                    progress <- true
+            i <- i + 1
+
+    tc.deepZonk val_t

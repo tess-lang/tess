@@ -1,0 +1,744 @@
+;;; MIR Pass: Trivial `try_table` (`catch unreachable` / `catch trap`) simplification
+
+ids = ~/core/ids
+mids = ../ids
+minst = ../inst
+mmod = ../module
+optu = ~/mir/opt/util
+eha = ~/mir/opt/eh_analysis
+
+private CatchTrapMatch = struct {
+    .tt_body: mids/RegionId = mids/RegionId.invalid
+    .tail_op: minst/MirOp = .trap
+    .abort_tag: opt mids/TagId = null
+    .f0: opt mids/LabelId = null
+    .f1: opt mids/LabelId = null
+    .f2: opt mids/LabelId = null
+}
+
+private isForbiddenLabel = fun m: CatchTrapMatch, lbl: mids/LabelId -> Bool.
+    when m.f0 is val a. when a == lbl. return true
+    when m.f1 is val b. when b == lbl. return true
+    when m.f2 is val c. when c == lbl. return true
+    false
+
+private bodyIsSafeToCollapse = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    rid: mids/RegionId
+    m: CatchTrapMatch
+-> Bool with [/mem/Read Rb, /mem/Read Rm].
+    regs = body.regions.slice ()
+    insts = body.insts.slice ()
+    rxs = body.getRegionInsts regs[rid.toUSize ()]
+    i = local USize 0
+    while i < rxs.len.
+        match insts[rxs[i].toUSize ()].op.
+            .call_direct _ | .call_closure _ | .call_indirect _ | .try_table _ | .throw_ref _ | .effect_suspend _ | .cont_new _ | .cont_bind _ | .cont_resume _ | .cont_resume_throw _ => return false
+            .unary u => when u.kind == .neg_checked. return false
+            .binary b => match b.kind.
+                .add_checked | .sub_checked | .mul_checked | .div_checked | .rem_checked | .shl_checked | .shr_checked => return false
+                _ => ()
+            .cast c => when c.kind == .int_cast_checked or c.kind == .float_to_int_checked. return false
+            .throw th => when m.abort_tag is val at. when th.tag == at. return false
+            .br b => when isForbiddenLabel m b.target. return false
+            .br_if b => when isForbiddenLabel m b.target. return false
+            .block b => when not bodyIsSafeToCollapse body b.body m. return false
+            .loop_expr l => when not bodyIsSafeToCollapse body l.body m. return false
+            .if_expr ie => do
+                unless bodyIsSafeToCollapse body ie.then_region m. return false
+                when ie.else_region is val er.
+                    unless bodyIsSafeToCollapse body er m. return false
+            .switch_int sw => do
+                cs = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cs.len.
+                    unless bodyIsSafeToCollapse body cs[ci].body m. return false
+                    ci <- ci + 1
+                unless bodyIsSafeToCollapse body sw.default_region m. return false
+            _ => ()
+        i <- i + 1
+    true
+
+private matchCatchTrapBlock = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    block_iid: mids/InstId
+-> opt CatchTrapMatch with [/mem/Read Rb, /mem/Read Rm].
+    regs = body.regions.slice ()
+    insts = body.insts.slice ()
+    outer_blk = match insts[block_iid.toUSize ()].op. .block b => b; _ => return null
+    outer_reg = regs[outer_blk.body.toUSize ()]
+    outer_xs = body.getRegionInsts outer_reg
+    when outer_reg.result != null or outer_xs.len != 2. return null
+
+    tail_op = insts[outer_xs[1].toUSize ()].op
+    is_tail = match tail_op. .trap | .unreachable_hint => true; _ => false
+    unless is_tail. return null
+
+    catch_blk = match insts[outer_xs[0].toUSize ()].op. .block b => b; _ => return null
+    catch_reg = regs[catch_blk.body.toUSize ()]
+    catch_xs = body.getRegionInsts catch_reg
+    when catch_reg.result != null. return null
+
+    ;; Case A: block L_catch { block L_abort { try_table [catch e_abort -> L_abort, catch_all -> L_catch] { BODY }; br L_out }; ...rethrow... }
+    when catch_xs.len >= 1.
+        when insts[catch_xs[0].toUSize ()].op is .block abort_blk.
+            abort_reg = regs[abort_blk.body.toUSize ()]
+            abort_xs = body.getRegionInsts abort_reg
+            when abort_reg.result != null or abort_xs.len != 2. return null
+            tt = match insts[abort_xs[0].toUSize ()].op. .try_table t => t; _ => return null
+            br = match insts[abort_xs[1].toUSize ()].op. .br b => b; _ => return null
+            when br.target != outer_blk.label or br.val != null. return null
+
+            ab_init : opt mids/TagId = null
+            abort_tag = local ab_init
+            has_catch_all = local false
+            ccs = body.getCatchClauses tt.catches
+            ci = local USize 0
+            while ci < ccs.len.
+                match ccs[ci].
+                    .catch_tag ct => do
+                        when ct.target != abort_blk.label. return null
+                        abort_tag <- ct.tag
+                    .catch_all ca => do
+                        when ca != catch_blk.label. return null
+                        has_catch_all <- true
+                    _ => return null
+                ci <- ci + 1
+            unless has_catch_all. return null
+            when regs[tt.body.toUSize ()].result != null. return null
+
+            m = CatchTrapMatch{
+                .tt_body = tt.body
+                .tail_op = tail_op
+                .abort_tag = abort_tag
+                .f0 = outer_blk.label
+                .f1 = catch_blk.label
+                .f2 = abort_blk.label
+            }
+            unless bodyIsSafeToCollapse body tt.body m. return null
+            return m
+
+    ;; Case B: block L_catch { try_table [catch_all -> L_catch] { BODY }; br L_out }
+    when catch_xs.len == 2.
+        tt = match insts[catch_xs[0].toUSize ()].op. .try_table t => t; _ => return null
+        br = match insts[catch_xs[1].toUSize ()].op. .br b => b; _ => return null
+        when br.target != outer_blk.label or br.val != null. return null
+        ccs = body.getCatchClauses tt.catches
+        when ccs.len != 1. return null
+        ca_ok = match ccs[0]. .catch_all ca => ca == catch_blk.label; _ => false
+        unless ca_ok. return null
+        when regs[tt.body.toUSize ()].result != null. return null
+
+        m = CatchTrapMatch{
+            .tt_body = tt.body
+            .tail_op = tail_op
+            .abort_tag = null
+            .f0 = outer_blk.label
+            .f1 = catch_blk.label
+            .f2 = null
+        }
+        unless bodyIsSafeToCollapse body tt.body m. return null
+        return m
+
+    null
+
+private rewriteThrowsInRegion = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    rid: mids/RegionId
+    tail_op: minst/MirOp
+-> () with [/mem/ReadWrite Rb, /mem/ReadWrite Rm].
+    regs = body.regions.slice ()
+    insts = body.insts.slice ()
+    rxs = body.getRegionInsts regs[rid.toUSize ()]
+    i = local USize 0
+    while i < rxs.len.
+        idx = rxs[i].toUSize ()
+        match insts[idx].op.
+            .throw _ => insts[idx].op <- tail_op
+            .block b => rewriteThrowsInRegion body b.body tail_op
+            .loop_expr l => rewriteThrowsInRegion body l.body tail_op
+            .if_expr ie => do
+                rewriteThrowsInRegion body ie.then_region tail_op
+                when ie.else_region is val er. rewriteThrowsInRegion body er tail_op
+            .switch_int sw => do
+                cs = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cs.len.
+                    rewriteThrowsInRegion body cs[ci].body tail_op
+                    ci <- ci + 1
+                rewriteThrowsInRegion body sw.default_region tail_op
+            _ => ()
+        i <- i + 1
+
+private findMatchingCatch = fun
+    clauses: ptr $Rm slice minst/CatchClause
+    tag: mids/TagId
+-> opt mids/LabelId with [/mem/Read Rm].
+    i = local USize 0
+    while i < clauses.len.
+        match clauses[i].
+            .catch_tag c => when c.tag == tag. return c.target
+            .catch_all target => return target
+            _ => return null
+        i <- i + 1
+    null
+
+private regionSafeForLocalTryFold = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    rid: mids/RegionId
+    clauses: ptr Rm slice minst/CatchClause
+-> Bool with [/mem/Read Rb, /mem/Read Rm].
+    regs = body.regions.slice ()
+    insts = body.insts.slice ()
+    rxs = body.getRegionInsts regs[rid.toUSize ()]
+    i = local USize 0
+    while i < rxs.len.
+        match insts[rxs[i].toUSize ()].op.
+            .call_direct _ | .call_closure _ | .call_indirect _ | .try_table _ | .throw_ref _ | .effect_suspend _ | .cont_new _ | .cont_bind _ | .cont_resume _ | .cont_resume_throw _ => return false
+            .unary u => when u.kind == .neg_checked. return false
+            .binary b => when minst/binaryIsChecked b.kind. return false
+            .cast c => when c.kind == .int_cast_checked or c.kind == .float_to_int_checked. return false
+            .throw th => when findMatchingCatch clauses th.tag == null. return false
+            .block b => unless regionSafeForLocalTryFold body b.body clauses. return false
+            .loop_expr l => unless regionSafeForLocalTryFold body l.body clauses. return false
+            .if_expr ie => do
+                unless regionSafeForLocalTryFold body ie.then_region clauses. return false
+                when ie.else_region is val er.
+                    unless regionSafeForLocalTryFold body er clauses. return false
+            .switch_int sw => do
+                cs = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cs.len.
+                    unless regionSafeForLocalTryFold body cs[ci].body clauses. return false
+                    ci <- ci + 1
+                unless regionSafeForLocalTryFold body sw.default_region clauses. return false
+            _ => ()
+        i <- i + 1
+    true
+
+private rewriteLocalThrowsToBr = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    rid: mids/RegionId
+    clauses_rng: ids/IdRange
+-> () with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    rxs_len = (body.getRegionInsts body.regions[rid.toUSize ()]).len
+    has_payload_throw = local false
+    i0 = local USize 0
+    while i0 < rxs_len.
+        iid = (body.getRegionInsts body.regions[rid.toUSize ()])[i0]
+        match body.insts[iid.toUSize ()].op.
+            .throw th => do
+                clauses = body.getCatchClauses clauses_rng
+                tgt = findMatchingCatch clauses th.tag orelse unreachable
+                when body.labels[tgt.toUSize ()].catch_payload_local != null and th.payload != null.
+                    has_payload_throw <- true
+            .block b => rewriteLocalThrowsToBr Re m body b.body clauses_rng
+            .loop_expr l => rewriteLocalThrowsToBr Re m body l.body clauses_rng
+            .if_expr ie => do
+                rewriteLocalThrowsToBr Re m body ie.then_region clauses_rng
+                when ie.else_region is val er. rewriteLocalThrowsToBr Re m body er clauses_rng
+            .switch_int sw => do
+                n_cases = (body.getSwitchCases sw.cases).len
+                ci = local USize 0
+                while ci < n_cases.
+                    cbody = (body.getSwitchCases sw.cases)[ci].body
+                    rewriteLocalThrowsToBr Re m body cbody clauses_rng
+                    ci <- ci + 1
+                rewriteLocalThrowsToBr Re m body sw.default_region clauses_rng
+            _ => ()
+        i0 <- i0 + 1
+
+    unless has_payload_throw.
+        i1 = local USize 0
+        while i1 < rxs_len.
+            iid = (body.getRegionInsts body.regions[rid.toUSize ()])[i1]
+            when body.insts[iid.toUSize ()].op is .throw th.
+                clauses = body.getCatchClauses clauses_rng
+                tgt = findMatchingCatch clauses th.tag orelse unreachable
+                (body.insts.slice ())[iid.toUSize ()].op <- .br minst/BrData{ .target = tgt, .val = null }
+            i1 <- i1 + 1
+        return
+
+    rebuilt = local (/mem/ArrayList Re mids/InstId).empty
+    defer rebuilt.deinit ()
+    i2 = local USize 0
+    while i2 < rxs_len.
+        iid = (body.getRegionInsts body.regions[rid.toUSize ()])[i2]
+        inst = body.insts[iid.toUSize ()]
+        match inst.op.
+            .throw th => do
+                clauses = body.getCatchClauses clauses_rng
+                tgt = findMatchingCatch clauses th.tag orelse unreachable
+                when
+                    body.labels[tgt.toUSize ()].catch_payload_local is val ploc
+                    th.payload is val pid
+                .
+                    set_id = mids/InstId.fromUSize (body.insts.len ())
+                    body.insts.append minst/MirInst{
+                        .ty = m.unit_ty
+                        .span = inst.span
+                        .op = .local_set minst/LocalSetData{ .local_id = ploc, .val = pid }
+                    }
+                    rebuilt.append set_id
+                (body.insts.slice ())[iid.toUSize ()].op <- .br minst/BrData{ .target = tgt, .val = null }
+                rebuilt.append iid
+            _ => rebuilt.append iid
+        i2 <- i2 + 1
+    nrng = body.region_insts.appendSlice (rebuilt.slice ())
+    (body.regions.slice ())[rid.toUSize ()].insts <- nrng
+
+private foldLocalTryTables = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n_lbl = body.labels.len ()
+    when n_lbl == 0. return false
+
+    ;; Count external references to each label from try_table/cont_resume/br/br_if
+    eh_refs = local (/mem/ArrayList Re U32).empty
+    defer eh_refs.deinit ()
+    br_refs = local (/mem/ArrayList Re U32).empty
+    defer br_refs.deinit ()
+    eh_refs.ensureCapacity n_lbl
+    br_refs.ensureCapacity n_lbl
+    l0 = local USize 0
+    while l0 < n_lbl.
+        eh_refs.append 0
+        br_refs.append 0
+        l0 <- l0 + 1
+    ehr = eh_refs.slice ()
+    brr = br_refs.slice ()
+
+    insts = body.insts.slice ()
+    i0 = local USize 0
+    while i0 < insts.len.
+        match insts[i0].op.
+            .try_table tt => do
+                cs = body.getCatchClauses tt.catches
+                ci = local USize 0
+                while ci < cs.len.
+                    li = (minst/catchTargetLabel cs[ci]).toUSize ()
+                    ehr[li] <- ehr[li] + 1
+                    ci <- ci + 1
+            .cont_resume cr => do
+                hs = body.getResumeHandlers cr.handlers
+                hi = local USize 0
+                while hi < hs.len.
+                    li = hs[hi].target.toUSize ()
+                    ehr[li] <- ehr[li] + 1
+                    hi <- hi + 1
+            .block blk => when insts[i0].ty != m.unit_ty or body.regions[blk.body.toUSize ()].result != null.
+                brr[blk.label.toUSize ()] <- brr[blk.label.toUSize ()] + 1
+            .br b => brr[b.target.toUSize ()] <- brr[b.target.toUSize ()] + 1
+            .br_if b => brr[b.target.toUSize ()] <- brr[b.target.toUSize ()] + 1
+            _ => ()
+        i0 <- i0 + 1
+
+    changed = local false
+    new_list = local (/mem/ArrayList Re mids/InstId).empty
+    defer new_list.deinit ()
+    n_regs = body.regions.len ()
+    ri = local USize 0
+    while ri < n_regs.
+        rxs_len = (body.getRegionInsts body.regions[ri]).len
+        need = local false
+        k = local USize 0
+        while k < rxs_len.
+            iid = (body.getRegionInsts body.regions[ri])[k]
+            when body.insts[iid.toUSize ()].op is .try_table tt.
+                when body.regions[tt.body.toUSize ()].result == null.
+                    cs = body.getCatchClauses tt.catches
+                    clauses_ok = local true
+                    ci = local USize 0
+                    while ci < cs.len.
+                        match cs[ci].
+                            .catch_tag c => do
+                                li = c.target.toUSize ()
+                                lbl = body.labels[li]
+                                when lbl.kind != .catch_handler or lbl.catch_exn_local != null or lbl.resume_cont_local != null or ehr[li] != 1 or brr[li] != 0.
+                                    clauses_ok <- false
+                                    break
+                            .catch_all target => do
+                                li = target.toUSize ()
+                                lbl = body.labels[li]
+                                when lbl.kind != .catch_handler or lbl.catch_exn_local != null or lbl.resume_cont_local != null or ehr[li] != 1 or brr[li] != 0.
+                                    clauses_ok <- false
+                                    break
+                            _ => do
+                                clauses_ok <- false
+                                break
+                        ci <- ci + 1
+                    when clauses_ok and regionSafeForLocalTryFold body tt.body cs.
+                        need <- true
+                        break
+            k <- k + 1
+
+        when need.
+            new_list.clear ()
+            j = local USize 0
+            while j < rxs_len.
+                iid = (body.getRegionInsts body.regions[ri])[j]
+                did_fold = local false
+                when body.insts[iid.toUSize ()].op is .try_table tt.
+                    when body.regions[tt.body.toUSize ()].result == null.
+                        cs = body.getCatchClauses tt.catches
+                        clauses_ok = local true
+                        ci = local USize 0
+                        while ci < cs.len.
+                            match cs[ci].
+                                .catch_tag c => do
+                                    li = c.target.toUSize ()
+                                    lbl = body.labels[li]
+                                    when lbl.kind != .catch_handler or lbl.catch_exn_local != null or lbl.resume_cont_local != null or ehr[li] != 1 or brr[li] != 0.
+                                        clauses_ok <- false
+                                        break
+                                .catch_all target => do
+                                    li = target.toUSize ()
+                                    lbl = body.labels[li]
+                                    when lbl.kind != .catch_handler or lbl.catch_exn_local != null or lbl.resume_cont_local != null or ehr[li] != 1 or brr[li] != 0.
+                                        clauses_ok <- false
+                                        break
+                                _ => do
+                                    clauses_ok <- false
+                                    break
+                            ci <- ci + 1
+                        when clauses_ok and regionSafeForLocalTryFold body tt.body cs.
+                            rewriteLocalThrowsToBr Re m body tt.body tt.catches
+                            lbls = body.labels.slice ()
+                            cs2 = body.getCatchClauses tt.catches
+                            ci2 = local USize 0
+                            while ci2 < cs2.len.
+                                li = (minst/catchTargetLabel cs2[ci2]).toUSize ()
+                                lbls[li].kind <- .block
+                                lbls[li].payload_ty <- m.unit_ty
+                                lbls[li].catch_payload_local <- null
+                                ehr[li] <- 0
+                                ci2 <- ci2 + 1
+                            bxs = body.getRegionInsts body.regions[tt.body.toUSize ()]
+                            bi = local USize 0
+                            while bi < bxs.len.
+                                new_list.append bxs[bi]
+                                bi <- bi + 1
+                            ;; Keep `.const_unit` placeholder if `iid` is referenced as region result (High #32)
+                            when body.regions[ri].result is val rr, rr == iid.
+                                (body.insts.slice ())[iid.toUSize ()].op <- .const_unit
+                                new_list.append iid
+                            did_fold <- true
+                            changed <- true
+                unless did_fold.
+                    new_list.append iid
+                j <- j + 1
+            nrng = body.region_insts.appendSlice (new_list.slice ())
+            (body.regions.slice ())[ri].insts <- nrng
+        ri <- ri + 1
+    changed
+
+public runFn = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n_insts = body.insts.len ()
+    when n_insts == 0. return false
+
+    changed = local false
+    n_regs = body.regions.len ()
+    new_list = local (/mem/ArrayList Re mids/InstId).empty
+    defer new_list.deinit ()
+
+    ;; Collapse trivial `catch trap` / `catch unreachable` try_table blocks
+    ri = local USize 0
+    while ri < n_regs.
+        rxs = body.getRegionInsts body.regions[ri]
+        needs_rebuild = local false
+        k = local USize 0
+        while k < rxs.len.
+            when matchCatchTrapBlock body rxs[k] != null.
+                needs_rebuild <- true
+                break
+            k <- k + 1
+        when needs_rebuild.
+            new_list.clear ()
+            j = local USize 0
+            while j < rxs.len.
+                iid = rxs[j]
+                if matchCatchTrapBlock body iid is val m.
+                    rewriteThrowsInRegion body m.tt_body m.tail_op
+                    bxs = body.getRegionInsts body.regions[m.tt_body.toUSize ()]
+                    bi = local USize 0
+                    while bi < bxs.len.
+                        new_list.append bxs[bi]
+                        bi <- bi + 1
+                    when body.regions[ri].result is val rr, rr == iid.
+                        (body.insts.slice ())[iid.toUSize ()].op <- .const_unit
+                        new_list.append iid
+                    changed <- true
+                else
+                    new_list.append iid
+                j <- j + 1
+            nrng = body.region_insts.appendSlice (new_list.slice ())
+            rs = body.regions.slice ()
+            rs[ri].insts <- nrng
+        ri <- ri + 1
+
+    ;; Fold local `try_table` (only local `.throw`s matching `catch_tag`/`catch_all`) into direct `local_set` + `br`
+    when foldLocalTryTables Re m body.
+        changed <- true
+
+    ;; Eliminate `if (cond) { unreachable_hint }` guards (emitted only in `.unchecked` mode)
+    insts = body.insts.slice ()
+    regs = body.regions.slice ()
+    i = local USize 0
+    while i < n_insts.
+        when insts[i].op is .if_expr ie.
+            when ie.else_region == null.
+                then_reg = regs[ie.then_region.toUSize ()]
+                txs = body.getRegionInsts then_reg
+                when then_reg.result == null and txs.len == 1.
+                    when insts[txs[0].toUSize ()].op is .unreachable_hint.
+                        insts[i].op <- .const_unit
+                        changed <- true
+        i <- i + 1
+
+    unless changed. return false
+
+    new_body = optu/compactBody Re body null null
+    optu/replaceBody body new_body
+    true
+
+private regionCannotThrow = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    can_unwind: ptr $Rc slice Bool
+    rid: mids/RegionId
+-> Bool with [/mem/Read Rmod, /mem/Read Rb, /mem/Read Rm, /mem/Read Rc].
+    rxs = body.getRegionInsts body.regions[rid.toUSize ()]
+    insts = body.insts.slice ()
+    i = local USize 0
+    while i < rxs.len.
+        inst = insts[rxs[i].toUSize ()]
+        match inst.op.
+            .throw _ | .throw_ref _ | .call_closure _ | .effect_suspend _ | .cont_resume _ | .cont_resume_throw _ => return false
+            .unary u => when u.kind == .neg_checked. return false
+            .binary b => when minst/binaryIsChecked b.kind. return false
+            .cast c => when c.kind == .int_cast_checked or c.kind == .float_to_int_checked. return false
+            .call_direct cd => when can_unwind[cd.func.toUSize ()]. return false
+            .call_indirect ci => do
+                fn_ty = insts[ci.callee.toUSize ()].ty
+                when (m.getType fn_ty).kind is .fn_ref sig, sig.can_unwind. return false
+            .block b => unless regionCannotThrow m body can_unwind b.body. return false
+            .loop_expr l => unless regionCannotThrow m body can_unwind l.body. return false
+            .if_expr ie => do
+                unless regionCannotThrow m body can_unwind ie.then_region. return false
+                when ie.else_region is val er.
+                    unless regionCannotThrow m body can_unwind er. return false
+            .switch_int sw => do
+                cs = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cs.len.
+                    unless regionCannotThrow m body can_unwind cs[ci].body. return false
+                    ci <- ci + 1
+                unless regionCannotThrow m body can_unwind sw.default_region. return false
+            .try_table tt => unless regionCannotThrow m body can_unwind tt.body. return false
+            _ => ()
+        i <- i + 1
+    true
+
+private foldNonThrowingTryTablesFn = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    can_unwind: ptr $Rc slice Bool
+    num_params: USize
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/Read Rc
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n_insts = body.insts.len ()
+    when n_insts == 0. return false
+    n_regs = body.regions.len ()
+    new_list = local (/mem/ArrayList Re mids/InstId).empty
+    defer new_list.deinit ()
+
+    changed = local false
+    ri = local USize 0
+    while ri < n_regs.
+        rxs_len = (body.getRegionInsts body.regions[ri]).len
+        need = local false
+        k = local USize 0
+        while k < rxs_len.
+            iid = (body.getRegionInsts body.regions[ri])[k]
+            when body.insts[iid.toUSize ()].op is .try_table tt.
+                when
+                    body.regions[tt.body.toUSize ()].result == null
+                    regionCannotThrow m body can_unwind tt.body
+                .
+                    need <- true
+                    break
+            k <- k + 1
+        when need.
+            new_list.clear ()
+            j = local USize 0
+            while j < rxs_len.
+                iid = (body.getRegionInsts body.regions[ri])[j]
+                if
+                    body.insts[iid.toUSize ()].op is .try_table tt
+                    body.regions[tt.body.toUSize ()].result == null
+                    regionCannotThrow m body can_unwind tt.body
+                .
+                    bxs = body.getRegionInsts body.regions[tt.body.toUSize ()]
+                    bi = local USize 0
+                    while bi < bxs.len.
+                        new_list.append bxs[bi]
+                        bi <- bi + 1
+                    changed <- true
+                else
+                    new_list.append iid
+                j <- j + 1
+            nrng = body.region_insts.appendSlice (new_list.slice ())
+            (body.regions.slice ())[ri].insts <- nrng
+        ri <- ri + 1
+
+    unless changed. return false
+
+    ;; First compact out spliced `try_table` instructions so dead catches no longer mark `catch_handler` labels as live
+    mid_body = optu/compactBodyFull Re body null null num_params
+    optu/replaceBody body mid_body
+
+    ;; Unwrap untargeted `catch_handler` blocks (e.g. `where` cleanup pads whose `try_table` was just folded)
+    n_lbl = body.labels.len ()
+    unwrapped = local false
+    when n_lbl > 0.
+        lbl_used = local (/mem/ArrayList Re Bool).empty
+        defer lbl_used.deinit ()
+        lbl_used.ensureCapacity n_lbl
+        l0 = local USize 0
+        while l0 < n_lbl.
+            lbl_used.append false
+            l0 <- l0 + 1
+        lu = lbl_used.slice ()
+        insts = body.insts.slice ()
+        ii = local USize 0
+        while ii < insts.len.
+            match insts[ii].op.
+                .br b => lu[b.target.toUSize ()] <- true
+                .br_if b => lu[b.target.toUSize ()] <- true
+                .try_table tt => do
+                    cs = body.getCatchClauses tt.catches
+                    ci = local USize 0
+                    while ci < cs.len.
+                        lu[(minst/catchTargetLabel cs[ci]).toUSize ()] <- true
+                        ci <- ci + 1
+                .cont_resume cr => do
+                    hs = body.getResumeHandlers cr.handlers
+                    hi = local USize 0
+                    while hi < hs.len.
+                        lu[hs[hi].target.toUSize ()] <- true
+                        hi <- hi + 1
+                _ => ()
+            ii <- ii + 1
+
+        n_regs2 = body.regions.len ()
+        ri2 = local USize 0
+        while ri2 < n_regs2.
+            rxs_len = (body.getRegionInsts body.regions[ri2]).len
+            need2 = local false
+            k2 = local USize 0
+            while k2 < rxs_len.
+                iid = (body.getRegionInsts body.regions[ri2])[k2]
+                when body.insts[iid.toUSize ()].op is .block blk.
+                    li = blk.label.toUSize ()
+                    when
+                        body.labels[li].kind == .catch_handler
+                        not lu[li]
+                        body.regions[blk.body.toUSize ()].result == null
+                    .
+                        need2 <- true
+                        break
+                k2 <- k2 + 1
+            when need2.
+                new_list.clear ()
+                j2 = local USize 0
+                while j2 < rxs_len.
+                    iid = (body.getRegionInsts body.regions[ri2])[j2]
+                    if
+                        body.insts[iid.toUSize ()].op is .block blk
+                        body.labels[blk.label.toUSize ()].kind == .catch_handler
+                        not lu[blk.label.toUSize ()]
+                        body.regions[blk.body.toUSize ()].result == null
+                    .
+                        bxs = body.getRegionInsts body.regions[blk.body.toUSize ()]
+                        bi = local USize 0
+                        while bi < bxs.len.
+                            new_list.append bxs[bi]
+                            bi <- bi + 1
+                        unwrapped <- true
+                    else
+                        new_list.append iid
+                    j2 <- j2 + 1
+                nrng = body.region_insts.appendSlice (new_list.slice ())
+                (body.regions.slice ())[ri2].insts <- nrng
+            ri2 <- ri2 + 1
+
+    when unwrapped.
+        new_body = optu/compactBodyFull Re body null null num_params
+        optu/replaceBody body new_body
+    true
+
+public foldNonThrowingTryTablesModule = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    can_unwind = local eha/computeCanUnwindModule Re m
+    defer can_unwind.deinit ()
+    cu_sl = can_unwind.slice ()
+    any = local false
+    nf = m.functions.len ()
+    fi = local USize 0
+    while fi < nf.
+        when m.functions[fi].defined_body is val bp.
+            num_params = USize m.functions[fi].sig.params.len
+            when foldNonThrowingTryTablesFn Re m bp cu_sl num_params.
+                any <- true
+        fi <- fi + 1
+    any

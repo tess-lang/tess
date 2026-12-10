@@ -1,0 +1,333 @@
+;;; GPU-subset Runtime MIR legality verifier
+;;;
+;;; Runs after `~/mir/opt/pipeline.optimizeForGpu` and before SPIR-V codegen to reject
+;;; constructs that cannot be lowered to Vulkan / WebGPU SPIR-V:
+;;; - WasmFX continuations (`cont_*`, `effect_suspend`, `cont_stack_*`)
+;;; - Uncaught unwind escaping a `@stage` entry point (caught `/ctrl/Unwind`, `x.?`,
+;;;   `defer`, and checked arithmetic/casts are permitted)
+;;; - Call-graph cycles (recursion)
+;;; - Surviving closures or indirect calls (`make_closure`, `call_closure`, `call_indirect`)
+;;; - Host `external` imports
+;;; - Unsupported GPU scalar/handle types (`F128`, `int > 64` bits, `cont_ref`, `Opaque`)
+;;; - Multi-stage interface violations (duplicate `(stage, name)`, >1 `PushConstant`, invalid stage builtins, duplicate `(set, binding)`)
+
+sp = ~/core/span
+mids = ~/mir/ids
+mty = ~/mir/types
+minst = ~/mir/inst
+mmod = ~/mir/module
+eha = ~/mir/opt/eh_analysis
+
+public GpuVerifyReport = struct {
+    .ok: Bool = true
+    .message: ptr 'Constant slice U8 = ""
+    .span: sp/Span = sp/span_sentinel
+}
+
+private failReport = fun span: sp/Span, msg: ptr 'Constant slice U8 -> GpuVerifyReport.
+    GpuVerifyReport{
+        .ok = false
+        .message = msg
+        .span = span
+    }
+
+private checkTypeGpuLegalRec = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+    span: sp/Span
+    depth: U32
+-> GpuVerifyReport with [/mem/Read Rm, /mem/Read Rmod].
+    when depth == 0. return GpuVerifyReport{}
+    entry = mod.getType tid
+    match entry.kind.
+        .cont_ref _ => failReport span "WasmFX continuation type 'cont_ref' is not supported on GPU targets"
+        .opaque_ty => failReport span "opaque type 'Opaque' is not supported on GPU targets"
+        .ptr_ty p => checkTypeGpuLegalRec mod p.pointee span (depth - 1)
+        .buffer_ty b => checkTypeGpuLegalRec mod b.elem span (depth - 1)
+        .slice_ty _ => failReport span "slice types are not supported on GPU targets (use 'buffer' or fixed-size 'array')"
+        .array_ty a => checkTypeGpuLegalRec mod a.elem span (depth - 1)
+        .vec_ty v => do
+            unless v.len == 2 or v.len == 3 or v.len == 4.
+                return failReport span "GPU vector length must be 2, 3, or 4"
+            ee = mod.getType v.elem
+            is_scalar = match ee.kind. .bool_ty | .int_ty _ | .float_ty _ => true; _ => false
+            unless is_scalar.
+                return failReport span "GPU vector element must be a scalar bool, int, or float"
+            checkTypeGpuLegalRec mod v.elem span (depth - 1)
+        .optional_ty o => checkTypeGpuLegalRec mod o.payload span (depth - 1)
+        .struct_ty st => do
+            when st.kind == .bitpacked.
+                return failReport span "bitpacked structs are not supported on GPU targets"
+            fs = mod.types.getStructFields st.fields
+            fi = local USize 0
+            while fi < fs.len.
+                r = checkTypeGpuLegalRec mod fs[fi].ty span (depth - 1)
+                unless r.ok. return r
+                fi <- fi + 1
+            GpuVerifyReport{}
+        .union_ty _ => failReport span "union types are not supported on GPU targets"
+        .closure _ => failReport span "closure values are not supported on GPU targets after devirtualization"
+        .fn_ref _ => failReport span "first-class function pointers are not supported on GPU targets"
+        .float_ty ft => if ft == .f128.
+            failReport span "128-bit floating-point type 'F128' is not supported on GPU targets"
+        else
+            GpuVerifyReport{}
+        .int_ty it => if it.bits > 64.
+            failReport span "wide integer type (>64-bit) is not supported on GPU targets"
+        else
+            GpuVerifyReport{}
+        _ => GpuVerifyReport{}
+
+private checkTypeGpuLegal = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+    span: sp/Span
+-> GpuVerifyReport with [/mem/Read Rm, /mem/Read Rmod].
+    checkTypeGpuLegalRec mod tid span 32
+
+private checkInterfaceIntWidthsRec = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+    span: sp/Span
+    depth: U32
+-> GpuVerifyReport with [/mem/Read Rm, /mem/Read Rmod].
+    when depth == 0. return GpuVerifyReport{}
+    entry = mod.getType tid
+    match entry.kind.
+        .int_ty it => if it.bits < 32.
+            failReport span "integers narrower than 32 bits are not supported in GPU buffer/interface blocks"
+        else
+            GpuVerifyReport{}
+        .ptr_ty p => checkInterfaceIntWidthsRec mod p.pointee span (depth - 1)
+        .buffer_ty b => checkInterfaceIntWidthsRec mod b.elem span (depth - 1)
+        .array_ty a => checkInterfaceIntWidthsRec mod a.elem span (depth - 1)
+        .vec_ty v => checkInterfaceIntWidthsRec mod v.elem span (depth - 1)
+        .optional_ty o => checkInterfaceIntWidthsRec mod o.payload span (depth - 1)
+        .struct_ty st => do
+            fs = mod.types.getStructFields st.fields
+            fi = local USize 0
+            while fi < fs.len.
+                r = checkInterfaceIntWidthsRec mod fs[fi].ty span (depth - 1)
+                unless r.ok. return r
+                fi <- fi + 1
+            GpuVerifyReport{}
+        _ => GpuVerifyReport{}
+
+private checkInstGpuLegal = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    inst: minst/MirInst
+-> GpuVerifyReport with [/mem/Read Rm, /mem/Read Rmod].
+    match inst.op.
+        .effect_suspend _ | .cont_new _ | .cont_bind _ | .cont_resume _ | .cont_resume_throw _ | .cont_stack_alloc | .cont_stack_free _ =>
+            failReport inst.span "WasmFX continuations are not supported on GPU targets"
+        .wasm_heap_base | .wasm_memory_size | .wasm_memory_grow _ =>
+            failReport inst.span "Wasm linear-memory intrinsics are not supported on GPU targets"
+        .make_closure _ | .call_closure _ | .call_indirect _ | .func_ref _ =>
+            failReport inst.span "dynamic closures, function pointers, and indirect calls are not supported on GPU targets"
+        .load_bits _ | .store_bits _ =>
+            failReport inst.span "bitfield load/store operations are not supported on GPU targets"
+        .mem_copy _ | .mem_fill _ =>
+            failReport inst.span "bulk memory copy/fill operations are not supported on GPU targets"
+        .binary b => do
+            when (match (mod.getType inst.ty).kind. .vec_ty _ => true; _ => false).
+                match b.kind.
+                    .add_checked | .sub_checked | .mul_checked | .div_checked | .rem_checked | .shl_checked | .shr_checked | .add_sat | .sub_sat | .mul_sat =>
+                        return failReport inst.span "checked/saturating vector arithmetic is not supported on GPU targets"
+                    _ => ()
+            GpuVerifyReport{}
+        _ => GpuVerifyReport{}
+
+private markReachableGlobals = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    fi: USize
+    visited_fn: ptr $Rv slice U8
+    seen_global: ptr $Rg slice U8
+-> () with [/mem/Read Rm, /mem/Read Rmod, /mem/ReadWrite Rv, /mem/ReadWrite Rg].
+    when fi >= visited_fn.len or visited_fn[fi] != 0. return
+    visited_fn[fi] <- 1
+    fp = mod.getFuncPtr (mids/FuncId.fromUSize fi)
+    when fp.body_kind != .defined. return
+    bp = fp.defined_body orelse return
+    insts = bp.insts.slice ()
+    ii = local USize 0
+    while ii < insts.len.
+        match insts[ii].op.
+            .global_get gid => seen_global[gid.toUSize ()] <- 1
+            .global_set gs => seen_global[gs.global.toUSize ()] <- 1
+            .global_addr gid => seen_global[gid.toUSize ()] <- 1
+            .call_direct cd => markReachableGlobals mod (cd.func.toUSize ()) visited_fn seen_global
+            _ => ()
+        ii <- ii + 1
+
+private dfsCycleCheck = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    fi: USize
+    color: ptr $Rc slice U8
+-> GpuVerifyReport with [/mem/Read Rm, /mem/Read Rmod, /mem/ReadWrite Rc].
+    color[fi] <- 1
+    fp = mod.getFuncPtr (mids/FuncId.fromUSize fi)
+    when fp.body_kind == .defined.
+        when fp.defined_body is val bp.
+            insts = bp.insts.slice ()
+            ii = local USize 0
+            while ii < insts.len.
+                match insts[ii].op.
+                    .call_direct cd => do
+                        callee_idx = cd.func.toUSize ()
+                        when callee_idx < color.len.
+                            when color[callee_idx] == 1.
+                                return failReport insts[ii].span "recursion is not supported in GPU shaders"
+                            when color[callee_idx] == 0.
+                                sub = dfsCycleCheck mod callee_idx color
+                                unless sub.ok. return sub
+                    _ => ()
+                ii <- ii + 1
+    color[fi] <- 2
+    GpuVerifyReport{}
+
+private isBuiltinValidForStage = fun bi: mmod/GpuBuiltin, stage: mmod/ShaderStage -> Bool.
+    match bi.
+        .vertex_index | .instance_index | .position => stage == .vertex
+        .frag_coord => stage == .fragment
+        .global_invocation_id | .local_invocation_id | .workgroup_id | .num_workgroups | .local_invocation_index => stage == .compute
+
+public check = fun
+    Rw: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+-> GpuVerifyReport with [/mem/Read Rm, /mem/Read Rmod, /mem/ReadWrite Rw, /mem/Alloc Rw, /ctrl/Err].
+    ;; Validate module types used by globals and unwind tags
+    gs = mod.globals.slice ()
+    gi = local USize 0
+    while gi < gs.len.
+        when gs[gi].export_spec != null.
+            return failReport gs[gi].span "GPU shaders cannot export host external symbols"
+        r = checkTypeGpuLegal mod gs[gi].ty gs[gi].span
+        unless r.ok. return r
+        when gs[gi].gpu is val gm.
+            when gm.storage_class == .uniform or gm.storage_class == .storage_buffer or gm.storage_class == .push_constant or gm.storage_class == .input or gm.storage_class == .output.
+                rw = checkInterfaceIntWidthsRec mod gs[gi].ty gs[gi].span 32
+                unless rw.ok. return rw
+        gi <- gi + 1
+    ts = mod.tags.slice ()
+    ti = local USize 0
+    while ti < ts.len.
+        rt = checkTypeGpuLegal mod ts[ti].payload_ty sp/span_sentinel
+        unless rt.ok. return rt
+        ti <- ti + 1
+
+    ;; Validate functions: no external host imports/exports, no exceptions, no illegal ops/types
+    nf = mod.functions.len ()
+    fi = local USize 0
+    while fi < nf.
+        fp = mod.getFuncPtr (mids/FuncId.fromUSize fi)
+        if fp.body_kind == .external.
+            return failReport fp.span "GPU shaders cannot import host external functions"
+        else if fp.export_spec != null.
+            return failReport fp.span "GPU shaders cannot export host external symbols"
+        else
+            params = mod.types.getTypeList fp.sig.params
+            pi = local USize 0
+            while pi < params.len.
+                rp = checkTypeGpuLegal mod params[pi] fp.span
+                unless rp.ok. return rp
+                pi <- pi + 1
+            rr = checkTypeGpuLegal mod fp.sig.result fp.span
+            unless rr.ok. return rr
+            when fp.defined_body is val bp.
+                locs = bp.locals.slice ()
+                li = local USize 0
+                while li < locs.len.
+                    rl = checkTypeGpuLegal mod locs[li].ty fp.span
+                    unless rl.ok. return rl
+                    li <- li + 1
+                slots = bp.stack_slots.slice ()
+                si = local USize 0
+                while si < slots.len.
+                    rs = checkTypeGpuLegal mod slots[si].ty fp.span
+                    unless rs.ok. return rs
+                    si <- si + 1
+                insts = bp.insts.slice ()
+                ii = local USize 0
+                while ii < insts.len.
+                    rt = checkTypeGpuLegal mod insts[ii].ty insts[ii].span
+                    unless rt.ok. return rt
+                    ri = checkInstGpuLegal mod insts[ii]
+                    unless ri.ok. return ri
+                    ii <- ii + 1
+        fi <- fi + 1
+
+    ;; Call-graph cycle detection (3-color DFS: 0=unvisited, 1=visiting, 2=done)
+    when nf > 0.
+        color = /mem/alloc Rw U8 nf
+        defer /mem/free color
+        /mem/fill color 0
+        ci = local USize 0
+        while ci < nf.
+            when color[ci] == 0.
+                rc = dfsCycleCheck mod ci color
+                unless rc.ok. return rc
+            ci <- ci + 1
+
+    ;; Whole-module unwind analysis: no `@stage` entry point may unwind uncaught
+    eh_info = local eha/computeUnwindInfo Rw mod
+    defer eh_info.deinit ()
+
+    ;; Multi-stage entry-point & interface checks
+    ei = local USize 0
+    while ei < nf.
+        fp = mod.getFuncPtr (mids/FuncId.fromUSize ei)
+        when fp.gpu is val gpu.
+            when eh_info.can_unwind[ei].
+                return failReport fp.span "uncaught unwind cannot escape a GPU shader entry point"
+            ;; Reject duplicate (stage, name) entry points
+            oj = local ei + 1
+            while oj < nf.
+                op = mod.getFuncPtr (mids/FuncId.fromUSize oj)
+                when op.gpu is val og.
+                    when og.stage == gpu.stage and fp.name == op.name.
+                        return failReport op.span "duplicate GPU shader entry point name for the same stage"
+                oj <- oj + 1
+
+            ;; Collect globals statically reachable from this entry point
+            when gs.len > 0.
+                visited_fn = /mem/alloc Rw U8 nf
+                defer /mem/free visited_fn
+                /mem/fill visited_fn 0
+                seen_global = /mem/alloc Rw U8 gs.len
+                defer /mem/free seen_global
+                /mem/fill seen_global 0
+
+                markReachableGlobals mod ei visited_fn seen_global
+
+                pc_count = local USize 0
+                k = local USize 0
+                while k < gs.len.
+                    when seen_global[k] != 0.
+                        g = gs[k]
+                        when g.gpu is val gm.
+                            ;; At most one PushConstant global per entry point
+                            when gm.storage_class == .push_constant.
+                                pc_count <- pc_count + 1
+                                when pc_count > 1.
+                                    return failReport g.span "GPU shader entry point cannot reference more than one PushConstant block"
+
+                            ;; Stage-appropriate builtin check
+                            when gm.builtin is val bi.
+                                unless isBuiltinValidForStage bi gpu.stage.
+                                    return failReport g.span "GPU builtin variable is not valid for this shader stage"
+
+                            ;; No duplicate (set, binding) on distinct descriptor globals within the same entry point
+                            when gm.set is val gset, gm.binding is val gbind.
+                                ok_idx = local k + 1
+                                while ok_idx < gs.len.
+                                    when seen_global[ok_idx] != 0.
+                                        og = gs[ok_idx]
+                                        when og.gpu is val ogm.
+                                            when ogm.set is val oset, ogm.binding is val obind.
+                                                when oset == gset and obind == gbind.
+                                                    return failReport og.span "duplicate descriptor (set, binding) referenced by the same GPU shader entry point"
+                                    ok_idx <- ok_idx + 1
+                    k <- k + 1
+        ei <- ei + 1
+
+    GpuVerifyReport{}

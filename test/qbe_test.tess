@@ -1,0 +1,1271 @@
+;;; QBE 1.3 backend and C11 runtime companion unit tests
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+irmod = ~/ir/module
+elab = ~/sema/elab/elab
+mids = ~/mir/ids
+mty = ~/mir/types
+mmod = ~/mir/module
+mver = ~/mir/verify
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+mopt = ~/mir/opt/pipeline
+qty = ~/qbe/types
+qem = ~/qbe/emitter
+cem = ~/c/emitter
+nat = ~/driver/native
+srb = ~/driver/soft_rt_build
+
+private containsSubstr = fun hay: ptr $Ra slice U8, needle: ptr $Rb slice U8 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when needle.len == 0. return true
+        when needle.len > hay.len. return false
+        i = local USize 0
+        while i + needle.len <= hay.len.
+            ok = local true
+            j = local USize 0
+            while j < needle.len.
+                when hay[i + j] != needle[j].
+                    ok <- false
+                    break
+                j <- j + 1
+            when ok. return true
+            i <- i + 1
+        false
+
+private runNullLoader = fun R: Region, body: fun () -> $O with [db/SourceLoader R, ...$Rest] -> O
+    with [...Rest].
+        body () where
+            (db/SourceLoader R).readFile _ => /mem/emptySlice R U8
+            (db/SourceLoader R).fileExists _ => false
+
+test qbe_types_and_abi_classification = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        interner = local (/mem/StringInterner 'C).empty
+        defer interner.deinit ()
+        m = local (mmod/MirModule 'C).init (tgt/hostNative ()) .safe (interner.intern "qbe_ty") @interner
+        defer m.deinit ()
+
+        i8_t = m.types.internInt true 8
+        u16_t = m.types.internInt false 16
+        i32_t = m.types.internInt true 32
+        u64_t = m.types.internInt false 64
+        i128_t = m.types.internInt true 128
+        i256_t = m.types.internInt true 256
+        f16_t = m.types.internFloat .f16
+        f32_t = m.types.internFloat .f32
+        f64_t = m.types.internFloat .f64
+        f128_t = m.types.internFloat .f128
+
+        /testing/expect. qty/storageClass @m m.unit_ty == .void_sc
+        /testing/expect. qty/storageClass @m i8_t == .scalar
+        /testing/expect. qty/storageClass @m i32_t == .scalar
+        /testing/expect. qty/storageClass @m u64_t == .scalar
+        /testing/expect. qty/storageClass @m i128_t == .aggregate
+        /testing/expect. qty/storageClass @m i256_t == .aggregate
+        /testing/expect. qty/storageClass @m f16_t == .scalar
+        /testing/expect. qty/storageClass @m f32_t == .scalar
+        /testing/expect. qty/storageClass @m f64_t == .scalar
+        /testing/expect. qty/storageClass @m f128_t == .aggregate
+
+        /testing/expect. /str/eql (qty/baseType @m i8_t) "w"
+        /testing/expect. /str/eql (qty/baseType @m u64_t) "l"
+        /testing/expect. /str/eql (qty/baseType @m f32_t) "s"
+        /testing/expect. /str/eql (qty/baseType @m f64_t) "d"
+        /testing/expect. /str/eql (qty/scalarLoadOp @m i8_t) "loadsb"
+        /testing/expect. /str/eql (qty/scalarLoadOp @m u16_t) "loaduh"
+        /testing/expect. /str/eql (qty/scalarStoreOp @m i32_t) "storew"
+        /testing/expect. qty/abiByteSize @m i128_t == 16
+        /testing/expect. qty/abiByteSize @m i256_t == 32
+        /testing/expect. qty/abiByteSize @m f128_t == 16
+
+        ;; Aggregate typedef emission
+        opt_i32 = m.types.internOptional i32_t
+        bp_inputs = local ((array 2 mty/FieldInput) [
+            mty/FieldInput{ .name = interner.intern "a", .ty = m.types.internInt false 3 }
+            mty/FieldInput{ .name = interner.intern "b", .ty = m.types.internInt false 5 }
+        ])
+        m.types.internStruct .bitpacked bp_inputs[0 ..< 2] (interner.intern "Flags")
+        /testing/expect. qty/storageClass @m opt_i32 == .aggregate
+
+        out = local (/mem/ArrayList 'C U8).empty
+        defer out.deinit ()
+        qty/emitTypeDefs @m @out
+        s = out.slice ()
+        /testing/expect. containsSubstr s "type :tess_i128 = align 16 { l, l }"
+        /testing/expect. containsSubstr s "type :tess_i256 = align 16 { l 4 }"
+        /testing/expect. containsSubstr s "type :tess_exn_t = align 16 { b 272 }"
+        /testing/expect. containsSubstr s "type :t"
+
+test qbe_emit_pipeline_and_determinism = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        src = "Point = struct { .x: I32, .y: I32 }\nFlags = struct [/attr/bitpacked] { .a: Bool, .b: U8 }\nYield = effect (T: Type).\n    emit : fun v: T, k: /ctrl/Cont Bool $R -> R\nrunYield = fun () -> I32 with [Yield I32].\n    if (Yield I32).emit 10. 20 else 30\nmayFail = fun x: I32 -> I32 with [/ctrl/Unwind I32].\n    when x < 0. unwind x\n    x + 1\npublic main = fun () -> I32.\n    p = Point { .x = 12, .y = 30 }\n    f = Flags { .a = true, .b = U8 7 }\n    eh = (mayFail -5) catch 100\n    y = do runYield () where (Yield I32).emit v k => v + k true\n    big : I128 = I128 100\n    huge : I256 = I256 200\n    if f.a and big > I128 0 and huge > I256 0. p.x + p.y + eh + y else 0\n"
+
+        cdb = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb.deinit ()
+        diags = local (dg/DiagList 'C).empty
+        defer diags.deinit ()
+        sid = cdb.addSource "<qbe_test>" src
+        mod_name = cdb.intern "qbe_test"
+        pkg_name = cdb.intern "test"
+
+        ok = local false
+        det_il = local false
+        det_rt = local false
+        has_il_markers = local false
+        has_rt_markers = local false
+
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@diags). fun ().
+                ir_opt : opt (irmod/IrModule 'C) = (elab/elaborateSource 'C @cdb sid mod_name pkg_name true) catch null
+                when ir_opt is val ir_val.
+                    ir_m = local ir_val
+                    defer ir_m.deinit ()
+                    unless diags.hasErrors ().
+                        lopts = lctx/LowerOptions{ .target = cdb.target, .safety = .safe, .source_id = sid }
+                        mir_opt : opt (mmod/MirModule 'C) = (mlow/lowerModule 'C 'C @cdb @ir_m lopts) catch null
+                        when mir_opt is val mm_val.
+                            mm = local mm_val
+                            defer mm.deinit ()
+                            rep = mver/verifyModule 'C @mm
+                            when mver/isOk rep and not diags.hasErrors ().
+                                eopts = qem/EmitOptions{
+                                    .emit_main_wrapper = true
+                                    .emit_test_runner_main = false
+                                    .emit_tess_rt = true
+                                    .emit_static_asserts = true
+                                }
+                                out1 = local qem/emitModule 'C @mm @cdb.interner eopts
+                                defer out1.deinit ()
+                                out2 = local qem/emitModule 'C @mm @cdb.interner eopts
+                                defer out2.deinit ()
+
+                                il1 = out1.qbe_il.slice ()
+                                il2 = out2.qbe_il.slice ()
+                                rt1 = out1.runtime_c.slice ()
+                                rt2 = out2.runtime_c.slice ()
+
+                                ok <- true
+                                det_il <- /str/eql il1 il2
+                                det_rt <- /str/eql rt1 rt2
+                                has_il_markers <- containsSubstr il1 "export function $tess_init_globals()"
+                                    and containsSubstr il1 "$tess_eh_set"
+                                    and containsSubstr il1 "$tess_cont_create"
+                                    and containsSubstr il1 "$tess_qbe_cmp_128"
+                                    and containsSubstr il1 "$tess_qbe_cmp_256"
+                                    and not containsSubstr il1 "$tess_eh_push"
+                                    and not containsSubstr il1 "%__eh_locals"
+                                    and not containsSubstr il1 "_setjmp"
+                                has_rt_markers <- containsSubstr rt1 "tess_eh_set"
+                                    and containsSubstr rt1 "tess_fiber_trampoline"
+                                    and containsSubstr rt1 "tess_cont_tramp_f"
+                                    and containsSubstr rt1 "_Static_assert"
+                                    and containsSubstr rt1 "int main(int argc, char** argv)"
+                                    and not containsSubstr rt1 "tess_eh_push"
+                                    and not containsSubstr rt1 "setjmp.h"
+
+                                ;; Verify C11 backend emits zero `volatile` and zero `setjmp`
+                                c_out = local (cem/emitModule 'C @mm @cdb.interner (cem/CEmitOptions 'C){
+                                    .emit_main_wrapper = true
+                                    .emit_tess_rt = true
+                                    .emit_static_asserts = true
+                                })
+                                defer c_out.deinit ()
+                                c_sl = c_out.slice ()
+                                /testing/expect. containsSubstr c_sl "tess_eh_set"
+                                /testing/expect. containsSubstr c_sl "tess_eh_w"
+                                /testing/expectFalse. containsSubstr c_sl "setjmp.h"
+                                /testing/expectFalse. containsSubstr c_sl "volatile "
+
+        /testing/expect ok
+        /testing/expect det_il
+        /testing/expect det_rt
+        /testing/expect has_il_markers
+        /testing/expect has_rt_markers
+
+test qbe_emit_test_runner_main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun () -> () with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        src = "test sample_one = fun () -> ().\n    x : I32 = 2 + 2\n    when x != 4. trap\n"
+
+        cdb = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb.deinit ()
+        diags = local (dg/DiagList 'C).empty
+        defer diags.deinit ()
+        sid = cdb.addSource "<qbe_tr>" src
+        mod_name = cdb.intern "qbe_tr"
+        pkg_name = cdb.intern "test"
+
+        ok = local false
+        has_runner = local false
+
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@diags). fun ().
+                ir_opt : opt (irmod/IrModule 'C) = (elab/elaborateSource 'C @cdb sid mod_name pkg_name true) catch null
+                when ir_opt is val ir_val.
+                    ir_m = local ir_val
+                    defer ir_m.deinit ()
+                    unless diags.hasErrors ().
+                        lopts = lctx/LowerOptions{
+                            .target = cdb.target
+                            .safety = .safe
+                            .include_tests = true
+                            .source_id = sid
+                        }
+                        mir_opt : opt (mmod/MirModule 'C) = (mlow/lowerModule 'C 'C @cdb @ir_m lopts) catch null
+                        when mir_opt is val mm_val.
+                            mm = local mm_val
+                            defer mm.deinit ()
+                            rep = mver/verifyModule 'C @mm
+                            when mver/isOk rep and not diags.hasErrors ().
+                                out = local (qem/emitModule 'C @mm @cdb.interner qem/EmitOptions{
+                                    .emit_main_wrapper = false
+                                    .emit_test_runner_main = true
+                                    .emit_tess_rt = true
+                                    .emit_static_asserts = true
+                                })
+                                defer out.deinit ()
+                                rt = out.runtime_c.slice ()
+                                ok <- true
+                                has_runner <- containsSubstr rt "tess_run_one_test"
+                                    and containsSubstr rt "__tess_test_qbe_tr_sample_one"
+
+        /testing/expect ok
+        /testing/expect has_runner
+
+private BigTriple = struct {
+    .a: I64 = 0
+    .b: I64 = 0
+    .c: I64 = 0
+}
+
+private Stratum3Eff = effect.
+    addVal : fun x: I32 -> I32
+
+private Stratum4Yield = effect.
+    step : fun x: I32, k: /ctrl/Cont I32 $R -> R
+
+private handleStepNamed = fun v: I32, k: /ctrl/Cont I32 I32 -> I32.
+    v + k (v * 10)
+
+private handleStepPoly = fun v: I32, k: /ctrl/Cont I32 $R -> R.
+    k (v * 10)
+
+test status_return_unwind_all_strata_runtime = fun () -> () with [/ctrl/Err].
+    ;; Stratum 2: scalar unwind, aggregate (>16B) unwind, defer & unwind defer, checked arithmetic
+    defer_log = local I32 0
+    makeBig = fun log_p: ptr $Rl I32, fail: Bool -> BigTriple with [
+        /mem/ReadWrite Rl
+        /ctrl/Unwind I32
+    ].
+        defer log_p.* <- log_p.* + 1
+        unwind defer log_p.* <- log_p.* + 10
+        when fail. unwind I32 77
+        BigTriple{ .a = 10, .b = 20, .c = 30 }
+
+    ok_big = (makeBig @defer_log false) catch BigTriple{ .a = -1, .b = -1, .c = -1 }
+    /testing/expectEqual (I64 60) (ok_big.a + ok_big.b + ok_big.c)
+    /testing/expectEqual (I32 1) defer_log
+
+    caught_code = local I32 0
+    bad_big = do makeBig @defer_log true where /ctrl/Unwind v => do
+        caught_code <- v
+        BigTriple{ .a = 1, .b = 2, .c = 3 }
+    /testing/expectEqual (I32 77) caught_code
+    /testing/expectEqual (I64 6) (bad_big.a + bad_big.b + bad_big.c)
+    /testing/expectEqual (I32 12) defer_log
+
+    ;; Checked arithmetic unwinding `/ctrl/Reject`
+    chk_ok = (/instr/addChecked I32 10 32) catch (I32 -1)
+    chk_ovf = (/instr/addChecked I32 2147483647 1) catch (I32 -99)
+    chk_div0 = (/instr/divChecked I32 10 0) catch (I32 -88)
+    /testing/expectEqual (I32 42) chk_ok
+    /testing/expectEqual (I32 -99) chk_ovf
+    /testing/expectEqual (I32 -88) chk_div0
+
+    ;; Unwinding fn_ref callback (Stratum 2 across indirect call ABI)
+    UnwFn = fun I32 -> I32 with [/ctrl/Unwind I32]
+    cb : UnwFn = fun x: I32 -> I32 with [/ctrl/Unwind I32].
+        when x < 0. unwind (-x)
+        x * 3
+    runCb = fun f: UnwFn, x: I32 -> I32 with [/ctrl/Unwind I32]. f x
+    /testing/expectEqual (I32 15) ((runCb cb 5) catch 0)
+    /testing/expectEqual (I32 9) (do runCb cb -9 where /ctrl/Unwind e => e)
+
+    ;; Stratum 3: tail-resumptive evidence-passing combined with Stratum 2 unwind
+    s3_res = do
+        a = Stratum3Eff.addVal 10
+        b = Stratum3Eff.addVal 20
+        a + b
+    where Stratum3Eff.addVal x => x + 5
+    /testing/expectEqual (I32 40) s3_res
+
+    ;; Stratum 4: one-shot delimited continuation with normal resume, named handlers, unwind, and abandon + defer
+    s4_res = do
+        a = Stratum4Yield.step 3
+        b = Stratum4Yield.step 4
+        a + b
+    where Stratum4Yield.step v k => k (v * 10)
+    /testing/expectEqual (I32 70) s4_res
+
+    s4_named = do
+        a = Stratum4Yield.step 3
+        b = Stratum4Yield.step 4
+        a + b
+    where Stratum4Yield.step => handleStepNamed
+    /testing/expectEqual (I32 77) s4_named
+
+    s4_poly = do
+        a = Stratum4Yield.step 3
+        b = Stratum4Yield.step 4
+        a + b
+    where Stratum4Yield.step => handleStepPoly
+    /testing/expectEqual (I32 70) s4_poly
+
+    s4_eta = do
+        f = Stratum4Yield.step
+        f 3 + f 4
+    where Stratum4Yield.step v k => k (v * 10)
+    /testing/expectEqual (I32 70) s4_eta
+
+    abandoned_clean = local I32 0
+    s4_abort = do
+        defer abandoned_clean <- abandoned_clean + 100
+        _ = Stratum4Yield.step 5
+        999
+    where Stratum4Yield.step v _ => v + 1
+    /testing/expectEqual (I32 6) s4_abort
+    /testing/expectEqual (I32 100) abandoned_clean
+
+test qbe_mir_inlining_reduces_calls_and_preserves_semantics = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    ;; Verify QBE IL emitted under `--mir-opt=full` eliminates transitive helper & closure calls
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        src = "Vec2 = struct { .x: I32, .y: I32 }\naddX = fun $R: Region, v: ptr R Vec2, dx: I32 -> () with [/mem/ReadWrite R].\n    v.x <- v.x + dx\nmag = fun $R: Region, v: ptr R Vec2 -> I32 with [/mem/Read R].\n    v.x + v.y\napply2 = fun f: (fun I32 -> I32), n: I32 -> I32. f (f n)\npublic compute = fun a: I32, b: I32 -> I32.\n    v = local (Vec2 { .x = a, .y = b })\n    addX @v 3\n    base = mag @v\n    apply2 (fun k. k + base) 1\n"
+        cdb = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb.deinit ()
+        diags = local (dg/DiagList 'C).empty
+        defer diags.deinit ()
+        sid = cdb.addSource "<qbe_inl>" src
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@diags). fun ().
+                ir_m = local elab/elaborateSource 'C @cdb sid (cdb.intern "qbe_inl") (cdb.intern "test") true
+                defer ir_m.deinit ()
+                /testing/expect. not diags.hasErrors ()
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                    .target = cdb.target
+                    .safety = .safe
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+                mopt/optimizeModule 'C @mm mopt/OptOptions{ .level = .full, .verify_each_pass = true }
+                rep = mver/verifyModule 'C @mm
+                /testing/expect. mver/isOk rep
+                out = local (qem/emitModule 'C @mm @cdb.interner qem/EmitOptions{
+                    .emit_main_wrapper = false
+                    .emit_test_runner_main = false
+                    .emit_tess_rt = false
+                    .emit_static_asserts = false
+                })
+                defer out.deinit ()
+                il = out.qbe_il.slice ()
+                /testing/expect. containsSubstr il "compute"
+                /testing/expectFalse. containsSubstr il "addX"
+                /testing/expectFalse. containsSubstr il "apply2"
+
+    ;; Runtime semantics of transitive wrappers, early returns, capturing closures, and caught unwinds
+    Vec2 = struct { .x: I32, .y: I32 }
+    addX = fun v: ptr $R Vec2, dx: I32 -> () with [/mem/ReadWrite R].
+        v.x <- v.x + dx
+    mag = fun v: ptr $R Vec2 -> I32 with [/mem/Read R].
+        v.x + v.y
+    apply2 = fun f: (fun I32 -> I32), n: I32 -> I32. f (f n)
+    clamp = fun x: I32 -> I32.
+        when x < 0. return 0
+        when x > 10. return 10
+        x
+    mayFail = fun x: I32 -> I32 with [/ctrl/Unwind I32].
+        when x < 0. unwind (-x)
+        x * 2
+
+    v = local Vec2{ .x = 4, .y = 5 }
+    addX @v 3
+    base = mag @v
+    /testing/expectEqual (I32 25) (apply2 (fun k. k + base) 1)
+    /testing/expectEqual (I32 0) (clamp -5)
+    /testing/expectEqual (I32 7) (clamp 7)
+    /testing/expectEqual (I32 10) (clamp 99)
+    /testing/expectEqual (I32 14) ((mayFail 7) catch -1)
+    /testing/expectEqual (I32 13) (do mayFail -13 where /ctrl/Unwind e => e)
+
+test qbe_codegen_deblit_detrap_decall = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        ;; Dense slice/struct construction, immutable agg param forwarding, trusted bools, inline safe arith, lazy scratch
+        src = "Pair = struct { .a: U64, .b: U64 }\npublic sliceSum = fun s: ptr 'Constant slice U8, n: U64 -> U64.\n    when s.len == 0. return 0\n    acc = local U64 0\n    i = local U64 0\n    while i < n and i < s.len.\n        v = (U64 s[i]) + (i * 2) + (i bshr 1) + (i bshl 1) + (i / 3) + (i % 5)\n        acc <- acc + v\n        i <- i + 1\n    acc - 0\npublic makePair = fun x: U64, y: U64 -> Pair.\n    p = Pair { .a = x, .b = y }\n    p\npublic forwardPair = fun p: Pair -> U64.\n    p.a + p.b\npublic truncU8 = fun x: U64 -> U8.\n    /instr/castWrap U8 x\n"
+        cdb = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb.deinit ()
+        diags = local (dg/DiagList 'C).empty
+        defer diags.deinit ()
+        sid = cdb.addSource "<qbe_decall>" src
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@diags). fun ().
+                ir_m = local elab/elaborateSource 'C @cdb sid (cdb.intern "qbe_decall") (cdb.intern "test") true
+                defer ir_m.deinit ()
+                /testing/expect. not diags.hasErrors ()
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                    .target = cdb.target
+                    .safety = .safe
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+                mopt/optimizeModule 'C @mm mopt/OptOptions{ .level = .full, .verify_each_pass = true }
+                rep = mver/verifyModule 'C @mm
+                /testing/expect. mver/isOk rep
+                out = local (qem/emitModule 'C @mm @cdb.interner qem/EmitOptions{
+                    .emit_main_wrapper = false
+                    .emit_test_runner_main = false
+                    .emit_tess_rt = false
+                    .emit_static_asserts = false
+                })
+                defer out.deinit ()
+                il = out.qbe_il.slice ()
+                ;; Zero dense-struct/slice memset calls, zero inline-eligible C arith helpers, zero comparison btraps, zero scratch
+                /testing/expectFalse. containsSubstr il "call $memset"
+                /testing/expectFalse. containsSubstr il "$tess_add_u"
+                /testing/expectFalse. containsSubstr il "$tess_sub_u"
+                /testing/expectFalse. containsSubstr il "$tess_mul_u"
+                /testing/expectFalse. containsSubstr il "$tess_div_u"
+                /testing/expectFalse. containsSubstr il "$tess_rem_u"
+                /testing/expectFalse. containsSubstr il "$tess_shr_u"
+                /testing/expectFalse. containsSubstr il "$tess_shl_u"
+                /testing/expectFalse. containsSubstr il "$tess_mask_u64"
+                /testing/expectFalse. containsSubstr il "cugtw "
+                /testing/expectFalse. containsSubstr il "%__scratch"
+                ;; Immutable aggregate params should not blit `%p0 -> %__l0`
+                /testing/expectFalse. containsSubstr il "blit %p0, %__l0"
+                ;; Shared cold trap block is emitted
+                /testing/expect. containsSubstr il "@__trap"
+
+        ;; Untrusted bool loaded from raw pointer MUST still emit `.safe` bool-range check (`cugtw ..., 1`)
+        src_raw = "public checkRawBool = fun p: ptr 'Constant Bool -> I32.\n    if p.*. 1 else 0\n"
+        cdb2 = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb2.deinit ()
+        diags2 = local (dg/DiagList 'C).empty
+        defer diags2.deinit ()
+        sid2 = cdb2.addSource "<qbe_raw_bool>" src_raw
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@diags2). fun ().
+                ir_m2 = local elab/elaborateSource 'C @cdb2 sid2 (cdb2.intern "qbe_raw_bool") (cdb2.intern "test") true
+                defer ir_m2.deinit ()
+                /testing/expect. not diags2.hasErrors ()
+                mm2 = local (mlow/lowerModule 'C 'C @cdb2 @ir_m2 lctx/LowerOptions{
+                    .target = cdb2.target
+                    .safety = .safe
+                    .source_id = sid2
+                })
+                defer mm2.deinit ()
+                mopt/optimizeModule 'C @mm2 mopt/OptOptions{ .level = .full, .verify_each_pass = true }
+                out2 = local (qem/emitModule 'C @mm2 @cdb2.interner qem/EmitOptions{
+                    .emit_main_wrapper = false
+                    .emit_test_runner_main = false
+                    .emit_tess_rt = false
+                    .emit_static_asserts = false
+                })
+                defer out2.deinit ()
+                il2 = out2.qbe_il.slice ()
+                /testing/expect. containsSubstr il2 "cugtw "
+                /testing/expect. containsSubstr il2 "@__trap"
+
+test qbe_inline_arith_and_aliasing_edge_cases = fun () -> () with [/ctrl/Err].
+    ;; Inline `.safe` integer arithmetic & bitops across widths & boundary values
+    u8_max = U8 250 + U8 5
+    /testing/expectEqual (U8 255) u8_max
+    /testing/expectEqual (U8 0) (u8_max - U8 255)
+    /testing/expectEqual (U8 240) (U8 15 * U8 16)
+    /testing/expectEqual (U8 128) (U8 1 bshl U8 7)
+    /testing/expectEqual (U8 1) (U8 128 bshr U8 7)
+
+    i8_lo = I8 -120 + I8 -8
+    /testing/expectEqual (I8 -128) i8_lo
+    /testing/expectEqual (I8 127) (-(I8 -127))
+    /testing/expectEqual (I8 -16) (I8 -128 bshr I8 3)
+    /testing/expectEqual (I8 -128) (I8 -1 bshl I8 7)
+
+    i32_min = I32 -2147483648
+    /testing/expectEqual (I32 -2147483647) (i32_min + I32 1)
+    /testing/expectEqual (I32 2147483647) (-(I32 -2147483647))
+    /testing/expectEqual (I32 -1073741824) (i32_min / I32 2)
+    /testing/expectEqual (I32 0) (i32_min % I32 2)
+
+    u64_big = U64 0x7FFFFFFFFFFFFFFF
+    /testing/expectEqual (U64 0xFFFFFFFFFFFFFFFE) (u64_big * U64 2)
+    /testing/expectEqual (U64 0xFFFFFFFFFFFFFFFF) (u64_big * U64 2 + U64 1)
+    /testing/expectEqual (U64 1) ((U64 0x8000000000000000) bshr U64 63)
+    /testing/expectEqual (U64 0x8000000000000000) ((U64 1) bshl U64 63)
+
+    i64_hi = I64 0x3FFFFFFFFFFFFFFF
+    /testing/expectEqual (I64 0x7FFFFFFFFFFFFFFE) (i64_hi * I64 2)
+    /testing/expectEqual (I64 -4611686018427387904) ((I64 -9223372036854775808) / I64 2)
+
+    ;; Non-power-of-two width wrapping/shifting
+    U5 = /comptime/bitInt false 5
+    I7 = /comptime/bitInt true 7
+    u5_a : U5 = U5 20
+    u5_b : U5 = U5 11
+    /testing/expectEqual (U5 31) (u5_a + u5_b)
+    /testing/expectEqual (U5 16) (U5 1 bshl U5 4)
+    /testing/expectEqual (U5 1) (U5 16 bshr U5 4)
+    /testing/expectEqual (I7 -64) (I7 -32 * I7 2)
+    /testing/expectEqual (I7 -4) (I7 -64 bshr I7 4)
+    /testing/expectEqual (I8 -5) (/instr/castWrap I8 (I64 -5))
+    /testing/expectEqual (U8 0xAB) (/instr/castWrap U8 (U64 0x1234AB))
+
+    ;; Mutable aggregate local aliasing / self-swap safety (Rule B3 + Rule C1)
+    SwapPair = struct { .a: U64, .b: U64 }
+    p = local SwapPair{ .a = 10, .b = 20 }
+    p <- SwapPair{ .a = p.b, .b = p.a }
+    /testing/expectEqual (U64 20) p.a
+    /testing/expectEqual (U64 10) p.b
+
+    Nested = struct { .lo: SwapPair, .hi: SwapPair }
+    n = local Nested{
+        .lo = SwapPair{ .a = 1, .b = 2 }
+        .hi = SwapPair{ .a = 3, .b = 4 }
+    }
+    n <- Nested{ .lo = n.hi, .hi = n.lo }
+    /testing/expectEqual (U64 3) n.lo.a
+    /testing/expectEqual (U64 4) n.lo.b
+    /testing/expectEqual (U64 1) n.hi.a
+    /testing/expectEqual (U64 2) n.hi.b
+
+    ;; Padded struct, tagged optionals (`opt U64`, `opt U8`), and unwinding aggregate return (Rule C2)
+    Padded = struct { .x: U64, .tag: U8 }
+    makePadded = fun fail: Bool, v: U64 -> Padded with [/ctrl/Unwind I32].
+        when fail. unwind I32 42
+        Padded{ .x = v, .tag = U8 7 }
+    ok_pad = (makePadded false 99) catch Padded{ .x = 0, .tag = U8 0 }
+    /testing/expectEqual (U64 99) ok_pad.x
+    /testing/expectEqual (U8 7) ok_pad.tag
+    bad_pad = (makePadded true 99) catch Padded{ .x = 5, .tag = U8 3 }
+    /testing/expectEqual (U64 5) bad_pad.x
+    /testing/expectEqual (U8 3) bad_pad.tag
+
+    o64 : opt U64 = U64 12345
+    o8 : opt U8 = U8 77
+    onull : opt U64 = null
+    /testing/expectEqual (U64 12345) (o64 orelse U64 0)
+    /testing/expectEqual (U8 77) (o8 orelse U8 0)
+    /testing/expectEqual (U64 88) (onull orelse U64 88)
+
+private AccEff = effect.
+    add : fun x: I32 -> I32
+
+private PairEff = effect.
+    a : fun x: I32 -> I32
+    b : fun x: I32 -> I32
+
+private FiberYield = effect.
+    next : fun x: I32, k: /ctrl/Cont I32 $R -> R
+
+private callAccFnPtr = fun fp: ptr 'Constant (fun I32 -> I32 with [AccEff]), x: I32 -> I32 with [AccEff].
+    fp x
+
+private accHelper = fun x: I32 -> I32 with [AccEff].
+    AccEff.add x
+
+test qbe_tls_evidence_nested_unwind_and_fiber = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    ;; Verify QBE IL emits TLS `$tess_ev_heads` and zero closure-triple args
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        src = "Eff = effect.\n    op : fun x: I32 -> I32\nrecUse = fun n: I32 -> I32 with [Eff].\n    if n <= 0. Eff.op 0 else recUse (n - 1) + Eff.op n\npublic run = fun n: I32 -> I32.\n    (recUse n) where\n        Eff.op v => v + 1\n"
+        cdb = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb.deinit ()
+        diags = local (dg/DiagList 'C).empty
+        defer diags.deinit ()
+        sid = cdb.addSource "<tls_qbe>" src
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@diags). fun ().
+                ir_m = local elab/elaborateSource 'C @cdb sid (cdb.intern "tls_qbe") (cdb.intern "test") true
+                defer ir_m.deinit ()
+                /testing/expect. not diags.hasErrors ()
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                    .target = cdb.target
+                    .safety = .safe
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+                mopt/optimizeModule 'C @mm mopt/OptOptions{ .level = .full, .verify_each_pass = true }
+                out = local (qem/emitModule 'C @mm @cdb.interner qem/EmitOptions{
+                    .emit_main_wrapper = false
+                    .emit_test_runner_main = false
+                    .emit_tess_rt = false
+                    .emit_static_asserts = false
+                })
+                defer out.deinit ()
+                il = out.qbe_il.slice ()
+                /testing/expect. containsSubstr il "export thread data $tess_ev_heads"
+                /testing/expect. containsSubstr il "add thread $tess_ev_heads"
+
+    ;; Nested self-delegating `where` + thin `fn_ref` carrying tail-resumptive effect
+    nested_res = do
+        do
+            a = AccEff.add 10
+            b = callAccFnPtr @accHelper 5
+            a + b
+        where
+            AccEff.add x => AccEff.add (x * 2)
+    where
+        AccEff.add x => x + 1
+    /testing/expectEqual (I32 (21 + 11)) nested_res
+
+    ;; Multi-arm cross-delegation (`a` delegates to outer `b`)
+    cross_res = do
+        do
+            PairEff.a 4 + PairEff.b 4
+        where
+            PairEff.a x => PairEff.b (x + 10)
+            PairEff.b x => x * 100
+    where
+        PairEff.a x => x
+        PairEff.b x => x + 3
+    ;; inner `a 4` calls outer `b 14` = 17; inner `b 4` = 400
+    /testing/expectEqual (I32 417) cross_res
+
+    ;; Restore TLS evidence cleanly on early `return`, loop `break`, and caught `throw`
+    earlyRet = fun () -> I32 with [AccEff].
+        do
+            v = AccEff.add 1
+            return v
+        where
+            AccEff.add x => x + 100
+    after_ret = do
+        r1 = earlyRet ()
+        r2 = AccEff.add 1
+        r1 * 10 + r2
+    where
+        AccEff.add x => x + 5
+    /testing/expectEqual (I32 (101 * 10 + 6)) after_ret
+
+    after_break = do
+        got = local I32 0
+        while true.
+            do
+                got <- AccEff.add 2
+                break
+            where
+                AccEff.add x => x + 50
+        got * 10 + AccEff.add 2
+    where
+        AccEff.add x => x + 3
+    /testing/expectEqual (I32 (52 * 10 + 5)) after_break
+
+    after_throw = do
+        _ = (do
+            do
+                _ = AccEff.add 1
+                unwind I32 9
+            where
+                AccEff.add x => x + 200
+        ) catch I32 0
+        AccEff.add 4
+    where
+        AccEff.add x => x + 7
+    /testing/expectEqual (I32 11) after_throw
+
+    ;; Stratum 4 fiber yields inside a `where`, caller runs a different `where`, then resumes fiber
+    fiber_sum = do
+        do
+            do
+                a = AccEff.add 1
+                r = FiberYield.next a
+                b = AccEff.add r
+                a + b
+            where
+                AccEff.add x => x + 10
+        where
+            FiberYield.next v resume => do
+                caller_v = AccEff.add v
+                resume caller_v
+    where
+        AccEff.add x => x + 100
+    ;; inside fiber: a = 1 + 10 = 11; caller sees outer AccEff: caller_v = 11 + 100 = 111;
+    ;; resumed fiber still sees fiber's AccEff: b = 111 + 10 = 121; total = 11 + 121 = 132
+    /testing/expectEqual (I32 132) fiber_sum
+
+private Span2 = struct {
+    .lo: U32
+    .hi: U32
+}
+
+private Big4 = struct {
+    .a: U64
+    .b: U64
+    .c: U64
+    .d: U64
+}
+
+private sumSliceIabi = fun s: ptr $R slice U8, n: USize -> U64 with [/mem/Read R].
+    if n == 0 or s.len == 0. U64 0 else U64 s[n - 1] + sumSliceIabi s (n - 1)
+
+private mutPairIabi = fun p_in: Span2, k: U32 -> U32.
+    p = local p_in
+    p.lo <- p.lo + k
+    p.lo + p.hi
+
+private sumBigIabi = fun b: Big4, n: U64 -> U64.
+    if n == 0. b.a + b.b + b.c + b.d else sumBigIabi b (n - 1) + 1
+
+private mutBigIabi = fun b_in: Big4, d: U64 -> U64.
+    b = local b_in
+    b.c <- b.c + d
+    b.a + b.b + b.c + b.d
+
+private errI8Iabi = fun neg: Bool, fail: Bool -> I8 with [/ctrl/Unwind I32].
+    when fail. unwind I32 1
+    if neg. I8 -42 else I8 19
+
+private errF32Iabi = fun fail: Bool -> F32 with [/ctrl/Unwind I32].
+    when fail. unwind I32 2
+    F32 -12.5
+
+private errBoolIabi = fun v: Bool, fail: Bool -> Bool with [/ctrl/Unwind I32].
+    when fail. unwind I32 3
+    v
+
+test qbe_internal_abi_split_byref_and_packed_eh = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    ;; Verify QBE IL uses B1 split params, B2 by-ref `l` params, and B3 scalar `l` packed EH returns
+    ;;    on private helpers while preserving standard C ABI on `public` functions
+    /c/c_allocator.run. fun () -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        src = "Span2 = struct { .lo: U32, .hi: U32 }\nBig4 = struct { .a: U64, .b: U64, .c: U64, .d: U64 }\nrecSlice = fun $R: Region, s: ptr R slice U8, n: USize -> U64 with [/mem/Read R].\n    if n == 0 or s.len == 0. U64 0 else U64 s[0] + recSlice s (n - 1)\nrecPair = fun p: Span2, n: U32 -> U32.\n    if n == 0. p.lo + p.hi else recPair p (n - 1) + 1\nrecBig = fun b: Big4, n: U64 -> U64.\n    if n == 0. b.a + b.d else recBig b (n - 1) + 1\nrecErrI32 = fun n: I32 -> I32 with [/ctrl/Unwind I32].\n    when n < 0. unwind I32 7\n    if n == 0. I32 42 else recErrI32 (n - 1) + 1\nrecErrF32 = fun n: I32 -> F32 with [/ctrl/Unwind I32].\n    when n < 0. unwind I32 9\n    if n == 0. F32 3.5 else recErrF32 (n - 1) + F32 1.0\npublic entry = fun s: ptr 'Constant slice U8, p: Span2, b: Big4, n: I32 -> U64 with [/ctrl/Unwind I32].\n    x = recSlice s (USize 2)\n    y = U64 (recPair p (U32 2))\n    z = recBig b (U64 2)\n    w = /instr/castWrap U64 (recErrI32 n)\n    f = recErrF32 n\n    if f > F32 0.0. x + y + z + w else U64 0\n"
+        cdb = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb.deinit ()
+        diags = local (dg/DiagList 'C).empty
+        defer diags.deinit ()
+        sid = cdb.addSource "<iabi_qbe>" src
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@diags). fun ().
+                ir_m = local elab/elaborateSource 'C @cdb sid (cdb.intern "iabi_qbe") (cdb.intern "test") true
+                defer ir_m.deinit ()
+                /testing/expect. not diags.hasErrors ()
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                    .target = cdb.target
+                    .safety = .safe
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+                mopt/optimizeModule 'C @mm mopt/OptOptions{ .level = .full, .verify_each_pass = true }
+                out = local (qem/emitModule 'C @mm @cdb.interner qem/EmitOptions{
+                    .emit_main_wrapper = false
+                    .emit_test_runner_main = false
+                    .emit_tess_rt = false
+                    .emit_static_asserts = false
+                })
+                defer out.deinit ()
+                il = out.qbe_il.slice ()
+                ;; B1: split slice `(l %p0_0, l %p0_1)` and split `Span2` `(w %p0_0, w %p0_1)`
+                /testing/expect. containsSubstr il "l %p0_0, l %p0_1"
+                /testing/expect. containsSubstr il "w %p0_0, w %p0_1"
+                ;; B3: packed scalar `l` EH returns (no `:tess_eh_w` / `:tess_eh_s` calls or defs on private helpers)
+                /testing/expect. containsSubstr il "ret 4294967296"
+                /testing/expect. containsSubstr il ", 32\n"
+                /testing/expect. not containsSubstr il "=:tess_eh_w"
+                /testing/expect. not containsSubstr il "=:tess_eh_s"
+                /testing/expect. not containsSubstr il "function :tess_eh_w"
+                /testing/expect. not containsSubstr il "function :tess_eh_s"
+
+    ;; Runtime execution of B1 (slice, pair, mutated pair), B2 (immutable + mutated Big4),
+    ;;    and B3 (packed signed negative `I8`, `I32`, `Bool`, `F32` normal + caught unwind)
+    arr = local (array 4 U8) [10, 20, 30, 40]
+    /testing/expectEqual (U64 100) (sumSliceIabi arr[0 ..< 4] 4)
+    /testing/expectEqual (U32 37) (mutPairIabi Span2{ .lo = 10, .hi = 20 } 7)
+    big = Big4{ .a = 1, .b = 2, .c = 3, .d = 4 }
+    /testing/expectEqual (U64 13) (sumBigIabi big 3)
+    /testing/expectEqual (U64 25) (mutBigIabi big 15)
+    /testing/expectEqual (I8 -42) ((errI8Iabi true false) catch I8 0)
+    /testing/expectEqual (I8 19) ((errI8Iabi false false) catch I8 0)
+    /testing/expectEqual (I8 99) ((errI8Iabi true true) catch I8 99)
+    /testing/expectEqual (F32 -12.5) ((errF32Iabi false) catch F32 0.0)
+    /testing/expectEqual (F32 7.25) ((errF32Iabi true) catch F32 7.25)
+    /testing/expect ((errBoolIabi true false) catch false)
+    /testing/expectFalse ((errBoolIabi false false) catch true)
+    /testing/expect ((errBoolIabi false true) catch true)
+
+private MappableGat = interface.
+    Elem : Type
+    Rebind : fun Type -> Type
+    Effects : Row = []
+    map : fun self: Self, f: fun Elem -> $B with [...$E] -> Rebind B with [...Effects, ...E]
+    mapConst = fun self: Self, v: $B -> Rebind B with [...Effects].
+        map self (fun _. v)
+
+private BoxGat = fun T: Type -> Type.
+    newtype struct { .val: T } with
+        instance MappableGat Self.
+            Rebind = fun U: Type -> Type. BoxGat U
+            Elem = T
+            map = fun self: Self, f: fun T -> $B with [...$E] -> BoxGat B with [...E].
+                (BoxGat B){ .val = f self.val }
+
+private opt_mappable_gat = instance MappableGat (opt $T).
+    Elem = T
+    Rebind = fun U: Type -> Type. opt U
+    map = fun self: opt T, f: fun T -> $B with [...$E] -> opt B with [...E].
+        match self.
+            null => null
+            val v => f v
+
+private mapToI64Gat = fun xs: (C: impl MappableGat), f: fun (MappableGat C).Elem -> I64 -> (MappableGat C).Rebind I64
+    with [...(MappableGat C).Effects].
+        (MappableGat C).map xs f
+
+private BorrowableGat = interface.
+    Elem : Type
+    Ref : fun Region -> Type
+    ReadEffs : fun Region -> Row = fun R: Region -> Row. [/mem/Read R]
+    borrow : fun self: ptr $R Self -> Ref R with [...ReadEffs R]
+
+private CellGat = fun T: Type -> Type.
+    newtype struct { .inner: T } with
+        instance BorrowableGat Self.
+            Ref = fun R: Region -> Type. ptr R T
+            Elem = T
+            borrow = fun self. @self.inner
+
+private PairableGat = interface.
+    Elem : Type
+    Pair : fun Type -> Type = fun U: Type -> Type. (Elem, U)
+    pairWith : fun self: Self, u: $U -> Pair U
+
+private pair_i32_gat = instance PairableGat I32.
+    Elem = I32
+    pairWith = fun self: I32, u: $U -> (I32, U). (self, u)
+
+test gat_interface_runtime_dispatch = fun () -> () with [/ctrl/Err].
+    use opt_mappable_gat
+    use pair_i32_gat
+
+    ;; Tier 2 parameterized newtype with out-of-order GAT, polymorphic witness, UFCS, and default method
+    b = (BoxGat I32){ .val = 21 }
+    b_mapped : BoxGat I64 = mapToI64Gat b (fun x. I64 x * 2)
+    b_ufcs : BoxGat I64 = b.map (fun x. I64 x + 9)
+    b_const : BoxGat Bool = (MappableGat (BoxGat I32)).mapConst b true
+    /testing/expectEqual (I64 42) b_mapped.val
+    /testing/expectEqual (I64 30) b_ufcs.val
+    /testing/expect b_const.val
+
+    ;; Tier 1 parameterized instance for `opt $T`
+    o_some : opt I32 = I32 10
+    o_none : opt I32 = null
+    r_some : opt I64 = mapToI64Gat o_some (fun x. I64 x + 5)
+    r_none : opt I64 = mapToI64Gat o_none (fun x. I64 x + 5)
+    /testing/expectEqual (I64 15) (r_some orelse I64 0)
+    /testing/expect (r_none == null)
+
+    ;; Region & Row GATs inside a scoped region
+    borrowed_val : I32 = :'Scratch do
+        c = local (CellGat I32){ .inner = 77 }
+        p = (BorrowableGat (CellGat I32)).borrow @c
+        p.*
+    /testing/expectEqual (I32 77) borrowed_val
+
+    ;; Defaulted GAT referencing an earlier associated type
+    pr = (PairableGat I32).pairWith (I32 12) true
+    /testing/expectEqual (I32 12) pr.0
+    /testing/expect pr.1
+
+private KindRef = enum {
+    .int
+    .byte
+    .flag
+}
+
+private KindTyRef = fun k: KindRef -> Type.
+    match k.
+        .int => I32
+        .byte => U8
+        .flag => Bool
+
+private pickBoolRef = fun erase b: Bool -> (if b. I32 else Bool).
+    if b. I32 42 else true
+
+private pickGuardRef = fun erase b: Bool -> (if b. I32 else Bool).
+    when b. return I32 19
+    false
+
+private pickUnlessRef = fun erase b: Bool -> (if b. I32 else Bool).
+    unless b. return true
+    I32 23
+
+private pickKindRef = fun erase k: KindRef -> KindTyRef k.
+    match k.
+        .int => I32 100
+        .byte => U8 7
+        .flag => true
+
+private useKindRef = fun erase k: KindRef, x: KindTyRef k -> I32.
+    match k.
+        .int => x + 5
+        .byte => I32 x * 2
+        .flag => if x. I32 1 else I32 0
+
+private shortLogicRef = fun erase b: Bool, x: (if b. I32 else Bool) -> Bool.
+    b and x + 1 == 8
+
+private whileRef = fun erase b: Bool -> (if b. I32 else Bool).
+    while b.
+        break I32 31
+    else
+        true
+
+private IndexedRefGat = interface K: Type.
+    Key : Type = K
+    Bucket : fun k: Key -> Type
+    pick : fun erase k: Key -> Bucket k
+
+private idx_bool_ref_gat = instance IndexedRefGat Bool.
+    Bucket = fun b: Bool -> Type. if b. I32 else Bool
+    pick = fun erase b: Bool -> (if b. I32 else Bool). if b. I32 88 else false
+
+test path_refinement_dependent_runtime = fun () -> () with [/ctrl/Err].
+    use idx_bool_ref_gat
+
+    ;; Dependent `if`, `when`/`unless` diverging fallthrough, and `while ... else`
+    /testing/expectEqual (I32 42) (pickBoolRef true)
+    /testing/expect (pickBoolRef false)
+    /testing/expectEqual (I32 19) (pickGuardRef true)
+    /testing/expectFalse (pickGuardRef false)
+    /testing/expectEqual (I32 23) (pickUnlessRef true)
+    /testing/expect (pickUnlessRef false)
+    /testing/expectEqual (I32 31) (whileRef true)
+    /testing/expect (whileRef false)
+
+    ;; Dependent `match` (enum -> Type) for both returns and parameters
+    ki : I32 = pickKindRef .int
+    kb : U8 = pickKindRef .byte
+    kf : Bool = pickKindRef .flag
+    /testing/expectEqual (I32 100) ki
+    /testing/expectEqual (U8 7) kb
+    /testing/expect kf
+    /testing/expectEqual (I32 105) (useKindRef .int ki)
+    /testing/expectEqual (I32 14) (useKindRef .byte kb)
+    /testing/expectEqual (I32 1) (useKindRef .flag kf)
+
+    ;; Short-circuit `and` refinement
+    /testing/expect (shortLogicRef true (I32 7))
+    /testing/expectFalse (shortLogicRef false true)
+
+    ;; Dependent GAT (`IndexedRefGat Bool`)
+    gi : I32 = (IndexedRefGat Bool).pick true
+    gb : Bool = (IndexedRefGat Bool).pick false
+    /testing/expectEqual (I32 88) gi
+    /testing/expectFalse gb
+
+test f16_f128_and_numeric_parity = fun () -> () with [/ctrl/Err].
+    ;; F16 subnormal sticky-bit rounding (MIR #49):
+    ;;    2^-25 + 2^-48 (bits 0x33000001) is strictly > half of smallest subnormal -> must round UP to 0x0001
+    ;;    exact 2^-25 (bits 0x33000000) is exact half with even LSB 0 -> must round to 0x0000
+    f32_above_half : F32 = /refl/bitCast F32 (U32 0x3300_0001)
+    f32_exact_half : F32 = /refl/bitCast F32 (U32 0x3300_0000)
+    /testing/expectEqual (U16 0x0001) (/refl/bitCast U16 (/refl/convert F16 f32_above_half))
+    /testing/expectEqual (U16 0x0000) (/refl/bitCast U16 (/refl/convert F16 f32_exact_half))
+
+    ;; F128 full 113-bit constants, transcendentals & mul_add (MIR #50)
+    ;;    1 + 2^-80 is distinct from 1.0 in binary128 (would collapse to 1.0 if truncated through F64)
+    one_plus_eps : F128 = /refl/bitCast F128 ((U128 0x3FFF_0000_0000_0000 bshl 64) bor (U128 1 bshl 32))
+    /testing/expect (one_plus_eps > F128 1.0)
+    ;;    sqrt(2)^2 == 2 to > 100 bits (error < 1e-30)
+    s2 = /instr/sqrt F128 (F128 2.0)
+    err_sq = /math/abs (s2 * s2 - F128 2.0)
+    tol : F128 = F128 1.0e-30
+    /testing/expect (err_sq < tol)
+    ;;    sin(x)^2 + cos(x)^2 == 1 and exp(log(3)) == 3 and exp2(log2(5)) == 5 and pow(2, 10) == 1024 to > 100 bits
+    x : F128 = F128 0.7
+    sx = /math/sin x
+    cx = /math/cos x
+    /testing/expect (/math/abs (sx * sx + cx * cx - F128 1.0) < tol)
+    /testing/expect (/math/abs (/math/tan x - sx / cx) < tol)
+    /testing/expect (/math/abs (/instr/exp F128 (/instr/log F128 (F128 3.0)) - F128 3.0) < tol)
+    /testing/expect (/math/abs (/instr/exp2 F128 (/instr/log2 F128 (F128 5.0)) - F128 5.0) < tol)
+    /testing/expect (/math/abs ((F128 2.0 ^ F128 10.0) - F128 1024.0) < tol)
+    ;;    F128 mul_add (FMA)
+    fma_r = /instr/mulAdd F128 (F128 3.0) (F128 4.0) (F128 5.0)
+    /testing/expect (fma_r == F128 17.0)
+
+    ;; Signed non-standard width (`I12`) shr_wrap sign extension (MIR #59)
+    I12 = /comptime/bitInt true 12
+    neg_i12 : I12 = -16
+    shr_res = /instr/shrWrap I12 neg_i12 2
+    /testing/expect (shr_res == I12 (-4))
+
+    ;; Checked MIN % -1 and float -> U32 truncation-toward-zero parity (`(-0.5) -> 0`, `-1.0 -> null`)
+    min_i32 : I32 = -2147483648
+    rem_opt : opt I32 = (/instr/remChecked I32 min_i32 (-1)) catch null
+    /testing/expect (rem_opt == null)
+    neg_half : F64 = -0.5
+    u32_opt : opt U32 = (/refl/convertChecked U32 neg_half) catch null
+    /testing/expectEqual (U32 0) (u32_opt orelse U32 99)
+    neg_one : F64 = -1.0
+    u32_oob : opt U32 = (/refl/convertChecked U32 neg_one) catch null
+    /testing/expect (u32_oob == null)
+
+test qbe_and_c_exported_externals_codegen = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        src = "Pair = struct { .a: I32, .b: I32 }\npublic add = external \"c\"/\"my_add\" fun a: I32, b: I32 -> I32. a + b\nprivate mul = external \"my_mul\" fun a: I32, b: I32 -> I32. a * b\nprivate wasm_only = external \"wasm\"/\"wasm-fn\" fun x: I32 -> I32. x + 1\npublic counter = external \"c\"/\"my_counter\" shared I32 42\npublic pair_g = external \"c\"/\"my_pair\" shared Pair (Pair { .a = 10, .b = 20 })\npublic bump = external \"c\"/\"my_bump\" fun () -> I32 with [/mem/ReadWrite 'Shared].\n    counter <- counter + pair_g.a\n    counter\n"
+
+        cdb = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb.deinit ()
+        diags = local (dg/DiagList 'C).empty
+        defer diags.deinit ()
+        sid = cdb.addSource "<qbe_exp>" src
+
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@diags). fun ().
+                ir_m = local elab/elaborateSource 'C @cdb sid (cdb.intern "qbe_exp") (cdb.intern "test") true
+                defer ir_m.deinit ()
+                /testing/expect. not diags.hasErrors ()
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                    .target = cdb.target
+                    .safety = .safe
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+                mopt/optimizeModule 'C @mm mopt/OptOptions{ .level = .full }
+                rep = mver/verifyModule 'C @mm
+                /testing/expect. mver/isOk rep
+
+                ;; Library build (no main wrapper): verify QBE IL & runtime C companion
+                qout = local qem/emitModule 'C @mm @cdb.interner qem/EmitOptions{
+                    .emit_main_wrapper = false
+                    .emit_test_runner_main = false
+                    .emit_tess_rt = true
+                    .emit_static_asserts = true
+                }
+                defer qout.deinit ()
+                il = qout.qbe_il.slice ()
+                rt = qout.runtime_c.slice ()
+                /testing/expect. containsSubstr il "export function w $my_add("
+                /testing/expect. containsSubstr il "export function w $my_mul("
+                /testing/expect. containsSubstr il "export function w $my_bump()"
+                /testing/expect. containsSubstr il "export data $my_counter = align 4 { w 42 }"
+                /testing/expect. containsSubstr il "export data $my_pair = align 4 { z 8 }"
+                /testing/expectFalse. containsSubstr il "export function w $wasm-fn"
+                /testing/expect. containsSubstr rt "__attribute__((constructor))"
+                /testing/expect. containsSubstr rt "tess_init_globals();"
+
+                ;; C11 library build
+                cout = local (cem/emitModule 'C @mm @cdb.interner (cem/CEmitOptions 'C){
+                    .emit_main_wrapper = false
+                    .emit_tess_rt = true
+                    .emit_static_asserts = true
+                })
+                defer cout.deinit ()
+                cs = cout.slice ()
+                /testing/expect. containsSubstr cs "int32_t my_add("
+                /testing/expect. containsSubstr cs "int32_t my_mul("
+                /testing/expect. containsSubstr cs "int32_t my_counter = (int32_t)(int64_t)42LL;"
+                /testing/expect. containsSubstr cs "my_pair;"
+                /testing/expect. containsSubstr cs "__attribute__((constructor))"
+
+        ;; Custom `external "c"/"main"` suppresses generated `main` wrapper
+        src_main = "entry = external \"c\"/\"main\" fun () -> I32. 0\n"
+        cdb2 = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb2.deinit ()
+        d2 = local (dg/DiagList 'C).empty
+        defer d2.deinit ()
+        sid2 = cdb2.addSource "<custom_main>" src_main
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@d2). fun ().
+                ir_m2 = local elab/elaborateSource 'C @cdb2 sid2 (cdb2.intern "custom_main") (cdb2.intern "test") true
+                defer ir_m2.deinit ()
+                /testing/expect. not d2.hasErrors ()
+                mm2 = local (mlow/lowerModule 'C 'C @cdb2 @ir_m2 lctx/LowerOptions{
+                    .target = cdb2.target
+                    .safety = .safe
+                    .source_id = sid2
+                })
+                defer mm2.deinit ()
+                qout2 = local qem/emitModule 'C @mm2 @cdb2.interner qem/EmitOptions{ .emit_main_wrapper = true }
+                defer qout2.deinit ()
+                /testing/expect. containsSubstr (qout2.qbe_il.slice ()) "export function w $main()"
+                /testing/expectFalse. containsSubstr (qout2.runtime_c.slice ()) "int main(int argc, char** argv)"
+                cout2 = local cem/emitModule 'C @mm2 @cdb2.interner (cem/CEmitOptions 'C){ .emit_main_wrapper = true }
+                defer cout2.deinit ()
+                /testing/expectFalse. containsSubstr (cout2.slice ()) "int main(int argc, char** argv)"
+
+test qbe_and_c_exported_externals_link_e2e = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                (/process/hostProcess 'C).run. fun ().
+                    when /host/os () == .windows. return
+                    unless nat/isQbeAvailable 'C. return
+
+                    dir = "/tmp/tess_exported_externals_e2e"
+                    _ = (/fs/removeTree 'C dir) catch false
+                    /fs/mkdir 'C dir
+                    defer do _ = (/fs/removeTree 'C dir) catch false
+
+                    sub_src = "private sub_val = external \"c\"/\"tess_sub_val\" fun () -> I32. 100\npublic helper = fun () -> I32. sub_val ()\n"
+                    root_src = "sub = ~/sub\nPair = struct { .a: I32, .b: I32 }\npublic add = external \"c\"/\"tess_exp_add\" fun a: I32, b: I32 -> I32. a + b\nprivate mul = external \"tess_exp_mul\" fun a: I32, b: I32 -> I32. a * b\nprivate fact = external \"c\"/\"tess_exp_fact\" fun n: I32 -> I32.\n    if n <= 1. 1 else n * fact (n - 1)\nprivate make_pair = external \"c\"/\"tess_make_pair\" fun a: I32, b: I32 -> Pair.\n    Pair { .a = a, .b = b }\nprivate use_closure = external \"c\"/\"tess_use_closure\" fun base: I32 -> I32.\n    f = fun x: I32 -> I32. x + base\n    f 5 + sub/helper ()\npublic counter = external \"c\"/\"tess_exp_counter\" shared I32 42\npublic gpair = external \"c\"/\"tess_exp_pair\" shared Pair (Pair { .a = 11, .b = 29 })\nprivate bump = external \"c\"/\"tess_exp_bump\" fun delta: I32 -> I32 with [/mem/ReadWrite 'Shared].\n    counter <- counter + delta\n    counter\n"
+
+                    cdb = local (db/CompilerDb 'C).init (tgt/hostNative ())
+                    defer cdb.deinit ()
+                    cdb.setPackageName "exp_e2e"
+                    cdb.registerVirtualModule "~/sub" sub_src
+                    diags = local (dg/DiagList 'C).empty
+                    defer diags.deinit ()
+
+                    sid = cdb.addSource "/proj/src/root.tess" root_src
+                    ir_m = local (runNullLoader 'C. fun ().
+                        dg/collectDiags 'C (@diags). fun ().
+                            elab/elaborateSource 'C @cdb sid (cdb.intern "~/root") (cdb.intern "exp_e2e") true)
+                    defer ir_m.deinit ()
+                    /testing/expect. not diags.hasErrors ()
+
+                    ;; Keep debug (unoptimized) MIR so `use_closure` exercises `call_closure` inside a C-ABI export!
+                    mm = local (runNullLoader 'C. fun ().
+                        dg/collectDiags 'C (@diags). fun ().
+                            mlow/lowerModule 'C 'C @cdb @ir_m lctx/LowerOptions{
+                                .target = cdb.target
+                                .safety = .safe
+                                .source_id = sid
+                            })
+                    defer mm.deinit ()
+                    rep = mver/verifyModule 'C @mm
+                    /testing/expect. mver/isOk rep
+
+                    c_driver = "#include <stdint.h>\n#include <stdio.h>\ntypedef struct { int32_t a; int32_t b; } Pair;\nextern int32_t tess_exp_add(int32_t, int32_t);\nextern int32_t tess_exp_mul(int32_t, int32_t);\nextern int32_t tess_exp_fact(int32_t);\nextern Pair tess_make_pair(int32_t, int32_t);\nextern int32_t tess_use_closure(int32_t);\nextern int32_t tess_sub_val(void);\nextern int32_t tess_exp_counter;\nextern Pair tess_exp_pair;\nextern int32_t tess_exp_bump(int32_t);\nint main(void) {\n    if (tess_exp_add(10, 32) != 42) return 1;\n    if (tess_exp_mul(6, 7) != 42) return 2;\n    if (tess_exp_fact(5) != 120) return 3;\n    Pair p = tess_make_pair(3, 4);\n    if (p.a != 3 || p.b != 4) return 4;\n    if (tess_use_closure(10) != 115) return 5;\n    if (tess_sub_val() != 100) return 6;\n    if (tess_exp_counter != 42) return 7;\n    if (tess_exp_pair.a != 11 || tess_exp_pair.b != 29) return 8;\n    tess_exp_counter = 50;\n    if (tess_exp_bump(7) != 57) return 9;\n    if (tess_exp_counter != 57) return 10;\n    puts(\"OK\");\n    return 0;\n}\n"
+                    driver_c_path = "/tmp/tess_exported_externals_e2e/driver.c"
+                    (/fs/hostFsWrite 'Constant).run. fun ().
+                        /fs/writeFile driver_c_path c_driver
+
+                    ;; QBE backend -> static library `.a` -> link with C driver -> run
+                    qout = local qem/emitModule 'C @mm @cdb.interner qem/EmitOptions{
+                        .emit_main_wrapper = false
+                        .emit_test_runner_main = false
+                        .emit_tess_rt = true
+                        .emit_static_asserts = true
+                    }
+                    defer qout.deinit ()
+                    qbe_lib_path = "/tmp/tess_exported_externals_e2e/libexp_qbe.a"
+                    qopts = (nat/CompileOptions 'C){
+                        .target = cdb.target
+                        .mode = .debug
+                        .kind = .static_lib
+                    }
+                    qres = local srb/compileQbeBuffersWithSoftRt 'C (qout.qbe_il.slice ()) (qout.runtime_c.slice ()) qbe_lib_path qopts
+                    defer qres.deinit ()
+                    /testing/expect qres.ok
+
+                    cc = nat/resolveCcProgram ()
+                    qbe_exe = "/tmp/tess_exported_externals_e2e/run_qbe"
+                    cmd1 = local (/process/Command 'C).init cc
+                    defer cmd1.deinit ()
+                    when /host/os () == .linux. cmd1.arg "-no-pie"
+                    cmd1.arg driver_c_path
+                    cmd1.arg qbe_lib_path
+                    cmd1.arg "-lm"
+                    cmd1.arg "-o"
+                    cmd1.arg qbe_exe
+                    c1 = local cmd1.runCapture ()
+                    defer c1.deinit ()
+                    /testing/expectEqual (I32 0) c1.exit_code
+
+                    run1 = local (/process/Command 'C).init qbe_exe
+                    defer run1.deinit ()
+                    r1 = local run1.runCapture ()
+                    defer r1.deinit ()
+                    /testing/expectEqual (I32 0) r1.exit_code
+                    /testing/expect. /str/contains r1.stdout "OK"
+
+                    ;; C11 backend -> static library `.a` -> link with C driver -> run
+                    soft_c = local srb/ensureSoftRtCFragment 'C cdb.target false
+                    defer soft_c.deinit ()
+                    cout = local (cem/emitModule 'C @mm @cdb.interner (cem/CEmitOptions 'C){
+                        .emit_main_wrapper = false
+                        .emit_tess_rt = true
+                        .emit_static_asserts = true
+                        .soft_rt_c = soft_c.slice ()
+                    })
+                    defer cout.deinit ()
+                    c_lib_path = "/tmp/tess_exported_externals_e2e/libexp_c.a"
+                    copts = (nat/CompileOptions 'C){
+                        .target = cdb.target
+                        .mode = .debug
+                        .kind = .static_lib
+                    }
+                    cres = local nat/compileCBuffer 'C (cout.slice ()) c_lib_path copts
+                    defer cres.deinit ()
+                    /testing/expect cres.ok
+
+                    c_exe = "/tmp/tess_exported_externals_e2e/run_c"
+                    cmd2 = local (/process/Command 'C).init cc
+                    defer cmd2.deinit ()
+                    cmd2.arg driver_c_path
+                    cmd2.arg c_lib_path
+                    cmd2.arg "-lm"
+                    cmd2.arg "-o"
+                    cmd2.arg c_exe
+                    c2 = local cmd2.runCapture ()
+                    defer c2.deinit ()
+                    /testing/expectEqual (I32 0) c2.exit_code
+
+                    run2 = local (/process/Command 'C).init c_exe
+                    defer run2.deinit ()
+                    r2 = local run2.runCapture ()
+                    defer r2.deinit ()
+                    /testing/expectEqual (I32 0) r2.exit_code
+                    /testing/expect. /str/contains r2.stdout "OK"

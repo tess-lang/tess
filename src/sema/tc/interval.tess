@@ -1,0 +1,656 @@
+;;; Sound I256 interval-arithmetic & linear-difference prover for comptime Bool constraints.
+;;; Proves arithmetic inequalities like `2 * (N + 1) >= 2` (for `N: U32`) and `N + 1 > N` in O(AST size)
+;;; without an SMT solver, soundly falling back to `false` on overflow, wrapping ops, `U256`, or unknown callees.
+
+ids = ~/core/ids
+iop = ~/ir/op
+tm = ~/ir/term
+intern = ~/ir/intern
+sem = ~/sema/tc/sem
+sl = ~/sema/tc/slots
+eops = ~/sema/tc/eval_ops
+nbe = ~/sema/tc/nbe
+
+public IntInterval = struct {
+    .lo: I256 = I256 0
+    .hi: I256 = I256 0
+}
+
+private isCmpOp = fun op: iop/Op -> Bool.
+    match op.
+        .gt | .ge | .lt | .le | .eq | .ne => true
+        _ => false
+
+private flipCmpOp = fun op: iop/Op -> iop/Op.
+    match op.
+        .gt => .lt
+        .ge => .le
+        .lt => .gt
+        .le => .ge
+        _ => op
+
+private negateCmpOp = fun op: iop/Op -> opt iop/Op.
+    match op.
+        .gt => .le
+        .ge => .lt
+        .lt => .ge
+        .le => .gt
+        .eq => .ne
+        .ne => .eq
+        _ => null
+
+private exprIntDomain = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    expr_in: ids/TermId
+    rec_depth: U32
+-> opt IntInterval with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when rec_depth > 24. return null
+    e = nbe/whnf tc env depth expr_in
+    when tc.pool.asInt e != null.
+        return IntInterval{ .lo = eops/min_i256, .hi = eops/max_i256 }
+    when tc.pool.asVar e is val vd.
+        when vd.scope != .level. return null
+        key = (U64 vd.level bshl 32) bor U64 vd.slot
+        rty = nbe/whnf tc env depth (tc.rigid_types.get key orelse return null)
+        ba = tc.pool.asBuiltinApp rty orelse return null
+        when ba.builtin == .range_int and ba.args.len == 2.
+            return IntInterval{ .lo = eops/min_i256, .hi = eops/max_i256 }
+        when ba.builtin == .bit_int and ba.args.len >= 2.
+            return boundsFromTypeTerm tc env depth rty
+        return null
+    oa = tc.pool.asOpApp e orelse return null
+    match oa.op.
+        .convert | .convert_checked => if oa.args.len == 2. do
+            dst = nbe/whnf tc env depth oa.args[0]
+            dba = tc.pool.asBuiltinApp dst orelse return null
+            when dba.builtin == .range_int and dba.args.len == 2.
+                return IntInterval{ .lo = eops/min_i256, .hi = eops/max_i256 }
+            when dba.builtin == .bit_int and dba.args.len >= 2.
+                return boundsFromTypeTerm tc env depth dst
+            null
+        else null
+        .neg | .neg_checked | .abs => if oa.args.len == 1.
+            exprIntDomain tc env depth oa.args[0] (rec_depth + 1)
+        else null
+        .add | .add_checked | .sub | .sub_checked | .mul | .mul_checked | .div | .div_checked | .rem | .rem_checked | .min | .max | .shl | .shl_checked | .shr | .shr_checked => if oa.args.len == 2. do
+            d0 = exprIntDomain tc env depth oa.args[0] (rec_depth + 1) orelse return null
+            d1 = exprIntDomain tc env depth oa.args[1] (rec_depth + 1) orelse return null
+            is_unb0 = d0.lo == eops/min_i256 and d0.hi == eops/max_i256
+            is_unb1 = d1.lo == eops/min_i256 and d1.hi == eops/max_i256
+            when is_unb0. return d1
+            when is_unb1. return d0
+            when d0.lo <= d1.lo and d0.hi >= d1.hi. return d0
+            when d1.lo <= d0.lo and d1.hi >= d0.hi. return d1
+            null
+        else null
+        _ => null
+
+private unwrapNonWrappingConvert = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    t: ids/TermId
+-> ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    cur = local t
+    steps = local U32 0
+    while steps < 8.
+        oa = tc.pool.asOpApp cur orelse break
+        when (oa.op == .convert or oa.op == .convert_checked) and oa.args.len == 2.
+            dst_iv = boundsFromTypeTerm tc env depth oa.args[0] orelse break
+            inner = nbe/whnf tc env depth oa.args[1]
+            src_iv = exprIntDomain tc env depth inner 0 orelse break
+            when src_iv.lo >= dst_iv.lo and src_iv.hi <= dst_iv.hi.
+                cur <- inner
+                steps <- steps + 1
+                continue
+        break
+    cur
+
+private intersectIntervals = fun a: IntInterval, b: IntInterval -> opt IntInterval.
+    lo = if a.lo > b.lo. a.lo else b.lo
+    hi = if a.hi < b.hi. a.hi else b.hi
+    if lo <= hi. IntInterval{ .lo = lo, .hi = hi } else null
+
+private boundsFromTypeTerm = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+-> opt IntInterval with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = nbe/whnf tc env depth ty_in
+    ba = tc.pool.asBuiltinApp ty orelse return null
+    when ba.builtin == .range_int and ba.args.len == 2.
+        lo = tc.pool.asInt (nbe/whnf tc env depth ba.args[0]) orelse return null
+        hi = tc.pool.asInt (nbe/whnf tc env depth ba.args[1]) orelse return null
+        return if lo <= hi. IntInterval{ .lo = lo, .hi = hi } else null
+    when ba.builtin == .bit_int and ba.args.len >= 2.
+        signed = tc.pool.asBool (nbe/whnf tc env depth ba.args[0]) orelse return null
+        bits_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[1]) orelse return null
+        when bits_i < 1 or bits_i > 256. return null
+        ;; U256 upper bound (2^256 - 1) exceeds I256 max; do not clamp unsoundly
+        when not signed and bits_i == 256. return null
+        bd = eops/computeBitIntBounds signed (/instr/castWrap U16 bits_i) orelse return null
+        return IntInterval{ .lo = bd.lo, .hi = bd.hi }
+    null
+
+private tightenFromSinglePred = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    var_term: ids/TermId
+    pred_in: ids/TermId
+    iv: ptr $Ri IntInterval
+    has_iv: ptr $Rh Bool
+    rec_depth: U32
+-> () with [
+    /mem/ReadWrite Ri
+    /mem/ReadWrite Rh
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when rec_depth > 8. return
+    pred = nbe/whnf tc env depth pred_in
+    when tc.pool.getNode pred is .branch br.
+        when br.else_br == tc.pool.term_false.
+            tightenFromSinglePred tc env depth var_term br.cond iv has_iv (rec_depth + 1)
+            tightenFromSinglePred tc env depth var_term br.then_br iv has_iv (rec_depth + 1)
+            return
+    oa = tc.pool.asOpApp pred orelse return
+    when oa.args.len != 2 or not isCmpOp oa.op. return
+    a0 = unwrapNonWrappingConvert tc env depth (nbe/whnf tc env depth oa.args[0])
+    a1 = unwrapNonWrappingConvert tc env depth (nbe/whnf tc env depth oa.args[1])
+
+    op_eff = local oa.op
+    k_opt = local (opt I256) null
+    if a0 == var_term.
+        k_opt <- tc.pool.asInt a1
+    else if a1 == var_term.
+        op_eff <- flipCmpOp oa.op
+        k_opt <- tc.pool.asInt a0
+    else
+        return
+    k = k_opt orelse return
+
+    when op_eff == .eq.
+        if has_iv.*.
+            when k > iv.lo. iv.lo <- k
+            when k < iv.hi. iv.hi <- k
+        else
+            iv.* <- IntInterval{ .lo = k, .hi = k }
+            has_iv.* <- true
+        return
+
+    unless has_iv.*. return
+    match op_eff.
+        .ge => when k > iv.lo. iv.lo <- k
+        .gt => when (/instr/addChecked I256 k (I256 1) catch null) is val kp1.
+            when kp1 > iv.lo. iv.lo <- kp1
+        .le => when k < iv.hi. iv.hi <- k
+        .lt => when (/instr/subChecked I256 k (I256 1) catch null) is val km1.
+            when km1 < iv.hi. iv.hi <- km1
+        _ => ()
+
+private varInterval = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    var_term: ids/TermId
+    extra_preds: ptr $Rep slice ids/TermId
+-> opt IntInterval with [
+    /mem/Read Rep
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    vd = tc.pool.asVar var_term orelse return null
+    when vd.scope != .level. return null
+    key = (U64 vd.level bshl 32) bor U64 vd.slot
+    base_opt : opt IntInterval = match tc.rigid_types.get key.
+        val rty => boundsFromTypeTerm tc env depth rty
+        null => null
+
+    iv = local base_opt orelse IntInterval{}
+    has_iv = local base_opt != null
+
+    aps = tc.active_predicates.slice ()
+    i = local USize 0
+    while i < aps.len.
+        tightenFromSinglePred tc env depth var_term aps[i] @iv @has_iv 0
+        i <- i + 1
+
+    j = local USize 0
+    while j < extra_preds.len.
+        tightenFromSinglePred tc env depth var_term extra_preds[j] @iv @has_iv 0
+        j <- j + 1
+
+    when not has_iv or iv.lo > iv.hi. return null
+    iv
+
+private evalExprInterval = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    expr_in: ids/TermId
+    extra_preds: ptr $Rep slice ids/TermId
+    rec_depth: U32
+-> opt IntInterval with [
+    /mem/Read Rep
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when rec_depth > 24. return null
+    e = nbe/whnf tc env depth expr_in
+    when tc.pool.asInt e is val k.
+        return IntInterval{ .lo = k, .hi = k }
+    when tc.pool.asVar e != null.
+        return varInterval tc env depth e extra_preds
+
+    oa = tc.pool.asOpApp e orelse return null
+    dom = exprIntDomain tc env depth e 0 orelse return null
+    res_opt : opt IntInterval = match oa.op.
+        .convert | .convert_checked => if oa.args.len == 2. do
+            dst_iv = boundsFromTypeTerm tc env depth oa.args[0] orelse return null
+            src_iv = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            if src_iv.lo >= dst_iv.lo and src_iv.hi <= dst_iv.hi. src_iv else null
+        else null
+        .neg | .neg_checked => if oa.args.len == 1. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            nlo = /instr/subChecked I256 (I256 0) a.hi catch return null
+            nhi = /instr/subChecked I256 (I256 0) a.lo catch return null
+            IntInterval{ .lo = nlo, .hi = nhi }
+        else null
+        .abs => if oa.args.len == 1. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            if a.lo >= 0.
+                a
+            else if a.hi <= 0. do
+                nlo = /instr/subChecked I256 (I256 0) a.hi catch return null
+                nhi = /instr/subChecked I256 (I256 0) a.lo catch return null
+                IntInterval{ .lo = nlo, .hi = nhi }
+            else do
+                neg_lo = /instr/subChecked I256 (I256 0) a.lo catch return null
+                mhi = if neg_lo > a.hi. neg_lo else a.hi
+                IntInterval{ .lo = I256 0, .hi = mhi }
+        else null
+        .add | .add_checked => if oa.args.len == 2. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            b = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            lo = /instr/addChecked I256 a.lo b.lo catch return null
+            hi = /instr/addChecked I256 a.hi b.hi catch return null
+            IntInterval{ .lo = lo, .hi = hi }
+        else null
+        .sub | .sub_checked => if oa.args.len == 2. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            b = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            lo = /instr/subChecked I256 a.lo b.hi catch return null
+            hi = /instr/subChecked I256 a.hi b.lo catch return null
+            IntInterval{ .lo = lo, .hi = hi }
+        else null
+        .mul | .mul_checked => if oa.args.len == 2. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            b = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            p0 = /instr/mulChecked I256 a.lo b.lo catch return null
+            p1 = /instr/mulChecked I256 a.lo b.hi catch return null
+            p2 = /instr/mulChecked I256 a.hi b.lo catch return null
+            p3 = /instr/mulChecked I256 a.hi b.hi catch return null
+            lo = local p0
+            hi = local p0
+            when p1 < lo. lo <- p1
+            when p2 < lo. lo <- p2
+            when p3 < lo. lo <- p3
+            when p1 > hi. hi <- p1
+            when p2 > hi. hi <- p2
+            when p3 > hi. hi <- p3
+            IntInterval{ .lo = lo, .hi = hi }
+        else null
+        .div | .div_checked => if oa.args.len == 2. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            b = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            if a.lo >= 0 and b.lo > 0.
+                IntInterval{ .lo = a.lo / b.hi, .hi = a.hi / b.lo }
+            else null
+        else null
+        .rem | .rem_checked => if oa.args.len == 2. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            b = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            if a.lo >= 0 and b.lo > 0. do
+                bm1 = b.hi - I256 1
+                hi = if a.hi < bm1. a.hi else bm1
+                IntInterval{ .lo = I256 0, .hi = hi }
+            else null
+        else null
+        .min => if oa.args.len == 2. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            b = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            lo = if a.lo < b.lo. a.lo else b.lo
+            hi = if a.hi < b.hi. a.hi else b.hi
+            IntInterval{ .lo = lo, .hi = hi }
+        else null
+        .max => if oa.args.len == 2. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            b = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            lo = if a.lo > b.lo. a.lo else b.lo
+            hi = if a.hi > b.hi. a.hi else b.hi
+            IntInterval{ .lo = lo, .hi = hi }
+        else null
+        .shl | .shl_checked => if oa.args.len == 2. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            b = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            if a.lo >= 0 and b.lo == b.hi and b.lo >= 0 and b.lo < I256 254. do
+                fac = I256 1 bshl b.lo
+                lo = /instr/mulChecked I256 a.lo fac catch return null
+                hi = /instr/mulChecked I256 a.hi fac catch return null
+                IntInterval{ .lo = lo, .hi = hi }
+            else null
+        else null
+        .shr | .shr_checked => if oa.args.len == 2. do
+            a = evalExprInterval tc env depth oa.args[0] extra_preds (rec_depth + 1) orelse return null
+            b = evalExprInterval tc env depth oa.args[1] extra_preds (rec_depth + 1) orelse return null
+            if b.lo == b.hi and b.lo >= 0 and b.lo < I256 255.
+                IntInterval{ .lo = a.lo bshr b.lo, .hi = a.hi bshr b.lo }
+            else null
+        else null
+        _ => null
+    res = res_opt orelse return null
+    when res.lo < dom.lo or res.hi > dom.hi. return null
+    res
+
+private LinearTerm = struct {
+    .term: ids/TermId = ids/TermId.invalid
+    .coeff: I256 = I256 0
+}
+
+private LinearForm = struct {
+    .const_val: I256 = I256 0
+    .terms: array 8 LinearTerm = [LinearTerm{}] ** 8
+    .len: USize = 0
+    .overflow: Bool = false
+}
+
+private addLinearTerm = fun form: ptr $Rf LinearForm, term: ids/TermId, coeff: I256 -> ()
+    with [/mem/ReadWrite Rf].
+        when form.overflow or coeff == 0. return
+        i = local USize 0
+        while i < form.len.
+            when form.terms[i].term == term.
+                sum = /instr/addChecked I256 form.terms[i].coeff coeff catch do
+                    form.overflow <- true
+                    return
+                form.terms[i].coeff <- sum
+                return
+            i <- i + 1
+        when form.len >= 8.
+            form.overflow <- true
+            return
+        idx = form.len
+        form.terms[idx] <- LinearTerm{ .term = term, .coeff = coeff }
+        form.len <- idx + 1
+
+private accumulateLinear = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    expr_in: ids/TermId
+    scale: I256
+    form: ptr $Rf LinearForm
+    extra_preds: ptr $Rep slice ids/TermId
+    rec_depth: U32
+-> () with [
+    /mem/Read Rep
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when form.overflow or scale == 0. return
+    when rec_depth > 16.
+        addLinearTerm form expr_in scale
+        return
+    e = nbe/whnf tc env depth expr_in
+    when tc.pool.asInt e is val k.
+        prod = /instr/mulChecked I256 k scale catch do
+            form.overflow <- true
+            return
+        nc = /instr/addChecked I256 form.const_val prod catch do
+            form.overflow <- true
+            return
+        form.const_val <- nc
+        return
+
+    when tc.pool.asOpApp e is val oa.
+        ;; Only decompose arithmetic / conversion nodes proven to be non-overflowing integers
+        when evalExprInterval tc env depth e extra_preds 0 != null.
+            match oa.op.
+                .convert | .convert_checked => when oa.args.len == 2.
+                    accumulateLinear tc env depth oa.args[1] scale form extra_preds (rec_depth + 1)
+                    return
+                .add | .add_checked => when oa.args.len == 2.
+                    accumulateLinear tc env depth oa.args[0] scale form extra_preds (rec_depth + 1)
+                    accumulateLinear tc env depth oa.args[1] scale form extra_preds (rec_depth + 1)
+                    return
+                .sub | .sub_checked => when oa.args.len == 2.
+                    neg_s = /instr/subChecked I256 (I256 0) scale catch do
+                        form.overflow <- true
+                        return
+                    accumulateLinear tc env depth oa.args[0] scale form extra_preds (rec_depth + 1)
+                    accumulateLinear tc env depth oa.args[1] neg_s form extra_preds (rec_depth + 1)
+                    return
+                .neg | .neg_checked => when oa.args.len == 1.
+                    neg_s = /instr/subChecked I256 (I256 0) scale catch do
+                        form.overflow <- true
+                        return
+                    accumulateLinear tc env depth oa.args[0] neg_s form extra_preds (rec_depth + 1)
+                    return
+                .mul | .mul_checked => when oa.args.len == 2.
+                    a0 = nbe/whnf tc env depth oa.args[0]
+                    a1 = nbe/whnf tc env depth oa.args[1]
+                    when tc.pool.asInt a0 is val c0.
+                        ns = /instr/mulChecked I256 c0 scale catch do
+                            form.overflow <- true
+                            return
+                        accumulateLinear tc env depth a1 ns form extra_preds (rec_depth + 1)
+                        return
+                    when tc.pool.asInt a1 is val c1.
+                        ns = /instr/mulChecked I256 c1 scale catch do
+                            form.overflow <- true
+                            return
+                        accumulateLinear tc env depth a0 ns form extra_preds (rec_depth + 1)
+                        return
+                _ => ()
+
+    addLinearTerm form e scale
+
+private cmpIntervals = fun op: iop/Op, a: IntInterval, b: IntInterval -> Bool.
+    match op.
+        .gt => a.lo > b.hi
+        .ge => a.lo >= b.hi
+        .lt => a.hi < b.lo
+        .le => a.hi <= b.lo
+        .eq => a.lo == a.hi and b.lo == b.hi and a.lo == b.lo
+        .ne => a.hi < b.lo or a.lo > b.hi
+        _ => false
+
+private tryProveLinearDiff = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    op: iop/Op
+    lhs: ids/TermId
+    rhs: ids/TermId
+    extra_preds: ptr $Rep slice ids/TermId
+-> Bool with [
+    /mem/Read Rep
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    form = local LinearForm{}
+    accumulateLinear tc env depth lhs (I256 1) @form extra_preds 0
+    accumulateLinear tc env depth rhs (I256 -1) @form extra_preds 0
+    when form.overflow. return false
+
+    lo = local form.const_val
+    hi = local form.const_val
+    i = local USize 0
+    while i < form.len.
+        ;; Every term (including cancelled c == 0 terms) must have a sound integer interval (rejects floats/NaN)
+        iv = evalExprInterval tc env depth form.terms[i].term extra_preds 0 orelse return false
+        c = form.terms[i].coeff
+        when c != 0.
+            p0 = /instr/mulChecked I256 c iv.lo catch return false
+            p1 = /instr/mulChecked I256 c iv.hi catch return false
+            tlo = if p0 < p1. p0 else p1
+            thi = if p0 > p1. p0 else p1
+            lo <- /instr/addChecked I256 lo tlo catch return false
+            hi <- /instr/addChecked I256 hi thi catch return false
+        i <- i + 1
+
+    cmpIntervals op IntInterval{ .lo = lo, .hi = hi } IntInterval{ .lo = I256 0, .hi = I256 0 }
+
+private provePredRec = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    pred_in: ids/TermId
+    extra_preds: ptr $Rep slice ids/TermId
+    rec_depth: U32
+-> Bool with [
+    /mem/Read Rep
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when rec_depth > 8. return false
+    p = nbe/whnf tc env depth pred_in
+    when tc.pool.asBool p is val bv. return bv
+
+    ;; Exact syntactic match in active_predicates or extra_preds
+    aps = tc.active_predicates.slice ()
+    i = local USize 0
+    while i < aps.len.
+        when aps[i] == p or aps[i] == pred_in. return true
+        i <- i + 1
+    j = local USize 0
+    while j < extra_preds.len.
+        when extra_preds[j] == p or extra_preds[j] == pred_in. return true
+        j <- j + 1
+
+    ;; Boolean connectives (`and` / `or` via Branch, `not` via Op.not)
+    when tc.pool.getNode p is .branch br.
+        when br.else_br == tc.pool.term_false.
+            return provePredRec tc env depth br.cond extra_preds (rec_depth + 1)
+                and provePredRec tc env depth br.then_br extra_preds (rec_depth + 1)
+        when br.then_br == tc.pool.term_true.
+            return provePredRec tc env depth br.cond extra_preds (rec_depth + 1)
+                or provePredRec tc env depth br.else_br extra_preds (rec_depth + 1)
+        return false
+
+    oa = tc.pool.asOpApp p orelse return false
+
+    when oa.op == .not and oa.args.len == 1.
+        inner = nbe/whnf tc env depth oa.args[0]
+        when tc.pool.asOpApp inner is val ioa, ioa.args.len == 2, negateCmpOp ioa.op is val nop.
+            neg_pred = tc.pool.makeOpApp nop ioa.args[0 ..< 2]
+            return provePredRec tc env depth neg_pred extra_preds (rec_depth + 1)
+        return false
+
+    ;; Arithmetic comparison via direct interval evaluation + affine-difference cancellation
+    when oa.args.len == 2 and isCmpOp oa.op.
+        iv0_opt = evalExprInterval tc env depth oa.args[0] extra_preds 0
+        iv1_opt = evalExprInterval tc env depth oa.args[1] extra_preds 0
+        when iv0_opt is val iv0, iv1_opt is val iv1.
+            when cmpIntervals oa.op iv0 iv1. return true
+        when tryProveLinearDiff tc env depth oa.op oa.args[0] oa.args[1] extra_preds.
+            return true
+    false
+
+;;; Proves whether a compile-time `Bool` predicate `pred` is soundly entailed by variable types,
+;;; `tc.active_predicates`, and optional extra row assumptions `extra_preds`.
+public proveBoolPredicateWithExtra = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    pred: ids/TermId
+    extra_preds: ptr $Rep slice ids/TermId
+-> Bool with [
+    /mem/Read Rep
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    provePredRec tc env depth pred extra_preds 0
+
+;;; Proves whether a compile-time `Bool` predicate `pred` is soundly entailed by variable types
+;;; and `tc.active_predicates`.
+public proveBoolPredicate = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    pred: ids/TermId
+-> Bool with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    empty = /mem/emptySlice 'Constant ids/TermId
+    provePredRec tc env depth pred empty 0

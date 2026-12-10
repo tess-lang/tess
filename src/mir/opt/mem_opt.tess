@@ -1,0 +1,702 @@
+;;; MIR Pass 4: Multi-memory-aware local load/store forwarding & dead-store elimination
+
+mids = ../ids
+minst = ../inst
+mmod = ../module
+optu = ~/mir/opt/util
+
+private BaseRef = union [/attr/tagged] {
+    .inst: mids/InstId
+    .imm_local: mids/LocalId
+    .slot: mids/StackSlotId
+    .global: mids/GlobalId
+}
+
+private baseRefEql = fun a: BaseRef, b: BaseRef -> Bool.
+    match a.
+        .inst x => match b. .inst y => x == y; _ => false
+        .imm_local x => match b. .imm_local y => x == y; _ => false
+        .slot x => match b. .slot y => x == y; _ => false
+        .global x => match b. .global y => x == y; _ => false
+
+private baseRefDisjoint = fun a: BaseRef, b: BaseRef -> Bool.
+    match a.
+        .slot x => match b.
+            .slot y => x != y
+            .global _ => true
+            _ => false
+        .global x => match b.
+            .global y => x != y
+            .slot _ => true
+            _ => false
+        _ => false
+
+private PtrKey = struct {
+    .memory: mids/MemoryId = mids/MemoryId.fromUSize 0
+    .base: BaseRef = .inst mids/InstId.invalid
+    .offset: U32 = 0
+}
+
+private MemEntry = struct {
+    .key: PtrKey = PtrKey{}
+    .ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .val: mids/InstId = mids/InstId.invalid
+    .unobserved_store: opt mids/InstId = null
+}
+
+private EvEntry = struct {
+    .global: mids/GlobalId = mids/GlobalId.invalid
+    .val: mids/InstId = mids/InstId.invalid
+}
+
+private decomposePtr = fun
+    insts: ptr $Ri slice minst/MirInst
+    local_written: ptr $Rw slice Bool
+    subst: ptr $Rs slice mids/InstId
+    ptr_id: mids/InstId
+    memory: mids/MemoryId
+-> PtrKey with [/mem/Read Ri, /mem/Read Rw, /mem/Read Rs].
+    cur = local optu/resolveSubst subst ptr_id
+    off = local U32 0
+    guard = local USize 0
+    while guard < 16.
+        match insts[cur.toUSize ()].op.
+            .ptr_offset po => when po.memory == memory.
+                sum64 = U64 off + U64 po.byte_offset
+                when sum64 <= 0xFFFFFFFF.
+                    off <- /instr/castWrap U32 sum64
+                    cur <- optu/resolveSubst subst po.base
+                    guard <- guard + 1
+                    continue
+            .cast c => when c.kind == .bitcast.
+                cur <- optu/resolveSubst subst c.val
+                guard <- guard + 1
+                continue
+            _ => ()
+        break
+    base_ref : BaseRef = match insts[cur.toUSize ()].op.
+        .slot_addr sid => .slot sid
+        .global_addr gid => .global gid
+        .local_get lid => if not local_written[lid.toUSize ()]. .imm_local lid else .inst cur
+        _ => .inst cur
+    PtrKey{ .memory = memory, .base = base_ref, .offset = off }
+
+private swapRemoveMemEntry = fun list: ptr $Rl (/mem/ArrayList $Re MemEntry), idx: USize -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite Re].
+        n = list.len ()
+        s = list.slice ()
+        when idx + 1 < n. s[idx] <- s[n - 1]
+        list.truncate (n - 1)
+
+private swapRemoveEvEntry = fun list: ptr $Rl (/mem/ArrayList $Re EvEntry), idx: USize -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite Re].
+        n = list.len ()
+        s = list.slice ()
+        when idx + 1 < n. s[idx] <- s[n - 1]
+        list.truncate (n - 1)
+
+private isEvSlotGlobal = fun m: ptr $Rmod (mmod/MirModule $Rm), gid: mids/GlobalId -> Bool
+    with [/mem/Read Rmod, /mem/Read Rm].
+        (m.getGlobal gid).ev_slot != null
+
+private isEvNodeBase = fun ev_node_slot: ptr $Rn slice Bool, b: BaseRef -> Bool
+    with [/mem/Read Rn].
+        match b.
+            .slot sid => ev_node_slot[sid.toUSize ()]
+            _ => false
+
+private computeEvNodeSlots = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+-> /mem/ArrayList Re Bool with [
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ns = body.stack_slots.len ()
+    res = local (/mem/ArrayList Re Bool).empty
+    when ns == 0. return res
+    res.ensureCapacity ns
+    si0 = local USize 0
+    while si0 < ns.
+        res.append false
+        si0 <- si0 + 1
+
+    n = body.insts.len ()
+    insts = body.insts.slice ()
+
+    ;; Map each instruction that derives a pointer from a StackSlot to that StackSlotId
+    src_slot_buf = local (/mem/ArrayList Re (opt mids/StackSlotId)).empty
+    defer src_slot_buf.deinit ()
+    src_slot_buf.ensureCapacity n
+    i0 = local USize 0
+    while i0 < n.
+        src_slot_buf.append null
+        i0 <- i0 + 1
+    src_slot = src_slot_buf.slice ()
+
+    ;; Two-pass propagation handles structured regions where defs precede uses in index order
+    has_any = local false
+    i1 = local USize 0
+    while i1 < n.
+        match insts[i1].op.
+            .slot_addr sid => do
+                src_slot[i1] <- sid
+                has_any <- true
+            .ptr_offset po => src_slot[i1] <- src_slot[po.base.toUSize ()]
+            .cast c => when c.kind == .bitcast. src_slot[i1] <- src_slot[c.val.toUSize ()]
+            _ => ()
+        i1 <- i1 + 1
+    unless has_any. return res
+
+    used_in_ev_set = local (/mem/ArrayList Re Bool).empty
+    defer used_in_ev_set.deinit ()
+    escaped_bad = local (/mem/ArrayList Re Bool).empty
+    defer escaped_bad.deinit ()
+    used_in_ev_set.ensureCapacity ns
+    escaped_bad.ensureCapacity ns
+    si1 = local USize 0
+    while si1 < ns.
+        used_in_ev_set.append false
+        escaped_bad.append false
+        si1 <- si1 + 1
+    ev_set_sl = used_in_ev_set.slice ()
+    bad_sl = escaped_bad.slice ()
+
+    i2 = local USize 0
+    while i2 < n.
+        op = insts[i2].op
+        match op.
+            .ptr_offset _ | .load _ => ()
+            .cast c => unless c.kind == .bitcast.
+                when src_slot[c.val.toUSize ()] is val sid. bad_sl[sid.toUSize ()] <- true
+            .store st => do
+                ;; Storing INTO the EvNode slot is allowed; storing the slot's address as a VALUE escapes it
+                when src_slot[st.val.toUSize ()] is val sid. bad_sl[sid.toUSize ()] <- true
+            .global_set gs => do
+                when src_slot[gs.val.toUSize ()] is val sid.
+                    if isEvSlotGlobal m gs.global.
+                        ev_set_sl[sid.toUSize ()] <- true
+                    else
+                        bad_sl[sid.toUSize ()] <- true
+            _ => optu/visitOpInsts body op (fun op_id.
+                when src_slot[op_id.toUSize ()] is val sid.
+                    bad_sl[sid.toUSize ()] <- true)
+        i2 <- i2 + 1
+
+    rsl = res.slice ()
+    si2 = local USize 0
+    while si2 < ns.
+        rsl[si2] <- ev_set_sl[si2] and not bad_sl[si2]
+        si2 <- si2 + 1
+    res
+
+private regionWritesEvOrSlot = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    local_written: ptr $Rw slice Bool
+    subst: ptr $Rs slice mids/InstId
+    rid: mids/RegionId
+    ev_written: ptr $Re1 (/mem/ArrayList $Re2 mids/GlobalId)
+    slot_written: ptr Re1 (/mem/ArrayList Re2 mids/StackSlotId)
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/Read Rw
+    /mem/Read Rs
+    /mem/ReadWrite Re1
+    /mem/ReadWrite Re2
+    /mem/Alloc Re2
+    /ctrl/Err
+].
+    insts = body.insts.slice ()
+    rxs = body.getRegionInsts body.regions[rid.toUSize ()]
+    i = local USize 0
+    while i < rxs.len.
+        match insts[rxs[i].toUSize ()].op.
+            .global_set gs => when isEvSlotGlobal m gs.global.
+                ev_written.append gs.global
+            .store st => do
+                key = decomposePtr insts local_written subst st.ptr_val st.memory
+                when key.base is .slot sid. slot_written.append sid
+            .block b => regionWritesEvOrSlot m body local_written subst b.body ev_written slot_written
+            .loop_expr l => regionWritesEvOrSlot m body local_written subst l.body ev_written slot_written
+            .if_expr ie => do
+                regionWritesEvOrSlot m body local_written subst ie.then_region ev_written slot_written
+                when ie.else_region is val er. regionWritesEvOrSlot m body local_written subst er ev_written slot_written
+            .switch_int sw => do
+                cs = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cs.len.
+                    regionWritesEvOrSlot m body local_written subst cs[ci].body ev_written slot_written
+                    ci <- ci + 1
+                regionWritesEvOrSlot m body local_written subst sw.default_region ev_written slot_written
+            .try_table tt => regionWritesEvOrSlot m body local_written subst tt.body ev_written slot_written
+            _ => ()
+        i <- i + 1
+
+private sliceHasGlobal = fun s: ptr $R slice mids/GlobalId, g: mids/GlobalId -> Bool with [/mem/Read R].
+    i = local USize 0
+    while i < s.len.
+        when s[i] == g. return true
+        i <- i + 1
+    false
+
+private sliceHasSlot = fun s: ptr $R slice mids/StackSlotId, sid: mids/StackSlotId -> Bool with [/mem/Read R].
+    i = local USize 0
+    while i < s.len.
+        when s[i] == sid. return true
+        i <- i + 1
+    false
+
+private clearMutableKnown = fun
+    known: ptr $Rk (/mem/ArrayList $Re MemEntry)
+    ev_node_slot: ptr $Rn slice Bool
+-> () with [/mem/ReadWrite Rk, /mem/ReadWrite Re, /mem/Read Rn].
+    ei = local USize 0
+    while ei < known.len ().
+        ks = known.slice ()
+        if isEvNodeBase ev_node_slot ks[ei].key.base.
+            ks[ei].unobserved_store <- null
+            ei <- ei + 1
+        else
+            swapRemoveMemEntry known ei
+
+private copyInheritableMem = fun
+    src: ptr $Rs slice MemEntry
+    dst: ptr $Rd (/mem/ArrayList $Re MemEntry)
+    ev_node_slot: ptr $Rn slice Bool
+    written_slots: opt (ptr $Rws slice mids/StackSlotId)
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /mem/Read Rn
+    /mem/Read Rws
+    /ctrl/Err
+].
+    i = local USize 0
+    while i < src.len.
+        e = src[i]
+        when e.key.base is .slot sid, ev_node_slot[sid.toUSize ()].
+            skip = match written_slots.
+                val ws => sliceHasSlot ws sid
+                null => false
+            unless skip.
+                dst.append MemEntry{
+                    .key = e.key
+                    .ty = e.ty
+                    .val = e.val
+                    .unobserved_store = null
+                }
+        i <- i + 1
+
+private copyInheritableEv = fun
+    src: ptr $Rs slice EvEntry
+    dst: ptr $Rd (/mem/ArrayList $Re EvEntry)
+    written_globals: opt (ptr $Rwg slice mids/GlobalId)
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /mem/Read Rwg
+    /ctrl/Err
+].
+    i = local USize 0
+    while i < src.len.
+        e = src[i]
+        skip = match written_globals.
+            val wg => sliceHasGlobal wg e.global
+            null => false
+        unless skip.
+            dst.append e
+        i <- i + 1
+
+private visitRegion = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    local_written: ptr $Rw slice Bool
+    ev_node_slot: ptr $Rn slice Bool
+    subst: ptr $Rs slice mids/InstId
+    keep: ptr $Rk slice Bool
+    changed: ptr $Rc Bool
+    inh_mem: ptr $Rim slice MemEntry
+    inh_ev: ptr $Rie slice EvEntry
+    rid: mids/RegionId
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/Read Rw
+    /mem/Read Rn
+    /mem/Read Rim
+    /mem/Read Rie
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rk
+    /mem/ReadWrite Rc
+    /mem/Read Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    known = local (/mem/ArrayList Re MemEntry).empty
+    defer known.deinit ()
+    known.appendSlice inh_mem
+    ev_known = local (/mem/ArrayList Re EvEntry).empty
+    defer ev_known.deinit ()
+    ev_known.appendSlice inh_ev
+
+    insts = body.insts.slice ()
+    reg = body.regions[rid.toUSize ()]
+    rxs = body.getRegionInsts reg
+    k = local USize 0
+    while k < rxs.len.
+        iid = rxs[k]
+        idx = iid.toUSize ()
+        inst = insts[idx]
+
+        match inst.op.
+            .global_get gid => if isEvSlotGlobal m gid.
+                es = ev_known.slice ()
+                found = local (opt mids/InstId) null
+                ei = local USize 0
+                while ei < es.len.
+                    when es[ei].global == gid.
+                        found <- es[ei].val
+                        break
+                    ei <- ei + 1
+                if found is val fv.
+                    subst[idx] <- optu/resolveSubst subst fv
+                    keep[idx] <- false
+                    changed.* <- true
+                else
+                    ev_known.append EvEntry{ .global = gid, .val = iid }
+            else
+                ;; non-evidence `.global_get` reads the global's memory slot; forward
+                ;; exact known stores and mark all may-aliasing unobserved stores as observed!
+                g = m.getGlobal gid
+                gkey = PtrKey{ .memory = g.memory, .base = .global gid, .offset = 0 }
+                ks = known.slice ()
+                forwarded = local false
+                ki = local USize 0
+                while ki < ks.len.
+                    when
+                        ks[ki].key.memory == gkey.memory
+                        ks[ki].key.offset == 0
+                        baseRefEql ks[ki].key.base gkey.base
+                        ks[ki].ty == inst.ty
+                    .
+                        subst[idx] <- optu/resolveSubst subst ks[ki].val
+                        keep[idx] <- false
+                        changed.* <- true
+                        forwarded <- true
+                        break
+                    ki <- ki + 1
+                unless forwarded.
+                    ki2 = local USize 0
+                    while ki2 < ks.len.
+                        when
+                            ks[ki2].key.memory == gkey.memory
+                            not baseRefDisjoint ks[ki2].key.base gkey.base
+                        .
+                            ks[ki2].unobserved_store <- null
+                        ki2 <- ki2 + 1
+
+            .global_set gs => do
+                if isEvSlotGlobal m gs.global.
+                    v = optu/resolveSubst subst gs.val
+                    es = ev_known.slice ()
+                    updated = local false
+                    ei = local USize 0
+                    while ei < es.len.
+                        when es[ei].global == gs.global.
+                            es[ei].val <- v
+                            updated <- true
+                            break
+                        ei <- ei + 1
+                    unless updated.
+                        ev_known.append EvEntry{ .global = gs.global, .val = v }
+                    ;; Mark EvNode stores as observed (callees may now read through TLS)
+                    ks = known.slice ()
+                    ki = local USize 0
+                    while ki < ks.len.
+                        when isEvNodeBase ev_node_slot ks[ki].key.base.
+                            ks[ki].unobserved_store <- null
+                        ki <- ki + 1
+                else
+                    clearMutableKnown @known ev_node_slot
+
+            .load ld => do
+                key = decomposePtr insts local_written subst ld.ptr_val ld.memory
+                found_init : opt USize = null
+                found_idx = local found_init
+                ks = known.slice ()
+                ei = local USize 0
+                while ei < ks.len.
+                    when ks[ei].key.memory == key.memory.
+                        if
+                            baseRefEql ks[ei].key.base key.base
+                            ks[ei].key.offset == key.offset
+                            ks[ei].ty == inst.ty
+                        .
+                            found_idx <- ei
+                            break
+                        else when not baseRefDisjoint ks[ei].key.base key.base.
+                            ks[ei].unobserved_store <- null
+                    ei <- ei + 1
+                if found_idx is val fi.
+                    subst[idx] <- optu/resolveSubst subst ks[fi].val
+                    keep[idx] <- false
+                    changed.* <- true
+                else
+                    known.append MemEntry{
+                        .key = key
+                        .ty = inst.ty
+                        .val = iid
+                        .unobserved_store = null
+                    }
+
+            .store st => do
+                key = decomposePtr insts local_written subst st.ptr_val st.memory
+                val_id = optu/resolveSubst subst st.val
+                val_ty = insts[val_id.toUSize ()].ty
+
+                updated = local false
+                ei = local USize 0
+                while ei < known.len ().
+                    ks = known.slice ()
+                    if ks[ei].key.memory != key.memory.
+                        ei <- ei + 1
+                    else if baseRefEql ks[ei].key.base key.base and ks[ei].key.offset == key.offset and ks[ei].ty == val_ty.
+                        when ks[ei].unobserved_store is val prev_st.
+                            keep[prev_st.toUSize ()] <- false
+                            changed.* <- true
+                        ks[ei].val <- val_id
+                        ks[ei].unobserved_store <- iid
+                        updated <- true
+                        ei <- ei + 1
+                    else if baseRefDisjoint ks[ei].key.base key.base.
+                        ei <- ei + 1
+                    else
+                        swapRemoveMemEntry @known ei
+                unless updated.
+                    known.append MemEntry{
+                        .key = key
+                        .ty = val_ty
+                        .val = val_id
+                        .unobserved_store = iid
+                    }
+
+            .store_bits sb => do
+                ei = local USize 0
+                while ei < known.len ().
+                    ks = known.slice ()
+                    if
+                        ks[ei].key.memory == sb.memory
+                        not isEvNodeBase ev_node_slot ks[ei].key.base
+                    .
+                        swapRemoveMemEntry @known ei
+                    else
+                        ks[ei].unobserved_store <- null
+                        ei <- ei + 1
+
+            .load_bits _ => do
+                ks = known.slice ()
+                ei = local USize 0
+                while ei < ks.len.
+                    ks[ei].unobserved_store <- null
+                    ei <- ei + 1
+
+            .mem_copy mc => do
+                ei = local USize 0
+                while ei < known.len ().
+                    ks = known.slice ()
+                    if
+                        ks[ei].key.memory == mc.dst_memory
+                        not isEvNodeBase ev_node_slot ks[ei].key.base
+                    .
+                        swapRemoveMemEntry @known ei
+                    else
+                        ks[ei].unobserved_store <- null
+                        ei <- ei + 1
+
+            .mem_fill mf => do
+                ei = local USize 0
+                while ei < known.len ().
+                    ks = known.slice ()
+                    if
+                        ks[ei].key.memory == mf.memory
+                        not isEvNodeBase ev_node_slot ks[ei].key.base
+                    .
+                        swapRemoveMemEntry @known ei
+                    else
+                        ks[ei].unobserved_store <- null
+                        ei <- ei + 1
+
+            .block b => do
+                child_mem = local (/mem/ArrayList Re MemEntry).empty
+                defer child_mem.deinit ()
+                child_ev = local (/mem/ArrayList Re EvEntry).empty
+                defer child_ev.deinit ()
+                no_s : opt (ptr Re slice mids/StackSlotId) = null
+                no_g : opt (ptr Re slice mids/GlobalId) = null
+                copyInheritableMem (known.slice ()) @child_mem ev_node_slot no_s
+                copyInheritableEv (ev_known.slice ()) @child_ev no_g
+                clearMutableKnown @known ev_node_slot
+                visitRegion Re m body local_written ev_node_slot subst keep changed (child_mem.slice ()) (child_ev.slice ()) b.body
+                ev_known.clear ()
+                known.clear ()
+            .loop_expr l => do
+                ev_w = local (/mem/ArrayList Re mids/GlobalId).empty
+                defer ev_w.deinit ()
+                sl_w = local (/mem/ArrayList Re mids/StackSlotId).empty
+                defer sl_w.deinit ()
+                regionWritesEvOrSlot m body local_written subst l.body @ev_w @sl_w
+                child_mem = local (/mem/ArrayList Re MemEntry).empty
+                defer child_mem.deinit ()
+                child_ev = local (/mem/ArrayList Re EvEntry).empty
+                defer child_ev.deinit ()
+                copyInheritableMem (known.slice ()) @child_mem ev_node_slot (sl_w.slice ())
+                copyInheritableEv (ev_known.slice ()) @child_ev (ev_w.slice ())
+                clearMutableKnown @known ev_node_slot
+                visitRegion Re m body local_written ev_node_slot subst keep changed (child_mem.slice ()) (child_ev.slice ()) l.body
+                ;; Ev entries not written in loop remain valid after loop
+                evi = local USize 0
+                while evi < ev_known.len ().
+                    if sliceHasGlobal (ev_w.slice ()) ev_known[evi].global.
+                        swapRemoveEvEntry @ev_known evi
+                    else
+                        evi <- evi + 1
+                known.clear ()
+            .if_expr ie => do
+                child_mem = local (/mem/ArrayList Re MemEntry).empty
+                defer child_mem.deinit ()
+                child_ev = local (/mem/ArrayList Re EvEntry).empty
+                defer child_ev.deinit ()
+                no_s : opt (ptr Re slice mids/StackSlotId) = null
+                no_g : opt (ptr Re slice mids/GlobalId) = null
+                copyInheritableMem (known.slice ()) @child_mem ev_node_slot no_s
+                copyInheritableEv (ev_known.slice ()) @child_ev no_g
+                clearMutableKnown @known ev_node_slot
+                visitRegion Re m body local_written ev_node_slot subst keep changed (child_mem.slice ()) (child_ev.slice ()) ie.then_region
+                when ie.else_region is val er.
+                    visitRegion Re m body local_written ev_node_slot subst keep changed (child_mem.slice ()) (child_ev.slice ()) er
+                ev_known.clear ()
+                known.clear ()
+            .switch_int sw => do
+                child_mem = local (/mem/ArrayList Re MemEntry).empty
+                defer child_mem.deinit ()
+                child_ev = local (/mem/ArrayList Re EvEntry).empty
+                defer child_ev.deinit ()
+                no_s : opt (ptr Re slice mids/StackSlotId) = null
+                no_g : opt (ptr Re slice mids/GlobalId) = null
+                copyInheritableMem (known.slice ()) @child_mem ev_node_slot no_s
+                copyInheritableEv (ev_known.slice ()) @child_ev no_g
+                clearMutableKnown @known ev_node_slot
+                cs = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cs.len.
+                    visitRegion Re m body local_written ev_node_slot subst keep changed (child_mem.slice ()) (child_ev.slice ()) cs[ci].body
+                    ci <- ci + 1
+                visitRegion Re m body local_written ev_node_slot subst keep changed (child_mem.slice ()) (child_ev.slice ()) sw.default_region
+                ev_known.clear ()
+                known.clear ()
+            .try_table tt => do
+                child_mem = local (/mem/ArrayList Re MemEntry).empty
+                defer child_mem.deinit ()
+                child_ev = local (/mem/ArrayList Re EvEntry).empty
+                defer child_ev.deinit ()
+                no_s : opt (ptr Re slice mids/StackSlotId) = null
+                no_g : opt (ptr Re slice mids/GlobalId) = null
+                copyInheritableMem (known.slice ()) @child_mem ev_node_slot no_s
+                copyInheritableEv (ev_known.slice ()) @child_ev no_g
+                clearMutableKnown @known ev_node_slot
+                visitRegion Re m body local_written ev_node_slot subst keep changed (child_mem.slice ()) (child_ev.slice ()) tt.body
+                ev_known.clear ()
+                known.clear ()
+
+            .call_direct _ | .call_closure _ | .call_indirect _ | .effect_suspend _ | .cont_resume _ | .cont_resume_throw _ =>
+                ;; TLS evidence heads (`ev_known`) and read-only `EvNode` slots survive across calls
+                clearMutableKnown @known ev_node_slot
+
+            .throw _ | .throw_ref _ | .trap | .br _ | .br_if _ | .ret _ => do
+                known.clear ()
+                ev_known.clear ()
+
+            _ => do
+                eff = optu/instEffects m body inst
+                when eff.may_throw or eff.may_trap.
+                    ks = known.slice ()
+                    ei = local USize 0
+                    while ei < ks.len.
+                        ks[ei].unobserved_store <- null
+                        ei <- ei + 1
+        k <- k + 1
+
+public runFn = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n = body.insts.len ()
+    when n == 0. return false
+
+    subst_buf = local (/mem/ArrayList Re mids/InstId).empty
+    defer subst_buf.deinit ()
+    keep_buf = local (/mem/ArrayList Re Bool).empty
+    defer keep_buf.deinit ()
+    i0 = local USize 0
+    while i0 < n.
+        subst_buf.append (mids/InstId.fromUSize i0)
+        keep_buf.append true
+        i0 <- i0 + 1
+
+    lw_buf = local (/mem/ArrayList Re Bool).empty
+    defer lw_buf.deinit ()
+    nl = body.locals.len ()
+    li = local USize 0
+    while li < nl.
+        lw_buf.append false
+        li <- li + 1
+    lw = lw_buf.slice ()
+    insts = body.insts.slice ()
+    ii = local USize 0
+    while ii < n.
+        when insts[ii].op is .local_set ls. lw[ls.local_id.toUSize ()] <- true
+        ii <- ii + 1
+    lbls = body.labels.slice ()
+    lbi = local USize 0
+    while lbi < lbls.len.
+        when lbls[lbi].catch_payload_local is val l. lw[l.toUSize ()] <- true
+        when lbls[lbi].catch_exn_local is val l. lw[l.toUSize ()] <- true
+        when lbls[lbi].resume_cont_local is val l. lw[l.toUSize ()] <- true
+        lbi <- lbi + 1
+
+    ev_node_buf = local computeEvNodeSlots Re m body
+    defer ev_node_buf.deinit ()
+
+    empty_mem = /mem/emptySlice 'Constant MemEntry
+    empty_ev = /mem/emptySlice 'Constant EvEntry
+    changed = local false
+    visitRegion Re m body lw (ev_node_buf.slice ()) (subst_buf.slice ()) (keep_buf.slice ()) @changed empty_mem empty_ev body.entry
+
+    unless changed. return false
+
+    new_body = optu/compactBody Re body (keep_buf.slice ()) (subst_buf.slice ())
+    optu/replaceBody body new_body
+    true

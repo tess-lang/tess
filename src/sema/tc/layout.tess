@@ -1,0 +1,1439 @@
+;;; Target-aware type layout, field bit-offsets, portability, and bit-exact layout hashing
+
+ids = ~/core/ids
+tgt = ~/core/target
+iop = ~/ir/op
+tm = ~/ir/term
+intern = ~/ir/intern
+sem = ~/sema/tc/sem
+sl = ~/sema/tc/slots
+lh = ~/sema/tc/layout_hash
+nbe = ~/sema/tc/nbe
+
+public LayoutPackMode = enum {
+    .standard
+    .std140
+    .scalar
+}
+
+private bitWidthU256 = fun u: U256 -> U32.
+    when u == 0. return 0
+    w3 = /instr/castWrap U64 (u bshr 192)
+    when w3 != 0. return 256 - /instr/castWrap U32 (/instr/clz U64 w3)
+    w2 = /instr/castWrap U64 (u bshr 128)
+    when w2 != 0. return 192 - /instr/castWrap U32 (/instr/clz U64 w2)
+    w1 = /instr/castWrap U64 (u bshr 64)
+    when w1 != 0. return 128 - /instr/castWrap U32 (/instr/clz U64 w1)
+    w0 = /instr/castWrap U64 u
+    64 - /instr/castWrap U32 (/instr/clz U64 w0)
+
+private computeRangeIntBits = fun lo_v: I256, hi_v: I256 -> U32.
+    if lo_v >= 0.
+        when hi_v == 0. return 1
+        bitWidthU256 (/instr/castWrap U256 hi_v)
+    else
+        neg_inv = /instr/castWrap U256 (bnot lo_v)
+        neg_bits = bitWidthU256 neg_inv
+        pos_bits = if hi_v <= 0. U32 0 else bitWidthU256 (/instr/castWrap U256 hi_v)
+        1 + (if neg_bits >= pos_bits. neg_bits else pos_bits)
+
+public OptionalRepr = enum {
+    .null_pointer_niche
+    .tagged
+}
+
+public OptionalLayout = struct {
+    .layout: iop/Layout = iop/Layout{}
+    .payload_layout: iop/Layout = iop/Layout{}
+    .repr: OptionalRepr = .tagged
+    .tag_byte_offset: opt U64 = null
+    .payload_byte_offset: U64 = 0
+}
+
+public HostAttr = struct {
+    .bit_offset: U32 = 0
+    .host_size: U32 = 0
+}
+
+public WhnfFn = fun Rd: Region, Rdb: Region, Re: Region, Rt: Region -> Type.
+    fun ptr Rt (sl/Tc Rd Rdb Re Rt), sem/Env, U32, ids/TermId -> ids/TermId
+        with [
+            /mem/ReadWrite Rt
+            /mem/ReadWrite Rdb
+            /mem/ReadWrite Rdb
+            /mem/ReadWrite Rd
+            /mem/Alloc Rd
+            /mem/ReadWrite Re
+            /mem/Alloc Re
+            /ctrl/Err
+        ]
+
+private divCeilU64 = fun a: U64, b: U64 -> U64.
+    if a == 0. U64 0 else (a + b - 1) / b
+
+private alignFwdU64 = fun v: U64, al: U64 -> U64.
+    when al <= 1. return v
+    rem = v % al
+    if rem == 0. v else v + (al - rem)
+
+private log2CeilU32 = fun n: U32 -> U64.
+    when n <= 1. return 0
+    v = local n - 1
+    bits = local U64 0
+    while v > 0.
+        v <- v bshr 1
+        bits <- bits + 1
+    bits
+
+private alignFromBytes = fun bytes: U64 -> iop/Alignment.
+    iop/Alignment.fromByteUnits bytes orelse iop/Alignment.one
+
+private scalarAlign = fun dl: tgt/DataLayout, bytes: U64 -> iop/Alignment.
+    alignFromBytes (U64 (tgt/scalarAlignment dl bytes))
+
+private vectorAlign = fun dl: tgt/DataLayout, bytes: U64 -> iop/Alignment.
+    alignFromBytes (U64 (tgt/vectorAlignment dl bytes))
+
+public AttrPair = struct {
+    .key: ids/NameId = tm/invalid_name
+    .val: ids/TermId = ids/TermId.invalid
+}
+
+public getAttrPair = fun pool: ptr $Rp (intern/TermPool $Rd), t: ids/TermId -> opt AttrPair
+    with [/mem/Read Rp, /mem/Read Rd].
+        ba = pool.asBuiltinApp t orelse return null
+        when ba.builtin != .attr or ba.args.len != 2. return null
+        kn = pool.asIdent ba.args[0] orelse return null
+        AttrPair{ .key = kn, .val = ba.args[1] }
+
+public getAttr = fun pool: ptr $Rp (intern/TermPool $Rd), interner: ptr $Ri (/mem/StringInterner Rd), row_id: ids/TermId, key_str: ptr 'Constant slice U8 -> opt ids/TermId
+    with [/mem/Read Rp, /mem/Read Ri, /mem/Read Rd].
+        match pool.getNode row_id.
+            .row rd => do
+                es = pool.setSlice rd.elements
+                i = local USize 0
+                while i < es.len.
+                    when getAttrPair pool es[i] is val ap.
+                        when /str/eql (interner.get ap.key) key_str. return ap.val
+                    i <- i + 1
+                null
+            _ => null
+
+public isAutoEnumerant = fun pool: ptr $Rp (intern/TermPool $Rd), interner: ptr $Ri (/mem/StringInterner Rd), t: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Ri, /mem/Read Rd].
+        ba = pool.asBuiltinApp t orelse return false
+        when ba.builtin != .enumerant or ba.args.len != 1. return false
+        nm = pool.asIdent ba.args[0] orelse return false
+        /str/eql (interner.get nm) "auto"
+
+public resolveAlignAttr = fun pool: ptr $Rp (intern/TermPool $Rd), interner: ptr $Ri (/mem/StringInterner Rd), v: ids/TermId -> opt iop/Alignment
+    with [/mem/Read Rp, /mem/Read Ri, /mem/Read Rd].
+        match pool.getNode v.
+            .alignment a => a
+            .int_val idx => do
+                iv = pool.getInt idx
+                when iv < 1 or iv > I256 0x40000000. return null
+                iop/Alignment.fromByteUnits (/instr/castWrap U64 iv)
+            _ => do
+                ;; `.page` enumerant -> 4096 bytes
+                ba = pool.asBuiltinApp v orelse return null
+                when ba.builtin == .enumerant and ba.args.len == 1.
+                    when pool.asIdent ba.args[0] is val nm.
+                        when /str/eql (interner.get nm) "page".
+                            return iop/Alignment.fromByteUnits 4096
+                null
+
+public resolveBitSizeAttr = fun pool: ptr $Rp (intern/TermPool $Rd), v: ids/TermId -> opt U16
+    with [/mem/Read Rp, /mem/Read Rd].
+        iv = pool.asInt v orelse return null
+        when iv < 1 or iv > 64. return null
+        /instr/castWrap U16 iv
+
+public resolveHostAttr = fun pool: ptr $Rp (intern/TermPool $Rd), v: ids/TermId -> opt HostAttr
+    with [/mem/Read Rp, /mem/Read Rd].
+        xs = pool.arraySlice v
+        when xs.len != 2. return null
+        bo = pool.asInt xs[0] orelse return null
+        hs = pool.asInt xs[1] orelse return null
+        when bo < 0 or hs < 1 or hs > 32. return null
+        HostAttr{ .bit_offset = /instr/castWrap U32 bo, .host_size = /instr/castWrap U32 hs }
+
+private isUnsizedType = fun pool: ptr $Rp (intern/TermPool $Rd), t: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        ba = pool.asBuiltinApp t orelse return false
+        match ba.builtin.
+            .slice | .buffer | .opaque_ty => true
+            _ => false
+
+public isBitpackedCompatible = fun pool: ptr $Rp (intern/TermPool $Rd), t: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        match pool.getNode t.
+            .newtype_val idx => isBitpackedCompatible pool (pool.getNewtype idx).body
+            .fix fx => match pool.getNode fx.group.
+                .rec_group rg => do
+                    bods = pool.getArgs rg.bodies
+                    when USize fx.index < bods.len.
+                        return isBitpackedCompatible pool bods[USize fx.index]
+                    false
+                _ => false
+            _ => do
+                ba = pool.asBuiltinApp t orelse return false
+                match ba.builtin.
+                    .bool_ty | .bit_int | .bit_float | .enum_ty | .unit | .never => true
+                    .ptr => do
+                        when ba.args.len != 3. return false
+                        match pool.asBuiltinApp ba.args[2].
+                            val pb => pb.builtin != .slice
+                            null => true
+                    .optional => do
+                        when ba.args.len != 1. return false
+                        ;; Only null-pointer-niche optionals (`opt ptr ...` thin ptr) are bitpacked-compatible
+                        match pool.asBuiltinApp ba.args[0].
+                            val pb => pb.builtin == .ptr and pb.args.len == 3 and (match pool.asBuiltinApp pb.args[2].
+                                val pt => pt.builtin != .slice
+                                null => true)
+                            null => false
+                    .struct_ty => do
+                        when ba.args.len < 2. return false
+                        ;; Nested struct must itself be `/attr/bitpacked` (or empty ZST)
+                        is_empty = match pool.getNode ba.args[1].
+                            .table td => td.keys.len == 0 and td.splice_count == 0
+                            _ => false
+                        when is_empty. return true
+                        match pool.getNode ba.args[0].
+                            .row rd => do
+                                es = pool.setSlice rd.elements
+                                i = local USize 0
+                                while i < es.len.
+                                    when getAttrPair pool es[i] is val ap.
+                                        when ap.val == pool.term_true. return true
+                                    i <- i + 1
+                                false
+                            _ => false
+                    _ => false
+
+private isClosedValidAttrRow = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    b: iop/Builtin
+    row_id: ids/TermId
+-> Bool with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    match tc.pool.getNode row_id.
+        .row rd => do
+            when (tc.pool.setSlice rd.tails).len != 0. return false
+            es = tc.pool.setSlice rd.elements
+            seen = local (/mem/ArrayList Re ids/NameId).empty
+            defer seen.deinit ()
+            i = local USize 0
+            while i < es.len.
+                q = nbe/whnf tc env depth es[i]
+                when q == tc.pool.term_err. return false
+                ap = getAttrPair tc.pool q orelse return false
+                ks = tc.interner.get ap.key
+                allowed = match b.
+                    .ptr => /str/eql ks "align" or /str/eql ks "bitSize" or /str/eql ks "host"
+                    .slice => /str/eql ks "sentinel" or /str/eql ks "bitSize"
+                    .buffer => /str/eql ks "sentinel"
+                    .array => /str/eql ks "sentinel" or /str/eql ks "align"
+                    .vec => /str/eql ks "align"
+                    .struct_ty => /str/eql ks "bitpacked" or /str/eql ks "align" or /str/eql ks "std140" or /str/eql ks "std430" or /str/eql ks "scalar"
+                    .union_ty => /str/eql ks "tag" or /str/eql ks "align"
+                    .enum_ty => /str/eql ks "backing" or /str/eql ks "align"
+                    _ => false
+                unless allowed. return false
+                ;; duplicate check
+                si = local USize 0
+                ss = seen.slice ()
+                while si < ss.len.
+                    when ss[si] == ap.key. return false
+                    si <- si + 1
+                seen.append ap.key
+                av = nbe/whnf tc env depth ap.val
+                when av == tc.pool.term_err or av == tc.pool.term_undef. return false
+                when
+                    /str/eql ks "align"
+                    resolveAlignAttr tc.pool tc.interner av == null
+                .
+                    return false
+                when /str/eql ks "bitSize" and resolveBitSizeAttr tc.pool av == null. return false
+                when /str/eql ks "host" and resolveHostAttr tc.pool av == null. return false
+                when /str/eql ks "bitpacked" or /str/eql ks "std140" or /str/eql ks "std430" or /str/eql ks "scalar".
+                    when tc.pool.asBool av == null. return false
+                i <- i + 1
+            true
+        _ => false
+
+public synthesizeUnionTagEnum = fun pool: ptr $Rp (intern/TermPool $Rd), variants_tbl: ids/TermId -> opt ids/TermId
+    with [/mem/ReadWrite Rp, /mem/ReadWrite Rd, /mem/Alloc Rd, /ctrl/Err].
+        match pool.getNode variants_tbl.
+            .table td => do
+                when td.splice_count != 0. return null
+                ks = pool.getArgs td.keys
+                u = pool.builtinTerm .unit
+                vs = local (/mem/ArrayList Rd ids/TermId).empty
+                defer vs.deinit ()
+                i = local USize 0
+                while i < ks.len.
+                    vs.append u
+                    i <- i + 1
+                etbl = pool.makeTable ks (vs.slice ())
+                args = local (array 2 ids/TermId) [pool.term_empty_row, etbl]
+                pool.makeBuiltinApp .enum_ty args[0 ..< 2]
+            _ => null
+
+private visitedContains = fun visited: ptr $Rv slice ids/TermId, fix_id: ids/TermId -> Bool with [/mem/Read Rv].
+    i = local USize 0
+    while i < visited.len.
+        when visited[i] == fix_id. return true
+        i <- i + 1
+    false
+
+private getFixBody = fun pool: ptr $Rp (intern/TermPool $Rd), fix_id: ids/TermId -> opt ids/TermId
+    with [/mem/Read Rp, /mem/Read Rd].
+        match pool.getNode fix_id.
+            .fix fx => match pool.getNode fx.group.
+                .rec_group rg => do
+                    bods = pool.getArgs rg.bodies
+                    if USize fx.index < bods.len. bods[USize fx.index] else null
+                _ => null
+            _ => null
+
+private hasNullPointerNicheInner = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    visited: ptr $Rv slice ids/TermId
+-> Bool with [
+    /mem/Read Rv
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = nbe/whnf tc env depth ty_in
+    match tc.pool.getNode ty.
+        .fix _ => do
+            when visitedContains visited ty. return false
+            fb = getFixBody tc.pool ty orelse return false
+            match tc.pool.getNode fb.
+                .newtype_val idx => do
+                    nt = tc.pool.getNewtype idx
+                    next_v = local (/mem/ArrayList Re ids/TermId).empty
+                    defer next_v.deinit ()
+                    next_v.appendSlice visited
+                    next_v.append ty
+                    rec_env = tc.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = env.active_instances } ty
+                    return hasNullPointerNicheInner tc rec_env depth nt.body (next_v.slice ())
+                _ => return false
+        .newtype_val idx => do
+            nt = tc.pool.getNewtype idx
+            return hasNullPointerNicheInner tc env depth nt.body visited
+        _ => ()
+    ba = tc.pool.asBuiltinApp ty orelse return false
+    when ba.builtin != .ptr or ba.args.len != 3. return false
+    ;; External Wasm memories do not guarantee address-0 reservation
+    reg = nbe/whnf tc env depth ba.args[0]
+    when tc.pool.asOpApp reg is val roa.
+        when roa.op == .external_import. return false
+    ;; Narrow bitSize pointers (e.g. 16-bit offsets) use tagged optional instead of null niche
+    pattrs = nbe/whnf tc env depth ba.args[1]
+    when getAttr tc.pool tc.interner pattrs "bitSize" is val bs_val.
+        when resolveBitSizeAttr tc.pool (nbe/whnf tc env depth bs_val) is val bs.
+            when bs < tc.target.layout.ptr_bits. return false
+    pt = local nbe/whnf tc env depth ba.args[2]
+    guard = local USize 0
+    while guard < 16.
+        match tc.pool.getNode pt.
+            .newtype_val idx => do
+                pt <- nbe/whnf tc env depth (tc.pool.getNewtype idx).body
+                guard <- guard + 1
+            _ => break
+    when tc.pool.asBuiltinApp pt is val pb.
+        when pb.builtin == .slice. return false
+    true
+
+private effectiveStructFieldAlign = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    field_ty: ids/TermId
+    field_lyt: iop/Layout
+    dl: tgt/DataLayout
+    pack: LayoutPackMode
+    visited: ptr $Rv slice ids/TermId
+-> iop/Alignment with [
+    /mem/Read Rv
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when pack == .scalar.
+        when tc.pool.asBuiltinApp field_ty is val fb.
+            when fb.builtin == .vec and fb.args.len == 3.
+                when computeTypeLayoutPack tc env depth fb.args[2] dl .scalar visited is val elem_lyt.
+                    return elem_lyt.align
+        return field_lyt.align
+    when pack == .std140.
+        a16 = iop/Alignment.fromLog2 4
+        when tc.pool.asBuiltinApp field_ty is val fb.
+            when fb.builtin == .struct_ty or fb.builtin == .array.
+                return iop/Alignment.max field_lyt.align a16
+        match tc.pool.getNode field_ty.
+            .newtype_val _ => return iop/Alignment.max field_lyt.align a16
+            .fix _ => return iop/Alignment.max field_lyt.align a16
+            _ => ()
+    field_lyt.align
+
+private computeOptionalLayoutFromInner = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    inner_ty: ids/TermId
+    dl: tgt/DataLayout
+    visited: ptr $Rv slice ids/TermId
+-> opt OptionalLayout with [
+    /mem/Read Rv
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    inner_lyt = computeTypeLayoutInner tc env depth inner_ty dl visited orelse return null
+    when hasNullPointerNicheInner tc env depth inner_ty visited.
+        return OptionalLayout{
+            .layout = inner_lyt
+            .payload_layout = inner_lyt
+            .repr = .null_pointer_niche
+            .tag_byte_offset = null
+            .payload_byte_offset = 0
+        }
+    inner_bytes = divCeilU64 inner_lyt.size_bits 8
+    total_bytes = alignFwdU64 (inner_bytes + 1) (inner_lyt.align.toByteUnits ())
+    OptionalLayout{
+        .layout = iop/Layout{ .size_bits = total_bytes * 8, .align = inner_lyt.align }
+        .payload_layout = inner_lyt
+        .repr = .tagged
+        .tag_byte_offset = inner_bytes
+        .payload_byte_offset = 0
+    }
+
+private computeTypeLayoutInner = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    dl: tgt/DataLayout
+    visited: ptr $Rv slice ids/TermId
+-> opt iop/Layout with [
+    /mem/Read Rv
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    computeTypeLayoutPack tc env depth ty_in dl .standard visited
+
+private computeTypeLayoutPack = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    dl: tgt/DataLayout
+    pack: LayoutPackMode
+    visited: ptr $Rv slice ids/TermId
+-> opt iop/Layout with [
+    /mem/Read Rv
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = nbe/whnf tc env depth ty_in
+    match tc.pool.getNode ty.
+        .fix _ => do
+            when visitedContains visited ty. return null
+            fb = getFixBody tc.pool ty orelse return null
+            match tc.pool.getNode fb.
+                .newtype_val idx => do
+                    nt = tc.pool.getNewtype idx
+                    next_v = local (/mem/ArrayList Re ids/TermId).empty
+                    defer next_v.deinit ()
+                    next_v.appendSlice visited
+                    next_v.append ty
+                    rec_env = tc.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = env.active_instances } ty
+                    return computeTypeLayoutPack tc rec_env depth nt.body dl pack (next_v.slice ())
+                _ => return null
+        .newtype_val idx => do
+            nt = tc.pool.getNewtype idx
+            return computeTypeLayoutPack tc env depth nt.body dl pack visited
+        .pi _ => do
+            ptr_bytes = divCeilU64 (U64 dl.ptr_bits) 8
+            ptr_al = scalarAlign dl ptr_bytes
+            return iop/Layout{ .size_bits = U64 dl.ptr_bits * 2, .align = ptr_al }
+        _ => ()
+
+    ;; standalone builtins (`unit`, `undefined`, `never`, `bool`, `image2d`, `sampler`)
+    match tc.pool.getNode ty.
+        .builtin b => match b.
+            .unit | .undef | .never | .image2d | .sampler => return iop/Layout{ .size_bits = 0, .align = iop/Alignment.one }
+            .bool_ty => return iop/Layout{ .size_bits = 1, .align = iop/Alignment.one }
+            _ => return null
+        _ => ()
+
+    ba = tc.pool.asBuiltinApp ty orelse return null
+    match ba.builtin.
+        .unit | .undef | .never | .image2d | .sampler => iop/Layout{ .size_bits = 0, .align = iop/Alignment.one }
+        .bool_ty => iop/Layout{ .size_bits = 1, .align = iop/Alignment.one }
+        .slice | .buffer | .opaque_ty => null
+        .ptr => do
+            when ba.args.len != 3. return null
+            ptr_attrs = nbe/whnf tc env depth ba.args[1]
+            unless isClosedValidAttrRow tc env depth .ptr ptr_attrs. return null
+            ptr_bits = local dl.ptr_bits
+            when getAttr tc.pool tc.interner ptr_attrs "bitSize" is val bs_val.
+                bs = resolveBitSizeAttr tc.pool (nbe/whnf tc env depth bs_val) orelse return null
+                when bs > dl.ptr_bits. return null
+                ptr_bits <- bs
+            ptr_bytes = divCeilU64 (U64 ptr_bits) 8
+            ptr_al = scalarAlign dl ptr_bytes
+
+            pt = local nbe/whnf tc env depth ba.args[2]
+            pt_env = local env
+            guard = local USize 0
+            while guard < 16.
+                match tc.pool.getNode pt.
+                    .fix _ => do
+                        when getFixBody tc.pool pt is val fb.
+                            match tc.pool.getNode fb.
+                                .newtype_val idx => do
+                                    pt_env <- tc.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = pt_env.active_instances } pt
+                                    pt <- nbe/whnf tc pt_env depth (tc.pool.getNewtype idx).body
+                                    guard <- guard + 1
+                                    continue
+                                _ => ()
+                        break
+                    .newtype_val idx => do
+                        pt <- nbe/whnf tc pt_env depth (tc.pool.getNewtype idx).body
+                        guard <- guard + 1
+                    _ => break
+
+            when getAttr tc.pool tc.interner ptr_attrs "host" is val host_val.
+                when isUnsizedType tc.pool pt. return null
+                ha = resolveHostAttr tc.pool (nbe/whnf tc env depth host_val) orelse return null
+                when computeTypeLayoutInner tc env depth pt dl visited is val pt_lyt.
+                    when U64 ha.bit_offset + pt_lyt.size_bits > U64 ha.host_size * 8. return null
+
+            when tc.pool.asBuiltinApp pt is val pb.
+                when pb.builtin == .slice and pb.args.len == 2.
+                    sl_attrs = nbe/whnf tc env depth pb.args[0]
+                    unless isClosedValidAttrRow tc env depth .slice sl_attrs. return null
+                    len_bits = local dl.ptr_bits
+                    when getAttr tc.pool tc.interner sl_attrs "bitSize" is val lbs_val.
+                        lbs = resolveBitSizeAttr tc.pool (nbe/whnf tc env depth lbs_val) orelse return null
+                        when lbs > dl.ptr_bits. return null
+                        len_bits <- lbs
+                    len_bytes = divCeilU64 (U64 len_bits) 8
+                    len_al = scalarAlign dl len_bytes
+                    len_off = alignFwdU64 ptr_bytes (len_al.toByteUnits ())
+                    sl_al = iop/Alignment.max ptr_al len_al
+                    total_bytes = alignFwdU64 (len_off + len_bytes) (sl_al.toByteUnits ())
+                    return iop/Layout{ .size_bits = total_bytes * 8, .align = sl_al }
+
+            iop/Layout{ .size_bits = U64 ptr_bits, .align = ptr_al }
+        .bit_int => do
+            when ba.args.len < 2. return null
+            bits_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[1]) orelse return null
+            when bits_i < 0 or bits_i > 256. return null
+            bits = /instr/castWrap U64 bits_i
+            bytes = divCeilU64 bits 8
+            iop/Layout{ .size_bits = bits, .align = scalarAlign dl bytes }
+        .bit_float => do
+            when ba.args.len != 1. return null
+            bits_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[0]) orelse return null
+            when bits_i < 0 or bits_i > 256. return null
+            bits = /instr/castWrap U64 bits_i
+            bytes = divCeilU64 bits 8
+            iop/Layout{ .size_bits = bits, .align = scalarAlign dl bytes }
+        .range_int => do
+            when ba.args.len != 2. return null
+            lo_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[0]) orelse return null
+            hi_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[1]) orelse return null
+            when lo_i > hi_i. return null
+            req_bits = computeRangeIntBits lo_i hi_i
+            when req_bits > 256. return null
+            bits = U64 req_bits
+            bytes = divCeilU64 bits 8
+            iop/Layout{ .size_bits = bits, .align = scalarAlign dl bytes }
+        .range_float => do
+            when ba.args.len != 2. return null
+            iop/Layout{ .size_bits = 32, .align = scalarAlign dl 4 }
+        .array => do
+            when ba.args.len != 3. return null
+            len_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[0]) orelse return null
+            when len_i < 0 or len_i > I256 0x7FFF_FFFF_FFFF_FFFF. return null
+            len_u64 = /instr/castWrap U64 len_i
+            arr_attrs = nbe/whnf tc env depth ba.args[1]
+            unless isClosedValidAttrRow tc env depth .array arr_attrs. return null
+            elem_lyt = computeTypeLayoutPack tc env depth ba.args[2] dl pack visited orelse return null
+            extra: U64 = if getAttr tc.pool tc.interner arr_attrs "sentinel" != null. 1 else 0
+            total_elems = len_u64 + extra
+            elem_bytes = divCeilU64 elem_lyt.size_bits 8
+            stride_al = if pack == .std140.
+                iop/Alignment.max elem_lyt.align (iop/Alignment.fromLog2 4)
+            else
+                elem_lyt.align
+            elem_stride = alignFwdU64 elem_bytes (stride_al.toByteUnits ())
+            final_al = local stride_al
+            when getAttr tc.pool tc.interner arr_attrs "align" is val av.
+                ao = resolveAlignAttr tc.pool tc.interner (nbe/whnf tc env depth av) orelse return null
+                final_al <- iop/Alignment.max final_al ao
+            total_bytes = alignFwdU64 (elem_stride * total_elems) (final_al.toByteUnits ())
+            iop/Layout{ .size_bits = total_bytes * 8, .align = final_al }
+        .vec => do
+            when ba.args.len != 3. return null
+            len_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[0]) orelse return null
+            when len_i < 0 or len_i > I256 0xFFFF_FFFF. return null
+            len_u64 = /instr/castWrap U64 len_i
+            vec_attrs = nbe/whnf tc env depth ba.args[1]
+            unless isClosedValidAttrRow tc env depth .vec vec_attrs. return null
+            elem_lyt = computeTypeLayoutPack tc env depth ba.args[2] dl pack visited orelse return null
+            total_bits = len_u64 * elem_lyt.size_bits
+            vec_bytes = divCeilU64 total_bits 8
+            nat_al = if pack == .scalar. elem_lyt.align else vectorAlign dl vec_bytes
+            final_al = local nat_al
+            when getAttr tc.pool tc.interner vec_attrs "align" is val av.
+                ao = resolveAlignAttr tc.pool tc.interner (nbe/whnf tc env depth av) orelse return null
+                final_al <- iop/Alignment.max final_al ao
+            final_bits = if final_al > nat_al.
+                alignFwdU64 vec_bytes (final_al.toByteUnits ()) * 8
+            else
+                total_bits
+            iop/Layout{ .size_bits = final_bits, .align = final_al }
+        .optional => do
+            when ba.args.len != 1. return null
+            ol = computeOptionalLayoutFromInner tc env depth ba.args[0] dl visited orelse return null
+            ol.layout
+        .enum_ty => do
+            when ba.args.len != 2. return null
+            enum_attrs = nbe/whnf tc env depth ba.args[0]
+            unless isClosedValidAttrRow tc env depth .enum_ty enum_attrs. return null
+            align_ov = local (opt iop/Alignment) null
+            when getAttr tc.pool tc.interner enum_attrs "align" is val av.
+                ao = resolveAlignAttr tc.pool tc.interner (nbe/whnf tc env depth av) orelse return null
+                align_ov <- ao
+            base_lyt = local iop/Layout{}
+            match getAttr tc.pool tc.interner enum_attrs "backing".
+                val bt => do
+                    base_lyt <- computeTypeLayoutInner tc env depth bt dl visited orelse return null
+                null => do
+                    vtbl = nbe/whnf tc env depth ba.args[1]
+                    match tc.pool.getNode vtbl.
+                        .table td => do
+                            when td.splice_count != 0. return null
+                            tag_bits = log2CeilU32 td.keys.len
+                            bytes = divCeilU64 tag_bits 8
+                            base_lyt <- iop/Layout{ .size_bits = tag_bits, .align = scalarAlign dl bytes }
+                        _ => return null
+            final_al = match align_ov.
+                val ao => iop/Alignment.max base_lyt.align ao
+                null => base_lyt.align
+            iop/Layout{ .size_bits = base_lyt.size_bits, .align = final_al }
+        .struct_ty => do
+            when ba.args.len < 2. return null
+            st_attrs = nbe/whnf tc env depth ba.args[0]
+            unless isClosedValidAttrRow tc env depth .struct_ty st_attrs. return null
+            is_bitpacked = match getAttr tc.pool tc.interner st_attrs "bitpacked".
+                val v => v == tc.pool.term_true
+                null => false
+            is_std140 = match getAttr tc.pool tc.interner st_attrs "std140".
+                val v => v == tc.pool.term_true
+                null => false
+            is_scalar = match getAttr tc.pool tc.interner st_attrs "scalar".
+                val v => v == tc.pool.term_true
+                null => false
+            eff_pack : LayoutPackMode = if is_std140. .std140 else if is_scalar. .scalar else pack
+            align_ov = local (opt iop/Alignment) null
+            when getAttr tc.pool tc.interner st_attrs "align" is val av.
+                ao = resolveAlignAttr tc.pool tc.interner (nbe/whnf tc env depth av) orelse return null
+                align_ov <- ao
+            ftbl = nbe/whnf tc env depth ba.args[1]
+            match tc.pool.getNode ftbl.
+                .table td => do
+                    when td.splice_count != 0. return null
+                    fvs = tc.pool.getArgs td.vals
+                    bit_off = local U64 0
+                    max_al = local iop/Alignment.one
+                    i = local USize 0
+                    while i < fvs.len.
+                        fty = nbe/whnf tc env depth fvs[i]
+                        when is_bitpacked and not isBitpackedCompatible tc.pool fty. return null
+                        flyt = computeTypeLayoutPack tc env depth fty dl eff_pack visited orelse return null
+                        if is_bitpacked.
+                            bit_off <- bit_off + flyt.size_bits
+                        else
+                            eff_al = effectiveStructFieldAlign tc env depth fty flyt dl eff_pack visited
+                            byte_off = alignFwdU64 (divCeilU64 bit_off 8) (eff_al.toByteUnits ())
+                            bit_off <- byte_off * 8 + flyt.size_bits
+                            max_al <- iop/Alignment.max max_al eff_al
+                        i <- i + 1
+                    when is_bitpacked.
+                        when bit_off > 256. return null
+                        nat_al = scalarAlign dl (divCeilU64 bit_off 8)
+                        fal = match align_ov.
+                            val ao => iop/Alignment.max nat_al ao
+                            null => nat_al
+                        return iop/Layout{ .size_bits = bit_off, .align = fal }
+                    when eff_pack == .std140.
+                        max_al <- iop/Alignment.max max_al (iop/Alignment.fromLog2 4)
+                    final_al = match align_ov.
+                        val ao => iop/Alignment.max max_al ao
+                        null => iop/Alignment max_al
+                    final_bytes = alignFwdU64 (divCeilU64 bit_off 8) (final_al.toByteUnits ())
+                    iop/Layout{ .size_bits = final_bytes * 8, .align = final_al }
+                _ => null
+        .union_ty => do
+            when ba.args.len != 2. return null
+            u_attrs = nbe/whnf tc env depth ba.args[0]
+            unless isClosedValidAttrRow tc env depth .union_ty u_attrs. return null
+            align_ov = local (opt iop/Alignment) null
+            when getAttr tc.pool tc.interner u_attrs "align" is val av.
+                ao = resolveAlignAttr tc.pool tc.interner (nbe/whnf tc env depth av) orelse return null
+                align_ov <- ao
+            vtbl = nbe/whnf tc env depth ba.args[1]
+            match tc.pool.getNode vtbl.
+                .table td => do
+                    when td.splice_count != 0. return null
+                    vvs = tc.pool.getArgs td.vals
+                    max_payload = local U64 0
+                    max_al = local iop/Alignment.one
+                    i = local USize 0
+                    while i < vvs.len.
+                        vl = computeTypeLayoutInner tc env depth vvs[i] dl visited orelse return null
+                        when vl.size_bits > max_payload. max_payload <- vl.size_bits
+                        max_al <- iop/Alignment.max max_al vl.align
+                        i <- i + 1
+                    when getAttr tc.pool tc.interner u_attrs "tag" is val tag_raw.
+                        tag_norm = nbe/whnf tc env depth tag_raw
+                        resolved_tag = if isAutoEnumerant tc.pool tc.interner tag_norm.
+                            synthesizeUnionTagEnum tc.pool vtbl orelse return null
+                        else
+                            tag_norm
+                        tag_lyt = computeTypeLayoutInner tc env depth resolved_tag dl visited orelse return null
+                        max_al <- iop/Alignment.max max_al tag_lyt.align
+                        final_al = match align_ov.
+                            val ao => iop/Alignment.max max_al ao
+                            null => iop/Alignment max_al
+                        payload_bytes = divCeilU64 max_payload 8
+                        tag_bytes = divCeilU64 tag_lyt.size_bits 8
+                        combined = alignFwdU64 payload_bytes (tag_lyt.align.toByteUnits ()) + tag_bytes
+                        total_bytes = alignFwdU64 combined (final_al.toByteUnits ())
+                        return iop/Layout{ .size_bits = total_bytes * 8, .align = final_al }
+                    final_al = match align_ov.
+                        val ao => iop/Alignment.max max_al ao
+                        null => iop/Alignment max_al
+                    total_bytes = alignFwdU64 (divCeilU64 max_payload 8) (final_al.toByteUnits ())
+                    iop/Layout{ .size_bits = total_bytes * 8, .align = final_al }
+                _ => null
+        _ => null
+
+public computeTypeLayoutFor = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    dl: tgt/DataLayout
+-> opt iop/Layout with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    empty_v = local (/mem/ArrayList Re ids/TermId).empty
+    computeTypeLayoutInner tc env depth ty_in dl (empty_v.slice ())
+
+public computeTypeLayout = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+-> opt iop/Layout with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    computeTypeLayoutFor tc env depth ty_in tc.target.layout
+
+public computeOptionalLayout = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    opt_ty_in: ids/TermId
+-> opt OptionalLayout with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = nbe/whnf tc env depth opt_ty_in
+    ba = tc.pool.asBuiltinApp ty orelse return null
+    when ba.builtin != .optional or ba.args.len != 1. return null
+    empty_v = local (/mem/ArrayList Re ids/TermId).empty
+    computeOptionalLayoutFromInner tc env depth ba.args[0] tc.target.layout (empty_v.slice ())
+
+private computeFieldBitOffsetInner = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    field_key: ids/TermId
+    dl: tgt/DataLayout
+    visited: ptr $Rv slice ids/TermId
+-> opt U64 with [
+    /mem/Read Rv
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = nbe/whnf tc env depth ty_in
+    match tc.pool.getNode ty.
+        .fix _ => do
+            when visitedContains visited ty. return null
+            fb = getFixBody tc.pool ty orelse return null
+            match tc.pool.getNode fb.
+                .newtype_val idx => do
+                    nt = tc.pool.getNewtype idx
+                    next_v = local (/mem/ArrayList Re ids/TermId).empty
+                    defer next_v.deinit ()
+                    next_v.appendSlice visited
+                    next_v.append ty
+                    rec_env = tc.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = env.active_instances } ty
+                    return computeFieldBitOffsetInner tc rec_env depth nt.body field_key dl (next_v.slice ())
+                _ => return null
+        .newtype_val idx => do
+            nt = tc.pool.getNewtype idx
+            return computeFieldBitOffsetInner tc env depth nt.body field_key dl visited
+        _ => ()
+    ba = tc.pool.asBuiltinApp ty orelse return null
+    when ba.builtin != .struct_ty or ba.args.len < 2. return null
+    st_attrs = nbe/whnf tc env depth ba.args[0]
+    unless isClosedValidAttrRow tc env depth .struct_ty st_attrs. return null
+    is_bitpacked = match getAttr tc.pool tc.interner st_attrs "bitpacked".
+        val v => v == tc.pool.term_true
+        null => false
+    is_std140 = match getAttr tc.pool tc.interner st_attrs "std140".
+        val v => v == tc.pool.term_true
+        null => false
+    is_scalar = match getAttr tc.pool tc.interner st_attrs "scalar".
+        val v => v == tc.pool.term_true
+        null => false
+    ftbl = nbe/whnf tc env depth ba.args[1]
+    norm_key = match tc.pool.asBuiltinApp field_key.
+        val fb => if
+            fb.builtin == .enumerant or fb.builtin == .symbol
+            fb.args.len == 1
+        .
+            fb.args[0] else field_key
+        null => field_key
+    match tc.pool.getNode ftbl.
+        .table td => do
+            when td.splice_count != 0. return null
+            fks = tc.pool.getArgs td.keys
+            fvs = tc.pool.getArgs td.vals
+            bit_off = local U64 0
+            i = local USize 0
+            eff_pack : LayoutPackMode = if is_std140. .std140 else if is_scalar. .scalar else .standard
+            while i < fks.len.
+                fty = nbe/whnf tc env depth fvs[i]
+                flyt = computeTypeLayoutPack tc env depth fty dl eff_pack visited orelse return null
+                aligned_bit = if is_bitpacked.
+                    U64 bit_off
+                else do
+                    eff_al = effectiveStructFieldAlign tc env depth fty flyt dl eff_pack visited
+                    alignFwdU64 (divCeilU64 bit_off 8) (eff_al.toByteUnits ()) * 8
+                when fks[i] == norm_key. return aligned_bit
+                bit_off <- aligned_bit + flyt.size_bits
+                i <- i + 1
+            null
+        _ => null
+
+public computeFieldBitOffset = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    field_key: ids/TermId
+-> opt U64 with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    empty_v = local (/mem/ArrayList Re ids/TermId).empty
+    computeFieldBitOffsetInner tc env depth ty_in field_key tc.target.layout (empty_v.slice ())
+
+private hashTypeLayoutInner = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    dl: tgt/DataLayout
+    visited: ptr $Rv slice ids/TermId
+    hasher: ptr $Rh lh/Hasher
+-> Bool with [
+    /mem/Read Rv
+    /mem/ReadWrite Rh
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    hashTypeLayoutPack tc env depth ty_in dl .standard visited hasher
+
+private hashTypeLayoutPack = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    dl: tgt/DataLayout
+    pack: LayoutPackMode
+    visited: ptr $Rv slice ids/TermId
+    hasher: ptr $Rh lh/Hasher
+-> Bool with [
+    /mem/Read Rv
+    /mem/ReadWrite Rh
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = nbe/whnf tc env depth ty_in
+    match tc.pool.getNode ty.
+        .fix _ => do
+            when visitedContains visited ty.
+                hasher.feedCycle ()
+                return true
+            fb = getFixBody tc.pool ty orelse return false
+            match tc.pool.getNode fb.
+                .newtype_val idx => do
+                    nt = tc.pool.getNewtype idx
+                    next_v = local (/mem/ArrayList Re ids/TermId).empty
+                    defer next_v.deinit ()
+                    next_v.appendSlice visited
+                    next_v.append ty
+                    rec_env = tc.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = env.active_instances } ty
+                    return hashTypeLayoutPack tc rec_env depth nt.body dl pack (next_v.slice ()) hasher
+                _ => return false
+        .newtype_val idx => do
+            nt = tc.pool.getNewtype idx
+            return hashTypeLayoutPack tc env depth nt.body dl pack visited hasher
+        .builtin b => match b.
+            .unit | .undef => do
+                hasher.feedHeader .unit 0 1
+                return true
+            .never => do
+                hasher.feedHeader .never 0 1
+                return true
+            .bool_ty => do
+                hasher.feedHeader .bool_ty 1 1
+                return true
+            .image2d => do
+                hasher.feedHeader .image2d 0 1
+                return true
+            .sampler => do
+                hasher.feedHeader .sampler 0 1
+                return true
+            .opaque_ty => do
+                hasher.feedHeader .opaque_ty 0 1
+                return true
+            _ => return false
+        _ => ()
+
+    ba = tc.pool.asBuiltinApp ty orelse return false
+    match ba.builtin.
+        .unit | .undef => do
+            hasher.feedHeader .unit 0 1
+            true
+        .never => do
+            hasher.feedHeader .never 0 1
+            true
+        .bool_ty => do
+            hasher.feedHeader .bool_ty 1 1
+            true
+        .image2d => do
+            hasher.feedHeader .image2d 0 1
+            true
+        .sampler => do
+            hasher.feedHeader .sampler 0 1
+            true
+        .opaque_ty => do
+            hasher.feedHeader .opaque_ty 0 1
+            true
+        .slice | .buffer => false
+        .bit_int => do
+            when ba.args.len < 2. return false
+            signed = tc.pool.asBool (nbe/whnf tc env depth ba.args[0]) orelse return false
+            bits_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[1]) orelse return false
+            when bits_i < 0 or bits_i > 256. return false
+            lyt = computeTypeLayoutInner tc env depth ty dl visited orelse return false
+            hasher.feedHeader .int_ty lyt.size_bits (lyt.align.toByteUnits ())
+            hasher.feedInt signed (/instr/castWrap U16 bits_i)
+            true
+        .bit_float => do
+            when ba.args.len != 1. return false
+            bits_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[0]) orelse return false
+            when bits_i < 0 or bits_i > 256. return false
+            lyt = computeTypeLayoutInner tc env depth ty dl visited orelse return false
+            hasher.feedHeader .float_ty lyt.size_bits (lyt.align.toByteUnits ())
+            hasher.feedFloat (/instr/castWrap U16 bits_i)
+            true
+        .ptr => do
+            when ba.args.len != 3. return false
+            lyt = computeTypeLayoutInner tc env depth ty dl visited orelse return false
+            reg_t = nbe/whnf tc env depth ba.args[0]
+            reg_name_opt = match tc.pool.asBuiltinApp reg_t.
+                val rb => if
+                    rb.builtin == .symbol
+                    rb.args.len == 1
+                .
+                    tc.pool.asIdent rb.args[0] else null
+                null => null
+
+            pt = local nbe/whnf tc env depth ba.args[2]
+            pt_env = local env
+            guard = local USize 0
+            while guard < 16.
+                match tc.pool.getNode pt.
+                    .fix _ => do
+                        when getFixBody tc.pool pt is val fb.
+                            match tc.pool.getNode fb.
+                                .newtype_val idx => do
+                                    pt_env <- tc.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = pt_env.active_instances } pt
+                                    pt <- nbe/whnf tc pt_env depth (tc.pool.getNewtype idx).body
+                                    guard <- guard + 1
+                                    continue
+                                _ => ()
+                        break
+                    .newtype_val idx => do
+                        pt <- nbe/whnf tc pt_env depth (tc.pool.getNewtype idx).body
+                        guard <- guard + 1
+                    _ => break
+
+            when tc.pool.asBuiltinApp pt is val pb.
+                when pb.builtin == .slice and pb.args.len == 2.
+                    hasher.feedHeader .slice_ty lyt.size_bits (lyt.align.toByteUnits ())
+                    match reg_name_opt.
+                        val rn => hasher.feedRegion (tc.interner.get rn)
+                        null => hasher.feedRegion "default"
+                    return hashTypeLayoutInner tc pt_env depth pb.args[1] dl visited hasher
+                when pb.builtin == .buffer and pb.args.len == 2.
+                    hasher.feedHeader .buffer_ty lyt.size_bits (lyt.align.toByteUnits ())
+                    match reg_name_opt.
+                        val rn => hasher.feedRegion (tc.interner.get rn)
+                        null => hasher.feedRegion "default"
+                    return hashTypeLayoutInner tc pt_env depth pb.args[1] dl visited hasher
+                when pb.builtin == .opaque_ty.
+                    hasher.feedHeader .ptr_ty lyt.size_bits (lyt.align.toByteUnits ())
+                    match reg_name_opt.
+                        val rn => hasher.feedRegion (tc.interner.get rn)
+                        null => hasher.feedRegion "default"
+                    hasher.feedHeader .opaque_ty 0 1
+                    return true
+            match tc.pool.getNode pt.
+                .pi _ => do
+                    hasher.feedHeader .fn_ref lyt.size_bits (lyt.align.toByteUnits ())
+                    return true
+                _ => ()
+            hasher.feedHeader .ptr_ty lyt.size_bits (lyt.align.toByteUnits ())
+            match reg_name_opt.
+                val rn => hasher.feedRegion (tc.interner.get rn)
+                null => hasher.feedRegion "default"
+            hashTypeLayoutInner tc env depth ba.args[2] dl visited hasher
+        .array => do
+            when ba.args.len != 3. return false
+            len_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[0]) orelse return false
+            when len_i < 0 or len_i > I256 0x7FFF_FFFF_FFFF_FFFF. return false
+            lyt = computeTypeLayoutPack tc env depth ty dl pack visited orelse return false
+            elem_lyt = computeTypeLayoutPack tc env depth ba.args[2] dl pack visited orelse return false
+            stride_al = if pack == .std140.
+                iop/Alignment.max elem_lyt.align (iop/Alignment.fromLog2 4)
+            else
+                elem_lyt.align
+            stride = alignFwdU64 (divCeilU64 elem_lyt.size_bits 8) (stride_al.toByteUnits ())
+            hasher.feedHeader .array_ty lyt.size_bits (lyt.align.toByteUnits ())
+            hasher.feedArrayHeader (/instr/castWrap U64 len_i) stride
+            hashTypeLayoutPack tc env depth ba.args[2] dl pack visited hasher
+        .vec => do
+            when ba.args.len != 3. return false
+            len_i = tc.pool.asInt (nbe/whnf tc env depth ba.args[0]) orelse return false
+            when len_i < 0 or len_i > I256 0xFFFF_FFFF. return false
+            lyt = computeTypeLayoutPack tc env depth ty dl pack visited orelse return false
+            hasher.feedHeader .vec_ty lyt.size_bits (lyt.align.toByteUnits ())
+            hasher.feedVecHeader (/instr/castWrap U32 len_i)
+            hashTypeLayoutPack tc env depth ba.args[2] dl pack visited hasher
+        .optional => do
+            when ba.args.len != 1. return false
+            ol = computeOptionalLayoutFromInner tc env depth ba.args[0] dl visited orelse return false
+            hasher.feedHeader .optional_ty ol.layout.size_bits (ol.layout.align.toByteUnits ())
+            repr_tag: lh/OptionalReprTag = if ol.repr == .null_pointer_niche. .null_pointer_niche else .tagged
+            hasher.feedOptionalHeader repr_tag ol.tag_byte_offset
+            hashTypeLayoutInner tc env depth ba.args[0] dl visited hasher
+        .enum_ty => do
+            when ba.args.len != 2. return false
+            enum_attrs = nbe/whnf tc env depth ba.args[0]
+            vtbl = nbe/whnf tc env depth ba.args[1]
+            match tc.pool.getNode vtbl.
+                .table td => do
+                    when td.splice_count != 0. return false
+                    lyt = computeTypeLayoutInner tc env depth ty dl visited orelse return false
+                    count = td.keys.len
+                    explicit_bt = getAttr tc.pool tc.interner enum_attrs "backing"
+                    has_backing = explicit_bt != null or count > 1
+                    hasher.feedHeader .enum_ty lyt.size_bits (lyt.align.toByteUnits ())
+                    hasher.feedEnumHeader has_backing (U64 count)
+                    match explicit_bt.
+                        val bt => when not hashTypeLayoutInner tc env depth bt dl visited hasher. return false
+                        null => when count > 1.
+                            tb = log2CeilU32 count
+                            hasher.feedHeader .int_ty tb ((scalarAlign dl (divCeilU64 tb 8)).toByteUnits ())
+                            hasher.feedInt false (/instr/castWrap U16 tb)
+                    vks = tc.pool.getArgs td.keys
+                    vvs = tc.pool.getArgs td.vals
+                    next_val = local I64 0
+                    i = local USize 0
+                    while i < vks.len.
+                        vn_opt = tc.pool.asIdent vks[i]
+                        val_norm = nbe/whnf tc env depth vvs[i]
+                        v_int = match tc.pool.asInt val_norm.
+                            val iv => /instr/castWrap I64 iv
+                            null => I64 next_val
+                        match vn_opt.
+                            val vn => hasher.feedEnumVariant (tc.interner.get vn) v_int
+                            null => hasher.feedEnumVariant "" v_int
+                        next_val <- v_int + 1
+                        i <- i + 1
+                    true
+                _ => false
+        .struct_ty => do
+            when ba.args.len < 2. return false
+            st_attrs = nbe/whnf tc env depth ba.args[0]
+            unless isClosedValidAttrRow tc env depth .struct_ty st_attrs. return false
+            is_bitpacked = match getAttr tc.pool tc.interner st_attrs "bitpacked".
+                val v => v == tc.pool.term_true
+                null => false
+            is_std140 = match getAttr tc.pool tc.interner st_attrs "std140".
+                val v => v == tc.pool.term_true
+                null => false
+            is_scalar = match getAttr tc.pool tc.interner st_attrs "scalar".
+                val v => v == tc.pool.term_true
+                null => false
+            ftbl = nbe/whnf tc env depth ba.args[1]
+            match tc.pool.getNode ftbl.
+                .table td => do
+                    when td.splice_count != 0. return false
+                    lyt = computeTypeLayoutPack tc env depth ty dl pack visited orelse return false
+                    hasher.feedHeader .struct_ty lyt.size_bits (lyt.align.toByteUnits ())
+                    sk: lh/StructKindTag = if is_bitpacked. .bitpacked else .normal
+                    hasher.feedStructHeader sk (U64 td.keys.len)
+                    fks = tc.pool.getArgs td.keys
+                    fvs = tc.pool.getArgs td.vals
+                    bit_off = local U64 0
+                    eff_pack : LayoutPackMode = if is_std140. .std140 else if is_scalar. .scalar else pack
+                    i = local USize 0
+                    while i < fks.len.
+                        fty = nbe/whnf tc env depth fvs[i]
+                        flyt = computeTypeLayoutPack tc env depth fty dl eff_pack visited orelse return false
+                        aligned_bit = if is_bitpacked.
+                            U64 bit_off
+                        else do
+                            eff_al = effectiveStructFieldAlign tc env depth fty flyt dl eff_pack visited
+                            alignFwdU64 (divCeilU64 bit_off 8) (eff_al.toByteUnits ()) * 8
+                        match tc.pool.asIdent fks[i].
+                            val fnm => hasher.feedStructField (tc.interner.get fnm) aligned_bit
+                            null => hasher.feedStructField "" aligned_bit
+                        unless hashTypeLayoutPack tc env depth fty dl eff_pack visited hasher. return false
+                        bit_off <- aligned_bit + flyt.size_bits
+                        i <- i + 1
+                    true
+                _ => false
+        .union_ty => do
+            when ba.args.len != 2. return false
+            u_attrs = nbe/whnf tc env depth ba.args[0]
+            vtbl = nbe/whnf tc env depth ba.args[1]
+            match tc.pool.getNode vtbl.
+                .table td => do
+                    when td.splice_count != 0. return false
+                    lyt = computeTypeLayoutInner tc env depth ty dl visited orelse return false
+                    vks = tc.pool.getArgs td.keys
+                    vvs = tc.pool.getArgs td.vals
+                    max_payload = local U64 0
+                    j = local USize 0
+                    while j < vvs.len.
+                        vl = computeTypeLayoutInner tc env depth vvs[j] dl visited orelse return false
+                        when vl.size_bits > max_payload. max_payload <- vl.size_bits
+                        j <- j + 1
+                    resolved_tag = local (opt ids/TermId) null
+                    when getAttr tc.pool tc.interner u_attrs "tag" is val tag_raw.
+                        tn = nbe/whnf tc env depth tag_raw
+                        rt = if isAutoEnumerant tc.pool tc.interner tn.
+                            synthesizeUnionTagEnum tc.pool vtbl orelse return false
+                        else
+                            tn
+                        resolved_tag <- rt
+                    tag_byte_off = local (opt U64) null
+                    when resolved_tag is val rt.
+                        tl = computeTypeLayoutInner tc env depth rt dl visited orelse return false
+                        tag_byte_off <- alignFwdU64 (divCeilU64 max_payload 8) (tl.align.toByteUnits ())
+                    hasher.feedHeader .union_ty lyt.size_bits (lyt.align.toByteUnits ())
+                    hasher.feedUnionHeader (resolved_tag != null) tag_byte_off (U64 td.keys.len)
+                    when resolved_tag is val rt.
+                        unless hashTypeLayoutInner tc env depth rt dl visited hasher. return false
+                    i = local USize 0
+                    while i < vks.len.
+                        tv_opt: opt I64 = match resolved_tag.
+                            val rt => match resolveEnumVariantDisc tc env depth rt vks[i].
+                                val d => /instr/castWrap I64 d
+                                null => /instr/castWrap I64 i
+                            null => null
+                        match tc.pool.asIdent vks[i].
+                            val vn => hasher.feedUnionVariant (tc.interner.get vn) tv_opt
+                            null => hasher.feedUnionVariant "" tv_opt
+                        unless hashTypeLayoutInner tc env depth vvs[i] dl visited hasher. return false
+                        i <- i + 1
+                    true
+                _ => false
+        _ => false
+
+private resolveEnumVariantDisc = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    enum_ty_in: ids/TermId
+    vkey: ids/TermId
+-> opt I256 with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    et = nbe/whnf tc env depth enum_ty_in
+    eba = tc.pool.asBuiltinApp et orelse return null
+    when eba.builtin != .enum_ty or eba.args.len < 2. return null
+    vtbl = nbe/whnf tc env depth eba.args[1]
+    td = match tc.pool.getNode vtbl. .table d => d; _ => return null
+    ks = tc.pool.getArgs td.keys
+    vs = tc.pool.getArgs td.vals
+    next_d = local I256 0
+    i = local USize 0
+    while i < ks.len.
+        vn = nbe/whnf tc env depth vs[i]
+        disc = if tc.pool.asInt vn is val iv. iv else next_d
+        when ks[i] == vkey. return disc
+        next_d <- disc + I256 1
+        i <- i + 1
+    null
+
+public computeTypeLayoutHashFor = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    dl: tgt/DataLayout
+-> opt U64 with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    h = local lh/Hasher.init ()
+    empty_v = local (/mem/ArrayList Re ids/TermId).empty
+    unless hashTypeLayoutInner tc env depth ty_in dl (empty_v.slice ()) @h. return null
+    h.final ()
+
+public computeTypeLayoutHash = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+-> opt U64 with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    computeTypeLayoutHashFor tc env depth ty_in tc.target.layout
+
+private isPortableInner = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    visited: ptr $Rv slice ids/TermId
+-> opt Bool with [
+    /mem/Read Rv
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = nbe/whnf tc env depth ty_in
+    match tc.pool.getNode ty.
+        .fix _ => do
+            when visitedContains visited ty. return true
+            fb = getFixBody tc.pool ty orelse return null
+            match tc.pool.getNode fb.
+                .newtype_val idx => do
+                    nt = tc.pool.getNewtype idx
+                    next_v = local (/mem/ArrayList Re ids/TermId).empty
+                    defer next_v.deinit ()
+                    next_v.appendSlice visited
+                    next_v.append ty
+                    rec_env = tc.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = env.active_instances } ty
+                    return isPortableInner tc rec_env depth nt.body (next_v.slice ())
+                _ => return null
+        .newtype_val idx => return isPortableInner tc env depth (tc.pool.getNewtype idx).body visited
+        .pi _ => return false
+        .builtin b => match b.
+            .unit | .undef | .never | .bool_ty | .image2d | .sampler => return true
+            .slice | .buffer | .opaque_ty => return false
+            _ => return null
+        _ => ()
+    ba = tc.pool.asBuiltinApp ty orelse return null
+    match ba.builtin.
+        .unit | .undef | .never | .bool_ty | .image2d | .sampler => true
+        .slice | .buffer | .opaque_ty => false
+        .bit_int => ba.args.len == 2
+        .bit_float => true
+        .ptr => do
+            when ba.args.len != 3. return null
+            ptr_attrs = nbe/whnf tc env depth ba.args[1]
+            bs_attr = getAttr tc.pool tc.interner ptr_attrs "bitSize" orelse return false
+            when resolveBitSizeAttr tc.pool (nbe/whnf tc env depth bs_attr) == null. return null
+            pt = nbe/whnf tc env depth ba.args[2]
+            match tc.pool.getNode pt.
+                .pi _ => return false
+                _ => ()
+            when tc.pool.asBuiltinApp pt is val pb.
+                when pb.builtin == .slice. return false
+                when pb.builtin == .buffer and pb.args.len == 2.
+                    return isPortableInner tc env depth pb.args[1] visited
+                when pb.builtin == .opaque_ty. return true
+            isPortableInner tc env depth ba.args[2] visited
+        .array | .vec => if ba.args.len == 3. isPortableInner tc env depth ba.args[2] visited else null
+        .optional => if ba.args.len == 1. isPortableInner tc env depth ba.args[0] visited else null
+        .enum_ty => do
+            when ba.args.len != 2. return null
+            enum_attrs = nbe/whnf tc env depth ba.args[0]
+            match getAttr tc.pool tc.interner enum_attrs "backing".
+                val bt => isPortableInner tc env depth bt visited
+                null => true
+        .struct_ty => do
+            when ba.args.len < 2. return null
+            match tc.pool.getNode (nbe/whnf tc env depth ba.args[1]).
+                .table td => do
+                    when td.splice_count != 0. return null
+                    fvs = tc.pool.getArgs td.vals
+                    i = local USize 0
+                    while i < fvs.len.
+                        ok = isPortableInner tc env depth fvs[i] visited orelse return null
+                        unless ok. return false
+                        i <- i + 1
+                    true
+                _ => null
+        .union_ty => do
+            when ba.args.len != 2. return null
+            u_attrs = nbe/whnf tc env depth ba.args[0]
+            when getAttr tc.pool tc.interner u_attrs "tag" is val tr.
+                tn = nbe/whnf tc env depth tr
+                unless isAutoEnumerant tc.pool tc.interner tn.
+                    ok = isPortableInner tc env depth tn visited orelse return null
+                    unless ok. return false
+            match tc.pool.getNode (nbe/whnf tc env depth ba.args[1]).
+                .table td => do
+                    when td.splice_count != 0. return null
+                    vvs = tc.pool.getArgs td.vals
+                    i = local USize 0
+                    while i < vvs.len.
+                        ok = isPortableInner tc env depth vvs[i] visited orelse return null
+                        unless ok. return false
+                        i <- i + 1
+                    true
+                _ => null
+        _ => null
+
+public computeIsPortableLayout = fun
+    tc: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+-> opt Bool with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    empty_v = local (/mem/ArrayList Re ids/TermId).empty
+    isPortableInner tc env depth ty_in (empty_v.slice ())

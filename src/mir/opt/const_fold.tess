@@ -1,0 +1,537 @@
+;;; MIR Pass 1: Constant folding, algebraic simplification, projection folding & constant-if pruning
+
+ids = ~/core/ids
+tgt = ~/core/target
+mids = ../ids
+mty = ../types
+minst = ../inst
+mmod = ../module
+optu = ~/mir/opt/util
+
+private IntRange = struct {
+    .bits: U16 = 0
+    .signed: Bool = false
+    .min: I128 = 0
+    .max: I128 = 0
+}
+
+private intRangeOf = fun m: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> opt IntRange
+    with [/mem/Read Rmod, /mem/Read Rm].
+        entry = m.getType tid
+        ii = match entry.kind. .int_ty i => i; _ => return null
+        when ii.bits == 0 or ii.bits > 64. return null
+        if ii.signed.
+            half = I128 1 bshl U32 (ii.bits - 1)
+            IntRange{ .bits = ii.bits, .signed = true, .min = -half, .max = half - I128 1 }
+        else
+            lim = I128 1 bshl U32 ii.bits
+            IntRange{ .bits = ii.bits, .signed = false, .min = I128 0, .max = lim - I128 1 }
+
+private wrapInt = fun val_i: I128, r: IntRange -> I64.
+    when r.bits == 64. return /instr/castWrap I64 val_i
+    mask = (U64 1 bshl U32 r.bits) - U64 1
+    raw = (/instr/castWrap U64 val_i) band mask
+    when r.signed.
+        sign_bit = U64 1 bshl U32 (r.bits - 1)
+        when raw band sign_bit != 0.
+            return /refl/bitCast I64 (raw bor bnot mask)
+    /refl/bitCast I64 raw
+
+private asConstI64 = fun insts: ptr $Ri slice minst/MirInst, id: mids/InstId -> opt I64
+    with [/mem/Read Ri].
+        match insts[id.toUSize ()].op.
+            .const_i64 v => v
+            _ => null
+
+private asConstBool = fun insts: ptr $Ri slice minst/MirInst, id: mids/InstId -> opt Bool
+    with [/mem/Read Ri].
+        match insts[id.toUSize ()].op.
+            .const_bool b => b
+            _ => null
+
+private isComparison = fun k: minst/BinaryOp -> Bool.
+    match k.
+        .eq | .ne | .lt | .le | .gt | .ge => true
+        _ => false
+
+private flattenRegion = fun
+    Re: Region
+    unit_ty: mids/MirTypeId
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    keep: ptr $Rk slice Bool
+    subst: ptr $Rs slice mids/InstId
+    visited: ptr $Rv slice Bool
+    changed: ptr $Rc Bool
+    rid: mids/RegionId
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rk
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ri = rid.toUSize ()
+    when visited[ri]. return
+    visited[ri] <- true
+
+    orig_rng = body.regions[ri].insts
+    orig_len = USize orig_rng.len
+    has_const_if = local false
+
+    ;; Recurse into all child regions FIRST (bottom-up)
+    k = local USize 0
+    while k < orig_len.
+        iid = (body.region_insts.getSlice orig_rng)[k]
+        op = body.insts[iid.toUSize ()].op
+        match op.
+            .block b => flattenRegion Re unit_ty body keep subst visited changed b.body
+            .loop_expr l => flattenRegion Re unit_ty body keep subst visited changed l.body
+            .try_table tt => flattenRegion Re unit_ty body keep subst visited changed tt.body
+            .switch_int sw => do
+                cs_len = USize sw.cases.len
+                ci = local USize 0
+                while ci < cs_len.
+                    cb = (body.switch_cases.getSlice sw.cases)[ci].body
+                    flattenRegion Re unit_ty body keep subst visited changed cb
+                    ci <- ci + 1
+                flattenRegion Re unit_ty body keep subst visited changed sw.default_region
+            .if_expr ie => do
+                cid = optu/resolveSubst subst ie.cond
+                if asConstBool (body.insts.slice ()) cid is val bv.
+                    has_const_if <- true
+                    taken_opt : opt mids/RegionId = if bv. ie.then_region else ie.else_region
+                    when taken_opt is val t_rid.
+                        flattenRegion Re unit_ty body keep subst visited changed t_rid
+                else
+                    flattenRegion Re unit_ty body keep subst visited changed ie.then_region
+                    when ie.else_region is val er.
+                        flattenRegion Re unit_ty body keep subst visited changed er
+            _ => ()
+        k <- k + 1
+
+    unless has_const_if. return
+
+    ;; Rebuild `regions[ri].insts` by splicing already-flattened taken branch instructions
+    new_list = local (/mem/ArrayList Re mids/InstId).empty
+    defer new_list.deinit ()
+    j = local USize 0
+    while j < orig_len.
+        iid = (body.region_insts.getSlice orig_rng)[j]
+        inst_op = body.insts[iid.toUSize ()].op
+        handled = local false
+        when inst_op is .if_expr ie.
+            cid = optu/resolveSubst subst ie.cond
+            when asConstBool (body.insts.slice ()) cid is val bv.
+                handled <- true
+                taken_opt : opt mids/RegionId = if bv. ie.then_region else ie.else_region
+                if taken_opt is val t_rid.
+                    t_idx = t_rid.toUSize ()
+                    t_reg = body.regions[t_idx]
+                    txs = body.getRegionInsts t_reg
+                    ti = local USize 0
+                    while ti < txs.len.
+                        new_list.append txs[ti]
+                        ti <- ti + 1
+                    rs = body.regions.slice ()
+                    rs[t_idx].insts <- ids/empty_range
+                    rs[t_idx].result <- null
+                    if t_reg.result is val tr.
+                        subst[iid.toUSize ()] <- optu/resolveSubst subst tr
+                        keep[iid.toUSize ()] <- false
+                    else
+                        ins = body.insts.slice ()
+                        ins[iid.toUSize ()].op <- if ins[iid.toUSize ()].ty == unit_ty. .const_unit else .const_undef
+                        new_list.append iid
+                else
+                    ins = body.insts.slice ()
+                    ins[iid.toUSize ()].op <- if ins[iid.toUSize ()].ty == unit_ty. .const_unit else .const_undef
+                    new_list.append iid
+                changed.* <- true
+        unless handled.
+            new_list.append iid
+        j <- j + 1
+
+    nrng = body.region_insts.appendSlice (new_list.slice ())
+    rs = body.regions.slice ()
+    rs[ri].insts <- nrng
+
+public runFn = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n = body.insts.len ()
+    when n == 0. return false
+
+    subst_buf = local (/mem/ArrayList Re mids/InstId).empty
+    defer subst_buf.deinit ()
+    keep_buf = local (/mem/ArrayList Re Bool).empty
+    defer keep_buf.deinit ()
+    i0 = local USize 0
+    while i0 < n.
+        subst_buf.append (mids/InstId.fromUSize i0)
+        keep_buf.append true
+        i0 <- i0 + 1
+
+    subst = subst_buf.slice ()
+    keep = keep_buf.slice ()
+    insts = body.insts.slice ()
+    changed = local false
+
+    nl = body.locals.len ()
+    lw_buf = local (/mem/ArrayList Re Bool).empty
+    defer lw_buf.deinit ()
+    lw_buf.ensureCapacity nl
+    li0 = local USize 0
+    while li0 < nl.
+        lw_buf.append false
+        li0 <- li0 + 1
+    lw = lw_buf.slice ()
+    ii0 = local USize 0
+    while ii0 < n.
+        when insts[ii0].op is .local_set ls. lw[ls.local_id.toUSize ()] <- true
+        ii0 <- ii0 + 1
+    lbls = body.labels.slice ()
+    lbi0 = local USize 0
+    while lbi0 < lbls.len.
+        when lbls[lbi0].catch_payload_local is val l. lw[l.toUSize ()] <- true
+        when lbls[lbi0].catch_exn_local is val l. lw[l.toUSize ()] <- true
+        when lbls[lbi0].resume_cont_local is val l. lw[l.toUSize ()] <- true
+        lbi0 <- lbi0 + 1
+
+    i = local USize 0
+    while i < n.
+        inst = insts[i]
+        match inst.op.
+            .unary u => do
+                op_id = optu/resolveSubst subst u.operand
+                match u.kind.
+                    .bool_not => do
+                        if asConstBool insts op_id is val b.
+                            insts[i].op <- .const_bool (not b)
+                            changed <- true
+                        else when m.safety != .safe, insts[op_id.toUSize ()].op is .unary iu.
+                            when iu.kind == .bool_not.
+                                inner = optu/resolveSubst subst iu.operand
+                                when insts[inner.toUSize ()].ty == inst.ty.
+                                    subst[i] <- inner
+                                    keep[i] <- false
+                                    changed <- true
+                    .bit_not => when intRangeOf m inst.ty is val r.
+                        when asConstI64 insts op_id is val v.
+                            insts[i].op <- .const_i64 (wrapInt (bnot I128 v) r)
+                            changed <- true
+                    .neg_wrap => when intRangeOf m inst.ty is val r.
+                        when asConstI64 insts op_id is val v.
+                            insts[i].op <- .const_i64 (wrapInt (-(I128 v)) r)
+                            changed <- true
+                    .neg_trap | .neg_checked => when intRangeOf m inst.ty is val r.
+                        when asConstI64 insts op_id is val v.
+                            neg = -(I128 v)
+                            when neg >= r.min and neg <= r.max.
+                                insts[i].op <- .const_i64 (wrapInt neg r)
+                                changed <- true
+                    _ => ()
+
+            .binary b => do
+                lhs_id = optu/resolveSubst subst b.lhs
+                rhs_id = optu/resolveSubst subst b.rhs
+                handled_bin = local false
+
+                ;; bool ops
+                when (m.getType insts[lhs_id.toUSize ()].ty).kind is .bool_ty.
+                    when asConstBool insts lhs_id is val lv.
+                        when asConstBool insts rhs_id is val rv.
+                            res : opt Bool = match b.kind.
+                                .eq => lv == rv
+                                .ne => lv != rv
+                                .bit_and => lv and rv
+                                .bit_or => lv or rv
+                                .bit_xor => lv != rv
+                                _ => null
+                            when res is val bv.
+                                insts[i].op <- .const_bool bv
+                                changed <- true
+                                handled_bin <- true
+
+                unless handled_bin.
+                    op_ty = insts[lhs_id.toUSize ()].ty
+                    when intRangeOf m op_ty is val r.
+                        lc = asConstI64 insts lhs_id
+                        rc = asConstI64 insts rhs_id
+                        folded_const = local false
+                        when lc is val lv.
+                            when rc is val rv.
+                                umask : U64 = if r.bits == 64. 0xFFFF_FFFF_FFFF_FFFF else (U64 1 bshl U32 r.bits) - U64 1
+                                a = if r.signed. I128 lv else I128 ((/refl/bitCast U64 lv) band umask)
+                                c = if r.signed. I128 rv else I128 ((/refl/bitCast U64 rv) band umask)
+                                if isComparison b.kind.
+                                    bv = match b.kind.
+                                        .eq => a == c
+                                        .ne => a != c
+                                        .lt => a < c
+                                        .le => a <= c
+                                        .gt => a > c
+                                        .ge => a >= c
+                                        _ => unreachable
+                                    insts[i].op <- .const_bool bv
+                                    changed <- true
+                                    folded_const <- true
+                                else
+                                    fv_opt : opt I64 = match b.kind.
+                                        .add_wrap => wrapInt (a + c) r
+                                        .sub_wrap => wrapInt (a - c) r
+                                        .mul_wrap => wrapInt (a * c) r
+                                        .add_trap | .add_checked => do
+                                            s = a + c
+                                            if s >= r.min and s <= r.max. wrapInt s r else null
+                                        .sub_trap | .sub_checked => do
+                                            s = a - c
+                                            if s >= r.min and s <= r.max. wrapInt s r else null
+                                        .mul_trap | .mul_checked => do
+                                            s = a * c
+                                            if s >= r.min and s <= r.max. wrapInt s r else null
+                                        .div_trap | .div_checked => do
+                                            if c == 0 or (r.signed and a == r.min and c == -1). null
+                                            else wrapInt (a / c) r
+                                        .rem_trap | .rem_checked => do
+                                            if c == 0 or (r.signed and a == r.min and c == -1). null
+                                            else wrapInt (a % c) r
+                                        .bit_and => wrapInt (a band c) r
+                                        .bit_or => wrapInt (a bor c) r
+                                        .bit_xor => wrapInt (a bxor c) r
+                                        .min => wrapInt (if a < c. a else c) r
+                                        .max => wrapInt (if a > c. a else c) r
+                                        _ => null
+                                    when fv_opt is val fv.
+                                        insts[i].op <- .const_i64 fv
+                                        changed <- true
+                                        folded_const <- true
+
+                        when not folded_const and isComparison b.kind.
+                            same_val = if lhs_id == rhs_id. true
+                                else match insts[lhs_id.toUSize ()].op.
+                                    .local_get l1 => match insts[rhs_id.toUSize ()].op.
+                                        .local_get l2 => l1 == l2 and not lw[l1.toUSize ()]
+                                        _ => false
+                                    _ => false
+                            cmp_res : opt Bool = if same_val.
+                                match b.kind.
+                                    .eq | .le | .ge => true
+                                    .ne | .lt | .gt => false
+                                    _ => null
+                            else if rc is val rv. do
+                                c = if r.signed. I128 rv else I128 (/refl/bitCast U64 rv)
+                                match b.kind.
+                                    .lt => if c <= r.min. false else null
+                                    .ge => if c <= r.min. true else null
+                                    .gt => if c >= r.max. false else null
+                                    .le => if c >= r.max. true else null
+                                    _ => null
+                            else if lc is val lv. do
+                                a = if r.signed. I128 lv else I128 (/refl/bitCast U64 lv)
+                                match b.kind.
+                                    .gt => if a <= r.min. false else null
+                                    .le => if a <= r.min. true else null
+                                    .lt => if a >= r.max. false else null
+                                    .ge => if a >= r.max. true else null
+                                    _ => null
+                            else
+                                null
+                            when cmp_res is val bv.
+                                insts[i].op <- .const_bool bv
+                                changed <- true
+                                folded_const <- true
+
+                        when not folded_const and not isComparison b.kind and inst.ty == op_ty.
+                            rc_is_0 = match rc. val v => v == 0; null => false
+                            lc_is_0 = match lc. val v => v == 0; null => false
+                            rc_is_1 = match rc. val v => v == 1; null => false
+                            lc_is_1 = match lc. val v => v == 1; null => false
+                            match b.kind.
+                                .add_wrap | .add_trap | .add_checked | .add_sat => do
+                                    if rc_is_0.
+                                        subst[i] <- lhs_id
+                                        keep[i] <- false
+                                        changed <- true
+                                    else when lc_is_0.
+                                        subst[i] <- rhs_id
+                                        keep[i] <- false
+                                        changed <- true
+                                .sub_wrap | .sub_trap | .sub_checked | .sub_sat => do
+                                    when rc_is_0.
+                                        subst[i] <- lhs_id
+                                        keep[i] <- false
+                                        changed <- true
+                                .mul_wrap | .mul_trap | .mul_checked | .mul_sat => do
+                                    if rc_is_1.
+                                        subst[i] <- lhs_id
+                                        keep[i] <- false
+                                        changed <- true
+                                    else if lc_is_1.
+                                        subst[i] <- rhs_id
+                                        keep[i] <- false
+                                        changed <- true
+                                    else when rc_is_0 or lc_is_0.
+                                        insts[i].op <- .const_i64 0
+                                        changed <- true
+                                .bit_and => do
+                                    when rc_is_0 or lc_is_0.
+                                        insts[i].op <- .const_i64 0
+                                        changed <- true
+                                .bit_or | .bit_xor => do
+                                    if rc_is_0.
+                                        subst[i] <- lhs_id
+                                        keep[i] <- false
+                                        changed <- true
+                                    else when lc_is_0.
+                                        subst[i] <- rhs_id
+                                        keep[i] <- false
+                                        changed <- true
+                                _ => ()
+
+            .ternary t => when t.kind == .select.
+                cond_id = optu/resolveSubst subst t.a
+                when asConstBool insts cond_id is val bv.
+                    subst[i] <- optu/resolveSubst subst (if bv. t.b else t.c)
+                    keep[i] <- false
+                    changed <- true
+
+            .cast c => do
+                is_pure_id = match c.kind.
+                    .bitcast | .struct_repack | .int_extend | .int_trunc | .float_extend | .float_trunc => true
+                    _ => false
+                when is_pure_id.
+                    val_id = optu/resolveSubst subst c.val
+                    when insts[val_id.toUSize ()].ty == inst.ty.
+                        subst[i] <- val_id
+                        keep[i] <- false
+                        changed <- true
+
+            .ptr_offset po => do
+                base_id = optu/resolveSubst subst po.base
+                if po.byte_offset == 0 and insts[base_id.toUSize ()].ty == inst.ty.
+                    subst[i] <- base_id
+                    keep[i] <- false
+                    changed <- true
+                else when not tgt/isSpirv m.target, insts[base_id.toUSize ()].op is .ptr_offset inner.
+                    when inner.memory == po.memory.
+                        sum64 = U64 inner.byte_offset + U64 po.byte_offset
+                        when sum64 <= 0xFFFFFFFF.
+                            insts[i].op <- .ptr_offset minst/PtrOffsetData{
+                                .base = optu/resolveSubst subst inner.base
+                                .memory = po.memory
+                                .byte_offset = /instr/castWrap U32 sum64
+                            }
+                            changed <- true
+
+            .ptr_index pi => do
+                idx_id = optu/resolveSubst subst pi.index
+                when asConstI64 insts idx_id is val iv.
+                    when iv >= 0 and not (tgt/isSpirv m.target and iv != 0).
+                        u_iv = U128 (/instr/castWrap U64 iv)
+                        prod = u_iv * U128 pi.elem_stride_bytes
+                        when prod <= 0xFFFFFFFF.
+                            insts[i].op <- .ptr_offset minst/PtrOffsetData{
+                                .base = optu/resolveSubst subst pi.base
+                                .memory = pi.memory
+                                .byte_offset = /instr/castWrap U32 prod
+                            }
+                            changed <- true
+
+            .slice_ptr s => do
+                sid = optu/resolveSubst subst s
+                when insts[sid.toUSize ()].op is .make_slice ms.
+                    pv = optu/resolveSubst subst ms.ptr_val
+                    when insts[pv.toUSize ()].ty == inst.ty.
+                        subst[i] <- pv
+                        keep[i] <- false
+                        changed <- true
+
+            .slice_len s => do
+                sid = optu/resolveSubst subst s
+                when insts[sid.toUSize ()].op is .make_slice ms.
+                    lv = optu/resolveSubst subst ms.len
+                    when insts[lv.toUSize ()].ty == inst.ty.
+                        subst[i] <- lv
+                        keep[i] <- false
+                        changed <- true
+
+            .opt_is_some x => do
+                xid = optu/resolveSubst subst x
+                match insts[xid.toUSize ()].op.
+                    .opt_none => do
+                        insts[i].op <- .const_bool false
+                        changed <- true
+                    .opt_some _ => do
+                        insts[i].op <- .const_bool true
+                        changed <- true
+                    _ => ()
+
+            .opt_unwrap_unchecked x => do
+                xid = optu/resolveSubst subst x
+                when insts[xid.toUSize ()].op is .opt_some raw_inner.
+                    inner = optu/resolveSubst subst raw_inner
+                    when insts[inner.toUSize ()].ty == inst.ty.
+                        subst[i] <- inner
+                        keep[i] <- false
+                        changed <- true
+
+            .union_tag x => do
+                xid = optu/resolveSubst subst x
+                when insts[xid.toUSize ()].op is .union_init ui.
+                    when (m.getType insts[xid.toUSize ()].ty).kind is .union_ty ut.
+                        uvs = m.types.getUnionVariants ut.variants
+                        when USize ui.variant_idx < uvs.len.
+                            uv = uvs[USize ui.variant_idx]
+                            tv = if uv.has_tag_value. uv.tag_value else I256 ui.variant_idx
+                            when
+                                tv >= I256 -0x7FFF_FFFF_FFFF_FFFF - I256 1
+                                tv <= I256 0x7FFF_FFFF_FFFF_FFFF
+                            .
+                                insts[i].op <- .const_i64 (/instr/castWrap I64 tv)
+                                changed <- true
+
+            .extract_field ef => do
+                aid = optu/resolveSubst subst ef.agg
+                when insts[aid.toUSize ()].op is .make_struct rng.
+                    xs = body.getInstArgs rng
+                    when USize ef.field_idx < xs.len.
+                        fld = optu/resolveSubst subst xs[USize ef.field_idx]
+                        when insts[fld.toUSize ()].ty == inst.ty.
+                            subst[i] <- fld
+                            keep[i] <- false
+                            changed <- true
+
+            _ => ()
+        i <- i + 1
+
+    ;; Constant-condition `if_expr` region flattening (bottom-up over reachable regions)
+    n_regs = body.regions.len ()
+    vis_buf = local (/mem/ArrayList Re Bool).empty
+    defer vis_buf.deinit ()
+    vi = local USize 0
+    while vi < n_regs.
+        vis_buf.append false
+        vi <- vi + 1
+
+    flattenRegion Re m.unit_ty body keep subst (vis_buf.slice ()) @changed body.entry
+
+    unless changed. return false
+
+    new_body = optu/compactBody Re body keep subst
+    optu/replaceBody body new_body
+    true

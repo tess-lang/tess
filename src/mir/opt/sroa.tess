@@ -1,0 +1,358 @@
+;;; MIR Pass 3: Non-escaping stack-slot promotion (mem2reg) & struct SROA
+
+ids = ~/core/ids
+mids = ../ids
+mty = ../types
+minst = ../inst
+mmod = ../module
+optu = ~/mir/opt/util
+
+private SlotRef = struct {
+    .slot: mids/StackSlotId = mids/StackSlotId.invalid
+    .offset: U32 = 0
+}
+
+private SlotPlan = enum [/attr/backing U8] {
+    .escaped = 0
+    .scalar = 1
+    .struct_sroa = 2
+}
+
+private isScalarOrPairType = fun m: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> Bool
+    with [/mem/Read Rmod, /mem/Read Rm].
+        entry = m.getType tid
+        match entry.kind.
+            .bool_ty | .ptr_ty _ | .buffer_ty _ | .fn_ref _ | .slice_ty _ | .closure _ | .enum_ty _ => true
+            .int_ty ii => ii.bits <= 64
+            .float_ty ft => ft != .f128
+            _ => false
+
+private findFieldAtOffset = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    st: mty/StructType
+    byte_off: U32
+    ty: mids/MirTypeId
+-> opt USize with [/mem/Read Rmod, /mem/Read Rm].
+    fs = m.types.getStructFields st.fields
+    fi = local USize 0
+    while fi < fs.len.
+        fld = fs[fi]
+        when
+            fld.bit_offset % 8 == 0
+            /instr/castWrap U32 (fld.bit_offset / 8) == byte_off
+            fld.ty == ty
+        .
+            return fi
+        fi <- fi + 1
+    null
+
+public runFn = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n_slots = body.stack_slots.len ()
+    n_insts = body.insts.len ()
+    when n_slots == 0 or n_insts == 0. return false
+
+    ;; Track direct `slot_addr` or `ptr_offset(slot_addr, off)`
+    slot_refs_buf = local (/mem/ArrayList Re (opt SlotRef)).empty
+    defer slot_refs_buf.deinit ()
+    i0 = local USize 0
+    while i0 < n_insts.
+        slot_refs_buf.append null
+        i0 <- i0 + 1
+
+    slot_refs = slot_refs_buf.slice ()
+    orig_insts = body.insts.slice ()
+    i1 = local USize 0
+    while i1 < n_insts.
+        match orig_insts[i1].op.
+            .slot_addr sid => slot_refs[i1] <- SlotRef{ .slot = sid, .offset = 0 }
+            .ptr_offset po => when po.base.toUSize () < i1.
+                when slot_refs[po.base.toUSize ()] is val sr.
+                    sum64 = U64 sr.offset + U64 po.byte_offset
+                    when sum64 <= 0xFFFFFFFF.
+                        slot_refs[i1] <- SlotRef{ .slot = sr.slot, .offset = /instr/castWrap U32 sum64 }
+            _ => ()
+        i1 <- i1 + 1
+
+    ;; Classify each StackSlot: scalar, struct_sroa, or escaped
+    plans_buf = local (/mem/ArrayList Re SlotPlan).empty
+    defer plans_buf.deinit ()
+    orig_slots = body.stack_slots.slice ()
+    si0 = local USize 0
+    while si0 < n_slots.
+        slot = orig_slots[si0]
+        if isScalarOrPairType m slot.ty.
+            plans_buf.append .scalar
+        else
+            entry = m.getType slot.ty
+            match entry.kind.
+                .struct_ty st => if st.kind == .standard. do
+                    fs = m.types.getStructFields st.fields
+                    all_sc = local fs.len > 0 and fs.len <= 8
+                    fi = local USize 0
+                    while fi < fs.len.
+                        when fs[fi].bit_offset % 8 != 0 or not isScalarOrPairType m fs[fi].ty.
+                            all_sc <- false
+                            break
+                        fi <- fi + 1
+                    plans_buf.append (if all_sc. .struct_sroa else .escaped)
+                else
+                    plans_buf.append .escaped
+                _ => plans_buf.append .escaped
+        si0 <- si0 + 1
+
+    plans = plans_buf.slice ()
+
+    ;; region results escape any slot_ref returned directly
+    orig_regs = body.regions.slice ()
+    ri0 = local USize 0
+    while ri0 < orig_regs.len.
+        when orig_regs[ri0].result is val r.
+            when slot_refs[r.toUSize ()] is val sr.
+                plans[sr.slot.toUSize ()] <- .escaped
+        ri0 <- ri0 + 1
+
+    ;; inspect all instructions for escape / incompatible access
+    i2 = local USize 0
+    while i2 < n_insts.
+        inst = orig_insts[i2]
+        match inst.op.
+            .slot_addr _ => ()
+            .ptr_offset po => when slot_refs[i2] == null.
+                when slot_refs[po.base.toUSize ()] is val sr.
+                    plans[sr.slot.toUSize ()] <- .escaped
+            .load ld => when slot_refs[ld.ptr_val.toUSize ()] is val sr.
+                si = sr.slot.toUSize ()
+                slot = orig_slots[si]
+                if ld.memory != m.default_memory.
+                    plans[si] <- .escaped
+                else match plans[si].
+                    .scalar => when sr.offset != 0 or inst.ty != slot.ty. plans[si] <- .escaped
+                    .struct_sroa => do
+                        st = match (m.getType slot.ty).kind. .struct_ty s => s; _ => unreachable
+                        unless sr.offset == 0 and inst.ty == slot.ty.
+                            when findFieldAtOffset m st sr.offset inst.ty == null.
+                                plans[si] <- .escaped
+                    .escaped => ()
+            .store st_op => do
+                when slot_refs[st_op.val.toUSize ()] is val vsr.
+                    plans[vsr.slot.toUSize ()] <- .escaped
+                when slot_refs[st_op.ptr_val.toUSize ()] is val sr.
+                    si = sr.slot.toUSize ()
+                    slot = orig_slots[si]
+                    val_ty = orig_insts[st_op.val.toUSize ()].ty
+                    if st_op.memory != m.default_memory.
+                        plans[si] <- .escaped
+                    else match plans[si].
+                        .scalar => when sr.offset != 0 or val_ty != slot.ty. plans[si] <- .escaped
+                        .struct_sroa => do
+                            st = match (m.getType slot.ty).kind. .struct_ty s => s; _ => unreachable
+                            is_ms = match orig_insts[st_op.val.toUSize ()].op. .make_struct _ => true; _ => false
+                            if sr.offset == 0 and val_ty == slot.ty and is_ms.
+                                ()
+                            else when findFieldAtOffset m st sr.offset val_ty == null.
+                                plans[si] <- .escaped
+                        .escaped => ()
+            _ => optu/visitOpInsts body inst.op (fun id.
+                when slot_refs[id.toUSize ()] is val sr.
+                    plans[sr.slot.toUSize ()] <- .escaped)
+        i2 <- i2 + 1
+
+    any_promoted = local false
+    pi0 = local USize 0
+    while pi0 < n_slots.
+        when plans[pi0] != .escaped.
+            any_promoted <- true
+            break
+        pi0 <- pi0 + 1
+    unless any_promoted. return false
+
+    ;; Allocate fresh mutable MIR locals for promoted slots and SROA struct fields
+    scalar_local_buf = local (/mem/ArrayList Re (opt mids/LocalId)).empty
+    defer scalar_local_buf.deinit ()
+    sroa_base_buf = local (/mem/ArrayList Re (opt mids/LocalId)).empty
+    defer sroa_base_buf.deinit ()
+    si1 = local USize 0
+    while si1 < n_slots.
+        scalar_local_buf.append null
+        sroa_base_buf.append null
+        si1 <- si1 + 1
+
+    scalar_local = scalar_local_buf.slice ()
+    sroa_base = sroa_base_buf.slice ()
+
+    si2 = local USize 0
+    while si2 < n_slots.
+        slot = orig_slots[si2]
+        match plans[si2].
+            .escaped => ()
+            .scalar => do
+                lid = mids/LocalId.fromUSize (body.locals.len ())
+                body.locals.append mmod/MirLocal{ .name = slot.name, .ty = slot.ty, .mutable = true }
+                scalar_local[si2] <- lid
+            .struct_sroa => do
+                st = match (m.getType slot.ty).kind. .struct_ty s => s; _ => unreachable
+                fs = m.types.getStructFields st.fields
+                base_lid = mids/LocalId.fromUSize (body.locals.len ())
+                fi = local USize 0
+                while fi < fs.len.
+                    body.locals.append mmod/MirLocal{ .name = fs[fi].name, .ty = fs[fi].ty, .mutable = true }
+                    fi <- fi + 1
+                sroa_base[si2] <- base_lid
+        si2 <- si2 + 1
+
+    ;; Rewrite instructions (expanding whole-struct loads & `make_struct` stores into per-field ops)
+    n_regs = body.regions.len ()
+    expanded = local (/mem/ArrayList Re mids/InstId).empty
+    defer expanded.deinit ()
+    fids_buf = local (/mem/ArrayList Re mids/InstId).empty
+    defer fids_buf.deinit ()
+
+    ri = local USize 0
+    while ri < n_regs.
+        reg = body.regions[ri]
+        rxs = body.getRegionInsts reg
+        needs_expand = local false
+
+        k = local USize 0
+        while k < rxs.len.
+            idx = rxs[k].toUSize ()
+            inst = body.insts[idx]
+            match inst.op.
+                .load ld => when slot_refs[ld.ptr_val.toUSize ()] is val sr.
+                    si = sr.slot.toUSize ()
+                    match plans[si].
+                        .scalar => do
+                            ins = body.insts.slice ()
+                            ins[idx].op <- .local_get (scalar_local[si] orelse unreachable)
+                        .struct_sroa => do
+                            slot = body.stack_slots[si]
+                            if sr.offset == 0 and inst.ty == slot.ty.
+                                needs_expand <- true
+                            else
+                                st = match (m.getType slot.ty).kind. .struct_ty s => s; _ => unreachable
+                                fi = findFieldAtOffset m st sr.offset inst.ty orelse unreachable
+                                base_idx = (sroa_base[si] orelse unreachable).toUSize ()
+                                ins = body.insts.slice ()
+                                ins[idx].op <- .local_get (mids/LocalId.fromUSize (base_idx + fi))
+                        .escaped => ()
+                .store st_op => when slot_refs[st_op.ptr_val.toUSize ()] is val sr.
+                    si = sr.slot.toUSize ()
+                    match plans[si].
+                        .scalar => do
+                            ins = body.insts.slice ()
+                            ins[idx].op <- .local_set minst/LocalSetData{
+                                .local_id = scalar_local[si] orelse unreachable
+                                .val = st_op.val
+                            }
+                        .struct_sroa => do
+                            slot = body.stack_slots[si]
+                            val_inst = body.insts[st_op.val.toUSize ()]
+                            is_ms = match val_inst.op. .make_struct _ => true; _ => false
+                            if sr.offset == 0 and val_inst.ty == slot.ty and is_ms.
+                                needs_expand <- true
+                            else
+                                st = match (m.getType slot.ty).kind. .struct_ty s => s; _ => unreachable
+                                fi = findFieldAtOffset m st sr.offset val_inst.ty orelse unreachable
+                                base_idx = (sroa_base[si] orelse unreachable).toUSize ()
+                                ins = body.insts.slice ()
+                                ins[idx].op <- .local_set minst/LocalSetData{
+                                    .local_id = mids/LocalId.fromUSize (base_idx + fi)
+                                    .val = st_op.val
+                                }
+                        .escaped => ()
+                _ => ()
+            k <- k + 1
+
+        when needs_expand.
+            expanded.clear ()
+            j = local USize 0
+            while j < rxs.len.
+                iid = rxs[j]
+                idx = iid.toUSize ()
+                inst = body.insts[idx]
+                handled = local false
+
+                when inst.op is .load ld.
+                    when slot_refs[ld.ptr_val.toUSize ()] is val sr.
+                        si = sr.slot.toUSize ()
+                        slot = body.stack_slots[si]
+                        when plans[si] == .struct_sroa and sr.offset == 0 and inst.ty == slot.ty.
+                            handled <- true
+                            st = match (m.getType slot.ty).kind. .struct_ty s => s; _ => unreachable
+                            fs = m.types.getStructFields st.fields
+                            base_idx = (sroa_base[si] orelse unreachable).toUSize ()
+                            fids_buf.clear ()
+                            fi = local USize 0
+                            while fi < fs.len.
+                                gid = mids/InstId.fromUSize (body.insts.len ())
+                                body.insts.append minst/MirInst{
+                                    .ty = fs[fi].ty
+                                    .span = inst.span
+                                    .op = .local_get (mids/LocalId.fromUSize (base_idx + fi))
+                                }
+                                expanded.append gid
+                                fids_buf.append gid
+                                fi <- fi + 1
+                            frng = body.inst_args.appendSlice (fids_buf.slice ())
+                            ins = body.insts.slice ()
+                            ins[idx].op <- .make_struct frng
+                            expanded.append iid
+
+                unless handled.
+                    when inst.op is .store st_op.
+                        when slot_refs[st_op.ptr_val.toUSize ()] is val sr.
+                            si = sr.slot.toUSize ()
+                            when plans[si] == .struct_sroa and sr.offset == 0.
+                                when body.insts[st_op.val.toUSize ()].op is .make_struct ms_rng.
+                                    handled <- true
+                                    fvs = body.getInstArgs ms_rng
+                                    base_idx = (sroa_base[si] orelse unreachable).toUSize ()
+                                    if fvs.len == 0.
+                                        ins = body.insts.slice ()
+                                        ins[idx].op <- .const_unit
+                                        expanded.append iid
+                                    else
+                                        ins = body.insts.slice ()
+                                        ins[idx].op <- .local_set minst/LocalSetData{
+                                            .local_id = mids/LocalId.fromUSize base_idx
+                                            .val = fvs[0]
+                                        }
+                                        expanded.append iid
+                                        fi = local USize 1
+                                        while fi < fvs.len.
+                                            new_id = mids/InstId.fromUSize (body.insts.len ())
+                                            body.insts.append minst/MirInst{
+                                                .ty = m.unit_ty
+                                                .span = inst.span
+                                                .op = .local_set minst/LocalSetData{
+                                                    .local_id = mids/LocalId.fromUSize (base_idx + fi)
+                                                    .val = fvs[fi]
+                                                }
+                                            }
+                                            expanded.append new_id
+                                            fi <- fi + 1
+
+                unless handled.
+                    expanded.append iid
+                j <- j + 1
+
+            nrng = body.region_insts.appendSlice (expanded.slice ())
+            rs = body.regions.slice ()
+            rs[ri].insts <- nrng
+        ri <- ri + 1
+
+    new_body = optu/compactBody Re body null null
+    optu/replaceBody body new_body
+    true

@@ -1,0 +1,461 @@
+;;; Wasm32 value representation, aggregate flattening, and calling convention
+
+iop = ~/ir/op
+mids = ~/mir/ids
+mty = ~/mir/types
+mmod = ~/mir/module
+enc = ~/wasm/enc
+
+public max_flat_vals : USize = 4
+
+public InternalRepr = union [/attr/tagged] {
+    .void_rep: ()
+    .scalar: enc/ValType
+    .pair: ()
+    .mem: ()
+}
+
+;;; Describes one scalar slot within a flattened memory aggregate at a known byte offset
+public FlatAtom = struct {
+    .byte_offset: U32 = 0
+    .val_type: enc/ValType = .i32
+    .byte_width: U8 = 4
+    .signed: Bool = false
+    .bits: U16 = 32
+}
+
+public FlatList = newtype struct {
+    .items: array 4 FlatAtom = [FlatAtom{}, FlatAtom{}, FlatAtom{}, FlatAtom{}]
+    .len: USize = 0
+} with
+    empty = Self{}
+
+    slice = fun self: ptr $R Self -> ptr R slice FlatAtom with [/mem/Read R].
+        self.items[0 ..< self.len]
+
+    append = fun self: ptr $R Self, atom: FlatAtom -> Bool with [/mem/ReadWrite R].
+        when self.len >= max_flat_vals. return false
+        self.items[self.len] <- atom
+        self.len <- self.len + 1
+        true
+
+public BoundaryRepr = union [/attr/tagged] {
+    .void_rep: ()
+    .scalar: enc/ValType
+    .pair: ()
+    .flat_mem: FlatList
+    .indirect_mem: ()
+}
+
+public TagPayloadRepr = union [/attr/tagged] {
+    .void_rep: ()
+    .scalar: enc/ValType
+    .pair: ()
+    .flat_mem: FlatList
+    .packed_i64_words: U32
+}
+
+public FuncAbi = fun R: Region -> Type.
+    newtype struct {
+        .has_sret: Bool = false
+        .param_reprs: /mem/ArrayList R BoundaryRepr = (/mem/ArrayList R BoundaryRepr).empty
+        .result_repr: BoundaryRepr = .void_rep
+        .wasm_params: /mem/ArrayList R enc/ValType = (/mem/ArrayList R enc/ValType).empty
+        .wasm_results: /mem/ArrayList R enc/ValType = (/mem/ArrayList R enc/ValType).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.param_reprs.deinit ()
+            self.wasm_params.deinit ()
+            self.wasm_results.deinit ()
+
+;;; Returns true when `tid` is a 128-bit primitive `vec` that maps natively to Wasm SIMD128 `v128`.
+public isWasmV128Vec = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> Bool
+    with [/mem/Read Rm, /mem/Read Rmod].
+        entry = mod.getType tid
+        match entry.kind.
+            .vec_ty v => do
+                elem = mod.getType v.elem
+                match elem.kind.
+                    .int_ty ii => (v.len == 4 and ii.bits == 32)
+                        or (v.len == 2 and ii.bits == 64)
+                        or (v.len == 8 and ii.bits == 16)
+                        or (v.len == 16 and ii.bits == 8)
+                    .float_ty ft => (v.len == 4 and ft == .f32) or (v.len == 2 and ft == .f64)
+                    _ => false
+            _ => false
+
+;;; Classifies a `MirTypeId` into its internal function-body representation
+public internalReprEx = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+    cont_type_idxs: opt ptr $Rc slice U32
+-> InternalRepr with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rc].
+    entry = mod.getType tid
+    when mty/entryIsZeroSized entry. return .void_rep
+
+    match entry.kind.
+        .unit | .never | .image2d | .sampler | .opaque_ty => .void_rep
+        .bool_ty => .scalar .i32
+        .int_ty i => if i.bits <= 32. .scalar .i32 else if i.bits <= 64. .scalar .i64 else .mem
+        .float_ty f => match f.
+            .f16 | .f32 => .scalar .f32
+            .f64 => .scalar .f64
+            .f128 => .mem
+        .ptr_ty _ | .buffer_ty _ | .fn_ref _ => .scalar .i32
+        .slice_ty _ | .closure _ => .pair
+        .enum_ty e => match e.backing_int.
+            val bi => internalReprEx mod bi cont_type_idxs
+            null => .void_rep
+        .optional_ty o => match o.repr.
+            .null_pointer_niche => .scalar .i32
+            .tagged => .mem
+        .exn_ref => .scalar .exnref
+        .cont_ref _ => do
+            ct = match cont_type_idxs.
+                val cts => cts[tid.toUSize ()]
+                null => U32 0
+            .scalar (.ref_null_cont ct)
+        .struct_ty _ | .union_ty _ | .array_ty _ => .mem
+        .vec_ty _ => if isWasmV128Vec mod tid. .scalar .v128 else .mem
+
+public internalRepr = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> InternalRepr
+    with [/mem/Read Rm, /mem/Read Rmod].
+        no_ct : opt ptr 'Constant slice U32 = null
+        internalReprEx mod tid no_ct
+
+public StackTypes2 = struct {
+    .items: array 2 enc/ValType = [.i32, .i32]
+    .len: USize = 0
+}
+
+public internalStackTypesEx = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+    cont_type_idxs: opt ptr $Rc slice U32
+-> StackTypes2 with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rc].
+    match internalReprEx mod tid cont_type_idxs.
+        .void_rep => StackTypes2{ .len = 0 }
+        .scalar vt => StackTypes2{ .items = [vt, .i32], .len = 1 }
+        .pair => StackTypes2{ .items = [.i32, .i32], .len = 2 }
+        .mem => StackTypes2{ .items = [.i32, .i32], .len = 1 }
+
+public internalStackTypes = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> StackTypes2
+    with [/mem/Read Rm, /mem/Read Rmod].
+        no_ct : opt ptr 'Constant slice U32 = null
+        internalStackTypesEx mod tid no_ct
+
+private tryFlattenMem = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+    base_off: U32
+    list: ptr $Rl FlatList
+-> Bool with [/mem/Read Rm, /mem/Read Rmod, /mem/ReadWrite Rl].
+    entry = mod.getType tid
+    when mty/entryIsZeroSized entry. return true
+
+    match entry.kind.
+        .unit | .never | .image2d | .sampler | .opaque_ty => true
+        .bool_ty => list.append FlatAtom{
+            .byte_offset = base_off
+            .val_type = .i32
+            .byte_width = 1
+            .signed = false
+            .bits = if mod.safety == .safe. U16 8 else U16 1
+        }
+        .int_ty i => do
+            if i.bits <= 32.
+                bw : U8 = if i.bits <= 8. 1 else if i.bits <= 16. 2 else if i.bits <= 24. 3 else 4
+                list.append FlatAtom{
+                    .byte_offset = base_off
+                    .val_type = .i32
+                    .byte_width = bw
+                    .signed = i.signed
+                    .bits = i.bits
+                }
+            else if i.bits <= 64.
+                bw = /instr/castWrap U8 ((i.bits + 7) / 8)
+                list.append FlatAtom{
+                    .byte_offset = base_off
+                    .val_type = .i64
+                    .byte_width = bw
+                    .signed = i.signed
+                    .bits = i.bits
+                }
+            else
+                total_bytes = mty/entryByteSize entry
+                n_limbs = /instr/castWrap USize ((total_bytes + 7) / 8)
+                when list.len + n_limbs > max_flat_vals. return false
+                rem = local total_bytes
+                limb_idx = local U32 0
+                while rem > 0.
+                    chunk_u64 = if rem < 8. rem else U64 8
+                    chunk = /instr/castWrap U8 chunk_u64
+                    when not (list.append FlatAtom{
+                        .byte_offset = base_off + limb_idx * 8
+                        .val_type = .i64
+                        .byte_width = chunk
+                        .signed = false
+                        .bits = U16 chunk * 8
+                    }). return false
+                    rem <- rem - chunk_u64
+                    limb_idx <- limb_idx + 1
+                true
+        .float_ty f => match f.
+            .f16 => list.append FlatAtom{ .byte_offset = base_off, .val_type = .f32, .byte_width = 2, .signed = false, .bits = 16 }
+            .f32 => list.append FlatAtom{ .byte_offset = base_off, .val_type = .f32, .byte_width = 4, .signed = false, .bits = 32 }
+            .f64 => list.append FlatAtom{ .byte_offset = base_off, .val_type = .f64, .byte_width = 8, .signed = false, .bits = 64 }
+            .f128 => do
+                when list.len + 2 > max_flat_vals. return false
+                unless list.append FlatAtom{ .byte_offset = base_off, .val_type = .i64, .byte_width = 8, .signed = false, .bits = 64 }. return false
+                list.append FlatAtom{ .byte_offset = base_off + 8, .val_type = .i64, .byte_width = 8, .signed = false, .bits = 64 }
+        .ptr_ty p => do
+            bits = p.bit_size orelse mod.target.layout.ptr_bits
+            list.append FlatAtom{
+                .byte_offset = base_off
+                .val_type = .i32
+                .byte_width = /instr/castWrap U8 ((bits + 7) / 8)
+                .signed = false
+                .bits = bits
+            }
+        .buffer_ty b => do
+            bits = b.bit_size orelse mod.target.layout.ptr_bits
+            list.append FlatAtom{
+                .byte_offset = base_off
+                .val_type = .i32
+                .byte_width = /instr/castWrap U8 ((bits + 7) / 8)
+                .signed = false
+                .bits = bits
+            }
+        .fn_ref _ => list.append FlatAtom{ .byte_offset = base_off, .val_type = .i32, .byte_width = 4, .signed = false, .bits = 32 }
+        .slice_ty s => do
+            pbits = mty/slicePtrBits s mod.target.layout
+            lbits = mty/sliceLenBits s mod.target.layout
+            len_off = mty/sliceLenByteOffset s mod.target.layout
+            when not (list.append FlatAtom{
+                .byte_offset = base_off
+                .val_type = .i32
+                .byte_width = /instr/castWrap U8 ((pbits + 7) / 8)
+                .signed = false
+                .bits = pbits
+            }). return false
+            list.append FlatAtom{
+                .byte_offset = base_off + len_off
+                .val_type = .i32
+                .byte_width = /instr/castWrap U8 ((lbits + 7) / 8)
+                .signed = false
+                .bits = lbits
+            }
+        .closure _ => do
+            unless list.append FlatAtom{ .byte_offset = base_off, .val_type = .i32, .byte_width = 4, .signed = false, .bits = 32 }. return false
+            list.append FlatAtom{ .byte_offset = base_off + 4, .val_type = .i32, .byte_width = 4, .signed = false, .bits = 32 }
+        .enum_ty e => do
+            when e.backing_int is val bi.
+                ok = tryFlattenMem mod bi base_off list
+                when ok and mod.safety == .safe and list.len > 0.
+                    idx = list.len - 1
+                    full_bits = U16 list.items[idx].byte_width * 8
+                    when list.items[idx].val_type is .i32 and list.items[idx].bits < full_bits.
+                        list.items[idx].bits <- full_bits
+                return ok
+            true
+        .optional_ty o => match o.repr.
+            .null_pointer_niche => do
+                bits : U16 = match (mod.getType o.payload).kind.
+                    .ptr_ty p => p.bit_size orelse mod.target.layout.ptr_bits
+                    .buffer_ty b => b.bit_size orelse mod.target.layout.ptr_bits
+                    _ => mod.target.layout.ptr_bits
+                list.append FlatAtom{
+                    .byte_offset = base_off
+                    .val_type = .i32
+                    .byte_width = /instr/castWrap U8 ((bits + 7) / 8)
+                    .signed = false
+                    .bits = bits
+                }
+            .tagged => do
+                unless tryFlattenMem mod o.payload base_off list. return false
+                tbo = o.tag_byte_offset orelse unreachable
+                list.append FlatAtom{
+                    .byte_offset = base_off + /instr/castWrap U32 tbo
+                    .val_type = .i32
+                    .byte_width = 1
+                    .signed = false
+                    .bits = 8
+                }
+        .struct_ty st => do
+            when st.kind == .bitpacked. return false
+            flds = mod.types.getStructFields st.fields
+            i = local USize 0
+            while i < flds.len.
+                off = base_off + /instr/castWrap U32 (flds[i].bit_offset / 8)
+                unless tryFlattenMem mod flds[i].ty off list. return false
+                i <- i + 1
+            true
+        .union_ty _ | .array_ty _ | .vec_ty _ | .exn_ref | .cont_ref _ => false
+
+;;; Computes the call/return boundary ABI representation of `tid`
+public boundaryRepr = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> BoundaryRepr
+    with [/mem/Read Rm, /mem/Read Rmod].
+        match internalRepr mod tid.
+            .void_rep => .void_rep
+            .scalar vt => .scalar vt
+            .pair => .pair
+            .mem => do
+                flat = local FlatList.empty
+                if tryFlattenMem mod tid 0 @flat and flat.len > 0.
+                    .flat_mem flat
+                else
+                    .indirect_mem
+
+public boundaryReprEx = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+    cont_type_idxs: opt ptr $Rc slice U32
+-> BoundaryRepr with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rc].
+    when (mod.getType tid).kind is .cont_ref _.
+        ct = match cont_type_idxs.
+            val cts => cts[tid.toUSize ()]
+            null => U32 0
+        return .scalar (.ref_null_cont ct)
+    boundaryRepr mod tid
+
+;;; Computes the Wasm EH tag payload representation for `tid`
+public tagPayloadRepr = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> TagPayloadRepr
+    with [/mem/Read Rm, /mem/Read Rmod].
+        match boundaryRepr mod tid.
+            .void_rep => .void_rep
+            .scalar vt => .scalar vt
+            .pair => .pair
+            .flat_mem fl => .flat_mem fl
+            .indirect_mem => do
+                bytes = mty/entryByteSize (mod.getType tid)
+                words = /instr/castWrap U32 ((bytes + 7) / 8)
+                .packed_i64_words words
+
+public appendTagPayloadValTypes = fun
+    Ra: Region
+    repr: TagPayloadRepr
+    out: ptr $Ro (/mem/ArrayList Ra enc/ValType)
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+    match repr.
+        .void_rep => ()
+        .scalar vt => out.append vt
+        .pair => do
+            out.append .i32
+            out.append .i32
+        .flat_mem fl => do
+            fl_loc = local fl
+            atoms = fl_loc.slice ()
+            i = local USize 0
+            while i < atoms.len.
+                out.append atoms[i].val_type
+                i <- i + 1
+        .packed_i64_words n => do
+            i = local U32 0
+            while i < n.
+                out.append .i64
+                i <- i + 1
+
+public computeFuncAbiEx = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    sig: mty/FnSig
+    cont_type_idxs: opt ptr $Rc slice U32
+-> FuncAbi R with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    res_repr = boundaryReprEx mod sig.result cont_type_idxs
+    has_sret = res_repr is .indirect_mem
+
+    out = local (FuncAbi R).empty
+    ok = local false
+    defer when not ok. out.deinit ()
+
+    out.has_sret <- has_sret
+    out.result_repr <- res_repr
+
+    when has_sret.
+        out.wasm_params.append .i32
+
+    ps = mod.types.getTypeList sig.params
+    i = local USize 0
+    while i < ps.len.
+        pr = boundaryReprEx mod ps[i] cont_type_idxs
+        out.param_reprs.append pr
+        match pr.
+            .void_rep => ()
+            .scalar vt => out.wasm_params.append vt
+            .pair => do
+                out.wasm_params.append .i32
+                out.wasm_params.append .i32
+            .flat_mem fl => do
+                fl_loc = local fl
+                atoms = fl_loc.slice ()
+                ai = local USize 0
+                while ai < atoms.len.
+                    out.wasm_params.append atoms[ai].val_type
+                    ai <- ai + 1
+            .indirect_mem => out.wasm_params.append .i32
+        i <- i + 1
+
+    match res_repr.
+        .void_rep | .indirect_mem => ()
+        .scalar vt => out.wasm_results.append vt
+        .pair => do
+            out.wasm_results.append .i32
+            out.wasm_results.append .i32
+        .flat_mem fl => do
+            fl_loc = local fl
+            atoms = fl_loc.slice ()
+            ai = local USize 0
+            while ai < atoms.len.
+                out.wasm_results.append atoms[ai].val_type
+                ai <- ai + 1
+
+    ok <- true
+    out
+
+public computeFuncAbi = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    sig: mty/FnSig
+-> FuncAbi R with [/mem/Read Rm, /mem/Read Rmod, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    no_ct : opt ptr 'Constant slice U32 = null
+    computeFuncAbiEx R mod sig no_ct
+
+public intInfo = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> opt mty/IntType
+    with [/mem/Read Rm, /mem/Read Rmod].
+        entry = mod.getType tid
+        match entry.kind.
+            .int_ty i => i
+            .enum_ty e => match e.backing_int.
+                val bi => match (mod.getType bi).kind.
+                    .int_ty i => i
+                    _ => null
+                null => null
+            _ => null
+
+public signedMin = fun bits: U16 -> I64.
+    when bits >= 64. return /math/minInt I64
+    -(I64 1 bshl I64 (bits - 1))
+
+public signedMax = fun bits: U16 -> I64.
+    when bits >= 64. return /math/maxInt I64
+    (I64 1 bshl I64 (bits - 1)) - 1
+
+public unsignedMax = fun bits: U16 -> U64.
+    when bits >= 64. return /math/maxInt U64
+    (U64 1 bshl U64 bits) - 1
+
+public alignLog2 = fun alignment: iop/Alignment -> U32.
+    U32 (alignment.log2 ())

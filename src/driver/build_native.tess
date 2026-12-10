@@ -1,0 +1,549 @@
+;;; Zero-dependency native cached `build.tess` runner
+;;; Compiles `build.tess` (or `build/main.tess`) natively into `.tess-cache/build/v1-<sha256>.bin`
+;;; with two-level SHA-256 dependency hashing and automatic `--backend=c` fallback when
+;;; `tess-qbe` is not yet built (cold bootstrap).
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+proj = ~/core/project
+tm = ~/ir/term
+irmod = ~/ir/module
+elab = ~/sema/elab/elab
+mmod = ~/mir/module
+mver = ~/mir/verify
+lctx = ~/mir/lower/ctx
+mlow = ~/mir/lower/lower
+qem = ~/qbe/emitter
+cem = ~/c/emitter
+cli = ~/driver/cli
+nat = ~/driver/native
+srb = ~/driver/soft_rt_build
+cache = ~/driver/cache
+sha = ~/driver/sha256
+
+;;; Heuristic check for legacy 0-arg Wasmtime-sandboxed `build.tess` scripts
+;;; (`public build = fun () -> () with [/build/Build]`).
+public isLegacyZeroArgBuild = fun src: ptr $Rs slice U8 -> Bool with [/mem/Read Rs].
+    pos = /str/indexOf src "public build" orelse return false
+    rest = src[pos ..< src.len]
+    fpos = /str/indexOf rest "fun" orelse return false
+    after_fun = /str/trimStart rest[(fpos + 3) ..< rest.len]
+    /str/startsWith after_fun "()" or /str/startsWith after_fun "( )"
+
+private renderBuildDiags = fun
+    cdb: ptr $Rc (db/CompilerDb $R)
+    dlist: ptr $Rd (dg/DiagList R)
+    stage: ptr 'Constant slice U8
+    render_opts: dg/RenderOptions
+-> () with [/mem/Read Rc, /mem/Read Rd, /mem/Read R, /host/Interop].
+    ds = dlist.items ()
+    i = local USize 0
+    while i < ds.len.
+        dp = dlist.items_buf.getPtr i catch unreachable
+        maybe_sf : opt ptr R (sp/SourceFile R) = if dp.loc.source.isValid ().
+            cdb.sourcePtr dp.loc.source
+        else null
+        dg/renderDiagnosticWithOpts R dp stage maybe_sf render_opts
+        i <- i + 1
+
+private resolveSelfExe = fun R: Region -> /mem/ArrayList R U8
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        exe_opt : opt ptr R slice U8 = (/fs/realpath R "/proc/self/exe") catch null
+        if exe_opt is val ep.
+            defer when ep.len > 0. /mem/free ep
+            out.appendSlice ep
+        else
+            a0 = /host/argv0 ()
+            if a0.len > 0. out.appendSlice a0 else out.appendSlice "tess"
+        out
+
+private computeBuildEntryHex = fun
+    R: Region
+    compiler_version: ptr 'Constant slice U8
+    self_exe: ptr $Rc slice U8
+    use_qbe: Bool
+    manifest_path: ptr $Rm slice U8
+    build_script_path: ptr $Rs slice U8
+    script_bytes: ptr $Rsb slice U8
+    stdlib_root: opt ptr $Rst slice U8
+-> sha/HexDigest with [
+    /mem/Read Rc
+    /mem/Read Rm
+    /mem/Read Rs
+    /mem/Read Rsb
+    /mem/Read Rst
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    h = local sha/Hasher.init ()
+    h.update "tess-build-runner-v1"
+    h.updateByte 0
+    h.updateField compiler_version
+    h.updateField self_exe
+    exe_st_opt : opt /fs/FileStat = (/fs/stat R self_exe) catch null
+    when exe_st_opt is val st.
+        h.updateU32Le (/instr/castWrap U32 (st.size band 0xFFFFFFFF))
+        h.updateU32Le (/instr/castWrap U32 ((st.size bshr 32) band 0xFFFFFFFF))
+        mt = /instr/castWrap U64 st.mtime_ns
+        h.updateU32Le (/instr/castWrap U32 (mt band 0xFFFFFFFF))
+        h.updateU32Le (/instr/castWrap U32 ((mt bshr 32) band 0xFFFFFFFF))
+    h.updateByte (if use_qbe. U8 1 else U8 0)
+    h.updateField manifest_path
+    man_bytes_opt : opt ptr R slice U8 = (/fs/readFile R manifest_path) catch null
+    when man_bytes_opt is val mb.
+        h.updateField mb
+        when mb.len > 0. /mem/free mb
+    h.updateField build_script_path
+    h.updateField script_bytes
+    when stdlib_root is val sr.
+        h.updateField sr
+        bstd = local proj/resolveJoin R sr "build.tess"
+        defer bstd.deinit ()
+        bs_opt : opt ptr R slice U8 = (/fs/readFile R (bstd.slice ())) catch null
+        when bs_opt is val bs.
+            h.updateField bs
+            when bs.len > 0. /mem/free bs
+    h.finalHex ()
+
+private computeFullHexFromDepsFile = fun
+    R: Region
+    entry_hex: ptr $Reh slice U8
+    deps_path: ptr $Rd slice U8
+-> opt sha/HexDigest with [
+    /mem/Read Reh
+    /mem/Read Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    raw_opt : opt ptr R slice U8 = (/fs/readFile R deps_path) catch null
+    raw = raw_opt orelse return null
+    defer when raw.len > 0. /mem/free raw
+
+    h = local sha/Hasher.init ()
+    h.update "tess-build-deps-v1"
+    h.updateByte 0
+    h.updateField entry_hex
+
+    pos = local USize 0
+    while pos < raw.len.
+        start : USize = pos
+        while pos < raw.len and raw[pos] != U8 '\n'.
+            pos <- pos + 1
+        line = raw[start ..< pos]
+        when pos < raw.len and raw[pos] == U8 '\n'. pos <- pos + 1
+        when line.len > 0.
+            fbytes_opt : opt ptr R slice U8 = (/fs/readFile R line) catch null
+            fb = fbytes_opt orelse return null
+            h.updateField line
+            h.updateField fb
+            when fb.len > 0. /mem/free fb
+    h.finalHex ()
+
+private computeFullHexFromList = fun
+    R: Region
+    entry_hex: ptr $Reh slice U8
+    deps: ptr $Rl slice (/mem/ArrayList R U8)
+-> opt sha/HexDigest with [
+    /mem/Read Reh
+    /mem/Read Rl
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    h = local sha/Hasher.init ()
+    h.update "tess-build-deps-v1"
+    h.updateByte 0
+    h.updateField entry_hex
+    i = local USize 0
+    while i < deps.len.
+        p = deps[i].slice ()
+        when p.len > 0 and not /str/startsWith p "<".
+            fbytes_opt : opt ptr R slice U8 = (/fs/readFile R p) catch null
+            fb = fbytes_opt orelse return null
+            h.updateField p
+            h.updateField fb
+            when fb.len > 0. /mem/free fb
+        i <- i + 1
+    h.finalHex ()
+
+private writeDepsFile = fun
+    deps_path: ptr $Rd slice U8
+    deps: ptr $Rl slice (/mem/ArrayList $R U8)
+-> () with [/mem/Read Rd, /mem/Read Rl, /mem/ReadWrite R, /mem/Alloc R, /fs/FsWrite R, /ctrl/Err].
+    buf = local (/mem/ArrayList R U8).empty
+    defer buf.deinit ()
+    i = local USize 0
+    while i < deps.len.
+        p = deps[i].slice ()
+        when p.len > 0 and not /str/startsWith p "<".
+            buf.appendSlice p
+            buf.append (U8 '\n')
+        i <- i + 1
+    /fs/writeBytes R deps_path (buf.slice ())
+
+private modeStr = fun m: tgt/BuildMode -> ptr 'Constant slice U8.
+    match m.
+        .debug => "debug"
+        .release_safe => "release-safe"
+        .release_fast => "release-fast"
+
+public runNativeBuildScript = fun
+    man: ptr $Rm (proj/Manifest $R)
+    opts: ptr $Ro (cli/CliOpts R)
+    stdlib_root: opt ptr R slice U8
+    compiler_version: ptr 'Constant slice U8
+    use_embedded_qbe: Bool
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Rm
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+].
+    build_script_path = man.build_script.slice ()
+    when not man.has_build_script or build_script_path.len == 0.
+        dg/renderPlainErrorWithOpts "build" "no build script configured in package.tess" render_opts
+        return I32 2
+
+    do
+        script_bytes_opt : opt ptr R slice U8 = (/fs/readFile R build_script_path) catch null
+        script_bytes = script_bytes_opt orelse do
+            dg/renderSourceLoadErrorWithOpts R "build" "build script" build_script_path dg/SourceLoadError{ .kind = .io_read } render_opts true
+            return I32 2
+        defer when script_bytes.len > 0. /mem/free script_bytes
+
+        self_exe = local resolveSelfExe R
+        defer self_exe.deinit ()
+
+        ;; Resolve cache directory for compiled build runner binary
+        cache_dir_owned = local (/mem/ArrayList R U8).empty
+        defer cache_dir_owned.deinit ()
+        if cache/resolveCacheDir R man is val cd.
+            cache_dir_owned <- cd
+        else
+            cd_fb = proj/resolveJoin R (man.root_dir.slice ()) ".tess-cache"
+            cache_dir_owned <- cd_fb
+
+        bcache_dir = local proj/resolveJoin R (cache_dir_owned.slice ()) "build"
+        defer bcache_dir.deinit ()
+        (/fs/mkdir R (bcache_dir.slice ())) catch ()
+
+        ;; check if QBE is available; fall back to C11 backend on cold bootstrap
+        use_qbe = nat/isQbeAvailableWith R use_embedded_qbe
+
+        entry_hex_arr = local (computeBuildEntryHex R
+            compiler_version
+            (self_exe.slice ())
+            use_qbe
+            (man.manifest_path.slice ())
+            build_script_path
+            script_bytes
+            stdlib_root)
+        entry_hex_buf = local (/mem/ArrayList R U8).empty
+        defer entry_hex_buf.deinit ()
+        entry_hex_buf.appendSlice entry_hex_arr[0 ..< 64]
+
+        deps_fname = local (/mem/ArrayList R U8).empty
+        defer deps_fname.deinit ()
+        deps_fname.appendSlice "v1-"
+        deps_fname.appendSlice (entry_hex_buf.slice ())
+        deps_fname.appendSlice ".deps"
+        deps_path = local proj/resolveJoin R (bcache_dir.slice ()) (deps_fname.slice ())
+        defer deps_path.deinit ()
+
+        runner_bin = local (/mem/ArrayList R U8).empty
+        defer runner_bin.deinit ()
+        cache_hit = local false
+
+        unless opts.no_cache.
+            when computeFullHexFromDepsFile R (entry_hex_buf.slice ()) (deps_path.slice ()) is val fhex_arr0.
+                fhex_arr = local fhex_arr0
+                bfname = local (/mem/ArrayList R U8).empty
+                defer bfname.deinit ()
+                bfname.appendSlice "v1-"
+                bfname.appendSlice fhex_arr[0 ..< 64]
+                bfname.appendSlice (if tgt/isWindowsResolved (tgt/hostNative ()). ".exe" else ".bin")
+                cand = local proj/resolveJoin R (bcache_dir.slice ()) (bfname.slice ())
+                if /fs/exists R (cand.slice ()).
+                    runner_bin <- cand
+                    cache_hit <- true
+                else
+                    cand.deinit ()
+
+        delete_runner_after = local false
+        defer when delete_runner_after and runner_bin.len () > 0.
+            (/fs/remove R (runner_bin.slice ())) catch ()
+
+        unless cache_hit.
+            host_tgt = tgt/resolveHostTarget (tgt/hostNative ())
+            ;; Compile build.tess (with synthetic native main wrapper)
+            cdb = local (db/CompilerDb R).init host_tgt
+            defer cdb.deinit ()
+            dlist = local (dg/DiagList R).empty
+            defer dlist.deinit ()
+
+            compile_rc = db/runDiskLoader R. fun ().
+                dg/collectDiags R (@dlist). fun ().
+                    when stdlib_root is val sr.
+                        cdb.setStdlibRoot sr
+
+                    ;; If `<dir of build_script>/package.tess` exists (and differs from root manifest),
+                    ;; use it as the build package root so `build/*.tess` modules import cleanly via `~/...`.
+                    bdir_opt = proj/dirName build_script_path
+                    broot = local (/mem/ArrayList R U8).empty
+                    defer broot.deinit ()
+                    used_sub_man = local false
+                    when bdir_opt is val bdir.
+                        sub_mp = local proj/resolveJoin R bdir proj/manifest_filename
+                        defer sub_mp.deinit ()
+                        when
+                            not /str/eql (sub_mp.slice ()) (man.manifest_path.slice ())
+                            /fs/exists R (sub_mp.slice ())
+                        .
+                            sub_m_opt : opt (proj/Manifest R) = (proj/load R (sub_mp.slice ())) catch null
+                            when sub_m_opt is val sm0.
+                                sm = local sm0
+                                defer sm.deinit ()
+                                sm.applyToDb @cdb
+                                broot.appendSlice (sm.src_dir.slice ())
+                                used_sub_man <- true
+                    unless used_sub_man.
+                        if bdir_opt is val bd.
+                            broot.appendSlice bd
+                        else
+                            broot.appendSlice (man.root_dir.slice ())
+                        cdb.setPackageRoot (broot.slice ())
+                        cdb.setPackageName (man.name.slice ())
+                        ds = man.deps.slice ()
+                        di = local USize 0
+                        while di < ds.len.
+                            cdb.registerDepPackage (ds[di].name.slice ()) (ds[di].root_dir.slice ()) (ds[di].src_dir.slice ()) (ds[di].package_name.slice ())
+                            di <- di + 1
+
+                    ;; Derive canonical `~/...` module path for the build script
+                    mp_opt = proj/deriveModulePath R build_script_path (broot.slice ()) stdlib_root
+                    mod_import = local (/mem/ArrayList R U8).empty
+                    defer mod_import.deinit ()
+                    match mp_opt.
+                        val mp0 => mod_import <- mp0
+                        null => do
+                            dg/renderPlainErrorWithOpts "build" "failed to derive module path for build script" render_opts
+                            return I32 1
+
+                    ;; Synthesize native entrypoint harness
+                    wrapper = local (/mem/ArrayList R U8).empty
+                    defer wrapper.deinit ()
+                    wrapper.appendSlice "user_build = "
+                    wrapper.appendSlice (mod_import.slice ())
+                    wrapper.appendSlice "\npublic main = fun () -> () with [/host/Interop].\n"
+                    wrapper.appendSlice "    :'Build do\n"
+                    wrapper.appendSlice "        (/c/cAllocator 'Build).run. fun ().\n"
+                    wrapper.appendSlice "            (/fs/hostFsRead 'Build).run. fun ().\n"
+                    wrapper.appendSlice "                (/fs/hostFsWrite 'Build).run. fun ().\n"
+                    wrapper.appendSlice "                    (/process/hostProcess 'Build).run. fun ().\n"
+                    wrapper.appendSlice "                        do\n"
+                    wrapper.appendSlice "                            b = /mem/create 'Build (/build/Builder 'Build)\n"
+                    wrapper.appendSlice "                            defer /mem/destroy b\n"
+                    wrapper.appendSlice "                            b.* <- (/build/Builder 'Build).initFromEnv ()\n"
+                    wrapper.appendSlice "                            defer b.deinit ()\n"
+                    wrapper.appendSlice "                            user_build/build b\n"
+                    wrapper.appendSlice "                            b.execute ()\n"
+                    wrapper.appendSlice "                        where\n"
+                    wrapper.appendSlice "                            /ctrl/Err => fun e: /ctrl/Error -> ().\n"
+                    wrapper.appendSlice "                                /io/stderr.writeAll \"error[build]: \"\n"
+                    wrapper.appendSlice "                                /io/stderr.writeAll e.msg\n"
+                    wrapper.appendSlice "                                /io/stderr.writeAll \"\\n\"\n"
+                    wrapper.appendSlice "                                /host/exit 1\n"
+
+                    wsid = cdb.addSource "<tess-build-entry>" (wrapper.slice ())
+                    wmod_name = cdb.intern "~/__tess_build_entry"
+                    wpkg_name = if cdb.package_name != tm/invalid_name. cdb.package_name else cdb.intern "tess_build"
+
+                    ir_opt : opt (irmod/IrModule R) = (elab/elaborateSource R @cdb wsid wmod_name wpkg_name true) catch null
+                    ir_m = local (ir_opt orelse do
+                        renderBuildDiags @cdb @dlist "build-elab" render_opts
+                        return I32 1)
+                    defer ir_m.deinit ()
+
+                    when dlist.hasErrors ().
+                        renderBuildDiags @cdb @dlist "build-elab" render_opts
+                        return I32 1
+
+                    lopts = lctx/LowerOptions{
+                        .target = host_tgt
+                        .safety = .safe
+                        .include_tests = false
+                        .source_id = wsid
+                    }
+                    mir_opt : opt (mmod/MirModule R) = (mlow/lowerModule R R @cdb @ir_m lopts) catch null
+                    mir_m = local (mir_opt orelse do
+                        renderBuildDiags @cdb @dlist "build-lower" render_opts
+                        return I32 1)
+                    defer mir_m.deinit ()
+
+                    when dlist.hasErrors ().
+                        renderBuildDiags @cdb @dlist "build-lower" render_opts
+                        return I32 1
+
+                    unless opts.no_verify.
+                        vrep = mver/verifyModule R @mir_m
+                        unless mver/isOk vrep.
+                            dg/renderPlainErrorWithOpts "build-verify" (if vrep.detail.len > 0. vrep.detail else "MIR verification failed for build script") render_opts
+                            return I32 1
+
+                    ;; Collect transitive dependencies for level-2 cache key
+                    loaded_deps = local cache/collectLoadedFilePaths R @cdb
+                    defer do
+                        sl = loaded_deps.slice ()
+                        li = local USize 0
+                        while li < sl.len.
+                            sl[li].deinit ()
+                            li <- li + 1
+                        loaded_deps.deinit ()
+
+                    tmp_bin = local nat/makeTempPath R "tess_build_runner_" 0
+                    defer tmp_bin.deinit ()
+                    when tgt/isWindowsResolved (tgt/hostNative ()).
+                        tmp_bin.appendSlice ".exe"
+
+                    copts = (nat/CompileOptions R){
+                        .target = host_tgt
+                        .mode = .debug
+                        .kind = .exe
+                        .use_embedded_qbe = use_embedded_qbe
+                    }
+
+                    if use_qbe.
+                        qout_opt : opt (qem/EmitOutput R) = (qem/emitModule R @mir_m @cdb.interner qem/EmitOptions{
+                            .emit_main_wrapper = true
+                            .emit_test_runner_main = false
+                            .emit_tess_rt = true
+                            .emit_static_asserts = false
+                            .max_shards = 8
+                        }) catch null
+                        qout = local (qout_opt orelse do
+                            dg/renderPlainErrorWithOpts "build-codegen" "QBE codegen failed for build script" render_opts
+                            return I32 1)
+                        defer qout.deinit ()
+                        cres = local if qout.qbe_shards.len () > 0.
+                            srb/compileQbeShardsWithSoftRt R (qout.qbe_shards.slice ()) (qout.runtime_c.slice ()) (tmp_bin.slice ()) copts
+                        else
+                            srb/compileQbeBuffersWithSoftRt R (qout.qbe_il.slice ()) (qout.runtime_c.slice ()) (tmp_bin.slice ()) copts
+                        defer cres.deinit ()
+                        unless cres.ok.
+                            if cres.stderr.len () > 0.
+                                dg/renderPlainErrorWithOpts "build-link" (cres.stderr.slice ()) render_opts
+                            else
+                                dg/renderPlainErrorWithOpts "build-link" "failed to compile build script" render_opts
+                            return I32 1
+                    else
+                        soft_c_opt : opt (/mem/ArrayList R U8) = (srb/ensureSoftRtCFragment R host_tgt opts.no_cache) catch null
+                        soft_c = local (soft_c_opt orelse do
+                            dg/renderPlainErrorWithOpts "build-codegen" "soft runtime C11 codegen failed for build script" render_opts
+                            return I32 1)
+                        defer soft_c.deinit ()
+                        cout_opt : opt (/mem/ArrayList R U8) = (cem/emitModule R @mir_m @cdb.interner (cem/CEmitOptions R){
+                            .emit_main_wrapper = true
+                            .emit_test_runner_main = false
+                            .emit_tess_rt = true
+                            .emit_static_asserts = false
+                            .soft_rt_c = soft_c.slice ()
+                        }) catch null
+                        cout = local (cout_opt orelse do
+                            dg/renderPlainErrorWithOpts "build-codegen" "C11 codegen failed for build script" render_opts
+                            return I32 1)
+                        defer cout.deinit ()
+                        cres = local nat/compileCBuffer R (cout.slice ()) (tmp_bin.slice ()) copts
+                        defer cres.deinit ()
+                        unless cres.ok.
+                            if cres.stderr.len () > 0.
+                                dg/renderPlainErrorWithOpts "build-link" (cres.stderr.slice ()) render_opts
+                            else
+                                dg/renderPlainErrorWithOpts "build-link" "failed to compile build script (C11)" render_opts
+                            return I32 1
+
+                    if opts.no_cache.
+                        runner_bin.appendSlice (tmp_bin.slice ())
+                        delete_runner_after <- true
+                    else
+                        fhex_opt = computeFullHexFromList R (entry_hex_buf.slice ()) (loaded_deps.slice ())
+                        if fhex_opt is val fhex0.
+                            fhex = local fhex0
+                            bfname = local (/mem/ArrayList R U8).empty
+                            defer bfname.deinit ()
+                            bfname.appendSlice "v1-"
+                            bfname.appendSlice fhex[0 ..< 64]
+                            bfname.appendSlice (if tgt/isWindowsResolved (tgt/hostNative ()). ".exe" else ".bin")
+                            final_p = local proj/resolveJoin R (bcache_dir.slice ()) (bfname.slice ())
+                            ;; Copy across potential cross-device boundary (/tmp -> .tess-cache), chmod +x, then remove temp
+                            /fs/copyFile R (tmp_bin.slice ()) (final_p.slice ())
+                            (/fs/setExecutable (final_p.slice ())) catch ()
+                            (/fs/remove R (tmp_bin.slice ())) catch ()
+                            writeDepsFile (deps_path.slice ()) (loaded_deps.slice ()) catch ()
+                            runner_bin <- final_p
+                        else
+                            runner_bin.appendSlice (tmp_bin.slice ())
+                            delete_runner_after <- true
+                    I32 0
+
+            when compile_rc != 0. return compile_rc
+
+        ;; Resolve effective mode for TESS_BUILD_MODE
+        eff_mode = local opts.explicit_mode orelse .release_safe
+        when opts.explicit_mode == null and man.has_mode.
+            when tgt/parseBuildMode (man.mode.slice ()) is val mm_mode.
+                eff_mode <- mm_mode
+
+        ;; Execute the native build runner binary with structured env + passthrough args
+        cmd = local (/process/Command R).init (runner_bin.slice ())
+        defer cmd.deinit ()
+        cmd.setEnv "TESS_BUILD_ROOT" (man.root_dir.slice ())
+        cmd.setEnv "TESS_BUILD_OUT" (man.out_dir.slice ())
+        cmd.setEnv "TESS_BUILD_CACHE" (cache_dir_owned.slice ())
+        cmd.setEnv "TESS_BUILD_COMPILER" (self_exe.slice ())
+        when stdlib_root is val sr.
+            cmd.setEnv "TESS_BUILD_STDLIB" sr
+        cmd.setEnv "TESS_BUILD_STEP" (opts.build_step orelse "default")
+        cmd.setEnv "TESS_BUILD_MODE" (modeStr eff_mode)
+        cmd.setEnv "TESS_BUILD_LIST_STEPS" (if opts.build_list_steps. "1" else "0")
+        cmd.setEnv "TESS_BUILD_VERBOSE" (if opts.verbose. "1" else "0")
+
+        defs = opts.build_defines.slice ()
+        cnt_tmp = local (array 32 U8) ([U8 0] ** 32)
+        cnt_sl = (/str/formatUInt cnt_tmp[0 ..< 32] (U64 defs.len)) catch unreachable
+        cmd.setEnv "TESS_BUILD_DEF_COUNT" cnt_sl
+        di = local USize 0
+        while di < defs.len.
+            kbuf = local (/mem/ArrayList R U8).empty
+            defer kbuf.deinit ()
+            kbuf.appendSlice "TESS_BUILD_DEF_"
+            nt = local (array 32 U8) ([U8 0] ** 32)
+            ns = (/str/formatUInt nt[0 ..< 32] (U64 di)) catch unreachable
+            kbuf.appendSlice ns
+            cmd.setEnv (kbuf.slice ()) defs[di]
+            di <- di + 1
+
+        eargs = opts.entry_args.slice ()
+        ei = local USize 0
+        while ei < eargs.len.
+            cmd.arg eargs[ei]
+            ei <- ei + 1
+
+        cmd.runExt ()
+    where
+        /ctrl/Err => fun e: /ctrl/Error -> I32.
+            dg/renderPlainErrorWithOpts "build" e.msg render_opts
+            I32 1

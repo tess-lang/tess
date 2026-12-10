@@ -1,0 +1,344 @@
+;;; MIR Pass 2: Function-level & module-level Dead Code Elimination (DCE)
+
+ids = ~/core/ids
+mids = ../ids
+minst = ../inst
+mmod = ../module
+optu = ~/mir/opt/util
+
+private markReachable = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    reach: ptr $Rr slice Bool
+    rid: mids/RegionId
+-> () with [/mem/Read Rb, /mem/Read Rm, /mem/ReadWrite Rr].
+    rxs = body.getRegionInsts body.regions[rid.toUSize ()]
+    insts = body.insts.slice ()
+    i = local USize 0
+    while i < rxs.len.
+        idx = rxs[i].toUSize ()
+        unless reach[idx].
+            reach[idx] <- true
+            match insts[idx].op.
+                .block b => markReachable body reach b.body
+                .loop_expr l => markReachable body reach l.body
+                .if_expr ie => do
+                    markReachable body reach ie.then_region
+                    when ie.else_region is val er. markReachable body reach er
+                .switch_int sw => do
+                    cs = body.getSwitchCases sw.cases
+                    ci = local USize 0
+                    while ci < cs.len.
+                        markReachable body reach cs[ci].body
+                        ci <- ci + 1
+                    markReachable body reach sw.default_region
+                .try_table tt => markReachable body reach tt.body
+                _ => ()
+        i <- i + 1
+
+private seedRegionResults = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    live: ptr $Rl slice Bool
+    wl: ptr $Rw (/mem/ArrayList $Re mids/InstId)
+    rid: mids/RegionId
+-> () with [
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/ReadWrite Rl
+    /mem/ReadWrite Rw
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    reg = body.regions[rid.toUSize ()]
+    when reg.result is val r.
+        ri = r.toUSize ()
+        unless live[ri].
+            live[ri] <- true
+            wl.append r
+    rxs = body.getRegionInsts reg
+    insts = body.insts.slice ()
+    i = local USize 0
+    while i < rxs.len.
+        match insts[rxs[i].toUSize ()].op.
+            .block b => seedRegionResults body live wl b.body
+            .loop_expr l => seedRegionResults body live wl l.body
+            .if_expr ie => do
+                seedRegionResults body live wl ie.then_region
+                when ie.else_region is val er. seedRegionResults body live wl er
+            .switch_int sw => do
+                cs = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cs.len.
+                    seedRegionResults body live wl cs[ci].body
+                    ci <- ci + 1
+                seedRegionResults body live wl sw.default_region
+            .try_table tt => seedRegionResults body live wl tt.body
+            _ => ()
+        i <- i + 1
+
+public runFnWithParams = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    num_params: opt USize
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n = body.insts.len ()
+    when n == 0. return false
+
+    ;; Track which MIR locals are ever read (or bound by catch/resume labels)
+    lr_buf = local (/mem/ArrayList Re Bool).empty
+    defer lr_buf.deinit ()
+    nl = body.locals.len ()
+    li = local USize 0
+    while li < nl.
+        lr_buf.append false
+        li <- li + 1
+    local_read = lr_buf.slice ()
+    insts = body.insts.slice ()
+    ii = local USize 0
+    while ii < n.
+        when insts[ii].op is .local_get l. local_read[l.toUSize ()] <- true
+        ii <- ii + 1
+    lbls = body.labels.slice ()
+    lbi = local USize 0
+    while lbi < lbls.len.
+        when lbls[lbi].catch_payload_local is val l. local_read[l.toUSize ()] <- true
+        when lbls[lbi].catch_exn_local is val l. local_read[l.toUSize ()] <- true
+        when lbls[lbi].resume_cont_local is val l. local_read[l.toUSize ()] <- true
+        lbi <- lbi + 1
+
+    ;; Truncate unreachable instructions after unconditional terminators in each region
+    changed = local false
+    regs = body.regions.slice ()
+    ri = local USize 0
+    while ri < regs.len.
+        rxs = body.getRegionInsts regs[ri]
+        pos = local USize 0
+        while pos < rxs.len.
+            when optu/isUnconditionalTerminator insts[rxs[pos].toUSize ()].op.
+                when pos + 1 < rxs.len or regs[ri].result != null.
+                    regs[ri].insts <- ids/IdRange{ .start = regs[ri].insts.start, .len = /instr/castWrap U32 (pos + 1) }
+                    regs[ri].result <- null
+                    changed <- true
+                break
+            pos <- pos + 1
+        ri <- ri + 1
+
+    ;; Mark reachable instructions in the region tree
+    reach_buf = local (/mem/ArrayList Re Bool).empty
+    defer reach_buf.deinit ()
+    live_buf = local (/mem/ArrayList Re Bool).empty
+    defer live_buf.deinit ()
+    i0 = local USize 0
+    while i0 < n.
+        reach_buf.append false
+        live_buf.append false
+        i0 <- i0 + 1
+    reach = reach_buf.slice ()
+    live = live_buf.slice ()
+
+    markReachable body reach body.entry
+
+    ;; Backward liveness worklist from side-effecting ops & region results
+    wl = local (/mem/ArrayList Re mids/InstId).empty
+    defer wl.deinit ()
+
+    seedRegionResults body live @wl body.entry
+
+    i1 = local USize 0
+    while i1 < n.
+        when reach[i1].
+            inst = insts[i1]
+            skip_dead_set = match inst.op.
+                .local_set ls => not local_read[ls.local_id.toUSize ()]
+                _ => false
+            unless skip_dead_set.
+                eff = optu/instEffects m body inst
+                unless optu/isRemovableIfUnused eff.
+                    unless live[i1].
+                        live[i1] <- true
+                        wl.append (mids/InstId.fromUSize i1)
+        i1 <- i1 + 1
+
+    while wl.len () > 0.
+        cur = wl.pop () orelse break
+        optu/visitOpInsts body insts[cur.toUSize ()].op (fun id.
+            idx = id.toUSize ()
+            unless live[idx].
+                live[idx] <- true
+                wl.append id)
+
+    dead_count = local USize 0
+    di = local USize 0
+    while di < n.
+        unless live[di]. dead_count <- dead_count + 1
+        di <- di + 1
+
+    dead_locals = local false
+    when num_params is val np.
+        lci = local np
+        while lci < nl.
+            unless local_read[lci].
+                dead_locals <- true
+                break
+            lci <- lci + 1
+
+    when not changed and dead_count == 0 and not dead_locals. return false
+
+    new_body = optu/compactBodyFull Re body live null num_params
+    optu/replaceBody body new_body
+    true
+
+public runFn = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    runFnWithParams Re m body null
+
+;;; Module-level dead-function elimination: removes unreachable private functions
+;;; and remaps `FuncId`s across all surviving functions, constants, and `entry_func`
+public runModule = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    nf = m.functions.len ()
+    when nf == 0. return false
+
+    reach_buf = local (/mem/ArrayList Re Bool).empty
+    defer reach_buf.deinit ()
+    i0 = local USize 0
+    while i0 < nf.
+        reach_buf.append false
+        i0 <- i0 + 1
+    reach = reach_buf.slice ()
+
+    wl = local (/mem/ArrayList Re mids/FuncId).empty
+    defer wl.deinit ()
+
+    when m.entry_func is val ef.
+        ei = ef.toUSize ()
+        unless reach[ei].
+            reach[ei] <- true
+            wl.append ef
+
+    fs = m.functions.slice ()
+    fi0 = local USize 0
+    while fi0 < nf.
+        f = fs[fi0]
+        when f.visibility == .public or f.visibility == .test_vis or f.gpu != null or f.export_spec != null.
+            unless reach[fi0].
+                reach[fi0] <- true
+                wl.append (mids/FuncId.fromUSize fi0)
+        fi0 <- fi0 + 1
+
+    cs = m.consts.slice ()
+    ci0 = local USize 0
+    while ci0 < cs.len.
+        when cs[ci0] is .func_ref rf.
+            ri = rf.toUSize ()
+            unless reach[ri].
+                reach[ri] <- true
+                wl.append rf
+        ci0 <- ci0 + 1
+
+    while wl.len () > 0.
+        fid = wl.pop () orelse break
+        f = fs[fid.toUSize ()]
+        when f.defined_body is val bp.
+            binsts = bp.insts.slice ()
+            bi = local USize 0
+            while bi < binsts.len.
+                target_opt : opt mids/FuncId = match binsts[bi].op.
+                    .call_direct c => c.func
+                    .func_ref r => r
+                    .make_closure mc => mc.func
+                    .cont_new cn => cn
+                    _ => null
+                when target_opt is val tf.
+                    ti = tf.toUSize ()
+                    unless reach[ti].
+                        reach[ti] <- true
+                        wl.append tf
+                bi <- bi + 1
+
+    kept_count = local USize 0
+    ki = local USize 0
+    while ki < nf.
+        when reach[ki]. kept_count <- kept_count + 1
+        ki <- ki + 1
+    when kept_count == nf. return false
+
+    fmap_buf = local (/mem/ArrayList Re mids/FuncId).empty
+    defer fmap_buf.deinit ()
+    new_funcs = local (/mem/ArrayList Rm (mmod/MirFunction Rm)).empty
+
+    out_fi = local USize 0
+    fi1 = local USize 0
+    while fi1 < nf.
+        if not reach[fi1].
+            fmap_buf.append (mids/FuncId.fromUSize 0)
+            when fs[fi1].defined_body is val dead_bp.
+                dead_bp.deinit ()
+                /mem/destroy dead_bp
+        else
+            fmap_buf.append (mids/FuncId.fromUSize out_fi)
+            new_funcs.append fs[fi1]
+            out_fi <- out_fi + 1
+        fi1 <- fi1 + 1
+
+    fmap = fmap_buf.slice ()
+
+    ;; Remap FuncIds in surviving function bodies
+    nfs = new_funcs.slice ()
+    fi2 = local USize 0
+    while fi2 < nfs.len.
+        when nfs[fi2].defined_body is val bp.
+            binsts = bp.insts.slice ()
+            bi = local USize 0
+            while bi < binsts.len.
+                match binsts[bi].op.
+                    .call_direct c => binsts[bi].op <- .call_direct minst/CallDirectData{ .func = fmap[c.func.toUSize ()], .args = c.args }
+                    .func_ref r => binsts[bi].op <- .func_ref fmap[r.toUSize ()]
+                    .make_closure mc => binsts[bi].op <- .make_closure minst/MakeClosureData{ .func = fmap[mc.func.toUSize ()], .env_ptr = mc.env_ptr }
+                    .cont_new cn => binsts[bi].op <- .cont_new fmap[cn.toUSize ()]
+                    _ => ()
+                bi <- bi + 1
+        fi2 <- fi2 + 1
+
+    ;; Remap ConstValue.func_ref and entry_func
+    ci1 = local USize 0
+    while ci1 < cs.len.
+        when cs[ci1] is .func_ref rf.
+            cs[ci1] <- .func_ref fmap[rf.toUSize ()]
+        ci1 <- ci1 + 1
+    when m.entry_func is val ef.
+        m.entry_func <- fmap[ef.toUSize ()]
+
+    old_funcs = local m.functions
+    m.functions <- new_funcs
+    old_funcs.deinit ()
+    true
