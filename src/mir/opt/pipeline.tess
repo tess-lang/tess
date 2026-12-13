@@ -1,7 +1,9 @@
 ;;; MIR Optimization Pipeline
 
+arena = ~/core/arena
 tgt = ~/core/target
 mmod = ../module
+mvis = ../visitor
 mver = ../verify
 dce = ~/mir/opt/dce
 eh_opt = ~/mir/opt/eh_opt
@@ -31,19 +33,70 @@ private runLocalCleanup = fun
     /mem/Alloc Re
     /ctrl/Err
 ].
-    nf = m.functions.len ()
-    fi = local USize 0
-    while fi < nf.
-        when m.functions[fi].defined_body is val bp.
-            num_params = USize m.functions[fi].sig.params.len
-            inl/cleanupFn Re m bp num_params
-        fi <- fi + 1
+    ;; Rewind per-function optimization scratch between functions in O(1);
+    ;; the fresh scoped region `'OptScratch` statically prevents scratch pointers from escaping into `Rm`.
+    :'OptScratch do
+        sa = local (arena/SlabArena Re 'OptScratch).empty
+        defer sa.deinit ()
+        nf = m.functions.len ()
+        fi = local USize 0
+        while fi < nf.
+            when m.functions[fi].defined_body is val bp.
+                num_params = USize m.functions[fi].sig.params.len
+                sa.run. fun ().
+                    inl/cleanupFn 'OptScratch m bp num_params
+                sa.reset ()
+            fi <- fi + 1
 
 private verifyOrFail = fun Re: Region, m: ptr $Rmod (mmod/MirModule $Rm) -> ()
     with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
         rep = mver/verifyModule Re m
         unless mver/isOk rep.
             /ctrl/fail 'MirOptVerifyFailed "MIR verification failed after optimization pass"
+
+private DcePass = newtype () with
+    instance mvis/MirModulePass Self.
+        passName = fun _self. "dce"
+        runPass = fun _self, Re, m, _cfg.
+            dce/runModule Re m
+            true
+
+private MergeFuncsPass = newtype () with
+    instance mvis/MirModulePass Self.
+        passName = fun _self. "merge-funcs"
+        runPass = fun _self, Re, m, _cfg.
+            merge_funcs/runModule Re m
+
+private InlinePass = newtype () with
+    instance mvis/MirModulePass Self.
+        passName = fun _self. "inline"
+        runPass = fun _self, Re, m, _cfg.
+            inl/runModule Re m
+
+private EhFoldPass = newtype () with
+    instance mvis/MirModulePass Self.
+        passName = fun _self. "eh-fold"
+        runPass = fun _self, Re, m, _cfg.
+            eh_opt/foldNonThrowingTryTablesModule Re m
+
+private runVerifiedPass = fun
+    Re: Region
+    pass: ($P: impl mvis/MirModulePass)
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    cfg: (mvis/MirModulePass P).Config Re
+    verify_each: Bool
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+    ...(mvis/MirModulePass P).Effects
+].
+    changed = (mvis/MirModulePass P).runPass pass Re m cfg
+    when changed, verify_each. verifyOrFail Re m
+    changed
 
 public optimizeModule = fun
     Re: Region
@@ -65,7 +118,7 @@ public optimizeModule = fun
 
     ;; pass 1: per-function simplification (eh_opt -> const_fold -> SROA -> mem_opt -> DCE)
     runLocalCleanup Re m
-    when eh_opt/foldNonThrowingTryTablesModule Re m.
+    when runVerifiedPass Re (EhFoldPass ()) m () false.
         runLocalCleanup Re m
     when opts.verify_each_pass. verifyOrFail Re m
 
@@ -73,36 +126,39 @@ public optimizeModule = fun
     when opts.level == .full.
         ;; Stage 1.5: prune phantom throws, canonicalize MirTypes, and merge duplicate functions BEFORE
         ;; inlining so identical functions do not diverge in InstId/LabelId numbering during inlining
-        when merge_funcs/runModule Re m.
-            dce/runModule Re m
-            when opts.verify_each_pass. verifyOrFail Re m
+        when runVerifiedPass Re (MergeFuncsPass ()) m () false.
+            _ = runVerifiedPass Re (DcePass ()) m () opts.verify_each_pass
 
-        when inl/runModule Re m.
-            when eh_opt/foldNonThrowingTryTablesModule Re m.
+        when runVerifiedPass Re (InlinePass ()) m () false.
+            when runVerifiedPass Re (EhFoldPass ()) m () false.
                 runLocalCleanup Re m
             when opts.verify_each_pass. verifyOrFail Re m
 
-        ;; Stage 2.5 (`.full` only): Wasm32 SIMD128 loop auto-vectorization over disjoint regions
+        ;; Wasm32 SIMD128 loop auto-vectorization over disjoint regions
         vec_any = local false
-        nf = m.functions.len ()
-        fi = local USize 0
-        while fi < nf.
-            when m.functions[fi].defined_body is val bp.
-                when loop_vec/runFn Re m bp.
-                    vec_any <- true
-            fi <- fi + 1
+        :'VecScratch do
+            sa_vec = local (arena/SlabArena Re 'VecScratch).empty
+            defer sa_vec.deinit ()
+            nf = m.functions.len ()
+            fi = local USize 0
+            while fi < nf.
+                when m.functions[fi].defined_body is val bp.
+                    changed = sa_vec.run. fun ().
+                        loop_vec/runFn 'VecScratch m bp
+                    sa_vec.reset ()
+                    when changed.
+                        vec_any <- true
+                fi <- fi + 1
         when vec_any.
             when opts.verify_each_pass. verifyOrFail Re m
             runLocalCleanup Re m
             when opts.verify_each_pass. verifyOrFail Re m
 
         ;; Stage 2.8 (`.full` only): post-inline ICF to catch newly identical functions
-        when merge_funcs/runModule Re m.
-            when opts.verify_each_pass. verifyOrFail Re m
+        _ = runVerifiedPass Re (MergeFuncsPass ()) m () opts.verify_each_pass
 
     ;; Stage 3: module-level dead private function elimination
-    dce/runModule Re m
-    when opts.verify_each_pass. verifyOrFail Re m
+    _ = runVerifiedPass Re (DcePass ()) m () opts.verify_each_pass
 
 ;;; GPU-tailored MIR optimization pipeline
 public optimizeForGpu = fun
@@ -132,9 +188,10 @@ public optimizeForGpu = fun
         when m.functions[fi].defined_body is val bp.
             when inl/devirtualizeFn Re bp (USize m.functions[fi].sig.params.len).
                 devirt_any <- true
-                inl/cleanupFn Re m bp (USize m.functions[fi].sig.params.len)
         fi <- fi + 1
-    when devirt_any and verify_each_pass. verifyOrFail Re m
+    when devirt_any.
+        runLocalCleanup Re m
+        when verify_each_pass. verifyOrFail Re m
 
     dce/runModule Re m
     when verify_each_pass. verifyOrFail Re m

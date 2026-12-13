@@ -1,0 +1,257 @@
+;;; First-class Runtime MIR structured-region, instruction-operand, and pass interfaces.
+;;; Eliminates duplicated `.block`/`.loop_expr`/`.if_expr`/`.switch_int`/`.try_table`
+;;; recursion across MIR optimization passes and verifiers.
+
+mids = ~/mir/ids
+minst = ~/mir/inst
+mmod = ~/mir/module
+
+public WalkControl = enum [/attr/backing U8] {
+    .continue_walk = 0
+    .skip_children = 1
+    .stop = 2
+}
+
+;;; Structured MIR region/instruction visitor interface.
+public MirRegionVisitor = interface.
+    ModReg : Region
+    BodyReg : Region
+    Effects : Row = []
+
+    onRegionEnter = fun
+        self: ptr $Rs Self
+        body: ptr BodyReg (mmod/MirDefinedBody ModReg)
+        rid: mids/RegionId
+    -> WalkControl with [/mem/ReadWrite Rs, /mem/Read BodyReg, /mem/Read ModReg, ...Effects].
+        .continue_walk
+
+    onInst : fun
+        self: ptr $Rs Self
+        body: ptr BodyReg (mmod/MirDefinedBody ModReg)
+        rid: mids/RegionId
+        pos: USize
+        iid: mids/InstId
+    -> WalkControl with [/mem/ReadWrite Rs, /mem/Read BodyReg, /mem/Read ModReg, ...Effects]
+
+    onRegionExit = fun
+        self: ptr $Rs Self
+        body: ptr BodyReg (mmod/MirDefinedBody ModReg)
+        rid: mids/RegionId
+    -> () with [/mem/ReadWrite Rs, /mem/Read BodyReg, /mem/Read ModReg, ...Effects].
+        ()
+
+;;; MIR instruction operand visitor interface (monomorphized replacement for closure callbacks).
+public MirOperandVisitor = interface.
+    Effects : Row = []
+
+    onOperand : fun self: ptr $Rs Self, iid: mids/InstId -> () with [/mem/ReadWrite Rs, ...Effects]
+
+;;; Module-level MIR optimization pass interface with GAT configuration/state.
+public MirModulePass = interface.
+    Config : fun Region -> Type = fun _R: Region -> Type. ()
+    Effects : Row = []
+
+    passName : fun self: Self -> ptr 'Constant slice U8
+
+    runPass : fun
+        self: Self
+        Re: Region
+        m: ptr $Rmod (mmod/MirModule $Rm)
+        cfg: Config Re
+    -> Bool with [
+        /mem/ReadWrite Rmod
+        /mem/ReadWrite Rm
+        /mem/Alloc Rm
+        /mem/ReadWrite Re
+        /mem/Alloc Re
+        /ctrl/Err
+        ...Effects
+    ]
+
+;;; Walk structured MIR region `rid` in pre-order; returns `false` if halted by `.stop`.
+public walkRegion = fun
+    vis: ptr $Rs ($V: impl MirRegionVisitor)
+    body: ptr (MirRegionVisitor V).BodyReg (mmod/MirDefinedBody (MirRegionVisitor V).ModReg)
+    rid: mids/RegionId
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/Read (MirRegionVisitor V).BodyReg
+    /mem/Read (MirRegionVisitor V).ModReg
+    ...(MirRegionVisitor V).Effects
+].
+    match (MirRegionVisitor V).onRegionEnter vis body rid.
+        .stop => return false
+        .skip_children => return true
+        .continue_walk => ()
+
+    rxs = body.getRegionInsts body.regions[rid.toUSize ()]
+    insts = body.insts.slice ()
+    i = local USize 0
+    while i < rxs.len.
+        iid = rxs[i]
+        match (MirRegionVisitor V).onInst vis body rid i iid.
+            .stop => do
+                (MirRegionVisitor V).onRegionExit vis body rid
+                return false
+            .skip_children => ()
+            .continue_walk => do
+                sub_ok = match insts[iid.toUSize ()].op.
+                    .block b => walkRegion vis body b.body
+                    .loop_expr l => walkRegion vis body l.body
+                    .if_expr ie => do
+                        ok_then = walkRegion vis body ie.then_region
+                        if not ok_then. false
+                        else match ie.else_region.
+                            val er => walkRegion vis body er
+                            null => true
+                    .switch_int sw => do
+                        cs = body.getSwitchCases sw.cases
+                        ci = local USize 0
+                        ok_sw = local true
+                        while ci < cs.len.
+                            unless walkRegion vis body cs[ci].body.
+                                ok_sw <- false
+                                break
+                            ci <- ci + 1
+                        if ok_sw. walkRegion vis body sw.default_region else false
+                    .try_table tt => walkRegion vis body tt.body
+                    _ => true
+                unless sub_ok.
+                    (MirRegionVisitor V).onRegionExit vis body rid
+                    return false
+        i <- i + 1
+
+    (MirRegionVisitor V).onRegionExit vis body rid
+    true
+
+;;; Visit all direct child subregions of structured control-flow op `op`.
+public walkOpSubregions = fun
+    vis: ptr $Rs ($V: impl MirRegionVisitor)
+    body: ptr (MirRegionVisitor V).BodyReg (mmod/MirDefinedBody (MirRegionVisitor V).ModReg)
+    op: minst/MirOp
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/Read (MirRegionVisitor V).BodyReg
+    /mem/Read (MirRegionVisitor V).ModReg
+    ...(MirRegionVisitor V).Effects
+].
+    match op.
+        .block b => walkRegion vis body b.body
+        .loop_expr l => walkRegion vis body l.body
+        .if_expr ie => do
+            unless walkRegion vis body ie.then_region. return false
+            when ie.else_region is val er.
+                return walkRegion vis body er
+            true
+        .switch_int sw => do
+            cs = body.getSwitchCases sw.cases
+            ci = local USize 0
+            while ci < cs.len.
+                unless walkRegion vis body cs[ci].body. return false
+                ci <- ci + 1
+            walkRegion vis body sw.default_region
+        .try_table tt => walkRegion vis body tt.body
+        _ => true
+
+;;; Visit every `InstId` operand referenced by `op` using a monomorphized `MirOperandVisitor`.
+public walkOpOperands = fun
+    vis: ptr $Rs ($V: impl MirOperandVisitor)
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    op: minst/MirOp
+-> () with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/Read Rm, ...(MirOperandVisitor V).Effects].
+    match op.
+        .local_set ls => (MirOperandVisitor V).onOperand vis ls.val
+        .global_set gs => (MirOperandVisitor V).onOperand vis gs.val
+        .ptr_offset po => (MirOperandVisitor V).onOperand vis po.base
+        .ptr_index pi => do
+            (MirOperandVisitor V).onOperand vis pi.base
+            (MirOperandVisitor V).onOperand vis pi.index
+        .load ld => (MirOperandVisitor V).onOperand vis ld.ptr_val
+        .store st => do
+            (MirOperandVisitor V).onOperand vis st.ptr_val
+            (MirOperandVisitor V).onOperand vis st.val
+        .load_bits lb => (MirOperandVisitor V).onOperand vis lb.ptr_val
+        .store_bits sb => do
+            (MirOperandVisitor V).onOperand vis sb.ptr_val
+            (MirOperandVisitor V).onOperand vis sb.val
+        .mem_copy mc => do
+            (MirOperandVisitor V).onOperand vis mc.dst_ptr
+            (MirOperandVisitor V).onOperand vis mc.src_ptr
+            (MirOperandVisitor V).onOperand vis mc.byte_len
+        .mem_fill mf => do
+            (MirOperandVisitor V).onOperand vis mf.dst_ptr
+            (MirOperandVisitor V).onOperand vis mf.byte_val
+            (MirOperandVisitor V).onOperand vis mf.byte_len
+        .unary u => (MirOperandVisitor V).onOperand vis u.operand
+        .binary b => do
+            (MirOperandVisitor V).onOperand vis b.lhs
+            (MirOperandVisitor V).onOperand vis b.rhs
+        .ternary t => do
+            (MirOperandVisitor V).onOperand vis t.a
+            (MirOperandVisitor V).onOperand vis t.b
+            (MirOperandVisitor V).onOperand vis t.c
+        .cast c => (MirOperandVisitor V).onOperand vis c.val
+        .make_struct rng | .make_array rng | .make_vec rng => do
+            xs = body.getInstArgs rng
+            i = local USize 0
+            while i < xs.len.
+                (MirOperandVisitor V).onOperand vis xs[i]
+                i <- i + 1
+        .make_slice ms => do
+            (MirOperandVisitor V).onOperand vis ms.ptr_val
+            (MirOperandVisitor V).onOperand vis ms.len
+        .extract_field ef => (MirOperandVisitor V).onOperand vis ef.agg
+        .extract_elem ee => do
+            (MirOperandVisitor V).onOperand vis ee.agg
+            (MirOperandVisitor V).onOperand vis ee.index
+        .slice_ptr s | .slice_len s | .opt_some s | .opt_is_some s | .opt_unwrap_unchecked s | .union_tag s =>
+            (MirOperandVisitor V).onOperand vis s
+        .union_init ui => (MirOperandVisitor V).onOperand vis ui.payload
+        .union_payload up => (MirOperandVisitor V).onOperand vis up.agg
+        .call_direct c => do
+            xs = body.getInstArgs c.args
+            i = local USize 0
+            while i < xs.len.
+                (MirOperandVisitor V).onOperand vis xs[i]
+                i <- i + 1
+        .make_closure mc => (MirOperandVisitor V).onOperand vis mc.env_ptr
+        .call_closure c => do
+            (MirOperandVisitor V).onOperand vis c.closure
+            xs = body.getInstArgs c.args
+            i = local USize 0
+            while i < xs.len.
+                (MirOperandVisitor V).onOperand vis xs[i]
+                i <- i + 1
+        .call_indirect c => do
+            (MirOperandVisitor V).onOperand vis c.callee
+            xs = body.getInstArgs c.args
+            i = local USize 0
+            while i < xs.len.
+                (MirOperandVisitor V).onOperand vis xs[i]
+                i <- i + 1
+        .if_expr ie => (MirOperandVisitor V).onOperand vis ie.cond
+        .switch_int sw => (MirOperandVisitor V).onOperand vis sw.scrutinee
+        .br b => when b.val is val v. (MirOperandVisitor V).onOperand vis v
+        .br_if b => do
+            (MirOperandVisitor V).onOperand vis b.cond
+            when b.val is val v. (MirOperandVisitor V).onOperand vis v
+        .ret rv => when rv is val v. (MirOperandVisitor V).onOperand vis v
+        .throw th => when th.payload is val p. (MirOperandVisitor V).onOperand vis p
+        .throw_ref ex => (MirOperandVisitor V).onOperand vis ex
+        .effect_suspend es => when es.payload is val p. (MirOperandVisitor V).onOperand vis p
+        .cont_bind cbo => do
+            (MirOperandVisitor V).onOperand vis cbo.cont
+            when cbo.val is val v. (MirOperandVisitor V).onOperand vis v
+        .cont_resume cr => do
+            (MirOperandVisitor V).onOperand vis cr.cont
+            when cr.sp_slot is val s. (MirOperandVisitor V).onOperand vis s
+        .cont_resume_throw crt => do
+            (MirOperandVisitor V).onOperand vis crt.cont
+            when crt.sp_slot is val s. (MirOperandVisitor V).onOperand vis s
+        .cont_stack_free s => (MirOperandVisitor V).onOperand vis s
+        .gpu_sample gs => do
+            (MirOperandVisitor V).onOperand vis gs.image
+            (MirOperandVisitor V).onOperand vis gs.sampler
+            (MirOperandVisitor V).onOperand vis gs.coord
+        .wasm_memory_grow delta => (MirOperandVisitor V).onOperand vis delta
+        _ => ()

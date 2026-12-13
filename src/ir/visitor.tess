@@ -1,0 +1,770 @@
+;;; First-class Core IR term visitor and rewriting mapper interfaces.
+;;; Replaces multi-closure `mapTermWithCache` plumbing and eliminates scratch/rebuild
+;;; allocations on read-only Core IR traversals.
+
+ids = ~/core/ids
+tm = ~/ir/term
+tir = ~/ir/intern
+
+public VisitControl = enum [/attr/backing U8] {
+    .continue_walk = 0
+    .skip_children = 1
+    .stop = 2
+}
+
+;;; Read-only Core IR term visitor with zero rebuild or interning overhead.
+public TermVisitor = interface.
+    PoolReg : Region
+    PoolPtrReg : Region
+    Effects : Row = []
+
+    shouldVisit = fun self: ptr $Rs Self, fl: tm/VarFlags, depth: U32 -> Bool
+        with [/mem/Read Rs].
+            true
+
+    onNode : fun
+        self: ptr $Rs Self
+        pool: ptr PoolPtrReg (tir/TermPool PoolReg)
+        depth: U32
+        tid: ids/TermId
+    -> VisitControl with [
+        /mem/ReadWrite Rs
+        /mem/Read PoolPtrReg
+        /mem/Read PoolReg
+        ...Effects
+    ]
+
+;;; Structural Core IR term rewriter with optional persistent memoization hooks.
+public TermMapper = interface.
+    PoolReg : Region
+    PoolPtrReg : Region
+    Effects : Row = []
+    use_cache : Bool = false
+
+    shouldVisit = fun self: ptr $Rs Self, fl: tm/VarFlags, depth: U32 -> Bool
+        with [/mem/Read Rs].
+            true
+
+    onNode : fun
+        self: ptr $Rs Self
+        pool: ptr PoolPtrReg (tir/TermPool PoolReg)
+        depth: U32
+        tid: ids/TermId
+    -> opt ids/TermId with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite PoolPtrReg
+        /mem/ReadWrite PoolReg
+        /mem/Alloc PoolReg
+        /ctrl/Err
+        ...Effects
+    ]
+
+    cacheGet = fun
+        self: ptr $Rs Self
+        pool: ptr PoolPtrReg (tir/TermPool PoolReg)
+        depth: U32
+        tid: ids/TermId
+    -> opt ids/TermId with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite PoolPtrReg
+        /mem/ReadWrite PoolReg
+        /mem/Alloc PoolReg
+        /ctrl/Err
+        ...Effects
+    ].
+        null
+
+    cachePut = fun
+        self: ptr $Rs Self
+        pool: ptr PoolPtrReg (tir/TermPool PoolReg)
+        depth: U32
+        tid: ids/TermId
+        res: ids/TermId
+    -> Bool with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite PoolPtrReg
+        /mem/ReadWrite PoolReg
+        /mem/Alloc PoolReg
+        /ctrl/Err
+        ...Effects
+    ].
+        false
+
+private walkRangeRec = fun
+    vis: ptr $Rs ($V: impl TermVisitor)
+    pool: ptr (TermVisitor V).PoolPtrReg (tir/TermPool (TermVisitor V).PoolReg)
+    rng: ids/IdRange
+    depth: U32
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/Read (TermVisitor V).PoolPtrReg
+    /mem/Read (TermVisitor V).PoolReg
+    ...(TermVisitor V).Effects
+].
+    xs = pool.getArgs rng
+    i = local USize 0
+    while i < xs.len.
+        unless walkTermRec vis pool xs[i] depth. return false
+        i <- i + 1
+    true
+
+private walkTermRec = fun
+    vis: ptr $Rs ($V: impl TermVisitor)
+    pool: ptr (TermVisitor V).PoolPtrReg (tir/TermPool (TermVisitor V).PoolReg)
+    term: ids/TermId
+    depth: U32
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/Read (TermVisitor V).PoolPtrReg
+    /mem/Read (TermVisitor V).PoolReg
+    ...(TermVisitor V).Effects
+].
+    fl = pool.getFlags term
+    unless (TermVisitor V).shouldVisit vis fl depth. return true
+    match (TermVisitor V).onNode vis pool depth term.
+        .stop => return false
+        .skip_children => return true
+        .continue_walk => ()
+
+    match pool.getNode term.
+        .array rng | .set rng => return walkRangeRec vis pool rng depth
+        .map rng => do
+            kvs = pool.getKvs rng
+            i = local USize 0
+            while i < kvs.len.
+                unless walkTermRec vis pool kvs[i].key depth. return false
+                unless walkTermRec vis pool kvs[i].val depth. return false
+                i <- i + 1
+        .row rd => do
+            unless walkTermRec vis pool rd.elements depth. return false
+            return walkTermRec vis pool rd.tails depth
+        .table td => do
+            unless walkRangeRec vis pool td.keys depth. return false
+            return walkRangeRec vis pool td.vals depth
+        .pack pd => return walkRangeRec vis pool pd.elems depth
+        .app ad => do
+            unless walkTermRec vis pool ad.callee depth. return false
+            return walkRangeRec vis pool ad.args depth
+        .pi pd => do
+            inner_d = depth + 1
+            unless walkRangeRec vis pool pd.input_types inner_d. return false
+            unless walkTermRec vis pool pd.context inner_d. return false
+            return walkTermRec vis pool pd.result inner_d
+        .func fd => do
+            unless walkTermRec vis pool fd.ty depth. return false
+            return walkTermRec vis pool fd.body (depth + 1)
+        .rec_group rg => do
+            inner_d = depth + 1
+            unless walkRangeRec vis pool rg.types inner_d. return false
+            return walkRangeRec vis pool rg.bodies inner_d
+        .fix fx => return walkTermRec vis pool fx.group depth
+        .sequence sd => do
+            inner_d = depth + 1
+            unless walkRangeRec vis pool sd.types inner_d. return false
+            unless walkRangeRec vis pool sd.exprs inner_d. return false
+            return walkTermRec vis pool sd.result inner_d
+        .branch br => do
+            unless walkTermRec vis pool br.cond depth. return false
+            unless walkTermRec vis pool br.then_br depth. return false
+            unless walkTermRec vis pool br.else_br depth. return false
+            return walkTermRec vis pool br.result_ty depth
+        .block bl => do
+            unless walkTermRec vis pool bl.body depth. return false
+            unless walkTermRec vis pool bl.context depth. return false
+            unless walkTermRec vis pool bl.handlers depth. return false
+            return walkTermRec vis pool bl.result_ty depth
+        .newtype_val idx => do
+            nd = pool.getNewtype idx
+            unless walkRangeRec vis pool nd.type_args depth. return false
+            unless walkRangeRec vis pool nd.scope_args depth. return false
+            return walkTermRec vis pool nd.body depth
+        .iface idx => do
+            d = pool.getIface idx
+            inner_d = if d.params.len > 0. depth + 1 else depth
+            unless walkRangeRec vis pool d.param_types inner_d. return false
+            unless walkTermRec vis pool d.context inner_d. return false
+            unless walkTermRec vis pool d.decls inner_d. return false
+            unless walkTermRec vis pool d.defaults inner_d. return false
+            unless walkTermRec vis pool d.scope inner_d. return false
+            return walkTermRec vis pool d.structural_body inner_d
+        .inst idx => do
+            d = pool.getInst idx
+            inner_d = if d.params.len > 0. depth + 1 else depth
+            unless walkRangeRec vis pool d.param_types inner_d. return false
+            unless walkTermRec vis pool d.context inner_d. return false
+            unless walkTermRec vis pool d.target inner_d. return false
+            unless walkTermRec vis pool d.members inner_d. return false
+            return walkTermRec vis pool d.scope inner_d
+        _ => ()
+    true
+
+;;; Read-only depth-first traversal of `term` returning `false` if halted by `.stop`.
+public walkTerm = fun
+    vis: ptr $Rs ($V: impl TermVisitor)
+    pool: ptr (TermVisitor V).PoolPtrReg (tir/TermPool (TermVisitor V).PoolReg)
+    term: ids/TermId
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/Read (TermVisitor V).PoolPtrReg
+    /mem/Read (TermVisitor V).PoolReg
+    ...(TermVisitor V).Effects
+].
+    walkTermRec vis pool term 0
+
+private walkDedupRangeRec = fun
+    vis: ptr $Rs ($V: impl TermVisitor)
+    pool: ptr (TermVisitor V).PoolPtrReg (tir/TermPool (TermVisitor V).PoolReg)
+    visited: ptr $Rv (/mem/HashMap $Re ids/TermId Bool)
+    rng: ids/IdRange
+    depth: U32
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/Read (TermVisitor V).PoolPtrReg
+    /mem/Read (TermVisitor V).PoolReg
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+    ...(TermVisitor V).Effects
+].
+    xs = pool.getArgs rng
+    i = local USize 0
+    while i < xs.len.
+        unless walkDedupTermRec vis pool visited xs[i] depth. return false
+        i <- i + 1
+    true
+
+private walkDedupTermRec = fun
+    vis: ptr $Rs ($V: impl TermVisitor)
+    pool: ptr (TermVisitor V).PoolPtrReg (tir/TermPool (TermVisitor V).PoolReg)
+    visited: ptr $Rv (/mem/HashMap $Re ids/TermId Bool)
+    term: ids/TermId
+    depth: U32
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/Read (TermVisitor V).PoolPtrReg
+    /mem/Read (TermVisitor V).PoolReg
+    /mem/ReadWrite Rv
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+    ...(TermVisitor V).Effects
+].
+    fl = pool.getFlags term
+    unless (TermVisitor V).shouldVisit vis fl depth. return true
+    when visited.get term != null. return true
+    visited.put term true
+    match (TermVisitor V).onNode vis pool depth term.
+        .stop => return false
+        .skip_children => return true
+        .continue_walk => ()
+
+    match pool.getNode term.
+        .array rng | .set rng => return walkDedupRangeRec vis pool visited rng depth
+        .map rng => do
+            kvs = pool.getKvs rng
+            i = local USize 0
+            while i < kvs.len.
+                unless walkDedupTermRec vis pool visited kvs[i].key depth. return false
+                unless walkDedupTermRec vis pool visited kvs[i].val depth. return false
+                i <- i + 1
+        .row rd => do
+            unless walkDedupTermRec vis pool visited rd.elements depth. return false
+            return walkDedupTermRec vis pool visited rd.tails depth
+        .table td => do
+            unless walkDedupRangeRec vis pool visited td.keys depth. return false
+            return walkDedupRangeRec vis pool visited td.vals depth
+        .pack pd => return walkDedupRangeRec vis pool visited pd.elems depth
+        .app ad => do
+            unless walkDedupTermRec vis pool visited ad.callee depth. return false
+            return walkDedupRangeRec vis pool visited ad.args depth
+        .pi pd => do
+            inner_d = depth + 1
+            unless walkDedupRangeRec vis pool visited pd.input_types inner_d. return false
+            unless walkDedupTermRec vis pool visited pd.context inner_d. return false
+            return walkDedupTermRec vis pool visited pd.result inner_d
+        .func fd => do
+            unless walkDedupTermRec vis pool visited fd.ty depth. return false
+            return walkDedupTermRec vis pool visited fd.body (depth + 1)
+        .rec_group rg => do
+            inner_d = depth + 1
+            unless walkDedupRangeRec vis pool visited rg.types inner_d. return false
+            return walkDedupRangeRec vis pool visited rg.bodies inner_d
+        .fix fx => return walkDedupTermRec vis pool visited fx.group depth
+        .sequence sd => do
+            inner_d = depth + 1
+            unless walkDedupRangeRec vis pool visited sd.types inner_d. return false
+            unless walkDedupRangeRec vis pool visited sd.exprs inner_d. return false
+            return walkDedupTermRec vis pool visited sd.result inner_d
+        .branch br => do
+            unless walkDedupTermRec vis pool visited br.cond depth. return false
+            unless walkDedupTermRec vis pool visited br.then_br depth. return false
+            unless walkDedupTermRec vis pool visited br.else_br depth. return false
+            return walkDedupTermRec vis pool visited br.result_ty depth
+        .block bl => do
+            unless walkDedupTermRec vis pool visited bl.body depth. return false
+            unless walkDedupTermRec vis pool visited bl.context depth. return false
+            unless walkDedupTermRec vis pool visited bl.handlers depth. return false
+            return walkDedupTermRec vis pool visited bl.result_ty depth
+        .newtype_val idx => do
+            nd = pool.getNewtype idx
+            unless walkDedupRangeRec vis pool visited nd.type_args depth. return false
+            unless walkDedupRangeRec vis pool visited nd.scope_args depth. return false
+            return walkDedupTermRec vis pool visited nd.body depth
+        .iface idx => do
+            d = pool.getIface idx
+            inner_d = if d.params.len > 0. depth + 1 else depth
+            unless walkDedupRangeRec vis pool visited d.param_types inner_d. return false
+            unless walkDedupTermRec vis pool visited d.context inner_d. return false
+            unless walkDedupTermRec vis pool visited d.decls inner_d. return false
+            unless walkDedupTermRec vis pool visited d.defaults inner_d. return false
+            unless walkDedupTermRec vis pool visited d.scope inner_d. return false
+            return walkDedupTermRec vis pool visited d.structural_body inner_d
+        .inst idx => do
+            d = pool.getInst idx
+            inner_d = if d.params.len > 0. depth + 1 else depth
+            unless walkDedupRangeRec vis pool visited d.param_types inner_d. return false
+            unless walkDedupTermRec vis pool visited d.context inner_d. return false
+            unless walkDedupTermRec vis pool visited d.target inner_d. return false
+            unless walkDedupTermRec vis pool visited d.members inner_d. return false
+            return walkDedupTermRec vis pool visited d.scope inner_d
+        _ => ()
+    true
+
+private walkMemoRangeRec = fun
+    vis: ptr $Rs ($V: impl TermVisitor)
+    pool: ptr (TermVisitor V).PoolPtrReg (tir/TermPool (TermVisitor V).PoolReg)
+    rng: ids/IdRange
+    depth: U32
+    st: ptr $Rst (tir/MapTermState (TermVisitor V).PoolReg)
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rst
+    /mem/ReadWrite (TermVisitor V).PoolPtrReg
+    /mem/ReadWrite (TermVisitor V).PoolReg
+    /mem/Alloc (TermVisitor V).PoolReg
+    /ctrl/Err
+    ...(TermVisitor V).Effects
+].
+    xs = pool.getArgs rng
+    i = local USize 0
+    while i < xs.len.
+        unless walkMemoTermRec vis pool xs[i] depth st. return false
+        i <- i + 1
+    true
+
+private walkMemoTermRec = fun
+    vis: ptr $Rs ($V: impl TermVisitor)
+    pool: ptr (TermVisitor V).PoolPtrReg (tir/TermPool (TermVisitor V).PoolReg)
+    term: ids/TermId
+    depth: U32
+    st: ptr $Rst (tir/MapTermState (TermVisitor V).PoolReg)
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rst
+    /mem/ReadWrite (TermVisitor V).PoolPtrReg
+    /mem/ReadWrite (TermVisitor V).PoolReg
+    /mem/Alloc (TermVisitor V).PoolReg
+    /ctrl/Err
+    ...(TermVisitor V).Effects
+].
+    fl = pool.flags[term.toUSize ()]
+    unless (TermVisitor V).shouldVisit vis fl depth. return true
+    mkey = (U64 depth bshl 32) bor U64 (term.raw ())
+    when st.memo_count > 0, st.memo is val ms.
+        mask = ms.len - 1
+        slot = local (/instr/castWrap USize (/instr/mulWrap U64 mkey 0x9e3779b97f4a7c15 bshr 32)) band mask
+        while true.
+            me = @ms[slot]
+            when me.gen != st.gen. break
+            when me.key == mkey. return true
+            slot <- (slot + 1) band mask
+    st.putMemo mkey term
+
+    match (TermVisitor V).onNode vis pool depth term.
+        .stop => return false
+        .skip_children => return true
+        .continue_walk => ()
+
+    match pool.nodes[term.toUSize ()].
+        .array rng | .set rng => return walkMemoRangeRec vis pool rng depth st
+        .map rng => do
+            kvs = pool.getKvs rng
+            i = local USize 0
+            while i < kvs.len.
+                unless walkMemoTermRec vis pool kvs[i].key depth st. return false
+                unless walkMemoTermRec vis pool kvs[i].val depth st. return false
+                i <- i + 1
+        .row rd => do
+            unless walkMemoTermRec vis pool rd.elements depth st. return false
+            return walkMemoTermRec vis pool rd.tails depth st
+        .table td => do
+            unless walkMemoRangeRec vis pool td.keys depth st. return false
+            return walkMemoRangeRec vis pool td.vals depth st
+        .pack pd => return walkMemoRangeRec vis pool pd.elems depth st
+        .app ad => do
+            unless walkMemoTermRec vis pool ad.callee depth st. return false
+            return walkMemoRangeRec vis pool ad.args depth st
+        .pi pd => do
+            inner_d = depth + 1
+            unless walkMemoRangeRec vis pool pd.input_types inner_d st. return false
+            unless walkMemoTermRec vis pool pd.context inner_d st. return false
+            return walkMemoTermRec vis pool pd.result inner_d st
+        .func fd => do
+            unless walkMemoTermRec vis pool fd.ty depth st. return false
+            return walkMemoTermRec vis pool fd.body (depth + 1) st
+        .rec_group rg => do
+            inner_d = depth + 1
+            unless walkMemoRangeRec vis pool rg.types inner_d st. return false
+            return walkMemoRangeRec vis pool rg.bodies inner_d st
+        .fix fx => return walkMemoTermRec vis pool fx.group depth st
+        .sequence sd => do
+            inner_d = depth + 1
+            unless walkMemoRangeRec vis pool sd.types inner_d st. return false
+            unless walkMemoRangeRec vis pool sd.exprs inner_d st. return false
+            return walkMemoTermRec vis pool sd.result inner_d st
+        .branch br => do
+            unless walkMemoTermRec vis pool br.cond depth st. return false
+            unless walkMemoTermRec vis pool br.then_br depth st. return false
+            unless walkMemoTermRec vis pool br.else_br depth st. return false
+            return walkMemoTermRec vis pool br.result_ty depth st
+        .block bl => do
+            unless walkMemoTermRec vis pool bl.body depth st. return false
+            unless walkMemoTermRec vis pool bl.context depth st. return false
+            unless walkMemoTermRec vis pool bl.handlers depth st. return false
+            return walkMemoTermRec vis pool bl.result_ty depth st
+        .newtype_val idx => do
+            nd = pool.newtypes[USize idx]
+            unless walkMemoRangeRec vis pool nd.type_args depth st. return false
+            unless walkMemoRangeRec vis pool nd.scope_args depth st. return false
+            return walkMemoTermRec vis pool nd.body depth st
+        .iface idx => do
+            d = pool.ifaces[USize idx]
+            inner_d = if d.params.len > 0. depth + 1 else depth
+            unless walkMemoRangeRec vis pool d.param_types inner_d st. return false
+            unless walkMemoTermRec vis pool d.context inner_d st. return false
+            unless walkMemoTermRec vis pool d.decls inner_d st. return false
+            unless walkMemoTermRec vis pool d.defaults inner_d st. return false
+            unless walkMemoTermRec vis pool d.scope inner_d st. return false
+            return walkMemoTermRec vis pool d.structural_body inner_d st
+        .inst idx => do
+            d = pool.insts[USize idx]
+            inner_d = if d.params.len > 0. depth + 1 else depth
+            unless walkMemoRangeRec vis pool d.param_types inner_d st. return false
+            unless walkMemoTermRec vis pool d.context inner_d st. return false
+            unless walkMemoTermRec vis pool d.target inner_d st. return false
+            unless walkMemoTermRec vis pool d.members inner_d st. return false
+            return walkMemoTermRec vis pool d.scope inner_d st
+        _ => ()
+    true
+
+;;; Read-only DAG traversal reusing `TermPool`'s pooled open-addressing memo table (O(DAG size)).
+public walkTermMemo = fun
+    vis: ptr $Rs ($V: impl TermVisitor)
+    pool: ptr (TermVisitor V).PoolPtrReg (tir/TermPool (TermVisitor V).PoolReg)
+    term: ids/TermId
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite (TermVisitor V).PoolPtrReg
+    /mem/ReadWrite (TermVisitor V).PoolReg
+    /mem/Alloc (TermVisitor V).PoolReg
+    /ctrl/Err
+    ...(TermVisitor V).Effects
+].
+    fl = pool.flags[term.toUSize ()]
+    unless (TermVisitor V).shouldVisit vis fl 0. return true
+    st = local pool.acquireMapState ()
+    defer pool.releaseMapState @st
+    walkMemoTermRec vis pool term 0 @st
+
+;;; Read-only DAG traversal deduplicating shared subterms by `TermId`.
+public walkTermDedup = fun
+    Re: Region
+    vis: ptr $Rs ($V: impl TermVisitor)
+    pool: ptr (TermVisitor V).PoolPtrReg (tir/TermPool (TermVisitor V).PoolReg)
+    term: ids/TermId
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/Read (TermVisitor V).PoolPtrReg
+    /mem/Read (TermVisitor V).PoolReg
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+    ...(TermVisitor V).Effects
+].
+    fl = pool.getFlags term
+    unless (TermVisitor V).shouldVisit vis fl 0. return true
+    visited = local (/mem/HashMap Re ids/TermId Bool).empty
+    defer visited.deinit ()
+    walkDedupTermRec vis pool @visited term 0
+
+private mapRangeWithRec = fun
+    mapper: ptr $Rs ($M: impl TermMapper)
+    pool: ptr (TermMapper M).PoolPtrReg (tir/TermPool (TermMapper M).PoolReg)
+    rng: ids/IdRange
+    depth: U32
+    st: ptr $Rst (tir/MapTermState (TermMapper M).PoolReg)
+-> Bool with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rst
+    /mem/ReadWrite (TermMapper M).PoolPtrReg
+    /mem/ReadWrite (TermMapper M).PoolReg
+    /mem/Alloc (TermMapper M).PoolReg
+    /ctrl/Err
+    ...(TermMapper M).Effects
+].
+    base = st.scratch.len ()
+    changed = local false
+    n = USize rng.len
+    i = local USize 0
+    while i < n.
+        old = (pool.getArgs rng)[i]
+        nw = mapTermWithRec mapper pool old depth st
+        if changed.
+            st.scratch.append nw
+        else when nw != old.
+            changed <- true
+            st.scratch.ensureCapacity (base + n)
+            k = local USize 0
+            while k < i.
+                st.scratch.append (pool.getArgs rng)[k]
+                k <- k + 1
+            st.scratch.append nw
+        i <- i + 1
+    changed
+
+private mapTermWithRec = fun
+    mapper: ptr $Rs ($M: impl TermMapper)
+    pool: ptr (TermMapper M).PoolPtrReg (tir/TermPool (TermMapper M).PoolReg)
+    term: ids/TermId
+    depth: U32
+    st: ptr $Rst (tir/MapTermState (TermMapper M).PoolReg)
+-> ids/TermId with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rst
+    /mem/ReadWrite (TermMapper M).PoolPtrReg
+    /mem/ReadWrite (TermMapper M).PoolReg
+    /mem/Alloc (TermMapper M).PoolReg
+    /ctrl/Err
+    ...(TermMapper M).Effects
+].
+    fl = pool.getFlags term
+    unless (TermMapper M).shouldVisit mapper fl depth. return term
+    when (TermMapper M).use_cache.
+        when (TermMapper M).cacheGet mapper pool depth term is val pcached. return pcached
+    mkey = (U64 depth bshl 32) bor U64 (term.raw ())
+    when st.memo_count > 0, st.memo is val ms.
+        mask = ms.len - 1
+        slot = local (/instr/castWrap USize (/instr/mulWrap U64 mkey 0x9e3779b97f4a7c15 bshr 32)) band mask
+        while true.
+            me = @ms[slot]
+            when me.gen != st.gen. break
+            when me.key == mkey. return me.res
+            slot <- (slot + 1) band mask
+    when (TermMapper M).onNode mapper pool depth term is val replaced.
+        persisted = if (TermMapper M).use_cache. (TermMapper M).cachePut mapper pool depth term replaced else false
+        unless persisted. st.putMemo mkey replaced
+        return replaced
+
+    out = local term
+    match pool.getNode term.
+        .array rng => do
+            base = st.scratch.len ()
+            changed = mapRangeWithRec mapper pool rng depth st
+            when changed.
+                end = st.scratch.len ()
+                sl = st.scratch.slice ()
+                out <- pool.makeArray sl[base ..< end]
+                st.scratch.truncate base
+        .set rng => do
+            base = st.scratch.len ()
+            changed = mapRangeWithRec mapper pool rng depth st
+            when changed.
+                end = st.scratch.len ()
+                sl = st.scratch.slice ()
+                out <- pool.makeSet sl[base ..< end]
+                st.scratch.truncate base
+        .map rng => do
+            base = st.kv_scratch.len ()
+            changed = local false
+            kvs = pool.getKvs rng
+            n = kvs.len
+            i = local USize 0
+            while i < n.
+                kv = kvs[i]
+                nk = mapTermWithRec mapper pool kv.key depth st
+                nv = mapTermWithRec mapper pool kv.val depth st
+                if changed.
+                    st.kv_scratch.append tm/KeyVal{ .key = nk, .val = nv }
+                else when nk != kv.key or nv != kv.val.
+                    changed <- true
+                    st.kv_scratch.ensureCapacity (base + n)
+                    when i > 0. st.kv_scratch.appendSlice kvs[0 ..< i]
+                    st.kv_scratch.append tm/KeyVal{ .key = nk, .val = nv }
+                i <- i + 1
+            when changed.
+                end = st.kv_scratch.len ()
+                ksl = st.kv_scratch.slice ()
+                out <- pool.makeMap ksl[base ..< end]
+                st.kv_scratch.truncate base
+        .row rd => do
+            ne = mapTermWithRec mapper pool rd.elements depth st
+            nt = mapTermWithRec mapper pool rd.tails depth st
+            when ne != rd.elements or nt != rd.tails.
+                out <- pool.makeRow ne nt
+        .table td => do
+            base = st.scratch.len ()
+            ck = mapRangeWithRec mapper pool td.keys depth st
+            mid = st.scratch.len ()
+            cv = mapRangeWithRec mapper pool td.vals depth st
+            when ck or cv.
+                end = st.scratch.len ()
+                sl = st.scratch.slice ()
+                ks = if ck. sl[base ..< mid] else pool.getArgs td.keys
+                vs = if cv. sl[mid ..< end] else pool.getArgs td.vals
+                out <- pool.makeTable ks vs
+                st.scratch.truncate base
+        .pack pd => do
+            base = st.scratch.len ()
+            changed = mapRangeWithRec mapper pool pd.elems depth st
+            when changed.
+                end = st.scratch.len ()
+                sl = st.scratch.slice ()
+                out <- pool.makePack sl[base ..< end]
+                st.scratch.truncate base
+        .app ad => do
+            nc = mapTermWithRec mapper pool ad.callee depth st
+            base = st.scratch.len ()
+            changed = mapRangeWithRec mapper pool ad.args depth st
+            when nc != ad.callee or changed.
+                end = st.scratch.len ()
+                args_sl = if changed. (st.scratch.slice ())[base ..< end] else pool.getArgs ad.args
+                out <- pool.makeApp nc args_sl
+            when changed. st.scratch.truncate base
+        .pi pd => do
+            inner_d = depth + 1
+            base = st.scratch.len ()
+            changed = mapRangeWithRec mapper pool pd.input_types inner_d st
+            nc = mapTermWithRec mapper pool pd.context inner_d st
+            nr = mapTermWithRec mapper pool pd.result inner_d st
+            when changed or nc != pd.context or nr != pd.result.
+                end = st.scratch.len ()
+                it_sl = if changed. (st.scratch.slice ())[base ..< end] else pool.getArgs pd.input_types
+                out <- pool.makePi (pool.getArgs pd.inputs) it_sl nc nr
+            when changed. st.scratch.truncate base
+        .func fd => do
+            nt = mapTermWithRec mapper pool fd.ty depth st
+            nb = mapTermWithRec mapper pool fd.body (depth + 1) st
+            when nt != fd.ty or nb != fd.body.
+                out <- pool.makeFuncWithOrigin nt nb fd.debug_names fd.origin
+        .rec_group rg => do
+            inner_d = depth + 1
+            base = st.scratch.len ()
+            ct = mapRangeWithRec mapper pool rg.types inner_d st
+            mid = st.scratch.len ()
+            cb = mapRangeWithRec mapper pool rg.bodies inner_d st
+            when ct or cb.
+                end = st.scratch.len ()
+                sl = st.scratch.slice ()
+                ts = if ct. sl[base ..< mid] else pool.getArgs rg.types
+                bs = if cb. sl[mid ..< end] else pool.getArgs rg.bodies
+                out <- pool.makeRecGroup ts bs rg.debug_names
+                st.scratch.truncate base
+        .fix fx => do
+            ng = mapTermWithRec mapper pool fx.group depth st
+            when ng != fx.group. out <- pool.makeFix ng fx.index
+        .sequence sd => do
+            inner_d = depth + 1
+            base = st.scratch.len ()
+            ct = mapRangeWithRec mapper pool sd.types inner_d st
+            mid = st.scratch.len ()
+            ce = mapRangeWithRec mapper pool sd.exprs inner_d st
+            end = st.scratch.len ()
+            nr = mapTermWithRec mapper pool sd.result inner_d st
+            when ct or ce or nr != sd.result.
+                sl = st.scratch.slice ()
+                ts = if ct. sl[base ..< mid] else pool.getArgs sd.types
+                es = if ce. sl[mid ..< end] else pool.getArgs sd.exprs
+                out <- pool.makeSeq ts es nr sd.debug_names
+            when ct or ce. st.scratch.truncate base
+        .branch br => do
+            nc = mapTermWithRec mapper pool br.cond depth st
+            nt = mapTermWithRec mapper pool br.then_br depth st
+            ne = mapTermWithRec mapper pool br.else_br depth st
+            nr = mapTermWithRec mapper pool br.result_ty depth st
+            when nc != br.cond or nt != br.then_br or ne != br.else_br or nr != br.result_ty.
+                out <- pool.makeBranch nc nt ne nr
+        .block bl => do
+            nb = mapTermWithRec mapper pool bl.body depth st
+            nc = mapTermWithRec mapper pool bl.context depth st
+            nh = mapTermWithRec mapper pool bl.handlers depth st
+            nr = mapTermWithRec mapper pool bl.result_ty depth st
+            when nb != bl.body or nc != bl.context or nh != bl.handlers or nr != bl.result_ty.
+                out <- pool.makeBlock nb nc nh nr
+        .newtype_val idx => do
+            nd = pool.getNewtype idx
+            base = st.scratch.len ()
+            ct = mapRangeWithRec mapper pool nd.type_args depth st
+            mid = st.scratch.len ()
+            cs = mapRangeWithRec mapper pool nd.scope_args depth st
+            end = st.scratch.len ()
+            nb = mapTermWithRec mapper pool nd.body depth st
+            when ct or cs or nb != nd.body.
+                sl = st.scratch.slice ()
+                ts = if ct. sl[base ..< mid] else pool.getArgs nd.type_args
+                ss = if cs. sl[mid ..< end] else pool.getArgs nd.scope_args
+                out <- pool.makeNewtype nd.id nd.name ts ss nb nd.has_instances nd.type_args_complete
+            when ct or cs. st.scratch.truncate base
+        .iface idx => do
+            d = pool.getIface idx
+            inner_d = if d.params.len > 0. depth + 1 else depth
+            base = st.scratch.len ()
+            changed = mapRangeWithRec mapper pool d.param_types inner_d st
+            nc = mapTermWithRec mapper pool d.context inner_d st
+            ndec = mapTermWithRec mapper pool d.decls inner_d st
+            ndef = mapTermWithRec mapper pool d.defaults inner_d st
+            nsc = mapTermWithRec mapper pool d.scope inner_d st
+            nsb = mapTermWithRec mapper pool d.structural_body inner_d st
+            when changed or nc != d.context or ndec != d.decls or ndef != d.defaults or nsc != d.scope or nsb != d.structural_body.
+                end = st.scratch.len ()
+                pt_sl = if changed. (st.scratch.slice ())[base ..< end] else pool.getArgs d.param_types
+                out <- pool.makeIface d.id d.name d.kind d.structural (pool.getArgs d.params) pt_sl nc ndec ndef nsc d.resumptive nsb
+            when changed. st.scratch.truncate base
+        .inst idx => do
+            d = pool.getInst idx
+            inner_d = if d.params.len > 0. depth + 1 else depth
+            base = st.scratch.len ()
+            changed = mapRangeWithRec mapper pool d.param_types inner_d st
+            nc = mapTermWithRec mapper pool d.context inner_d st
+            ntgt = mapTermWithRec mapper pool d.target inner_d st
+            nm = mapTermWithRec mapper pool d.members inner_d st
+            nsc = mapTermWithRec mapper pool d.scope inner_d st
+            when changed or nc != d.context or ntgt != d.target or nm != d.members or nsc != d.scope.
+                end = st.scratch.len ()
+                pt_sl = if changed. (st.scratch.slice ())[base ..< end] else pool.getArgs d.param_types
+                out <- pool.makeInst (pool.getArgs d.params) pt_sl nc ntgt nm nsc
+            when changed. st.scratch.truncate base
+        _ => ()
+
+    persisted = if (TermMapper M).use_cache. (TermMapper M).cachePut mapper pool depth term out else false
+    unless persisted. st.putMemo mkey out
+    out
+
+;;; Structural rewrite of `term` driven by a monomorphized `TermMapper` instance.
+public mapTermWith = fun
+    mapper: ptr $Rs ($M: impl TermMapper)
+    pool: ptr (TermMapper M).PoolPtrReg (tir/TermPool (TermMapper M).PoolReg)
+    term: ids/TermId
+-> ids/TermId with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite (TermMapper M).PoolPtrReg
+    /mem/ReadWrite (TermMapper M).PoolReg
+    /mem/Alloc (TermMapper M).PoolReg
+    /ctrl/Err
+    ...(TermMapper M).Effects
+].
+    fl = pool.getFlags term
+    unless (TermMapper M).shouldVisit mapper fl 0. return term
+    st = local pool.acquireMapState ()
+    defer pool.releaseMapState @st
+    mapTermWithRec mapper pool term 0 @st

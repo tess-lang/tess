@@ -1,0 +1,734 @@
+;;; Compiler performance benchmark suite with structured JSON snapshots and baseline diffs.
+;;; Usage:
+;;;   ./tess-out/bin/tess build bench [-Dmode=release-safe|debug] [-Druns=3]
+;;;       [-Dcompiler=<bin>] [-Dout=<path.json>] [-Dbaseline=<path.json>] [-Dbootstrap=true]
+
+qbe = ~/qbe
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private TimingStats = struct {
+    .wall_ms: U64 = 0
+    .rss_kb: U64 = 0
+    .elab_ms: U64 = 0
+    .mir_lower_ms: U64 = 0
+    .mir_verify_ms: U64 = 0
+    .mir_opt_ms: U64 = 0
+    .mir_verify_post_ms: U64 = 0
+    .emit_ms: U64 = 0
+    .link_ms: U64 = 0
+    .total_ms: U64 = 0
+    .artifact_bytes: U64 = 0
+    .text_bytes: U64 = 0
+    .ir_bytes: U64 = 0
+}
+
+private BenchEntry = fun R: Region -> Type.
+    newtype struct {
+        .name: OwnedStr R = (OwnedStr R).empty
+        .stats: TimingStats = TimingStats{}
+    } with
+        init = fun name_s: ptr $Rs slice U8, stats: TimingStats -> Self
+            with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                nm = local (OwnedStr R).empty
+                nm.appendSlice name_s
+                Self{ .name = nm, .stats = stats }
+
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.name.deinit ()
+
+private fileSizeOrZero = fun R: Region, path: ptr $Rp slice U8 -> U64
+    with [/mem/Read Rp, /fs/FsRead R].
+        st_opt : opt /fs/FileStat = (/fs/stat R path) catch null
+        match st_opt.
+            val st => st.size
+            null => 0
+
+private medianU64 = fun vals: ptr $Rv slice U64 -> U64 with [/mem/ReadWrite Rv].
+    when vals.len == 0. return 0
+    ;; insertion sort (small N)
+    i = local USize 1
+    while i < vals.len.
+        key = vals[i]
+        j = local i
+        while j > 0, vals[j - 1] > key.
+            vals[j] <- vals[j - 1]
+            j <- j - 1
+        vals[j] <- key
+        i <- i + 1
+    if vals.len % 2 == 1.
+        vals[vals.len / 2]
+    else
+        (vals[vals.len / 2 - 1] + vals[vals.len / 2]) / 2
+
+private parseTimingMs = fun stderr_s: ptr $Rs slice U8, label: ptr 'Constant slice U8 -> opt U64
+    with [/mem/Read Rs].
+        pos = local USize 0
+        while pos < stderr_s.len.
+            ;; find end of line
+            eol = local pos
+            while eol < stderr_s.len, stderr_s[eol] != U8 10.
+                eol <- eol + 1
+            line = stderr_s[pos ..< eol]
+            ;; format from `printTimingLine`: "  <label>: <ms> ms"
+            when line.len > 2 + label.len + 2, line[0] == U8 ' ', line[1] == U8 ' '.
+                rest = line[2 ..< line.len]
+                when
+                    /str/startsWith rest label
+                    rest[label.len] == U8 ':'
+                    rest[label.len + 1] == U8 ' '
+                .
+                    num_start = label.len + 2
+                    num_end = local num_start
+                    while num_end < rest.len, rest[num_end] >= U8 '0', rest[num_end] <= U8 '9'.
+                        num_end <- num_end + 1
+                    when num_end > num_start.
+                        v_opt : opt U64 = (/str/parseU64 rest[num_start ..< num_end]) catch null
+                        when v_opt is val v. return v
+            pos <- if eol < stderr_s.len. eol + 1 else stderr_s.len
+        null
+
+private dumpTextSectionSize = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    bin_path: ptr $Rb slice U8
+    tmp_text_path: ptr $Rt slice U8
+-> U64 with (/build/NativeBuildEffects R) ++ [/mem/Read Rb, /mem/Read Rt].
+    unless ctx.hasTool "objcopy". return 0
+    arg_s = local (OwnedStr R).empty
+    defer arg_s.deinit ()
+    arg_s.appendSlice ".text="
+    arg_s.appendSlice tmp_text_path
+    oc = local (/process/Command R).init "objcopy"
+    defer oc.deinit ()
+    oc.arg "--dump-section"
+    oc.arg (arg_s.slice ())
+    oc.arg bin_path
+    rc = (oc.runExt ()) catch I32 1
+    when rc != 0. return 0
+    fileSizeOrZero R tmp_text_path
+
+private runSample = fun
+    R: Region
+    cmd: ptr $Rc (/process/Command R)
+    emit_label: ptr 'Constant slice U8
+    link_label: ptr 'Constant slice U8
+    label: ptr 'Constant slice U8
+-> TimingStats with [
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /host/Interop
+    /ctrl/Err
+].
+    t0 = /host/clockNow ()
+    cap = local cmd.runCaptureExtSized 4_194_304
+    t1 = /host/clockNow ()
+    defer cap.deinit ()
+    when cap.exit_code != 0.
+        /io/stderr.writeAll "bench command failed ("
+        /io/stderr.writeAll label
+        /io/stderr.writeAll "):\n"
+        /io/stderr.writeAll cap.stderr
+        /ctrl/fail 'BenchFailed "benchmark command exited with non-zero status"
+    wall_ns = if t1 > t0. /instr/castWrap U64 (t1 - t0) else U64 0
+    TimingStats{
+        .wall_ms = wall_ns / 1_000_000
+        .rss_kb = cap.max_rss_kb
+        .elab_ms = parseTimingMs cap.stderr "elab" orelse 0
+        .mir_lower_ms = parseTimingMs cap.stderr "mir-lower" orelse 0
+        .mir_verify_ms = parseTimingMs cap.stderr "mir-verify" orelse 0
+        .mir_opt_ms = parseTimingMs cap.stderr "mir-opt" orelse 0
+        .mir_verify_post_ms = parseTimingMs cap.stderr "mir-verify-post" orelse 0
+        .emit_ms = if emit_label.len > 0. (parseTimingMs cap.stderr emit_label orelse 0) else 0
+        .link_ms = if link_label.len > 0. (parseTimingMs cap.stderr link_label orelse 0) else 0
+        .total_ms = parseTimingMs cap.stderr "total" orelse (wall_ns / 1_000_000)
+    }
+
+private reduceMedianStats = fun
+    R: Region
+    samples: ptr $Rs slice TimingStats
+-> TimingStats with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    n = samples.len
+    when n == 0. return TimingStats{}
+    tmp = local (/mem/ArrayList R U64).empty
+    defer tmp.deinit ()
+    i = local USize 0
+    while i < n.
+        tmp.append 0
+        i <- i + 1
+    sl = tmp.slice ()
+
+    pick = fun get_f: fun TimingStats -> U64 -> U64.
+        k = local USize 0
+        while k < n.
+            sl[k] <- get_f samples[k]
+            k <- k + 1
+        medianU64 sl
+
+    TimingStats{
+        .wall_ms = pick (fun s. s.wall_ms)
+        .rss_kb = pick (fun s. s.rss_kb)
+        .elab_ms = pick (fun s. s.elab_ms)
+        .mir_lower_ms = pick (fun s. s.mir_lower_ms)
+        .mir_verify_ms = pick (fun s. s.mir_verify_ms)
+        .mir_opt_ms = pick (fun s. s.mir_opt_ms)
+        .mir_verify_post_ms = pick (fun s. s.mir_verify_post_ms)
+        .emit_ms = pick (fun s. s.emit_ms)
+        .link_ms = pick (fun s. s.link_ms)
+        .total_ms = pick (fun s. s.total_ms)
+        .artifact_bytes = samples[n - 1].artifact_bytes
+        .text_bytes = samples[n - 1].text_bytes
+        .ir_bytes = samples[n - 1].ir_bytes
+    }
+
+private addStats = fun a: TimingStats, b: TimingStats -> TimingStats.
+    TimingStats{
+        .wall_ms = a.wall_ms + b.wall_ms
+        .rss_kb = if a.rss_kb >= b.rss_kb. a.rss_kb else b.rss_kb
+        .elab_ms = a.elab_ms + b.elab_ms
+        .mir_lower_ms = a.mir_lower_ms + b.mir_lower_ms
+        .mir_verify_ms = a.mir_verify_ms + b.mir_verify_ms
+        .mir_opt_ms = a.mir_opt_ms + b.mir_opt_ms
+        .mir_verify_post_ms = a.mir_verify_post_ms + b.mir_verify_post_ms
+        .emit_ms = a.emit_ms + b.emit_ms
+        .link_ms = a.link_ms + b.link_ms
+        .total_ms = a.total_ms + b.total_ms
+        .artifact_bytes = a.artifact_bytes + b.artifact_bytes
+        .text_bytes = a.text_bytes + b.text_bytes
+        .ir_bytes = a.ir_bytes + b.ir_bytes
+    }
+
+private benchSingleCmd = fun
+    R: Region
+    cmd: ptr $Rc (/process/Command R)
+    runs: USize
+    warmup: Bool
+    emit_label: ptr 'Constant slice U8
+    link_label: ptr 'Constant slice U8
+    label: ptr 'Constant slice U8
+-> TimingStats with [
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /host/Interop
+    /ctrl/Err
+].
+    when warmup.
+        _ = runSample R cmd emit_label link_label label
+    samples = local (/mem/ArrayList R TimingStats).empty
+    defer samples.deinit ()
+    r = local USize 0
+    while r < runs.
+        samples.append (runSample R cmd emit_label link_label label)
+        r <- r + 1
+    reduceMedianStats R (samples.slice ())
+
+private writeJsonKV = fun
+    out: ptr $Ro (OwnedStr $R)
+    key: ptr 'Constant slice U8
+    val_u: U64
+    comma: Bool
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.appendSlice "      \""
+    out.appendSlice key
+    out.appendSlice "\": "
+    /json/writeUIntBuf out val_u
+    if comma. out.appendSlice ",\n" else out.appendSlice "\n"
+
+private serializeBenchJson = fun
+    R: Region
+    mode: ptr $Rm slice U8
+    runs: USize
+    compiler: ptr $Rc slice U8
+    entries: ptr $Re slice (BenchEntry R)
+-> OwnedStr R with [
+    /mem/Read Rm
+    /mem/Read Rc
+    /mem/Read Re
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (OwnedStr R).empty
+    unwind defer out.deinit ()
+    out.appendSlice "{\n  \"mode\": \""
+    out.appendSlice mode
+    out.appendSlice "\",\n  \"runs\": "
+    /json/writeUIntBuf @out (U64 runs)
+    out.appendSlice ",\n  \"compiler\": \""
+    out.appendSlice compiler
+    out.appendSlice "\",\n  \"benchmarks\": {\n"
+    i = local USize 0
+    while i < entries.len.
+        s = entries[i].stats
+        out.appendSlice "    \""
+        out.appendSlice (entries[i].name.slice ())
+        out.appendSlice "\": {\n"
+        writeJsonKV @out "wall_ms" s.wall_ms true
+        writeJsonKV @out "rss_kb" s.rss_kb true
+        writeJsonKV @out "elab_ms" s.elab_ms true
+        writeJsonKV @out "mir_lower_ms" s.mir_lower_ms true
+        writeJsonKV @out "mir_verify_ms" s.mir_verify_ms true
+        writeJsonKV @out "mir_opt_ms" s.mir_opt_ms true
+        writeJsonKV @out "mir_verify_post_ms" s.mir_verify_post_ms true
+        writeJsonKV @out "emit_ms" s.emit_ms true
+        writeJsonKV @out "link_ms" s.link_ms true
+        writeJsonKV @out "total_ms" s.total_ms true
+        writeJsonKV @out "artifact_bytes" s.artifact_bytes true
+        writeJsonKV @out "text_bytes" s.text_bytes true
+        writeJsonKV @out "ir_bytes" s.ir_bytes false
+        out.appendSlice "    }"
+        if i + 1 < entries.len. out.appendSlice ",\n" else out.appendSlice "\n"
+        i <- i + 1
+    out.appendSlice "  }\n}\n"
+    out
+
+private jsonU64OrZero = fun doc: ptr $Rd (/json/Document $R), obj: /json/NodeId, key: ptr 'Constant slice U8 -> U64
+    with [/mem/Read Rd, /mem/Read R].
+        fid_opt : opt /json/NodeId = (doc.getField obj key) catch null
+        when fid_opt is val fid.
+            return (doc.asU64 fid) catch 0
+        0
+
+private loadBaselineEntry = fun
+    doc: ptr $Rd (/json/Document $R)
+    benches_obj: /json/NodeId
+    name: ptr $Rn slice U8
+-> opt TimingStats with [/mem/Read Rd, /mem/Read R, /mem/Read Rn].
+    e_opt : opt /json/NodeId = (doc.getField benches_obj name) catch null
+    e = e_opt orelse return null
+    TimingStats{
+        .wall_ms = jsonU64OrZero doc e "wall_ms"
+        .rss_kb = jsonU64OrZero doc e "rss_kb"
+        .elab_ms = jsonU64OrZero doc e "elab_ms"
+        .mir_lower_ms = jsonU64OrZero doc e "mir_lower_ms"
+        .mir_verify_ms = jsonU64OrZero doc e "mir_verify_ms"
+        .mir_opt_ms = jsonU64OrZero doc e "mir_opt_ms"
+        .mir_verify_post_ms = jsonU64OrZero doc e "mir_verify_post_ms"
+        .emit_ms = jsonU64OrZero doc e "emit_ms"
+        .link_ms = jsonU64OrZero doc e "link_ms"
+        .total_ms = jsonU64OrZero doc e "total_ms"
+        .artifact_bytes = jsonU64OrZero doc e "artifact_bytes"
+        .text_bytes = jsonU64OrZero doc e "text_bytes"
+        .ir_bytes = jsonU64OrZero doc e "ir_bytes"
+    }
+
+private printDeltaPct = fun cur: U64, base: U64 -> () with [/host/Interop].
+    when base == 0.
+        /io/stdout.writeAll "n/a"
+        return
+    diff : I64 = /instr/castWrap I64 cur - /instr/castWrap I64 base
+    tenths : I64 = (diff * 1000) / /instr/castWrap I64 base
+    sign : ptr 'Constant slice U8 = if tenths > 0. "+" else if tenths < 0. "-" else ""
+    abs_t : U64 = if tenths < 0. /instr/castWrap U64 (0 - tenths) else /instr/castWrap U64 tenths
+    /io/stdout.writeAll sign
+    /io/stdout.writeUInt (abs_t / 10)
+    /io/stdout.writeAll "."
+    /io/stdout.writeUInt (abs_t % 10)
+    /io/stdout.writeAll "%"
+    when tenths > 30.
+        /io/stdout.writeAll " [!]"
+
+private printMiB = fun kb: U64 -> () with [/host/Interop].
+    tenths = (kb * 10) / 1024
+    /io/stdout.writeUInt (tenths / 10)
+    /io/stdout.writeAll "."
+    /io/stdout.writeUInt (tenths % 10)
+
+private printKiB = fun bytes: U64 -> () with [/host/Interop].
+    /io/stdout.writeUInt (bytes / 1024)
+
+private printSummaryTable = fun
+    R: Region
+    entries: ptr $Re slice (BenchEntry R)
+-> () with [/mem/Read Re, /mem/Read R, /host/Interop].
+    /io/stdout.println ""
+    /io/stdout.println "| Workload | Wall (ms) | Elab | Lower | Verify | Opt | Emit | Link | RSS (MiB) | Out (KiB) | .text (KiB) | IR (KiB) |"
+    /io/stdout.println "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    i = local USize 0
+    while i < entries.len.
+        s = entries[i].stats
+        /io/stdout.writeAll "| "
+        /io/stdout.writeAll (entries[i].name.slice ())
+        /io/stdout.writeAll " | "
+        /io/stdout.writeUInt s.wall_ms
+        /io/stdout.writeAll " | "
+        /io/stdout.writeUInt s.elab_ms
+        /io/stdout.writeAll " | "
+        /io/stdout.writeUInt s.mir_lower_ms
+        /io/stdout.writeAll " | "
+        /io/stdout.writeUInt (s.mir_verify_ms + s.mir_verify_post_ms)
+        /io/stdout.writeAll " | "
+        /io/stdout.writeUInt s.mir_opt_ms
+        /io/stdout.writeAll " | "
+        /io/stdout.writeUInt s.emit_ms
+        /io/stdout.writeAll " | "
+        /io/stdout.writeUInt s.link_ms
+        /io/stdout.writeAll " | "
+        printMiB s.rss_kb
+        /io/stdout.writeAll " | "
+        printKiB s.artifact_bytes
+        /io/stdout.writeAll " | "
+        printKiB s.text_bytes
+        /io/stdout.writeAll " | "
+        printKiB s.ir_bytes
+        /io/stdout.println " |"
+        i <- i + 1
+
+private printDiffTable = fun
+    R: Region
+    entries: ptr $Re slice (BenchEntry R)
+    bdoc: ptr $Rb (/json/Document R)
+    bb: /json/NodeId
+-> () with [/mem/Read Re, /mem/Read Rb, /mem/Read R, /host/Interop].
+    /io/stdout.println ""
+    /io/stdout.println "| Workload (vs baseline) | Wall Δ | Elab Δ | Lower Δ | Opt Δ | Emit Δ | RSS Δ | Out Δ | .text Δ |"
+    /io/stdout.println "|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+    j = local USize 0
+    while j < entries.len.
+        s = entries[j].stats
+        when loadBaselineEntry bdoc bb (entries[j].name.slice ()) is val bs.
+            /io/stdout.writeAll "| "
+            /io/stdout.writeAll (entries[j].name.slice ())
+            /io/stdout.writeAll " | "
+            printDeltaPct s.wall_ms bs.wall_ms
+            /io/stdout.writeAll " | "
+            printDeltaPct s.elab_ms bs.elab_ms
+            /io/stdout.writeAll " | "
+            printDeltaPct s.mir_lower_ms bs.mir_lower_ms
+            /io/stdout.writeAll " | "
+            printDeltaPct s.mir_opt_ms bs.mir_opt_ms
+            /io/stdout.writeAll " | "
+            printDeltaPct s.emit_ms bs.emit_ms
+            /io/stdout.writeAll " | "
+            printDeltaPct s.rss_kb bs.rss_kb
+            /io/stdout.writeAll " | "
+            printDeltaPct s.artifact_bytes bs.artifact_bytes
+            /io/stdout.writeAll " | "
+            printDeltaPct s.text_bytes bs.text_bytes
+            /io/stdout.println " |"
+        j <- j + 1
+
+public runBench = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    qbe/buildQbe ctx
+
+    mode = ctx.mode ()
+    runs_u64 = match ctx.option "runs".
+        val rs => (/str/parseU64 rs) catch U64 3
+        null => U64 3
+    runs = if runs_u64 == 0. USize 1 else /instr/castWrap USize runs_u64
+    heavy_u64 = match ctx.option "heavy-runs".
+        val hs => (/str/parseU64 hs) catch U64 2
+        null => U64 2
+    heavy_runs = if heavy_u64 == 0. USize 1 else /instr/castWrap USize heavy_u64
+    run_bootstrap = ctx.optionBool "bootstrap" false
+    run_site = ctx.optionBool "site" true
+
+    is_win = ctx.hostOs () == .windows
+    bin_path = local (OwnedStr R).empty
+    defer bin_path.deinit ()
+    if ctx.option "compiler" is val copt, copt.len > 0.
+        bin_path.appendSlice copt
+    else
+        c1 = local ctx.outPath (if is_win. "bin/tess-min.exe" else "bin/tess-min")
+        defer c1.deinit ()
+        c2 = local ctx.outPath (if is_win. "bin/tess.exe" else "bin/tess")
+        defer c2.deinit ()
+        if /fs/exists R (c1.slice ()). bin_path.appendSlice (c1.slice ())
+        else if /fs/exists R (c2.slice ()). bin_path.appendSlice (c2.slice ())
+        else bin_path.appendSlice (ctx.compiler ())
+
+    bench_dir = local ctx.outPath "bench"
+    defer bench_dir.deinit ()
+    /fs/mkdir R (bench_dir.slice ())
+
+    default_out = /fs/pathJoin R (bench_dir.slice ()) "latest.json"
+    defer when default_out.len > 0. /mem/free default_out
+    out_json_path = local ctx.optionOr "out" default_out
+    defer out_json_path.deinit ()
+
+    man_path = local ctx.path "package.tess"
+    defer man_path.deinit ()
+    std_path = local ctx.path "std"
+    defer std_path.deinit ()
+
+    entries = local (/mem/ArrayList R (BenchEntry R)).empty
+    defer do
+        es = entries.slice ()
+        ei = local USize 0
+        while ei < es.len.
+            es[ei].deinit ()
+            ei <- ei + 1
+        entries.deinit ()
+
+    /io/stdout.println "============================================================"
+    /io/stdout.println "Tess Compiler Benchmark Suite"
+    /io/stdout.writeAll "  mode:     "
+    /io/stdout.println mode
+    /io/stdout.writeAll "  runs:     "
+    /io/stdout.writeUInt (U64 runs)
+    /io/stdout.println " (+1 warmup)"
+    /io/stdout.writeAll "  compiler: "
+    /io/stdout.println. bin_path.slice ()
+    /io/stdout.println "============================================================"
+
+    ;; Self-host QBE build (`tess-min`)
+    ctx.log "[1/6] Benchmarking selfhost-qbe (tess-min)"
+    qbe_bin_out = /fs/pathJoin R (bench_dir.slice ()) (if is_win. "bench_tess_min.exe" else "bench_tess_min")
+    defer when qbe_bin_out.len > 0. /mem/free qbe_bin_out
+    qbe_ssa_out = /fs/pathJoin R (bench_dir.slice ()) "bench_tess_min.ssa"
+    defer when qbe_ssa_out.len > 0. /mem/free qbe_ssa_out
+    qbe_text_out = /fs/pathJoin R (bench_dir.slice ()) "bench_tess_min.text"
+    defer when qbe_text_out.len > 0. /mem/free qbe_text_out
+    emit_qbe_flag = local (OwnedStr R).empty
+    defer emit_qbe_flag.deinit ()
+    emit_qbe_flag.appendSlice "--emit-qbe="
+    emit_qbe_flag.appendSlice qbe_ssa_out
+
+    cmd_qbe = local (/process/Command R).init (bin_path.slice ())
+    defer cmd_qbe.deinit ()
+    cmd_qbe.arg "build"
+    cmd_qbe.arg "--no-build-script"
+    cmd_qbe.arg "--no-cache"
+    cmd_qbe.arg "--target-name=min"
+    cmd_qbe.arg "--mode"
+    cmd_qbe.arg mode
+    cmd_qbe.arg "--timings"
+    cmd_qbe.arg (emit_qbe_flag.slice ())
+    cmd_qbe.arg "--manifest"
+    cmd_qbe.arg (man_path.slice ())
+    cmd_qbe.arg "--stdlib-root"
+    cmd_qbe.arg (std_path.slice ())
+    cmd_qbe.arg "-o"
+    cmd_qbe.arg qbe_bin_out
+    st_qbe = local benchSingleCmd R @cmd_qbe heavy_runs false "qbe-emit" "qbe-link" "selfhost-qbe"
+    st_qbe.artifact_bytes <- fileSizeOrZero R qbe_bin_out
+    st_qbe.text_bytes <- dumpTextSectionSize ctx qbe_bin_out qbe_text_out
+    st_qbe.ir_bytes <- fileSizeOrZero R qbe_ssa_out
+    entries.append ((BenchEntry R).init "selfhost-qbe" st_qbe)
+    /io/stdout.writeAll "    wall="
+    /io/stdout.writeUInt st_qbe.wall_ms
+    /io/stdout.writeAll "ms elab="
+    /io/stdout.writeUInt st_qbe.elab_ms
+    /io/stdout.writeAll "ms lower="
+    /io/stdout.writeUInt st_qbe.mir_lower_ms
+    /io/stdout.writeAll "ms opt="
+    /io/stdout.writeUInt st_qbe.mir_opt_ms
+    /io/stdout.writeAll "ms emit="
+    /io/stdout.writeUInt st_qbe.emit_ms
+    /io/stdout.writeAll "ms rss="
+    printMiB st_qbe.rss_kb
+    /io/stdout.println "MiB"
+
+    ;; Self-host C11 emission (`dump c` on `tess-min`)
+    ctx.log "[2/6] Benchmarking selfhost-c (dump c for tess-min)"
+    c_out = /fs/pathJoin R (bench_dir.slice ()) "bench_tess_min.c"
+    defer when c_out.len > 0. /mem/free c_out
+    cmd_c = local (/process/Command R).init (bin_path.slice ())
+    defer cmd_c.deinit ()
+    cmd_c.arg "dump"
+    cmd_c.arg "c"
+    cmd_c.arg "--no-build-script"
+    cmd_c.arg "--target-name=min"
+    cmd_c.arg "--mode"
+    cmd_c.arg mode
+    cmd_c.arg "--timings"
+    cmd_c.arg "--manifest"
+    cmd_c.arg (man_path.slice ())
+    cmd_c.arg "--stdlib-root"
+    cmd_c.arg (std_path.slice ())
+    cmd_c.arg "-o"
+    cmd_c.arg c_out
+    st_c = local benchSingleCmd R @cmd_c heavy_runs false "c-emit" "" "selfhost-c"
+    st_c.ir_bytes <- fileSizeOrZero R c_out
+    entries.append ((BenchEntry R).init "selfhost-c" st_c)
+    /io/stdout.writeAll "    wall="
+    /io/stdout.writeUInt st_c.wall_ms
+    /io/stdout.writeAll "ms c-emit="
+    /io/stdout.writeUInt st_c.emit_ms
+    /io/stdout.writeAll "ms rss="
+    printMiB st_c.rss_kb
+    /io/stdout.println "MiB"
+
+    ;; Wasm32 examples workload
+    ctx.log "[3/6] Benchmarking wasm-examples (containers + generators)"
+    wasm_ex_files = local [
+        "examples/basics/containers.tess"
+        "examples/effects/generators.tess"
+    ]
+    wasm_tmp = /fs/pathJoin R (bench_dir.slice ()) "bench_ex.wasm"
+    defer when wasm_tmp.len > 0. /mem/free wasm_tmp
+    st_wex = local TimingStats{}
+    wi = local USize 0
+    while wi < 2.
+        src_p = local ctx.path wasm_ex_files[wi]
+        defer src_p.deinit ()
+        cw = local (/process/Command R).init (bin_path.slice ())
+        defer cw.deinit ()
+        cw.arg "build"
+        cw.arg "--no-cache"
+        cw.arg "--target=wasm32"
+        cw.arg "--mode"
+        cw.arg mode
+        cw.arg "--no-wasm-opt"
+        cw.arg "--timings"
+        cw.arg "--stdlib-root"
+        cw.arg (std_path.slice ())
+        cw.arg "-o"
+        cw.arg wasm_tmp
+        cw.arg (src_p.slice ())
+        part = local benchSingleCmd R @cw runs true "wasm-emit" "" "wasm-examples"
+        part.artifact_bytes <- fileSizeOrZero R wasm_tmp
+        st_wex <- addStats st_wex part
+        wi <- wi + 1
+    entries.append ((BenchEntry R).init "wasm-examples" st_wex)
+
+    ;; Freestanding Wasm32 Playground (`site/package.tess`) when present
+    site_man = local ctx.path "../site/package.tess"
+    defer site_man.deinit ()
+    when run_site, /fs/exists R (site_man.slice ()).
+        ctx.log "[4/6] Benchmarking wasm-playground (site/package.tess)"
+        site_wasm = /fs/pathJoin R (bench_dir.slice ()) "bench_playground.wasm"
+        defer when site_wasm.len > 0. /mem/free site_wasm
+        cs = local (/process/Command R).init (bin_path.slice ())
+        defer cs.deinit ()
+        cs.arg "build"
+        cs.arg "--no-build-script"
+        cs.arg "--no-cache"
+        cs.arg "--target=wasm32"
+        cs.arg "--mode"
+        cs.arg mode
+        cs.arg "--no-wasm-opt"
+        cs.arg "--timings"
+        cs.arg "--manifest"
+        cs.arg (site_man.slice ())
+        cs.arg "--stdlib-root"
+        cs.arg (std_path.slice ())
+        cs.arg "-o"
+        cs.arg site_wasm
+        st_site = local benchSingleCmd R @cs heavy_runs false "wasm-emit" "" "wasm-playground"
+        st_site.artifact_bytes <- fileSizeOrZero R site_wasm
+        entries.append ((BenchEntry R).init "wasm-playground" st_site)
+        /io/stdout.writeAll "    wall="
+        /io/stdout.writeUInt st_site.wall_ms
+        /io/stdout.writeAll "ms wasm-emit="
+        /io/stdout.writeUInt st_site.emit_ms
+        /io/stdout.writeAll "ms rss="
+        printMiB st_site.rss_kb
+        /io/stdout.println "MiB"
+
+    ;; SPIR-V shader workloads
+    ctx.log "[5/6] Benchmarking spv-shaders (sdf_raymarch + procedural_noise + compute_particles)"
+    spv_files = local [
+        "examples/shaders/sdf_raymarch.tess"
+        "examples/shaders/procedural_noise.tess"
+        "examples/shaders/compute_particles.tess"
+    ]
+    spv_tmp = /fs/pathJoin R (bench_dir.slice ()) "bench_sh.spv"
+    defer when spv_tmp.len > 0. /mem/free spv_tmp
+    st_spv = local TimingStats{}
+    si = local USize 0
+    while si < 3.
+        src_p = local ctx.path spv_files[si]
+        defer src_p.deinit ()
+        cspv = local (/process/Command R).init (bin_path.slice ())
+        defer cspv.deinit ()
+        cspv.arg "build"
+        cspv.arg "--no-cache"
+        cspv.arg "--target=spirv32"
+        cspv.arg "--mode"
+        cspv.arg mode
+        cspv.arg "--no-spirv-opt"
+        cspv.arg "--timings"
+        cspv.arg "--stdlib-root"
+        cspv.arg (std_path.slice ())
+        cspv.arg "-o"
+        cspv.arg spv_tmp
+        cspv.arg (src_p.slice ())
+        part = local benchSingleCmd R @cspv runs true "spv-emit" "" "spv-shaders"
+        part.artifact_bytes <- fileSizeOrZero R spv_tmp
+        st_spv <- addStats st_spv part
+        si <- si + 1
+    entries.append ((BenchEntry R).init "spv-shaders" st_spv)
+
+    ;; Sema + MIR unit test compile+run
+    ctx.log "[6/6] Benchmarking sema-mir-tests (elab_test + tc_test + mir_test)"
+    test_files = local [
+        "test/elab_test.tess"
+        "test/tc_test.tess"
+        "test/mir_test.tess"
+    ]
+    st_tests = local TimingStats{}
+    ti = local USize 0
+    while ti < 3.
+        tf_p = local ctx.path test_files[ti]
+        defer tf_p.deinit ()
+        ct = local (/process/Command R).init (bin_path.slice ())
+        defer ct.deinit ()
+        ct.arg "test"
+        ct.arg "--no-cache"
+        ct.arg "--target=native"
+        ct.arg "--mode"
+        ct.arg mode
+        ct.arg "--manifest"
+        ct.arg (man_path.slice ())
+        ct.arg "--stdlib-root"
+        ct.arg (std_path.slice ())
+        ct.arg (tf_p.slice ())
+        part = local benchSingleCmd R @ct runs false "" "" "sema-mir-tests"
+        st_tests <- addStats st_tests part
+        ti <- ti + 1
+    entries.append ((BenchEntry R).init "sema-mir-tests" st_tests)
+
+    ;; Optional 3-stage bootstrap wall time (Stage 1 -> Stage 2 -> Stage 3)
+    when run_bootstrap.
+        ctx.log "[extra] Benchmarking 3-stage fixed-point bootstrap"
+        boot_dir = /fs/pathJoin R (bench_dir.slice ()) "bootstrap"
+        defer when boot_dir.len > 0. /mem/free boot_dir
+        cb = local (/process/Command R).init (bin_path.slice ())
+        defer cb.deinit ()
+        cb.arg "build"
+        cb.arg "bootstrap"
+        cb.arg "-Dfixed-point-only=true"
+        cb.arg "-Dno-install=true"
+        mode_flag = local (OwnedStr R).empty
+        defer mode_flag.deinit ()
+        mode_flag.appendSlice "-Dmode="
+        mode_flag.appendSlice mode
+        cb.arg (mode_flag.slice ())
+        out_flag = local (OwnedStr R).empty
+        defer out_flag.deinit ()
+        out_flag.appendSlice "-Dout-dir="
+        out_flag.appendSlice boot_dir
+        cb.arg (out_flag.slice ())
+        st_boot = local benchSingleCmd R @cb 1 false "" "" "bootstrap-3stage"
+        s2_bin = /fs/pathJoin R boot_dir (if is_win. "stage2/tess-min.exe" else "stage2/tess-min")
+        defer when s2_bin.len > 0. /mem/free s2_bin
+        s2_ssa = /fs/pathJoin R boot_dir "stage2/tess.ssa"
+        defer when s2_ssa.len > 0. /mem/free s2_ssa
+        st_boot.artifact_bytes <- fileSizeOrZero R s2_bin
+        st_boot.ir_bytes <- fileSizeOrZero R s2_ssa
+        entries.append ((BenchEntry R).init "bootstrap-3stage" st_boot)
+
+    ;; Write JSON snapshot
+    json_buf = local serializeBenchJson R mode runs (bin_path.slice ()) (entries.slice ())
+    defer json_buf.deinit ()
+    /fs/writeFile (out_json_path.slice ()) (json_buf.slice ())
+
+    ;; Optional baseline comparison
+    has_base = local false
+    base_doc = local (/json/Document R).empty
+    defer when has_base. base_doc.deinit ()
+    base_benches = local (opt /json/NodeId) null
+    when ctx.option "baseline" is val bpath, bpath.len > 0, /fs/exists R bpath.
+        bbytes = /fs/readFile R bpath
+        defer when bbytes.len > 0. /mem/free bbytes
+        base_doc <- /json/parse R bbytes
+        has_base <- true
+        base_benches <- (base_doc.getField (base_doc.root ()) "benchmarks") catch null
+
+    printSummaryTable R (entries.slice ())
+    when has_base, base_benches is val bb.
+        printDiffTable R (entries.slice ()) @base_doc bb
+    /io/stdout.writeAll "\nSaved benchmark JSON -> "
+    /io/stdout.println. out_json_path.slice ()
