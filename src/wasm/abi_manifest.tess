@@ -1,4 +1,4 @@
-;;; Machine-readable ABI & layout manifest (`.tess-abi.json`, Schema v1)
+;;; Machine-readable ABI & layout manifest (`.tess-abi.json`, Schema v2)
 
 tgt = ~/core/target
 tm = ~/ir/term
@@ -11,7 +11,7 @@ enc = ~/wasm/enc
 wabi = ~/wasm/abi
 wst = ~/wasm/state
 
-public schema_version : U32 = 1
+public schema_version : U32 = 2
 
 public ManifestOptions = struct {
     .export_tags: Bool = true
@@ -195,6 +195,49 @@ private writeParamDescBodyJson = fun
     tmf/writeJsonIndent out pretty depth
     out.append (U8 '}')
 
+private typeMemoryId = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> opt mids/MemoryId
+    with [/mem/Read Rm, /mem/Read Rmod].
+        e = mod.getType tid
+        match e.kind.
+            .ptr_ty pt => pt.memory
+            .slice_ty st => st.memory
+            .buffer_ty bt => bt.memory
+            .optional_ty ot => typeMemoryId mod ot.payload
+            _ => null
+
+private memoryDisplayName = fun
+    Ra: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    mem_wasm_idx: ptr $Rmw slice U32
+    mid: mids/MemoryId
+    out: ptr $Ro (/mem/ArrayList Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rmw
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    idx = mid.toUSize ()
+    m = mod.memories[idx]
+    if m.kind == .imported, m.import_spec is val spec.
+        if m.name != tm/invalid_name.
+            out.appendSlice (interner.get m.name)
+        else
+            out.appendSlice (interner.get spec.symbol_name)
+    else if mid == mod.default_memory.
+        out.appendSlice "memory"
+    else if m.name != tm/invalid_name.
+        out.appendSlice (interner.get m.name)
+    else
+        out.appendSlice "mem"
+        tmf/writeJsonUInt out (U64 mem_wasm_idx[idx])
+
 public emitJsonInto = fun
     Ra: Region
     mod: ptr $Rmod (mmod/MirModule $Rm)
@@ -377,9 +420,12 @@ public emitJsonInto = fun
             k <- k + 1
         imported_funcs.deinit ()
 
-    lc_on_init = local false
+    lc_on_load = local false
     lc_on_unload = local false
     lc_on_reload = local false
+    lc_export_state = local false
+    lc_import_state = local false
+    lc_on_init = local false
 
     fi = local USize 0
     while fi < nf.
@@ -392,12 +438,18 @@ public emitJsonInto = fun
                     null => false
                 when fp.visibility == .public or fp.visibility == .test_vis or is_entry or fp.export_spec != null.
                     fname = interner.get (mmod/funcExportName fp)
-                    is_init = /str/eql fname "on_init"
+                    is_load = /str/eql fname "on_load"
                     is_unload = /str/eql fname "on_unload"
                     is_reload = /str/eql fname "on_reload"
-                    when is_init. lc_on_init <- true
+                    is_exp_state = /str/eql fname "export_state"
+                    is_imp_state = /str/eql fname "import_state"
+                    is_init = /str/eql fname "on_init"
+                    when is_load. lc_on_load <- true
                     when is_unload. lc_on_unload <- true
                     when is_reload. lc_on_reload <- true
+                    when is_exp_state. lc_export_state <- true
+                    when is_imp_state. lc_import_state <- true
+                    when is_init. lc_on_init <- true
 
                     ps = mod.types.getTypeList fp.sig.params
                     pi = local USize 0
@@ -413,7 +465,7 @@ public emitJsonInto = fun
                         .func_idx = fi
                         .is_entry = is_entry
                         .is_test = fp.visibility == .test_vis or /str/startsWith fname "__tess_test_"
-                        .is_lifecycle = is_init or is_unload or is_reload
+                        .is_lifecycle = is_load or is_unload or is_reload or is_exp_state or is_imp_state or is_init
                         .abi = f_abi
                     }
                     pushed <- true
@@ -550,6 +602,24 @@ public emitJsonInto = fun
         tmf/writeTypeRef mod interner g.ty @tmp
         abi_hasher.update (tmp.slice ())
         gi0 <- gi0 + 1
+
+    ;; Include boundary capabilities in ABI hash
+    caps_sl = mod.capabilities.slice ()
+    cops_sl = mod.capability_ops.slice ()
+    ci_h = local USize 0
+    while ci_h < caps_sl.len.
+        abi_hasher.update "cap:"
+        abi_hasher.update (interner.get caps_sl[ci_h].abi_name)
+        coi_h = local USize 0
+        while coi_h < cops_sl.len.
+            cop = cops_sl[coi_h]
+            when USize cop.cap_idx == ci_h and cop.import_func.isValid ().
+                abi_hasher.update ":"
+                abi_hasher.update (interner.get cop.op_name)
+                abi_hasher.update "="
+                abi_hasher.update (interner.get cop.import_symbol)
+            coi_h <- coi_h + 1
+        ci_h <- ci_h + 1
 
     abi_hash_val = abi_hasher.final ()
 
@@ -886,6 +956,197 @@ public emitJsonInto = fun
     out.append (U8 '}')
     tmf/writeJsonSep out pretty
 
+    ;; capabilities (Schema v2: `effect [/attr/abi "..."]` boundary effects)
+    live_cap_idxs = local (/mem/ArrayList Ra USize).empty
+    defer live_cap_idxs.deinit ()
+    ci_scan = local USize 0
+    while ci_scan < caps_sl.len.
+        has_live_op = local false
+        coi_s = local USize 0
+        while coi_s < cops_sl.len.
+            when USize cops_sl[coi_s].cap_idx == ci_scan and cops_sl[coi_s].import_func.isValid ().
+                has_live_op <- true
+                break
+            coi_s <- coi_s + 1
+        when has_live_op. live_cap_idxs.append ci_scan
+        ci_scan <- ci_scan + 1
+
+    tmf/writeJsonKey out pretty 1 "capabilities"
+    lc_sl = live_cap_idxs.slice ()
+    if lc_sl.len == 0.
+        out.appendSlice "[]"
+    else
+        out.append (U8 '[')
+        tmf/writeJsonNl out pretty
+        lci = local USize 0
+        while lci < lc_sl.len.
+            when lci > 0. tmf/writeJsonSep out pretty
+            cap_i = lc_sl[lci]
+            cap = caps_sl[cap_i]
+
+            tmf/writeJsonIndent out pretty 2
+            out.append (U8 '{')
+            tmf/writeJsonNl out pretty
+
+            tmf/writeJsonKey out pretty 3 "abi_name"
+            tmf/writeJsonStr out (interner.get cap.abi_name)
+            tmf/writeJsonSep out pretty
+
+            tmf/writeJsonKey out pretty 3 "display_name"
+            if cap.display_name != tm/invalid_name.
+                tmf/writeJsonStr out (interner.get cap.display_name)
+            else
+                tmf/writeJsonStr out (interner.get cap.abi_name)
+            tmf/writeJsonSep out pretty
+
+            tmf/writeJsonKey out pretty 3 "ops"
+            out.append (U8 '[')
+            tmf/writeJsonNl out pretty
+            emitted_op = local USize 0
+            coi = local USize 0
+            while coi < cops_sl.len.
+                cop = cops_sl[coi]
+                when USize cop.cap_idx == cap_i and cop.import_func.isValid ().
+                    when emitted_op > 0. tmf/writeJsonSep out pretty
+                    emitted_op <- emitted_op + 1
+                    fp = mod.getFuncPtr cop.import_func
+                    ps = mod.types.getTypeList fp.sig.params
+                    op_abi = local wabi/computeFuncAbi Ra mod fp.sig
+                    defer op_abi.deinit ()
+                    preprs = op_abi.param_reprs.slice ()
+
+                    tmf/writeJsonIndent out pretty 4
+                    out.append (U8 '{')
+                    tmf/writeJsonNl out pretty
+
+                    tmf/writeJsonKey out pretty 5 "op"
+                    tmf/writeJsonStr out (interner.get cop.op_name)
+                    tmf/writeJsonSep out pretty
+
+                    tmf/writeJsonKey out pretty 5 "module"
+                    tmf/writeJsonStr out (interner.get cop.import_module)
+                    tmf/writeJsonSep out pretty
+
+                    tmf/writeJsonKey out pretty 5 "symbol"
+                    tmf/writeJsonStr out (interner.get cop.import_symbol)
+                    tmf/writeJsonSep out pretty
+
+                    tmf/writeJsonKey out pretty 5 "has_sret"
+                    tmf/writeJsonBool out op_abi.has_sret
+                    tmf/writeJsonSep out pretty
+
+                    tmf/writeJsonKey out pretty 5 "wasm_params"
+                    writeValTypeListJson out pretty 5 (op_abi.wasm_params.slice ())
+                    tmf/writeJsonSep out pretty
+
+                    tmf/writeJsonKey out pretty 5 "wasm_results"
+                    writeValTypeListJson out pretty 5 (op_abi.wasm_results.slice ())
+                    tmf/writeJsonSep out pretty
+
+                    tmf/writeJsonKey out pretty 5 "params"
+                    if ps.len == 0.
+                        out.appendSlice "[]"
+                    else
+                        out.append (U8 '[')
+                        tmf/writeJsonNl out pretty
+                        pi = local USize 0
+                        while pi < ps.len.
+                            when pi > 0. tmf/writeJsonSep out pretty
+                            tmf/writeJsonIndent out pretty 6
+                            writeParamDescBodyJson Ra mod interner ps[pi] preprs[pi] pretty 6 out
+                            pi <- pi + 1
+                        tmf/writeJsonNl out pretty
+                        tmf/writeJsonIndent out pretty 5
+                        out.append (U8 ']')
+                    tmf/writeJsonSep out pretty
+
+                    tmf/writeJsonKey out pretty 5 "result"
+                    writeParamDescBodyJson Ra mod interner fp.sig.result op_abi.result_repr pretty 5 out
+                    tmf/writeJsonSep out pretty
+
+                    tmf/writeJsonKey out pretty 5 "memories"
+                    mem_entries = local USize 0
+                    pi_m = local USize 0
+                    while pi_m < ps.len.
+                        when typeMemoryId mod ps[pi_m] != null. mem_entries <- mem_entries + 1
+                        pi_m <- pi_m + 1
+                    ret_mem = typeMemoryId mod fp.sig.result
+                    when ret_mem != null. mem_entries <- mem_entries + 1
+                    if mem_entries == 0.
+                        out.appendSlice "[]"
+                    else
+                        out.append (U8 '[')
+                        tmf/writeJsonNl out pretty
+                        m_emitted = local USize 0
+                        pi_m <- 0
+                        while pi_m < ps.len.
+                            when typeMemoryId mod ps[pi_m] is val pmid.
+                                when m_emitted > 0. tmf/writeJsonSep out pretty
+                                m_emitted <- m_emitted + 1
+                                tmf/writeJsonIndent out pretty 6
+                                out.append (U8 '{')
+                                tmf/writeJsonNl out pretty
+
+                                tmf/writeJsonKey out pretty 7 "param_index"
+                                tmf/writeJsonUInt out (U64 pi_m)
+                                tmf/writeJsonSep out pretty
+
+                                tmf/writeJsonKey out pretty 7 "wasm_index"
+                                tmf/writeJsonUInt out (U64 mem_wasm_idx[pmid.toUSize ()])
+                                tmf/writeJsonSep out pretty
+
+                                tmf/writeJsonKey out pretty 7 "name"
+                                tmp.clear ()
+                                memoryDisplayName Ra mod interner mem_wasm_idx pmid @tmp
+                                tmf/writeJsonStr out (tmp.slice ())
+                                tmf/writeJsonNl out pretty
+
+                                tmf/writeJsonIndent out pretty 6
+                                out.append (U8 '}')
+                            pi_m <- pi_m + 1
+                        when ret_mem is val rmid.
+                            when m_emitted > 0. tmf/writeJsonSep out pretty
+                            tmf/writeJsonIndent out pretty 6
+                            out.append (U8 '{')
+                            tmf/writeJsonNl out pretty
+
+                            tmf/writeJsonKey out pretty 7 "is_result"
+                            tmf/writeJsonBool out true
+                            tmf/writeJsonSep out pretty
+
+                            tmf/writeJsonKey out pretty 7 "wasm_index"
+                            tmf/writeJsonUInt out (U64 mem_wasm_idx[rmid.toUSize ()])
+                            tmf/writeJsonSep out pretty
+
+                            tmf/writeJsonKey out pretty 7 "name"
+                            tmp.clear ()
+                            memoryDisplayName Ra mod interner mem_wasm_idx rmid @tmp
+                            tmf/writeJsonStr out (tmp.slice ())
+                            tmf/writeJsonNl out pretty
+
+                            tmf/writeJsonIndent out pretty 6
+                            out.append (U8 '}')
+                        tmf/writeJsonNl out pretty
+                        tmf/writeJsonIndent out pretty 5
+                        out.append (U8 ']')
+                    tmf/writeJsonNl out pretty
+
+                    tmf/writeJsonIndent out pretty 4
+                    out.append (U8 '}')
+                coi <- coi + 1
+            tmf/writeJsonNl out pretty
+            tmf/writeJsonIndent out pretty 3
+            out.append (U8 ']')
+            tmf/writeJsonNl out pretty
+
+            tmf/writeJsonIndent out pretty 2
+            out.append (U8 '}')
+            lci <- lci + 1
+        tmf/writeJsonNl out pretty
+        tmf/writeJsonIndent out pretty 1
+        out.append (U8 ']')
+    tmf/writeJsonSep out pretty
+
     ;; globals
     tmf/writeJsonKey out pretty 1 "globals"
     if pg_sl.len == 0.
@@ -990,8 +1251,8 @@ public emitJsonInto = fun
     out.append (U8 '{')
     tmf/writeJsonNl out pretty
 
-    tmf/writeJsonKey out pretty 2 "on_init"
-    tmf/writeJsonBool out lc_on_init
+    tmf/writeJsonKey out pretty 2 "on_load"
+    tmf/writeJsonBool out lc_on_load
     tmf/writeJsonSep out pretty
 
     tmf/writeJsonKey out pretty 2 "on_unload"
@@ -1000,6 +1261,18 @@ public emitJsonInto = fun
 
     tmf/writeJsonKey out pretty 2 "on_reload"
     tmf/writeJsonBool out lc_on_reload
+    tmf/writeJsonSep out pretty
+
+    tmf/writeJsonKey out pretty 2 "export_state"
+    tmf/writeJsonBool out lc_export_state
+    tmf/writeJsonSep out pretty
+
+    tmf/writeJsonKey out pretty 2 "import_state"
+    tmf/writeJsonBool out lc_import_state
+    tmf/writeJsonSep out pretty
+
+    tmf/writeJsonKey out pretty 2 "on_init"
+    tmf/writeJsonBool out lc_on_init
     tmf/writeJsonNl out pretty
 
     tmf/writeJsonIndent out pretty 1
