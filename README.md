@@ -126,6 +126,7 @@ When developing the compiler from source, `tess build` builds the production Was
 - **[Guided Walkthrough](https://tess-lang.dev/walkthrough/)** ([source](https://github.com/tess-lang/docs/blob/main/walkthrough.md)) — Progressive tour from syntax and regions to effects, concurrency, `patt` extractors, interfaces, and multi-target builds.
 - **[Quick Reference](https://tess-lang.dev/docs/)** ([source](https://github.com/tess-lang/docs/blob/main/reference.md)) — Concise overview of syntax, staging, conversions, operators, concurrency, Unicode, and the standard library (`/` modules).
 - **[Standard Library API](https://tess-lang.dev/docs/std/)** ([source](https://github.com/tess-lang/docs/blob/main/std/index.md)) — Generated API reference for the Prelude, intrinsics, and all 23 standard library modules.
+- **[Tess Kit Documentation](https://tess-lang.dev/docs/kit/)** ([source](https://github.com/tess-lang/docs/tree/main/kit)) — Architecture guide, quick reference, and generated API docs for the first-party Layer 2 App Kit (`/kit/*`).
 - **[Build System Guide](https://tess-lang.dev/docs/build-guide/)** ([source](https://github.com/tess-lang/docs/blob/main/build-guide.md)) — Guide to `package.tess` manifests, native cached DAG `build.tess` scripts, and sandboxed Wasmtime builds.
 - **[Language Specification](https://tess-lang.dev/docs/spec/)** ([source](https://github.com/tess-lang/docs/blob/main/spec.md)) — Complete specification covering lexical/layout syntax, semantics & NbE, Runtime MIR & backends, the CLI driver, and LSP 3.17.
 
@@ -201,7 +202,7 @@ host/js/                # JavaScript multi-memory Wasm guest host runtime (`tess
 
 Related repositories in [`github.com/tess-lang`](https://github.com/tess-lang):
 - [`tess-lang/tessup`](https://github.com/tess-lang/tessup) — Self-hosted `tessup` toolchain manager and `install.sh` / `install.ps1` installers
-- [`tess-lang/docs`](https://github.com/tess-lang/docs) — Guided walkthrough (`walkthrough.md`), quick reference (`reference.md`), build guide (`build-guide.md`), stdlib API (`std/`), and language specification (`spec.md`)
+- [`tess-lang/docs`](https://github.com/tess-lang/docs) — Guided walkthrough (`walkthrough.md`), quick reference (`reference.md`), build guide (`build-guide.md`), stdlib API (`std/`), Kit docs & API (`kit/`), and language specification (`spec.md`)
 - [`tess-lang/kit`](https://github.com/tess-lang/kit) — First-party portable Layer 2 App Kit (multi-world ECS, two-tier mod orchestrator, `.tesspack` asset server, hot reload + `/refl` migration, `/kit/gfx`, vendored GLFW 3.4 `/kit/window`, and WebGPU host demo)
 - [`tess-lang/stage0`](https://github.com/tess-lang/stage0) — Portable C11 Stage 0 bootstrap seed (`tess0.c.xz`)
 - [`tess-lang/site`](https://github.com/tess-lang/site) — Browser Playground (`tess.wasm` + `naga.wasm`) and `tess-lang.dev` static site generator
