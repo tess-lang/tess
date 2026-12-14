@@ -1,0 +1,1221 @@
+;;; Canonical little-endian zero-copy serializer for pure-Tess data files and `.tesspack` bundles.
+;;;
+;;; Serializes normalized NbE values into target-neutral byte layouts matching `~/sema/tc/layout`
+;;; across `x86_64`, `aarch64`, and `wasm32`, patching self-relative `I32` offsets for
+;;; `/asset/RelStr` and `/asset/RelSlice T` in place.
+
+ids = ~/core/ids
+tgt = ~/core/target
+iop = ~/ir/op
+tm = ~/ir/term
+sem = ~/sema/tc/sem
+sl = ~/sema/tc/slots
+tc = ~/sema/tc/tc
+lyt = ~/sema/tc/layout
+
+public pack_magic : ptr 'Constant slice U8 = "TESSPACK"
+public pack_version : U32 = 1
+public pack_header_size : USize = 32
+public pack_entry_size : USize = 40
+
+private divCeilU64 = fun a: U64, b: U64 -> U64.
+    if a == 0. U64 0 else (a + b - 1) / b
+
+private alignFwdUSize = fun v: USize, al: USize -> USize.
+    when al <= 1. return v
+    rem = v % al
+    if rem == 0. v else v + (al - rem)
+
+private isPow2U32 = fun v: U32 -> Bool.
+    v > 0 and v band (v - 1) == 0
+
+private readU16Le = fun s: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    U16 s[off] bor (U16 s[off + 1] bshl 8)
+
+private readU32Le = fun s: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    U32 s[off] bor (U32 s[off + 1] bshl 8) bor (U32 s[off + 2] bshl 16) bor (U32 s[off + 3] bshl 24)
+
+private readU64Le = fun s: ptr $R slice U8, off: USize -> U64 with [/mem/Read R].
+    U64 (readU32Le s off) bor (U64 (readU32Le s (off + 4)) bshl 32)
+
+private writeU16Le = fun dst: ptr $R slice U8, off: USize, v: U16 -> () with [/mem/Write R].
+    dst[off] <- /instr/castWrap U8 v
+    dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+
+private writeU32Le = fun dst: ptr $R slice U8, off: USize, v: U32 -> () with [/mem/Write R].
+    dst[off] <- /instr/castWrap U8 v
+    dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+    dst[off + 2] <- /instr/castWrap U8 (v bshr 16)
+    dst[off + 3] <- /instr/castWrap U8 (v bshr 24)
+
+private writeI32Le = fun dst: ptr $R slice U8, off: USize, v: I32 -> () with [/mem/Write R].
+    writeU32Le dst off (/instr/castWrap U32 v)
+
+private writeU64Le = fun dst: ptr $R slice U8, off: USize, v: U64 -> () with [/mem/Write R].
+    writeU32Le dst off (/instr/castWrap U32 v)
+    writeU32Le dst (off + 4) (/instr/castWrap U32 (v bshr 32))
+
+private appendU16Le = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U16 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+
+private appendU32Le = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+        out.append (/instr/castWrap U8 (v bshr 16))
+        out.append (/instr/castWrap U8 (v bshr 24))
+
+private appendU64Le = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        appendU32Le out (/instr/castWrap U32 v)
+        appendU32Le out (/instr/castWrap U32 (v bshr 32))
+
+;;; Normalize a virtual asset path by stripping optional `"res://"` and leading slashes,
+;;; converting backslashes to forward slashes.
+public normalizeAssetPathOwned = fun R: Region, path: ptr $Rp slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (/mem/ArrayList R U8).empty
+        unwind defer out.deinit ()
+        start = local USize 0
+        when /str/startsWith path "res://".
+            start <- 6
+        while start < path.len, path[start] == '/' or path[start] == '\\'.
+            start <- start + 1
+        i = local start
+        while i < path.len.
+            ch = if path[i] == '\\'. U8 '/' else path[i]
+            out.append ch
+            i <- i + 1
+        out
+
+;;; Compute the deterministic 64-bit `AssetId` hash matching `/asset/AssetId.fromPath` bit-for-bit.
+public hashAssetPath = fun path: ptr $Rp slice U8 -> U64 with [/mem/Read Rp].
+    start = local USize 0
+    when /str/startsWith path "res://".
+        start <- 6
+    while start < path.len, path[start] == '/' or path[start] == '\\'.
+        start <- start + 1
+    when start >= path.len. return 0
+    h = local /hash/fnv_offset
+    i = local start
+    while i < path.len.
+        ch = if path[i] == '\\'. U8 '/' else path[i]
+        h <- /hash/fnvMixByte h ch
+        i <- i + 1
+    if h == 0. U64 1 else h
+
+private u64ToUSize = fun v: U64 -> USize.
+    /instr/castWrap USize v
+
+private writeBitfieldLe = fun dst: ptr $R slice U8, byte_base: USize, bit_off: U64, bits: U64, val_u: U256 -> ()
+    with [/mem/ReadWrite R].
+        bi = local U64 0
+        while bi < bits.
+            bit_val = /instr/castWrap U8 ((val_u bshr (/instr/castWrap U32 bi)) band U256 1)
+            when bit_val != 0.
+                abs_bit = bit_off + bi
+                byte_idx = byte_base + u64ToUSize (abs_bit / 8)
+                bit_in_byte = /instr/castWrap U8 (abs_bit % 8)
+                dst[byte_idx] <- dst[byte_idx] bor (U8 1 bshl bit_in_byte)
+            bi <- bi + 1
+
+private writeIntBytesLe = fun dst: ptr $R slice U8, off: USize, byte_count: USize, val_i: I256 -> ()
+    with [/mem/Write R].
+        u = /instr/castWrap U256 val_i
+        i = local USize 0
+        while i < byte_count.
+            sh = /instr/castWrap U32 (i * 8)
+            dst[off + i] <- /instr/castWrap U8 (u bshr sh)
+            i <- i + 1
+
+private visitedContains = fun visited: ptr $Rv slice ids/TermId, t: ids/TermId -> Bool with [/mem/Read Rv].
+    i = local USize 0
+    while i < visited.len.
+        when visited[i] == t. return true
+        i <- i + 1
+    false
+
+private validateDataTypeInner = fun
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty_in: ids/TermId
+    visited: ptr $Rv slice ids/TermId
+-> opt ptr 'Constant slice U8 with [
+    /mem/Read Rv
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = tc/whnf tc_ptr env depth ty_in
+    p = tc_ptr.pool
+    interner = tc_ptr.interner
+
+    when tc/hasUnsolvedMeta tc_ptr ty.
+        return "data file root type must be concrete (unresolved type metavariable)"
+
+    when tc/isAssetRelStrType p interner ty or tc/isAssetIdType p interner ty.
+        return null
+    when tc/assetHandleTargetType p interner ty != null.
+        return null
+    when tc/assetRelSliceElemType p interner ty is val elem_ty.
+        return validateDataTypeInner tc_ptr env depth elem_ty visited
+
+    match p.getNode ty.
+        .newtype_val idx => do
+            nt = p.getNewtype idx
+            return validateDataTypeInner tc_ptr env depth nt.body visited
+        .fix _ => do
+            when visitedContains visited ty.
+                return "recursive value types without indirection cannot be serialized in a data file"
+            match p.getNode ty.
+                .fix fx => match p.getNode fx.group.
+                    .rec_group rg => do
+                        bods = p.getArgs rg.bodies
+                        when USize fx.index < bods.len.
+                            match p.getNode bods[USize fx.index].
+                                .newtype_val idx => do
+                                    nt = p.getNewtype idx
+                                    next_v = local (/mem/ArrayList Re ids/TermId).empty
+                                    defer next_v.deinit ()
+                                    next_v.appendSlice visited
+                                    next_v.append ty
+                                    rec_env = tc_ptr.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = env.active_instances } ty
+                                    return validateDataTypeInner tc_ptr rec_env depth nt.body (next_v.slice ())
+                                _ => ()
+                        return "unsupported recursive type in pure data file"
+                    _ => return "unsupported recursive type in pure data file"
+                _ => return "unsupported recursive type in pure data file"
+        .pi _ => return "function and closure types are not allowed in pure data files"
+        .builtin b => match b.
+            .unit | .bool_ty => return null
+            .table => return "data file root expression must have a concrete typed data type (got untyped 'Table')"
+            .ty | .region | .effect_kind | .constraint | .attr | .row | .pack | .interface_kind | .instance_kind | .handler | .module_kind | .symbol | .layout | .alignment | .source | .diagnostic | .any =>
+                return "compile-time-only type cannot be serialized in a pure data file"
+            .opaque_ty | .slice | .buffer | .image2d | .sampler | .never | .undef | .comp_err =>
+                return "non-serializable type is not allowed in a pure data file"
+            _ => return "unsupported type in pure data file"
+        _ => ()
+
+    ba = p.asBuiltinApp ty orelse return "non-data type cannot be serialized in a pure data file"
+    match ba.builtin.
+        .unit | .bool_ty => null
+        .bit_int => do
+            when ba.args.len != 2.
+                return "target-dependent integer ('USize'/'ISize') is not allowed in target-neutral data files; use fixed-width integers (e.g. 'U32', 'U64', 'I32')"
+            bits_i = p.asInt (tc/whnf tc_ptr env depth ba.args[1]) orelse return "integer bit width must be constant"
+            when bits_i < 1 or bits_i > 256.
+                return "integer bit width out of range (1..=256)"
+            null
+        .bit_float => do
+            when ba.args.len != 1. return "invalid float type"
+            bits_i = p.asInt (tc/whnf tc_ptr env depth ba.args[0]) orelse return "float bit width must be constant"
+            unless bits_i == 16 or bits_i == 32 or bits_i == 64 or bits_i == 128.
+                return "unsupported float bit width in data file"
+            null
+        .range_int | .range_float =>
+            "unconstrained compile-time range type cannot be serialized; annotate with a concrete fixed-width type"
+        .ptr | .slice | .buffer | .opaque_ty =>
+            "raw pointer, slice, and buffer types are not allowed in pure data files; use '/asset/RelStr', '/asset/RelSlice T', or '/asset/Handle T'"
+        .place =>
+            "mutable 'Place' types are not allowed in pure data files"
+        .array => do
+            when ba.args.len != 3. return "invalid array type"
+            validateDataTypeInner tc_ptr env depth ba.args[2] visited
+        .vec => do
+            when ba.args.len != 3. return "invalid vector type"
+            when validateDataTypeInner tc_ptr env depth ba.args[2] visited is val err. return err
+            lyt_w = lyt/computeTypeLayoutFor tc_ptr env depth ty tgt/target_wasm32.layout orelse return "cannot compute vector layout"
+            lyt_x = lyt/computeTypeLayoutFor tc_ptr env depth ty tgt/target_x86_64.layout orelse return "cannot compute vector layout"
+            when lyt_w.size_bits != lyt_x.size_bits or lyt_w.align != lyt_x.align.
+                return "vector wider than 16 bytes has target-dependent alignment across wasm32 and x86_64"
+            null
+        .optional => do
+            when ba.args.len != 1. return "invalid optional type"
+            validateDataTypeInner tc_ptr env depth ba.args[0] visited
+        .enum_ty => do
+            when ba.args.len != 2. return "invalid enum type"
+            e_attrs = tc/whnf tc_ptr env depth ba.args[0]
+            when lyt/getAttr p interner e_attrs "backing" is val bt.
+                return validateDataTypeInner tc_ptr env depth bt visited
+            null
+        .struct_ty => do
+            when ba.args.len < 2. return "invalid struct type"
+            ftbl = tc/whnf tc_ptr env depth ba.args[1]
+            td = match p.getNode ftbl. .table d => d; _ => return "struct field table must be closed"
+            when td.splice_count != 0. return "struct field table must be closed"
+            fvs = p.getArgs td.vals
+            i = local USize 0
+            while i < fvs.len.
+                when validateDataTypeInner tc_ptr env depth fvs[i] visited is val err. return err
+                i <- i + 1
+            null
+        .union_ty => do
+            when ba.args.len != 2. return "invalid union type"
+            u_attrs = tc/whnf tc_ptr env depth ba.args[0]
+            tag_raw = lyt/getAttr p interner u_attrs "tag" orelse
+                return "untagged unions are not allowed in pure data files; add '/attr/tagged' or '/attr/tag E'"
+            tn = tc/whnf tc_ptr env depth tag_raw
+            unless lyt/isAutoEnumerant p interner tn.
+                when validateDataTypeInner tc_ptr env depth tn visited is val err. return err
+            vtbl = tc/whnf tc_ptr env depth ba.args[1]
+            td = match p.getNode vtbl. .table d => d; _ => return "union variant table must be closed"
+            when td.splice_count != 0. return "union variant table must be closed"
+            vvs = p.getArgs td.vals
+            i = local USize 0
+            while i < vvs.len.
+                when validateDataTypeInner tc_ptr env depth vvs[i] visited is val err. return err
+                i <- i + 1
+            null
+        _ => "non-data type cannot be serialized in a pure data file"
+
+;;; Validate that `ty` is a concrete, target-neutral serializable data type.
+;;; Returns `null` when valid or a descriptive diagnostic message on failure.
+public validateDataType = fun
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    ty: ids/TermId
+-> opt ptr 'Constant slice U8 with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    empty_v = local (/mem/ArrayList Re ids/TermId).empty
+    when validateDataTypeInner tc_ptr env depth ty (empty_v.slice ()) is val err.
+        return err
+    ;; Cross-check exact structural layout hash parity between wasm32 and x86_64.
+    h_w = lyt/computeTypeLayoutHashFor tc_ptr env depth ty tgt/target_wasm32.layout orelse
+        return "cannot compute canonical layout hash for data type"
+    h_x = lyt/computeTypeLayoutHashFor tc_ptr env depth ty tgt/target_x86_64.layout orelse
+        return "cannot compute canonical layout hash for data type"
+    when h_w != h_x.
+        return "data type layout differs between wasm32 and x86_64 targets"
+    null
+
+;;; Self-contained serialized binary blob for a single root asset value (root at byte offset `0`).
+public PackedValue = fun R: Region -> Type.
+    newtype struct {
+        .bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .root_size: U32 = 0
+        .align: U32 = 1
+        .layout_hash: U64 = 0
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.bytes.deinit ()
+
+private PackCursor = fun R: Region -> Type.
+    newtype struct {
+        .bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .max_align: U32 = 1
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.bytes.deinit ()
+
+        reserveAligned = fun self: ptr $R2 Self, byte_len: USize, align: USize -> USize
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                eff_al = if align < 1. USize 1 else align
+                when eff_al > USize self.max_align.
+                    self.max_align <- /instr/castWrap U32 eff_al
+                cur = self.bytes.len ()
+                aligned = alignFwdUSize cur eff_al
+                total = aligned + byte_len
+                while self.bytes.len () < total.
+                    self.bytes.append (U8 0)
+                aligned
+
+private resolveEnumDisc = fun
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    enum_ty_in: ids/TermId
+    vkey: ids/TermId
+-> opt I256 with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    et = tc/whnf tc_ptr env depth enum_ty_in
+    eba = tc_ptr.pool.asBuiltinApp et orelse return null
+    when eba.builtin != .enum_ty or eba.args.len < 2. return null
+    vtbl = tc/whnf tc_ptr env depth eba.args[1]
+    td = match tc_ptr.pool.getNode vtbl. .table d => d; _ => return null
+    ks = tc_ptr.pool.getArgs td.keys
+    vs = tc_ptr.pool.getArgs td.vals
+    next_d = local I256 0
+    i = local USize 0
+    while i < ks.len.
+        vn = tc/whnf tc_ptr env depth vs[i]
+        disc = if tc_ptr.pool.asInt vn is val iv. iv else next_d
+        when ks[i] == vkey. return disc
+        next_d <- disc + I256 1
+        i <- i + 1
+    null
+
+private extractEnumKey = fun pool: ptr $Rp (~/ir/intern/TermPool $Rd), v: ids/TermId -> opt ids/TermId
+    with [/mem/Read Rp, /mem/Read Rd].
+        when pool.asBuiltinApp v is val ba, ba.builtin == .enumerant, ba.args.len == 1.
+            return ba.args[0]
+        when pool.asIdent v != null.
+            return v
+        null
+
+private extractScalarInt = fun
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    val_in: ids/TermId
+-> opt I256 with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    v = local tc/whnfFull tc_ptr env depth val_in
+    p = tc_ptr.pool
+    guard = local USize 0
+    while guard < 8.
+        when p.asInt v is val iv. return iv
+        when p.asOpApp v is val oa, oa.op == .construct, oa.args.len == 2.
+            v <- tc/whnfFull tc_ptr env depth oa.args[1]
+            guard <- guard + 1
+            continue
+        break
+    null
+
+private extractScalarFloat = fun
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    val_in: ids/TermId
+-> opt F128 with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    v = local tc/whnfFull tc_ptr env depth val_in
+    p = tc_ptr.pool
+    guard = local USize 0
+    while guard < 8.
+        match p.getNode v.
+            .float_val idx => return p.getFloat idx
+            .int_val idx => return /refl/convert F128 (p.getInt idx)
+            _ => ()
+        when p.asOpApp v is val oa, oa.op == .construct, oa.args.len == 2.
+            v <- tc/whnfFull tc_ptr env depth oa.args[1]
+            guard <- guard + 1
+            continue
+        break
+    null
+
+private extractBool = fun
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    val_in: ids/TermId
+-> opt Bool with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    v = local tc/whnfFull tc_ptr env depth val_in
+    p = tc_ptr.pool
+    guard = local USize 0
+    while guard < 8.
+        match p.getNode v.
+            .bool_val b => return b
+            _ => ()
+        when p.asOpApp v is val oa, oa.op == .construct, oa.args.len == 2.
+            v <- tc/whnfFull tc_ptr env depth oa.args[1]
+            guard <- guard + 1
+            continue
+        break
+    null
+
+private extractConstructPayload = fun
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    v: ids/TermId
+-> ids/TermId with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when tc_ptr.pool.asOpApp v is val oa, oa.op == .construct, oa.args.len == 2.
+        return tc/whnfFull tc_ptr env depth oa.args[1]
+    v
+
+private computeRelOffset = fun field_off: USize, payload_off: USize -> I32 with [/ctrl/Err].
+    diff : I64 = /instr/castWrap I64 payload_off - /instr/castWrap I64 field_off
+    when diff < I64 -2147483648 or diff > I64 2147483647.
+        /ctrl/fail 'PackOffsetOverflow "asset relative offset exceeds signed 32-bit range"
+    /instr/castWrap I32 diff
+
+private writeBitpackedField = fun
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    cur: ptr $Rc (PackCursor $Rp)
+    val_in: ids/TermId
+    ty_in: ids/TermId
+    base_byte_off: USize
+    bit_off: U64
+-> () with [
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rp
+    /mem/Alloc Rp
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = tc/whnf tc_ptr env depth ty_in
+    v = tc/whnfFull tc_ptr env depth val_in
+    p = tc_ptr.pool
+
+    match p.getNode ty.
+        .newtype_val idx => do
+            nt = p.getNewtype idx
+            inner_v = extractConstructPayload tc_ptr env depth v
+            writeBitpackedField tc_ptr env depth cur inner_v nt.body base_byte_off bit_off
+            return
+        .fix _ => when tc/resolveNewtypeData p ty is val nt.
+            rec_env = tc_ptr.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = env.active_instances } ty
+            inner_v = extractConstructPayload tc_ptr env depth v
+            writeBitpackedField tc_ptr rec_env depth cur inner_v nt.body base_byte_off bit_off
+            return
+        .builtin b => match b.
+            .unit => return
+            .bool_ty => do
+                bv = extractBool tc_ptr env depth v orelse /ctrl/fail 'PackError "expected Bool value in bitpacked field"
+                writeBitfieldLe (cur.bytes.slice ()) base_byte_off bit_off 1 (if bv. U256 1 else U256 0)
+                return
+            _ => ()
+        _ => ()
+
+    ba = p.asBuiltinApp ty orelse /ctrl/fail 'PackError "unsupported bitpacked field type"
+    match ba.builtin.
+        .unit => ()
+        .bool_ty => do
+            bv = extractBool tc_ptr env depth v orelse /ctrl/fail 'PackError "expected Bool value in bitpacked field"
+            writeBitfieldLe (cur.bytes.slice ()) base_byte_off bit_off 1 (if bv. U256 1 else U256 0)
+        .bit_int => do
+            bits_i = p.asInt (tc/whnf tc_ptr env depth ba.args[1]) orelse /ctrl/fail 'PackError "bit_int width must be constant"
+            iv = extractScalarInt tc_ptr env depth v orelse /ctrl/fail 'PackError "expected integer value in bitpacked field"
+            writeBitfieldLe (cur.bytes.slice ()) base_byte_off bit_off (/instr/castWrap U64 bits_i) (/instr/castWrap U256 iv)
+        .bit_float => do
+            bits_i = p.asInt (tc/whnf tc_ptr env depth ba.args[0]) orelse /ctrl/fail 'PackError "bit_float width must be constant"
+            fv = extractScalarFloat tc_ptr env depth v orelse /ctrl/fail 'PackError "expected float value in bitpacked field"
+            raw_u : U256 = if bits_i == 16. U256 (/refl/bitCast U16 (/refl/convert F16 fv))
+            else if bits_i == 32. U256 (/refl/bitCast U32 (/refl/convert F32 fv))
+            else if bits_i == 64. U256 (/refl/bitCast U64 (/refl/convert F64 fv))
+            else U256 (/refl/bitCast U128 fv)
+            writeBitfieldLe (cur.bytes.slice ()) base_byte_off bit_off (/instr/castWrap U64 bits_i) raw_u
+        .enum_ty => do
+            elyt = lyt/computeTypeLayoutFor tc_ptr env depth ty tgt/target_wasm32.layout orelse
+                /ctrl/fail 'PackError "cannot compute bitpacked enum layout"
+            when elyt.size_bits == 0. return
+            inner = extractConstructPayload tc_ptr env depth v
+            disc = if extractEnumKey p inner is val ek.
+                resolveEnumDisc tc_ptr env depth ty ek orelse /ctrl/fail 'PackError "unknown enum variant in bitpacked field"
+            else if p.asInt inner is val iv.
+                iv
+            else
+                /ctrl/fail 'PackError "expected enum variant in bitpacked field"
+            writeBitfieldLe (cur.bytes.slice ()) base_byte_off bit_off elyt.size_bits (/instr/castWrap U256 disc)
+        .struct_ty => do
+            ftbl = tc/whnf tc_ptr env depth ba.args[1]
+            td = match p.getNode ftbl. .table d => d; _ => /ctrl/fail 'PackError "expected closed struct table"
+            vtbl = extractConstructPayload tc_ptr env depth v
+            fks = p.getArgs td.keys
+            fvs = p.getArgs td.vals
+            sub_bit = local bit_off
+            i = local USize 0
+            while i < fks.len.
+                fty = tc/whnf tc_ptr env depth fvs[i]
+                flyt = lyt/computeTypeLayoutFor tc_ptr env depth fty tgt/target_wasm32.layout orelse
+                    /ctrl/fail 'PackError "cannot compute nested bitpacked field layout"
+                fv = p.tableGet vtbl fks[i] orelse /ctrl/fail 'PackError "missing field in bitpacked struct value"
+                writeBitpackedField tc_ptr env depth cur fv fty base_byte_off sub_bit
+                sub_bit <- sub_bit + flyt.size_bits
+                i <- i + 1
+        _ => /ctrl/fail 'PackError "unsupported bitpacked field type"
+
+private writeValueAt = fun
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    cur: ptr $Rc (PackCursor $Rp)
+    val_in: ids/TermId
+    ty_in: ids/TermId
+    dst_off: USize
+    pack_mode: lyt/LayoutPackMode
+-> () with [
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rp
+    /mem/Alloc Rp
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    ty = tc/whnf tc_ptr env depth ty_in
+    v = tc/whnfFull tc_ptr env depth val_in
+    p = tc_ptr.pool
+    interner = tc_ptr.interner
+    dl = tgt/target_wasm32.layout
+
+    ;; Handle `/asset/RelStr` and `/asset/RelSlice T` before generic newtype unwrapping.
+    when tc/isAssetRelStrType p interner ty.
+        inner = extractConstructPayload tc_ptr env depth v
+        when p.asString inner is val sid.
+            raw = interner.get sid
+            when raw.len == 0.
+                writeI32Le (cur.bytes.slice ()) dst_off 0
+                writeU32Le (cur.bytes.slice ()) (dst_off + 4) 0
+                return
+            when raw.len > USize 0x7FFF_FFFF.
+                /ctrl/fail 'PackError "RelStr length exceeds 2 GiB limit"
+            ;; Append UTF-8 bytes plus trailing NUL byte (not included in `.len`).
+            payload_off = cur.bytes.len ()
+            cur.bytes.appendSlice raw
+            cur.bytes.append (U8 0)
+            rel = computeRelOffset dst_off payload_off
+            writeI32Le (cur.bytes.slice ()) dst_off rel
+            writeU32Le (cur.bytes.slice ()) (dst_off + 4) (/instr/castWrap U32 raw.len)
+            return
+        ;; Allow `RelStr.empty` (`{ .rel_off = 0, .len = 0 }`).
+        when p.getNode inner is .table _.
+            k_off = p.makeIdent (interner.intern "rel_off")
+            k_len = p.makeIdent (interner.intern "len")
+            ro_v = p.tableGet inner k_off orelse p.term_zero
+            ln_v = p.tableGet inner k_len orelse p.term_zero
+            ro = extractScalarInt tc_ptr env depth ro_v orelse I256 0
+            ln = extractScalarInt tc_ptr env depth ln_v orelse I256 0
+            when ro != 0 or ln != 0.
+                /ctrl/fail 'PackError "cannot serialize RelStr with manual non-zero offset/length; use a string literal"
+            writeI32Le (cur.bytes.slice ()) dst_off 0
+            writeU32Le (cur.bytes.slice ()) (dst_off + 4) 0
+            return
+        /ctrl/fail 'PackError "expected string literal or RelStr.empty for '/asset/RelStr'"
+
+    when tc/assetRelSliceElemType p interner ty is val elem_ty.
+        inner = extractConstructPayload tc_ptr env depth v
+        match p.getNode inner.
+            .array rng => do
+                elems = p.getArgs rng
+                when elems.len == 0.
+                    writeI32Le (cur.bytes.slice ()) dst_off 0
+                    writeU32Le (cur.bytes.slice ()) (dst_off + 4) 0
+                    return
+                when elems.len > USize 0x7FFF_FFFF.
+                    /ctrl/fail 'PackError "RelSlice element count exceeds limit"
+                elyt = lyt/computeTypeLayoutFor tc_ptr env depth elem_ty dl orelse
+                    /ctrl/fail 'PackError "cannot compute RelSlice element layout"
+                e_align = u64ToUSize (elyt.align.toByteUnits ())
+                e_bytes = u64ToUSize (divCeilU64 elyt.size_bits 8)
+                e_stride = alignFwdUSize e_bytes e_align
+                ;; Reserve the entire contiguous element array BEFORE recursing into elements,
+                ;; so nested RelStr/RelSlice payloads append cleanly after the contiguous slice.
+                total_bytes = elems.len * e_stride
+                payload_off = cur.reserveAligned total_bytes e_align
+                rel = computeRelOffset dst_off payload_off
+                writeI32Le (cur.bytes.slice ()) dst_off rel
+                writeU32Le (cur.bytes.slice ()) (dst_off + 4) (/instr/castWrap U32 elems.len)
+                i = local USize 0
+                while i < elems.len.
+                    writeValueAt tc_ptr env depth cur elems[i] elem_ty (payload_off + i * e_stride) .standard
+                    i <- i + 1
+                return
+            .table _ => do
+                k_off = p.makeIdent (interner.intern "rel_off")
+                k_len = p.makeIdent (interner.intern "len")
+                ro_v = p.tableGet inner k_off orelse p.term_zero
+                ln_v = p.tableGet inner k_len orelse p.term_zero
+                ro = extractScalarInt tc_ptr env depth ro_v orelse I256 0
+                ln = extractScalarInt tc_ptr env depth ln_v orelse I256 0
+                when ro != 0 or ln != 0.
+                    /ctrl/fail 'PackError "cannot serialize RelSlice with manual non-zero offset/length; use a list literal"
+                writeI32Le (cur.bytes.slice ()) dst_off 0
+                writeU32Le (cur.bytes.slice ()) (dst_off + 4) 0
+                return
+            _ => /ctrl/fail 'PackError "expected list literal or RelSlice.empty for '/asset/RelSlice'"
+
+    match p.getNode ty.
+        .newtype_val idx => do
+            nt = p.getNewtype idx
+            inner_v = extractConstructPayload tc_ptr env depth v
+            writeValueAt tc_ptr env depth cur inner_v nt.body dst_off pack_mode
+            return
+        .fix _ => when tc/resolveNewtypeData p ty is val nt.
+            rec_env = tc_ptr.unfoldFixEnv sem/Env{ .frames = ids/empty_range, .active_instances = env.active_instances } ty
+            inner_v = extractConstructPayload tc_ptr env depth v
+            writeValueAt tc_ptr rec_env depth cur inner_v nt.body dst_off pack_mode
+            return
+        .builtin b => match b.
+            .unit => return
+            .bool_ty => do
+                bv = extractBool tc_ptr env depth v orelse /ctrl/fail 'PackError "expected Bool value"
+                cur.bytes[dst_off] <- if bv. U8 1 else U8 0
+                return
+            _ => ()
+        _ => ()
+
+    ba = p.asBuiltinApp ty orelse /ctrl/fail 'PackError "unsupported type in asset serializer"
+    match ba.builtin.
+        .unit => ()
+        .bool_ty => do
+            bv = extractBool tc_ptr env depth v orelse /ctrl/fail 'PackError "expected Bool value"
+            cur.bytes[dst_off] <- if bv. U8 1 else U8 0
+        .bit_int => do
+            bits_i = p.asInt (tc/whnf tc_ptr env depth ba.args[1]) orelse /ctrl/fail 'PackError "bit_int width must be constant"
+            byte_cnt = u64ToUSize (divCeilU64 (/instr/castWrap U64 bits_i) 8)
+            iv = extractScalarInt tc_ptr env depth v orelse /ctrl/fail 'PackError "expected integer value"
+            writeIntBytesLe (cur.bytes.slice ()) dst_off byte_cnt iv
+        .bit_float => do
+            bits_i = p.asInt (tc/whnf tc_ptr env depth ba.args[0]) orelse /ctrl/fail 'PackError "bit_float width must be constant"
+            fv = extractScalarFloat tc_ptr env depth v orelse /ctrl/fail 'PackError "expected float value"
+            if bits_i == 16.
+                writeU16Le (cur.bytes.slice ()) dst_off (/refl/bitCast U16 (/refl/convert F16 fv))
+            else if bits_i == 32.
+                writeU32Le (cur.bytes.slice ()) dst_off (/refl/bitCast U32 (/refl/convert F32 fv))
+            else if bits_i == 64.
+                writeU64Le (cur.bytes.slice ()) dst_off (/refl/bitCast U64 (/refl/convert F64 fv))
+            else if bits_i == 128.
+                bits = /refl/bitCast U128 fv
+                writeU64Le (cur.bytes.slice ()) dst_off (/instr/castWrap U64 bits)
+                writeU64Le (cur.bytes.slice ()) (dst_off + 8) (/instr/castWrap U64 (bits bshr 64))
+            else
+                /ctrl/fail 'PackError "unsupported float bit width"
+        .enum_ty => do
+            elyt = lyt/computeTypeLayoutFor tc_ptr env depth ty dl orelse
+                /ctrl/fail 'PackError "cannot compute enum layout"
+            byte_cnt = u64ToUSize (divCeilU64 elyt.size_bits 8)
+            when byte_cnt == 0. return
+            inner = extractConstructPayload tc_ptr env depth v
+            disc = if extractEnumKey p inner is val ek.
+                resolveEnumDisc tc_ptr env depth ty ek orelse /ctrl/fail 'PackError "unknown enum variant"
+            else if p.asInt inner is val iv.
+                iv
+            else
+                /ctrl/fail 'PackError "expected enum variant value"
+            writeIntBytesLe (cur.bytes.slice ()) dst_off byte_cnt disc
+        .array => do
+            len_i = p.asInt (tc/whnf tc_ptr env depth ba.args[0]) orelse /ctrl/fail 'PackError "array length must be constant"
+            arr_attrs = tc/whnf tc_ptr env depth ba.args[1]
+            elem_ty = ba.args[2]
+            elyt = lyt/computeTypeLayoutFor tc_ptr env depth elem_ty dl orelse /ctrl/fail 'PackError "cannot compute array element layout"
+            e_bytes = u64ToUSize (divCeilU64 elyt.size_bits 8)
+            stride_al = if pack_mode == .std140.
+                u64ToUSize ((iop/Alignment.max elyt.align (iop/Alignment.fromLog2 4)).toByteUnits ())
+            else
+                u64ToUSize (elyt.align.toByteUnits ())
+            e_stride = alignFwdUSize e_bytes stride_al
+            inner = extractConstructPayload tc_ptr env depth v
+            if p.asString inner is val sid.
+                ;; String literal checked against `array N U8`
+                s = interner.get sid
+                n_u = /instr/castWrap USize len_i
+                when s.len != n_u. /ctrl/fail 'PackError "array byte length mismatch"
+                i = local USize 0
+                while i < n_u.
+                    cur.bytes[dst_off + i * e_stride] <- s[i]
+                    i <- i + 1
+            else
+                match p.getNode inner.
+                    .array rng => do
+                        elems = p.getArgs rng
+                        n_u = /instr/castWrap USize len_i
+                        when elems.len != n_u. /ctrl/fail 'PackError "array element count mismatch"
+                        i = local USize 0
+                        while i < n_u.
+                            writeValueAt tc_ptr env depth cur elems[i] elem_ty (dst_off + i * e_stride) pack_mode
+                            i <- i + 1
+                    _ => /ctrl/fail 'PackError "expected array literal value"
+            when lyt/getAttr p interner arr_attrs "sentinel" is val sent_v.
+                n_u = /instr/castWrap USize len_i
+                writeValueAt tc_ptr env depth cur sent_v elem_ty (dst_off + n_u * e_stride) pack_mode
+        .vec => do
+            len_i = p.asInt (tc/whnf tc_ptr env depth ba.args[0]) orelse /ctrl/fail 'PackError "vec length must be constant"
+            elem_ty = ba.args[2]
+            elyt = lyt/computeTypeLayoutFor tc_ptr env depth elem_ty dl orelse /ctrl/fail 'PackError "cannot compute vec element layout"
+            e_bytes = u64ToUSize (divCeilU64 elyt.size_bits 8)
+            inner = extractConstructPayload tc_ptr env depth v
+            match p.getNode inner.
+                .array rng => do
+                    elems = p.getArgs rng
+                    n_u = /instr/castWrap USize len_i
+                    when elems.len != n_u. /ctrl/fail 'PackError "vec lane count mismatch"
+                    i = local USize 0
+                    while i < n_u.
+                        writeValueAt tc_ptr env depth cur elems[i] elem_ty (dst_off + i * e_bytes) .standard
+                        i <- i + 1
+                _ => /ctrl/fail 'PackError "expected vector literal value"
+        .optional => do
+            ol = lyt/computeOptionalLayout tc_ptr env depth ty orelse
+                /ctrl/fail 'PackError "cannot compute optional layout"
+            tag_off = ol.tag_byte_offset orelse /ctrl/fail 'PackError "null-pointer-niche optionals are not valid in data files"
+            is_null = match p.asBuiltinApp v.
+                val vba => vba.builtin == .enumerant and vba.args.len == 1 and (match p.asIdent vba.args[0]. val nm => /str/eql (interner.get nm) "null"; null => false)
+                null => false
+            when is_null.
+                cur.bytes[dst_off + u64ToUSize tag_off] <- U8 0
+                return
+            payload_v = if
+                p.asOpApp v is val oa
+                oa.op == .opt_some
+                oa.args.len == 2
+            .
+                oa.args[1] else v
+            cur.bytes[dst_off + u64ToUSize tag_off] <- U8 1
+            writeValueAt tc_ptr env depth cur payload_v ba.args[0] (dst_off + u64ToUSize ol.payload_byte_offset) .standard
+        .struct_ty => do
+            st_attrs = tc/whnf tc_ptr env depth ba.args[0]
+            is_bitpacked = match lyt/getAttr p interner st_attrs "bitpacked".
+                val bv => bv == p.term_true
+                null => false
+            is_std140 = match lyt/getAttr p interner st_attrs "std140".
+                val bv => bv == p.term_true
+                null => false
+            is_scalar = match lyt/getAttr p interner st_attrs "scalar".
+                val bv => bv == p.term_true
+                null => false
+            eff_pack : lyt/LayoutPackMode = if is_std140. .std140 else if is_scalar. .scalar else pack_mode
+            ftbl = tc/whnf tc_ptr env depth ba.args[1]
+            td = match p.getNode ftbl. .table d => d; _ => /ctrl/fail 'PackError "struct field table must be closed"
+            vtbl = extractConstructPayload tc_ptr env depth v
+            fks = p.getArgs td.keys
+            fvs = p.getArgs td.vals
+            if is_bitpacked.
+                bit_off = local U64 0
+                i = local USize 0
+                while i < fks.len.
+                    fty = tc/whnf tc_ptr env depth fvs[i]
+                    flyt = lyt/computeTypeLayoutFor tc_ptr env depth fty dl orelse
+                        /ctrl/fail 'PackError "cannot compute bitpacked field layout"
+                    fv = p.tableGet vtbl fks[i] orelse /ctrl/fail 'PackError "missing field in bitpacked struct"
+                    writeBitpackedField tc_ptr env depth cur fv fty dst_off bit_off
+                    bit_off <- bit_off + flyt.size_bits
+                    i <- i + 1
+            else
+                i = local USize 0
+                while i < fks.len.
+                    fty = tc/whnf tc_ptr env depth fvs[i]
+                    fbit = lyt/computeFieldBitOffset tc_ptr env depth ty fks[i] orelse
+                        /ctrl/fail 'PackError "cannot compute struct field offset"
+                    fv = p.tableGet vtbl fks[i] orelse /ctrl/fail 'PackError "missing field in struct value"
+                    writeValueAt tc_ptr env depth cur fv fty (dst_off + u64ToUSize (fbit / 8)) eff_pack
+                    i <- i + 1
+        .union_ty => do
+            u_attrs = tc/whnf tc_ptr env depth ba.args[0]
+            vtbl = tc/whnf tc_ptr env depth ba.args[1]
+            td = match p.getNode vtbl. .table d => d; _ => /ctrl/fail 'PackError "union variant table must be closed"
+            tag_raw = lyt/getAttr p interner u_attrs "tag" orelse /ctrl/fail 'PackError "untagged union cannot be serialized"
+            tn = tc/whnf tc_ptr env depth tag_raw
+            resolved_tag = if lyt/isAutoEnumerant p interner tn.
+                lyt/synthesizeUnionTagEnum p vtbl orelse /ctrl/fail 'PackError "failed to synthesize union tag enum"
+            else
+                tn
+            vvs = p.getArgs td.vals
+            max_payload_bits = local U64 0
+            j = local USize 0
+            while j < vvs.len.
+                vl = lyt/computeTypeLayoutFor tc_ptr env depth vvs[j] dl orelse /ctrl/fail 'PackError "cannot compute union variant layout"
+                when vl.size_bits > max_payload_bits. max_payload_bits <- vl.size_bits
+                j <- j + 1
+            tag_lyt = lyt/computeTypeLayoutFor tc_ptr env depth resolved_tag dl orelse /ctrl/fail 'PackError "cannot compute union tag layout"
+            tag_byte_off = alignFwdUSize (u64ToUSize (divCeilU64 max_payload_bits 8)) (u64ToUSize (tag_lyt.align.toByteUnits ()))
+
+            ;; Extract active variant `(tag_key, payload_val)` from `.variant u_ty tag payload` or `construct u_ty { .tag = payload }`.
+            tag_key = local ids/TermId.invalid
+            payload_val = local ids/TermId.invalid
+            if p.asOpApp v is val oa, oa.op == .variant, oa.args.len == 3.
+                tag_key <- oa.args[1]
+                payload_val <- oa.args[2]
+            else
+                inner = extractConstructPayload tc_ptr env depth v
+                match p.getNode inner.
+                    .table itd => do
+                        iks = p.getArgs itd.keys
+                        ivs = p.getArgs itd.vals
+                        when iks.len != 1. /ctrl/fail 'PackError "union value must contain exactly one active variant"
+                        tag_key <- iks[0]
+                        payload_val <- ivs[0]
+                    _ => /ctrl/fail 'PackError "expected tagged union variant value"
+
+            v_ty = p.tableGet vtbl tag_key orelse /ctrl/fail 'PackError "union variant tag not found in union definition"
+            disc = resolveEnumDisc tc_ptr env depth resolved_tag tag_key orelse /ctrl/fail 'PackError "union variant discriminant not found"
+            tag_bytes = u64ToUSize (divCeilU64 tag_lyt.size_bits 8)
+            when tag_bytes > 0.
+                writeIntBytesLe (cur.bytes.slice ()) (dst_off + tag_byte_off) tag_bytes disc
+            writeValueAt tc_ptr env depth cur payload_val v_ty dst_off .standard
+        _ => /ctrl/fail 'PackError "unsupported type in asset serializer"
+
+;;; Serialize a single normalized NbE data value `(val_term, ty_term)` into a self-contained
+;;; root-at-offset-0 little-endian `PackedValue R`.
+public packTermValue = fun
+    R: Region
+    tc_ptr: ptr $Rt (sl/Tc $Rd $Rdb $Re Rt)
+    env: sem/Env
+    depth: U32
+    val_term: ids/TermId
+    ty_term: ids/TermId
+-> PackedValue R with [
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when validateDataType tc_ptr env depth ty_term is val err_msg.
+        /ctrl/fail 'InvalidDataType err_msg
+
+    dl = tgt/target_wasm32.layout
+    root_lyt = lyt/computeTypeLayoutFor tc_ptr env depth ty_term dl orelse
+        /ctrl/fail 'PackError "cannot compute root layout for asset value"
+    lh = lyt/computeTypeLayoutHashFor tc_ptr env depth ty_term dl orelse
+        /ctrl/fail 'PackError "cannot compute layout hash for asset value"
+
+    root_bytes = u64ToUSize (divCeilU64 root_lyt.size_bits 8)
+    root_align = u64ToUSize (root_lyt.align.toByteUnits ())
+
+    cur = local (PackCursor R){}
+    unwind defer cur.deinit ()
+    _ = cur.reserveAligned root_bytes root_align
+    writeValueAt tc_ptr env depth @cur val_term ty_term 0 .standard
+
+    out = local (PackedValue R){
+        .bytes = cur.bytes
+        .root_size = /instr/castWrap U32 root_bytes
+        .align = cur.max_align
+        .layout_hash = lh
+    }
+    ;; Transfer ownership of `cur.bytes` into `out.bytes`.
+    cur.bytes <- (/mem/ArrayList R U8).empty
+    out
+
+private BuilderEntry = fun R: Region -> Type.
+    newtype struct {
+        .path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .path_hash: U64 = 0
+        .layout_hash: U64 = 0
+        .data: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .root_size: U32 = 0
+        .data_align: U16 = 1
+        .kind: U8 = 0
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.path.deinit ()
+            self.data.deinit ()
+
+;;; Multi-entry `.tesspack` binary bundle builder.
+public PackBuilder = fun R: Region -> Type.
+    newtype struct {
+        .entries: /mem/ArrayList R (BuilderEntry R) = (/mem/ArrayList R (BuilderEntry R)).empty
+    } with
+        init = fun () -> Self.
+            Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            es = self.entries.slice ()
+            i = local USize 0
+            while i < es.len.
+                es[i].deinit ()
+                i <- i + 1
+            self.entries.deinit ()
+
+        private checkDuplicate = fun self: ptr $R2 Self, norm_path: ptr $Rp slice U8 -> ()
+            with [/mem/Read R2, /mem/Read R, /mem/Read Rp, /ctrl/Err].
+                when norm_path.len == 0.
+                    /ctrl/fail 'InvalidAssetPath "tesspack entry virtual path must not be empty"
+                es = self.entries.slice ()
+                i = local USize 0
+                while i < es.len.
+                    when /str/eql (es[i].path.slice ()) norm_path.
+                        /ctrl/fail 'DuplicateAssetPath "duplicate virtual asset path in tesspack"
+                    i <- i + 1
+
+        ;;; Add an unstructured raw binary blob at `virtual_path`.
+        addRawBytes = fun self: ptr $R2 Self, virtual_path: ptr $Rp slice U8, raw: ptr $Rb slice U8 -> ()
+            with [
+                /mem/Read Rp
+                /mem/Read Rb
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                norm = local normalizeAssetPathOwned R virtual_path
+                unwind defer norm.deinit ()
+                self.checkDuplicate (norm.slice ())
+                ent = local (BuilderEntry R){
+                    .path_hash = hashAssetPath (norm.slice ())
+                    .layout_hash = 0
+                    .root_size = /instr/castWrap U32 raw.len
+                    .data_align = 1
+                    .kind = 0
+                }
+                unwind defer ent.deinit ()
+                ent.path <- norm
+                norm <- (/mem/ArrayList R U8).empty
+                ent.data.appendSlice raw
+                self.entries.append ent
+
+        ;;; Add a zero-copy typed asset value previously serialized by `packTermValue`.
+        addTypedBlob = fun self: ptr $R2 Self, virtual_path: ptr $Rp slice U8, packed: ptr $Rb (PackedValue $Rp2) -> ()
+            with [
+                /mem/Read Rp
+                /mem/Read Rb
+                /mem/Read Rp2
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                norm = local normalizeAssetPathOwned R virtual_path
+                unwind defer norm.deinit ()
+                self.checkDuplicate (norm.slice ())
+                al = if packed.align < 1. U32 1 else packed.align
+                when al > 65535 or not isPow2U32 al.
+                    /ctrl/fail 'PackError "asset alignment must be a power of two <= 32768"
+                ent = local (BuilderEntry R){
+                    .path_hash = hashAssetPath (norm.slice ())
+                    .layout_hash = packed.layout_hash
+                    .root_size = packed.root_size
+                    .data_align = /instr/castWrap U16 al
+                    .kind = 1
+                }
+                unwind defer ent.deinit ()
+                ent.path <- norm
+                norm <- (/mem/ArrayList R U8).empty
+                ent.data.appendSlice (packed.bytes.slice ())
+                self.entries.append ent
+
+        ;;; Finalize and emit the canonical `.tesspack` v1 binary buffer.
+        finish = fun self: ptr $R2 Self -> /mem/ArrayList R U8
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                n = self.entries.len ()
+                order = local (/mem/ArrayList R USize).empty
+                defer order.deinit ()
+                oi = local USize 0
+                while oi < n.
+                    order.append oi
+                    oi <- oi + 1
+
+                es = self.entries.slice ()
+                /mem/sort (order.slice ()). fun a: USize, b: USize -> Bool.
+                    if es[a].path_hash != es[b].path_hash.
+                        es[a].path_hash < es[b].path_hash
+                    else
+                        /str/cmp (es[a].path.slice ()) (es[b].path.slice ()) < 0
+
+                dir_offset = pack_header_size
+                path_table_start = dir_offset + n * pack_entry_size
+
+                ;; Pre-compute path offsets and data offsets so the header and directory are emitted in one pass.
+                path_offs = local (/mem/ArrayList R U32).empty
+                defer path_offs.deinit ()
+                data_offs = local (/mem/ArrayList R U32).empty
+                defer data_offs.deinit ()
+
+                cursor = local path_table_start
+                i = local USize 0
+                while i < n.
+                    idx = order[i]
+                    path_offs.append (/instr/castWrap U32 cursor)
+                    cursor <- cursor + es[idx].path.len () + 1
+                    i <- i + 1
+
+                max_align = local U32 8
+                j = local USize 0
+                while j < n.
+                    idx = order[j]
+                    al = U32 es[idx].data_align
+                    when al > max_align. max_align <- al
+                    cursor <- alignFwdUSize cursor (USize al)
+                    data_offs.append (/instr/castWrap U32 cursor)
+                    cursor <- cursor + es[idx].data.len ()
+                    j <- j + 1
+
+                total_size = cursor
+                out = local (/mem/ArrayList R U8).empty
+                unwind defer out.deinit ()
+
+                ;; 32-byte header
+                out.appendSlice pack_magic
+                appendU32Le @out pack_version
+                appendU32Le @out 0
+                appendU32Le @out (/instr/castWrap U32 n)
+                appendU32Le @out (/instr/castWrap U32 dir_offset)
+                appendU32Le @out (/instr/castWrap U32 total_size)
+                appendU32Le @out max_align
+
+                ;; 40-byte sorted directory entries
+                k = local USize 0
+                while k < n.
+                    idx = order[k]
+                    appendU64Le @out es[idx].path_hash
+                    appendU64Le @out es[idx].layout_hash
+                    appendU32Le @out path_offs[k]
+                    appendU32Le @out (/instr/castWrap U32 (es[idx].path.len ()))
+                    appendU32Le @out data_offs[k]
+                    appendU32Le @out (/instr/castWrap U32 (es[idx].data.len ()))
+                    appendU32Le @out es[idx].root_size
+                    appendU16Le @out es[idx].data_align
+                    out.append es[idx].kind
+                    out.append (U8 0)
+                    k <- k + 1
+
+                ;; NUL-terminated path table
+                p_i = local USize 0
+                while p_i < n.
+                    idx = order[p_i]
+                    out.appendSlice (es[idx].path.slice ())
+                    out.append (U8 0)
+                    p_i <- p_i + 1
+
+                ;; Aligned entry payloads (self-relative offsets inside typed blobs remain invariant).
+                d_i = local USize 0
+                while d_i < n.
+                    idx = order[d_i]
+                    target_off = USize data_offs[d_i]
+                    while out.len () < target_off.
+                        out.append (U8 0)
+                    out.appendSlice (es[idx].data.slice ())
+                    d_i <- d_i + 1
+
+                out
+
+;;; Validated `.tesspack` header summary returned by `validatePackBytes`.
+public PackHeaderInfo = struct {
+    .entry_count: U32 = 0
+    .dir_offset: U32 = 0
+    .total_size: U32 = 0
+    .max_align: U32 = 8
+}
+
+;;; Validate a raw `.tesspack` buffer at compile time (used by `/comptime/embedAsset "*.tesspack"`).
+public validatePackBytes = fun bytes: ptr $R slice U8 -> PackHeaderInfo with [
+    /mem/Read R
+    /ctrl/Err
+].
+    when bytes.len < pack_header_size.
+        /ctrl/fail 'CorruptPack "tesspack file is smaller than 32-byte header"
+    unless /str/eql bytes[0 ..< 8] pack_magic.
+        /ctrl/fail 'InvalidPackMagic "invalid tesspack header magic (expected 'TESSPACK')"
+    version = readU32Le bytes 8
+    when version != pack_version.
+        /ctrl/fail 'UnsupportedPackVersion "unsupported tesspack format version"
+    flags = readU32Le bytes 12
+    when flags != 0.
+        /ctrl/fail 'CorruptPack "unsupported non-zero tesspack flags"
+    entry_count = readU32Le bytes 16
+    dir_offset = readU32Le bytes 20
+    total_size = readU32Le bytes 24
+    max_align = readU32Le bytes 28
+
+    when USize total_size < pack_header_size or USize total_size > bytes.len.
+        /ctrl/fail 'CorruptPack "tesspack total_size is out of bounds"
+    unless isPow2U32 max_align.
+        /ctrl/fail 'CorruptPack "tesspack max_align must be a power of two"
+    when USize dir_offset < pack_header_size or dir_offset % 8 != 0.
+        /ctrl/fail 'CorruptPack "tesspack directory offset is invalid or unaligned"
+    dir_bytes = (/instr/mulChecked U64 (U64 entry_count) (U64 pack_entry_size)) catch
+        /ctrl/fail 'CorruptPack "tesspack directory size overflow"
+    dir_end = (/instr/addChecked U64 (U64 dir_offset) dir_bytes) catch
+        /ctrl/fail 'CorruptPack "tesspack directory end overflow"
+    when dir_end > U64 total_size.
+        /ctrl/fail 'CorruptPack "tesspack directory extends past total_size"
+
+    prev_hash = local U64 0
+    i = local USize 0
+    while i < USize entry_count.
+        off = USize dir_offset + i * pack_entry_size
+        ph = readU64Le bytes off
+        poff = readU32Le bytes (off + 16)
+        plen = readU32Le bytes (off + 20)
+        doff = readU32Le bytes (off + 24)
+        dsize = readU32Le bytes (off + 28)
+        rsize = readU32Le bytes (off + 32)
+        dalign = readU16Le bytes (off + 36)
+        kind_raw = bytes[off + 38]
+        res_raw = bytes[off + 39]
+        when kind_raw > 1 or res_raw != 0.
+            /ctrl/fail 'CorruptPack "invalid tesspack entry kind or reserved byte"
+        when i > 0 and ph < prev_hash.
+            /ctrl/fail 'CorruptPack "tesspack directory entries are not sorted by path_hash"
+        prev_hash <- ph
+        when U64 poff + U64 plen > U64 total_size.
+            /ctrl/fail 'CorruptPack "tesspack entry path extends past total_size"
+        when U64 doff + U64 dsize > U64 total_size.
+            /ctrl/fail 'CorruptPack "tesspack entry payload extends past total_size"
+        when rsize > dsize.
+            /ctrl/fail 'CorruptPack "tesspack entry root_size exceeds data_size"
+        unless isPow2U32 (U32 dalign).
+            /ctrl/fail 'CorruptPack "tesspack entry data_align must be a power of two"
+        when doff % U32 dalign != 0.
+            /ctrl/fail 'CorruptPack "tesspack entry data_offset is unaligned"
+        i <- i + 1
+
+    PackHeaderInfo{
+        .entry_count = entry_count
+        .dir_offset = dir_offset
+        .total_size = total_size
+        .max_align = max_align
+    }

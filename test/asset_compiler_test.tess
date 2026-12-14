@@ -1,0 +1,305 @@
+;;; Compiler, serializer, embed API, formatter, and CLI tests for Milestone 4 (`4.1`):
+;;; pure-Tess data files (`*.data.tess` / `*.asset.tess`), cross-target layout parity,
+;;; `.tesspack` serialization + `PackView` zero-copy loading, `/comptime/embedAsset` on `.tesspack`,
+;;; and `tess check` / `tess pack` / `Builder.addAssetPack`.
+
+sp = ~/core/span
+dg = ~/core/diag
+db = ~/core/db
+tgt = ~/core/target
+proj = ~/core/project
+tm = ~/ir/term
+tc = ~/sema/tc/tc
+lyt = ~/sema/tc/layout
+elab = ~/sema/elab/elab
+fmt = ~/text/format
+embed = ~/embed
+
+private ElementKind = enum [/attr/backing U8] {
+    .physical = 0
+    .fire = 1
+    .ice = 2
+}
+
+private AiBehavior = union [/attr/tagged] {
+    .patrol: U32
+    .ambush: vec 2 F32
+    .idle: ()
+}
+
+private EnemyFlags = struct [/attr/bitpacked] {
+    .boss: Bool = false
+    .flying: Bool = false
+    .tier: /comptime/bitInt false 6 = 0
+}
+
+private LootDrop = struct {
+    .label: /asset/RelStr = ""
+    .item: /asset/Handle U32 = (/asset/Handle U32).invalid
+    .chance: F32 = 0.0
+}
+
+private EnemyDef = struct {
+    .name: /asset/RelStr = ""
+    .hp: U32 = 10
+    .element: ElementKind = .physical
+    .flags: EnemyFlags = EnemyFlags{}
+    .tint: vec 4 F32 = [1.0, 1.0, 1.0, 1.0]
+    .icon: /asset/Handle U8 = (/asset/Handle U8).invalid
+    .behavior: AiBehavior = .idle
+    .subtitle: opt /asset/RelStr = null
+    .bonus_xp: opt U32 = null
+    .resistances: array 3 U16 = [0, 0, 0]
+    .tags: /asset/RelSlice /asset/RelStr = []
+    .drops: /asset/RelSlice LootDrop = []
+}
+
+private WrongEnemy = struct {
+    .name: /asset/RelStr = ""
+    .hp: U64 = 10
+}
+
+private expectDataSourceFails = fun
+    comp: ptr $Rc (embed/Compiler 'C)
+    name: ptr 'Constant slice U8
+    src: ptr 'Constant slice U8
+    needle: ptr 'Constant slice U8
+-> () with [/mem/Read Rc, /mem/ReadWrite 'C, /mem/Alloc 'C, /fs/FsRead 'C, /ctrl/Err].
+    art = local comp.compileDataSource name src
+    defer art.deinit ()
+    /testing/expect. not art.ok
+    when needle.len > 0.
+        /testing/expect. /str/contains (art.diagnostics.slice ()) needle
+
+test cross_target_x86_64_wasm32_asset_layout_parity = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    (/c/cAllocator 'C).run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            :'DbFrame do
+                cdb = local (db/CompilerDb 'C).init tgt/target_x86_64
+                defer cdb.deinit ()
+                cdb.setStdlibRoot "std"
+                cdb.setPackageRoot "test/fixtures/assets"
+
+                src =
+                    \\s = ~/schema
+                    \\s/EnemyDef{ .name = "Parity", .hp = 10, .tags = ["a"] }
+                    \\
+                dlist = local (dg/DiagList 'C).empty
+                defer dlist.deinit ()
+                db/runDiskLoader 'C. fun ().
+                    dg/collectDiags 'C @dlist. fun ().
+                        sid = cdb.addSource "parity.asset.tess" src
+                        df = elab/elaborateDataFile 'C @cdb sid tm/invalid_name (cdb.intern "parity") .typed_asset
+                        /testing/expect. not df.has_errors
+                        /testing/expect. not dlist.hasErrors ()
+                        prl = cdb.ensurePrelude ()
+                        :'TcFrame do
+                            tc_hooks = local (tc/TcHooks 'C 'DbFrame 'C 'TcFrame){
+                                .eval_refl_op = fun t, e, d, o, a0, a1. tc/evalReflOpHook t e d o a0 a1
+                                .resolve_inst = fun t, e, d, tgt_t. tc/resolveInstance t e d tgt_t
+                                .filter_active_insts = fun t, e, d, if_t. tc/filterActiveInstancesForIface t e d if_t
+                            }
+                            tcv = local (tc/Tc 'C 'DbFrame 'C 'TcFrame){
+                                .pool = @cdb.pool
+                                .interner = @cdb.interner
+                                .prelude = prl
+                                .target = tgt/target_x86_64
+                                .ops = prl.ops
+                                .read_iface = prl.read_iface
+                                .write_iface = prl.write_iface
+                                .hooks = @tc_hooks
+                            }
+                            defer tcv.deinit ()
+                            tcv.bindPreludeOps ()
+                            env = tcv.emptyEnv ()
+                            lx = lyt/computeTypeLayoutFor @tcv env 0 df.ty tgt/target_x86_64.layout orelse /ctrl/fail 'TestFailed "x86_64 layout failed"
+                            lw = lyt/computeTypeLayoutFor @tcv env 0 df.ty tgt/target_wasm32.layout orelse /ctrl/fail 'TestFailed "wasm32 layout failed"
+                            /testing/expectEqual lx.size_bits lw.size_bits
+                            /testing/expect. lx.align == lw.align
+                            hx = lyt/computeTypeLayoutHashFor @tcv env 0 df.ty tgt/target_x86_64.layout orelse /ctrl/fail 'TestFailed "x86_64 hash failed"
+                            hw = lyt/computeTypeLayoutHashFor @tcv env 0 df.ty tgt/target_wasm32.layout orelse /ctrl/fail 'TestFailed "wasm32 hash failed"
+                            /testing/expectEqual hx hw
+                            /testing/expectEqual (/refl/layoutHash EnemyDef) hx
+
+test pure_data_file_purity_and_type_rejections = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    (/c/cAllocator 'C).run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            comp = local (embed/Compiler 'C).init ()
+            defer comp.deinit ()
+            comp.setStdlibRoot "std"
+
+            schema_src =
+                \\public Tag = newtype ()
+                \\public BadPtr = struct { .p: ptr 'Constant U8 }
+                \\public BadUsize = struct { .n: USize = 0 }
+                \\public BadUntagged = union { .a: U32, .b: F32 }
+                \\public Good = struct {
+                \\    .name: /asset/RelStr = ""
+                \\    .ref: /asset/Handle Tag = (/asset/Handle Tag).invalid
+                \\    .vals: /asset/RelSlice U32 = []
+                \\}
+                \\
+            comp.addVirtualFile "/tschema" schema_src
+
+            ;; Reject `shared` mutable storage
+            expectDataSourceFails @comp "bad_shared.asset.tess" "x = shared U32 1\n/tschema/Good{}\n" "shared"
+            ;; Reject `external` declarations
+            expectDataSourceFails @comp "bad_ext.asset.tess" "f = external \"m\"/\"f\" fun () -> ()\n/tschema/Good{}\n" "external"
+            ;; Reject escaping `local` binding
+            expectDataSourceFails @comp "bad_local.asset.tess" "x = local U32 1\n/tschema/Good{}\n" "local"
+            ;; Reject runtime effects
+            expectDataSourceFails @comp "bad_eff.asset.tess" "do\n    /io/stdout.println \"hi\"\n    /tschema/Good{}\n" ""
+            ;; Reject non-`res://` string for `/asset/Handle`
+            expectDataSourceFails @comp "bad_handle.asset.tess" "/tschema/Good{ .ref = \"textures/foo.png\" }\n" "res://"
+            ;; Reject untyped bare `Table` root in `.asset.tess`
+            expectDataSourceFails @comp "bad_table.asset.tess" "{ .x = 1 }\n" "Table"
+            ;; Reject target-dependent `USize`
+            expectDataSourceFails @comp "bad_usize.asset.tess" "/tschema/BadUsize{ .n = 4 }\n" "USize"
+            ;; Reject untagged union
+            expectDataSourceFails @comp "bad_union.asset.tess" "/tschema/BadUntagged{ .a = 1 }\n" "untagged"
+            ;; Reject multiple root expressions
+            expectDataSourceFails @comp "bad_multi.asset.tess" "/tschema/Good{}\n/tschema/Good{}\n" "single root expression"
+            ;; Reject missing root expression (only `=` binding)
+            expectDataSourceFails @comp "bad_noroot.asset.tess" "x = /tschema/Good{}\n" "root value expression"
+
+            ;; Valid data file with leading pure `=` bindings, constants, helper, and empty RelStr/RelSlice
+            ok_src =
+                \\s = /tschema
+                \\twice = fun n: U32 -> U32. n * 2
+                \\s/Good{
+                \\    .name = ""
+                \\    .ref = "res://items/key.asset.tess"
+                \\    .vals = [twice 2, twice 3]
+                \\}
+                \\
+            ok_art = local comp.compileDataSource "good.asset.tess" ok_src
+            defer ok_art.deinit ()
+            /testing/expect ok_art.ok
+            /testing/expect. ok_art.binary.len () >= USize ok_art.root_size
+
+test manifest_package_tess_supports_leading_pure_bindings = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    (/c/cAllocator 'C).run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            cdb = local (db/CompilerDb 'C).init tgt/target_x86_64
+            defer cdb.deinit ()
+            cdb.setStdlibRoot "std"
+            dlist = local (dg/DiagList 'C).empty
+            defer dlist.deinit ()
+            src =
+                \\ver = "0.2.0"
+                \\{
+                \\    .name = "demo_pkg"
+                \\    .version = ver
+                \\}
+                \\
+            db/runDiskLoader 'C. fun ().
+                dg/collectDiags 'C @dlist. fun ().
+                    sid = cdb.addSource "package.tess" src
+                    df = elab/elaborateDataFile 'C @cdb sid tm/invalid_name tm/invalid_name .manifest_table
+                    /testing/expect. not df.has_errors
+                    /testing/expect. not dlist.hasErrors ()
+                    match cdb.pool.getNode df.term.
+                        .table _ => ()
+                        _ => /ctrl/fail 'TestFailed "expected manifest table"
+
+test embed_compile_asset_pack_and_zero_copy_load = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    (/c/cAllocator 'C).run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            comp = local (embed/Compiler 'C).init ()
+            defer comp.deinit ()
+            comp.setStdlibRoot "std"
+
+            ;; Pack real fixture `.asset.tess` + virtual raw binary blob into one `.tesspack`
+            comp.addVirtualFile "raw/hello.txt" "hello tesspack!"
+            entries = local ((array 2 (embed/AssetPackSource 'Constant 'Constant)) [
+                { .virtual_path = "enemies/goblin.asset.tess", .source_path = "test/fixtures/assets/goblin.asset.tess" }
+                { .virtual_path = "res://notes/hello.txt", .source_path = "raw/hello.txt" }
+            ])
+            pack_art = local comp.compileAssetPack entries[0 ..< 2]
+            defer pack_art.deinit ()
+            unless pack_art.ok.
+                /io/stderr.writeAll (pack_art.diagnostics.slice ())
+            /testing/expect pack_art.ok
+
+            ;; Copy into an explicitly 16-byte-aligned buffer so zero-copy `vec 4 F32` reads are strictly aligned
+            pack_len = pack_art.binary.len ()
+            aligned_raw = (/mem/Alloc 'C).allocRaw pack_len 16 orelse /ctrl/fail 'OutOfMemory "alloc failed"
+            defer (/mem/Alloc 'C).freeRaw aligned_raw 16
+            /mem/copy aligned_raw (pack_art.binary.slice ())
+
+            pv = (/asset/PackView 'C).open aligned_raw
+            /testing/expectEqual (USize 2) (pv.entryCount ())
+            /testing/expect. pv.has "enemies/goblin.asset.tess"
+            /testing/expect. pv.has "res://enemies/goblin.asset.tess"
+            /testing/expect. pv.has "notes/hello.txt"
+            /testing/expect. pv.has "res://notes/hello.txt"
+
+            raw_note = pv.getBytes "notes/hello.txt"
+            /testing/expectEqualStrings "hello tesspack!" raw_note
+
+            ;; Calling `getTyped` on raw blob must fail with `'AssetNotTyped`
+            raw_typed_err = local false
+            _ = (pv.getTyped EnemyDef "notes/hello.txt") catch do
+                raw_typed_err <- true
+                /unsafe/eraseAction (/refl/bitCast (ptr 'C EnemyDef) aligned_raw.ptr)
+            /testing/expect raw_typed_err
+
+            ;; Zero-copy typed load by path & by Handle
+            gob = pv.getTyped EnemyDef "enemies/goblin.asset.tess"
+            /testing/expectEqualStrings "Cave Goblin" (gob.name.asSlice ())
+            /testing/expectEqualStrings "Cave Goblin" (gob.name.asSliceChecked (pv.rawBytes ()))
+            /testing/expectEqual (U32 75) gob.hp
+            /testing/expect. gob.element == .fire
+            /testing/expect. gob.flags.boss
+            /testing/expectEqual (U32 7) (U32 gob.flags.tier)
+            /testing/expect. gob.tint[1] == 0.75
+
+            h_gob = (/asset/Handle EnemyDef).fromPath "res://enemies/goblin.asset.tess"
+            gob2 = pv.getTypedByHandle EnemyDef h_gob
+            /testing/expectEqualStrings "Cave Goblin" (gob2.name.asSlice ())
+
+            drops_sl = gob.drops.asSliceChecked (pv.rawBytes ())
+            /testing/expectEqual (USize 2) drops_sl.len
+            d0 = (gob.drops.get 0) catch /ctrl/fail 'TestFailed "missing drop 0"
+            /testing/expectEqualStrings "Gold Coin" (d0.label.asSliceChecked (pv.rawBytes ()))
+            /testing/expect. d0.item == (/asset/Handle U32).fromPath "res://items/coin.asset.tess"
+
+            ;; Requesting wrong struct layout must reject with LayoutHashMismatch
+            wrong_err = local false
+            _ = (pv.getTyped WrongEnemy "enemies/goblin.asset.tess") catch do
+                wrong_err <- true
+                /unsafe/eraseAction (/refl/bitCast (ptr 'C WrongEnemy) gob)
+            /testing/expect wrong_err
+
+test format_data_file_lossless_and_idempotent = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    (/c/cAllocator 'C).run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            dg/suppressDiags 'C. fun ().
+                raw = /fs/readFile 'C "test/fixtures/assets/goblin.asset.tess"
+                defer when raw.len > 0. /mem/free raw
+                formatted = local (fmt/formatSource 'C "goblin.asset.tess" raw) catch /ctrl/fail 'TestFailed "format failed"
+                defer formatted.deinit ()
+                formatted2 = local (fmt/formatSource 'C "goblin.asset.tess" (formatted.slice ())) catch /ctrl/fail 'TestFailed "reformat failed"
+                defer formatted2.deinit ()
+                /testing/expectEqualStrings (formatted.slice ()) (formatted2.slice ())
+                /testing/expect. /str/contains (formatted.slice ()) "\"Cave Goblin\""

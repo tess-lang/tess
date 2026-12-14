@@ -1,0 +1,483 @@
+;;; Target-neutral zero-copy asset types (`/asset/*`) and `.tesspack` binary bundle reader.
+;;;
+;;; Provides fixed-width 8-byte self-relative references (`RelStr`, `RelSlice T`), deterministic
+;;; 64-bit asset identifiers (`AssetId`, typed `Handle T`), and a zero-copy, zero-allocation
+;;; `.tesspack` bundle viewer (`PackView R`) with canonical `/refl/layoutHash` and alignment
+;;; verification across `x86_64`, `aarch64`, and `wasm32`.
+
+;;; Eight-byte `.tesspack` file header magic (`"TESSPACK"`).
+public pack_magic : ptr 'Constant slice U8 = "TESSPACK"
+
+;;; Current `.tesspack` binary format version.
+public pack_version : U32 = 1
+
+;;; Byte size of the `.tesspack` file header.
+public pack_header_size : USize = 32
+
+;;; Byte size of each `.tesspack` directory entry.
+public pack_entry_size : USize = 40
+
+private readU16Le = fun s: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    U16 s[off] bor (U16 s[off + 1] bshl 8)
+
+private readU32Le = fun s: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    U32 s[off] bor (U32 s[off + 1] bshl 8) bor (U32 s[off + 2] bshl 16) bor (U32 s[off + 3] bshl 24)
+
+private readU64Le = fun s: ptr $R slice U8, off: USize -> U64 with [/mem/Read R].
+    U64 (readU32Le s off) bor (U64 (readU32Le s (off + 4)) bshl 32)
+
+private isPow2U32 = fun v: U32 -> Bool.
+    v > 0 and v band (v - 1) == 0
+
+private relOffsetAddr = fun base_addr: USize, rel_off: I32 -> USize.
+    if rel_off >= 0.
+        base_addr + USize (/instr/castWrap U32 rel_off)
+    else
+        neg_u32 = /instr/castWrap U32 (/instr/negWrap I32 rel_off)
+        base_addr - USize neg_u32
+
+;;; Strip any optional leading `"res://"` scheme and leading slashes from a virtual asset path.
+public normalizePath = fun path: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    start = local USize 0
+    when /str/startsWith path "res://".
+        start <- 6
+    while start < path.len, path[start] == '/' or path[start] == '\\'.
+        start <- start + 1
+    path[start ..< path.len]
+
+private hashNormalizedPath = fun path: ptr $R slice U8 -> U64 with [/mem/Read R].
+    norm = normalizePath path
+    when norm.len == 0. return 0
+    h = local /hash/fnv_offset
+    i = local USize 0
+    while i < norm.len.
+        b = if norm[i] == '\\'. U8 '/' else norm[i]
+        h <- /hash/fnvMixByte h b
+        i <- i + 1
+    if h == 0. U64 1 else h
+
+private pathsMatchNormalized = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        na = normalizePath a
+        nb = normalizePath b
+        when na.len != nb.len. return false
+        i = local USize 0
+        while i < na.len.
+            ca = if na[i] == '\\'. U8 '/' else na[i]
+            cb = if nb[i] == '\\'. U8 '/' else nb[i]
+            when ca != cb. return false
+            i <- i + 1
+        true
+
+;;; Deterministic 64-bit asset identifier derived from a normalized virtual asset path.
+public AssetId = newtype U64 with
+    ;;; Sentinel invalid asset identifier (`0`).
+    invalid = Self 0
+
+    ;;; Derive an `AssetId` from a virtual path (with or without `"res://"` prefix).
+    fromPath = fun path: ptr $R slice U8 -> Self with [/mem/Read R].
+        Self (hashNormalizedPath path)
+
+    ;;; Return the raw 64-bit unsigned identifier value.
+    raw = fun self: Self -> U64.
+        U64 self
+
+    ;;; Return `true` when this identifier is non-zero.
+    isValid = fun self: Self -> Bool.
+        U64 self != 0
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U64 a == U64 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U64 a < U64 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/mixU64 /hash/fnv_offset (U64 self)
+
+    instance /io/Format Self.
+        format = fun self.
+            /io/write 'Fmt "AssetId(0x"
+            tmp = local [U8 0] ** 24
+            hex = (/str/formatHex tmp[0 ..< 24] (U64 self)) catch unreachable
+            /io/write 'Fmt hex
+            /io/write 'Fmt ")"
+
+;;; Target-neutral 8-byte phantom-typed asset reference pointing to an asset of type `T`.
+public Handle = fun T: Type -> Type.
+    newtype struct {
+        ;;; Deterministic 64-bit identifier of the referenced asset.
+        .id: AssetId = AssetId.invalid
+    } with
+        ;;; Sentinel invalid handle.
+        invalid = Self{}
+
+        ;;; Wrap a raw `AssetId` as a typed `Handle T`.
+        fromId = fun id: AssetId -> Self.
+            Self{ .id = id }
+
+        ;;; Construct a typed `Handle T` from a virtual asset path (with or without `"res://"`).
+        fromPath = fun path: ptr $R slice U8 -> Self with [/mem/Read R].
+            Self{ .id = AssetId.fromPath path }
+
+        ;;; Return the underlying 64-bit `AssetId`.
+        assetId = fun self: Self -> AssetId.
+            self.id
+
+        ;;; Return `true` when this handle refers to a non-zero `AssetId`.
+        isValid = fun self: Self -> Bool.
+            self.id.isValid ()
+
+        instance /ops/Eq Self.
+            eq = fun a, b. a.id == b.id
+
+        instance /ops/Ord Self.
+            lt = fun a, b. a.id < b.id
+
+        instance /hash/Hash Self.
+            hash = fun self. /hash/mixU64 /hash/fnv_offset (self.id.raw ())
+
+;;; Target-neutral 8-byte self-relative UTF-8 string stored inside zero-copy asset buffers.
+;;;
+;;; Always access via a pointer into the owning asset buffer (`ptr R RelStr`); copying a `RelStr`
+;;; by value out of its buffer invalidates its self-relative offset.
+public RelStr = newtype struct {
+    ;;; Signed byte offset from the address of this `RelStr` header to the UTF-8 payload.
+    .rel_off: I32 = 0
+    ;;; Length of the UTF-8 string in bytes.
+    .len: U32 = 0
+} with
+    ;;; Empty zero-length relative string.
+    empty = Self{ .rel_off = 0, .len = 0 }
+
+    ;;; Return the byte length of this string.
+    len = fun self: ptr $R Self -> USize with [/mem/Read R].
+        USize self.len
+
+    ;;; Return `true` when the string has length `0`.
+    isEmpty = fun self: ptr $R Self -> Bool with [/mem/Read R].
+        self.len == 0
+
+    ;;; Resolve this self-relative string as a zero-copy UTF-8 byte slice in region `R`.
+    asSlice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
+        n = USize self.len
+        when n == 0. return /mem/emptySlice R U8
+        /unsafe/eraseAction do
+            base_addr = /refl/bitCast USize self
+            target_addr = relOffsetAddr base_addr self.rel_off
+            buf : ptr R buffer U8 = /refl/bitCast target_addr
+            buf[0 ..< n]
+
+    ;;; Resolve this self-relative string while verifying its payload lies strictly within `buf`.
+    asSliceChecked = fun self: ptr $R Self, buf: ptr R slice U8 -> ptr R slice U8
+        with [/mem/Read R, /ctrl/Err].
+            n = USize self.len
+            when n == 0. return /mem/emptySlice R U8
+            buf_start = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
+            buf_end = buf_start + buf.len
+            base_addr = /unsafe/eraseAction (/refl/bitCast USize self)
+            when self.rel_off < 0.
+                neg_u32 = /instr/castWrap U32 (/instr/negWrap I32 self.rel_off)
+                when USize neg_u32 > base_addr.
+                    /ctrl/fail 'CorruptAssetOffset "relative string offset underflows address space"
+            target_addr = relOffsetAddr base_addr self.rel_off
+            when target_addr < buf_start or target_addr > buf_end or n > buf_end - target_addr.
+                /ctrl/fail 'CorruptAssetOffset "relative string payload escapes owning buffer"
+            /unsafe/eraseAction do
+                raw : ptr R buffer U8 = /refl/bitCast target_addr
+                raw[0 ..< n]
+
+;;; Target-neutral 8-byte self-relative typed slice stored inside zero-copy asset buffers.
+;;;
+;;; Always access via a pointer into the owning asset buffer (`ptr R (RelSlice T)`); copying a
+;;; `RelSlice` by value out of its buffer invalidates its self-relative offset.
+public RelSlice = fun T: Type -> Type.
+    newtype struct {
+        ;;; Signed byte offset from the address of this `RelSlice` header to the first element.
+        .rel_off: I32 = 0
+        ;;; Number of contiguous `T` elements.
+        .len: U32 = 0
+    } with
+        ;;; Empty zero-length relative slice.
+        empty = Self{ .rel_off = 0, .len = 0 }
+
+        ;;; Return the number of elements in this slice.
+        len = fun self: ptr $R Self -> USize with [/mem/Read R].
+            USize self.len
+
+        ;;; Return `true` when the slice has length `0`.
+        isEmpty = fun self: ptr $R Self -> Bool with [/mem/Read R].
+            self.len == 0
+
+        ;;; Resolve this self-relative slice as a zero-copy `ptr R slice T`.
+        asSlice = fun self: ptr $R Self -> ptr R slice T with [/mem/Read R].
+            n = USize self.len
+            when n == 0. return /mem/emptySlice R T
+            /unsafe/eraseAction do
+                base_addr = /refl/bitCast USize self
+                target_addr = relOffsetAddr base_addr self.rel_off
+                buf : ptr R buffer T = /refl/bitCast target_addr
+                buf[0 ..< n]
+
+        ;;; Return a bounds-checked pointer to element `idx` without copying the element out of the buffer.
+        get = fun self: ptr $R Self, idx: USize -> ptr R T with [/mem/Read R, /ctrl/Reject].
+            sl = self.asSlice ()
+            when idx >= sl.len. unwind ()
+            @sl[idx]
+
+        ;;; Resolve this self-relative slice while verifying alignment and bounds within `buf`.
+        asSliceChecked = fun self: ptr $R Self, buf: ptr R slice U8 -> ptr R slice T
+            with [/mem/Read R, /ctrl/Err].
+                n = USize self.len
+                when n == 0. return /mem/emptySlice R T
+                buf_start = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
+                buf_end = buf_start + buf.len
+                base_addr = /unsafe/eraseAction (/refl/bitCast USize self)
+                when self.rel_off < 0.
+                    neg_u32 = /instr/castWrap U32 (/instr/negWrap I32 self.rel_off)
+                    when USize neg_u32 > base_addr.
+                        /ctrl/fail 'CorruptAssetOffset "relative slice offset underflows address space"
+                target_addr = relOffsetAddr base_addr self.rel_off
+                elem_align = USize (/refl/alignOf T)
+                when elem_align > 1 and target_addr % elem_align != 0.
+                    /ctrl/fail 'MisalignedAssetSlice "relative slice payload is not aligned for element type"
+                elem_size = /refl/sizeOf T
+                byte_len = (/instr/mulChecked USize n elem_size) catch
+                    /ctrl/fail 'CorruptAssetOffset "relative slice byte length overflow"
+                when target_addr < buf_start or target_addr > buf_end or byte_len > buf_end - target_addr.
+                    /ctrl/fail 'CorruptAssetOffset "relative slice payload escapes owning buffer"
+                /unsafe/eraseAction do
+                    raw : ptr R buffer T = /refl/bitCast target_addr
+                    raw[0 ..< n]
+
+;;; Payload kind tag for a `.tesspack` directory entry.
+public PackEntryKind = enum [/attr/backing U8] {
+    ;;; Unstructured raw binary blob (e.g., PNG, OGG, JSON, SPIR-V).
+    .raw_bytes = 0
+    ;;; Zero-copy typed asset compiled from `*.data.tess` or `*.asset.tess`.
+    .typed_data = 1
+}
+
+;;; Decoded metadata for one entry inside a `.tesspack` bundle directory.
+public PackEntryInfo = struct {
+    ;;; Deterministic 64-bit hash of the entry's normalized virtual path.
+    .path_hash: AssetId = AssetId.invalid
+    ;;; Canonical `/refl/layoutHash` for `.typed_data` entries (`0` for `.raw_bytes`).
+    .layout_hash: U64 = 0
+    ;;; Byte offset of the UTF-8 virtual path in the pack buffer.
+    .path_offset: U32 = 0
+    ;;; Byte length of the UTF-8 virtual path.
+    .path_len: U32 = 0
+    ;;; Byte offset of the entry payload in the pack buffer.
+    .data_offset: U32 = 0
+    ;;; Total byte length of the entry payload (root + out-of-line relative data).
+    .data_size: U32 = 0
+    ;;; Byte size of the root typed struct (`data_size` for `.raw_bytes`).
+    .root_size: U32 = 0
+    ;;; Required alignment of `data_offset` in bytes (power of two).
+    .data_align: U16 = 1
+    ;;; Whether this entry holds raw bytes or a typed zero-copy asset.
+    .kind: PackEntryKind = .raw_bytes
+}
+
+private decodeEntryAt = fun bytes: ptr $R slice U8, dir_offset: U32, idx: USize -> PackEntryInfo
+    with [/mem/Read R].
+        off = USize dir_offset + idx * pack_entry_size
+        kind_raw = bytes[off + 38]
+        kind : PackEntryKind = if kind_raw == 1. .typed_data else .raw_bytes
+        PackEntryInfo{
+            .path_hash = AssetId (readU64Le bytes off)
+            .layout_hash = readU64Le bytes (off + 8)
+            .path_offset = readU32Le bytes (off + 16)
+            .path_len = readU32Le bytes (off + 20)
+            .data_offset = readU32Le bytes (off + 24)
+            .data_size = readU32Le bytes (off + 28)
+            .root_size = readU32Le bytes (off + 32)
+            .data_align = readU16Le bytes (off + 36)
+            .kind = kind
+        }
+
+;;; Zero-copy view over a validated `.tesspack` binary bundle residing in region `R`.
+public PackView = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying validated `.tesspack` byte slice.
+        .bytes: ptr R slice U8
+        ;;; Number of entries in the pack directory.
+        .entry_count: U32 = 0
+        ;;; Byte offset of the entry directory table.
+        .dir_offset: U32 = 0
+        ;;; Maximum alignment in bytes required by any typed entry in the pack.
+        .max_align: U32 = 8
+    } with
+        ;;; Validate and open a `.tesspack` binary bundle in place with zero allocations.
+        open = fun bytes: ptr R slice U8 -> Self with [/mem/Read R, /ctrl/Err].
+            when bytes.len < pack_header_size.
+                /ctrl/fail 'CorruptPack "tesspack buffer smaller than 32-byte header"
+            unless /str/eql bytes[0 ..< 8] pack_magic.
+                /ctrl/fail 'InvalidPackMagic "invalid tesspack header magic"
+            version = readU32Le bytes 8
+            when version != pack_version.
+                /ctrl/fail 'UnsupportedPackVersion "unsupported tesspack version"
+            flags = readU32Le bytes 12
+            when flags != 0.
+                /ctrl/fail 'CorruptPack "unsupported non-zero tesspack header flags"
+            entry_count = readU32Le bytes 16
+            dir_offset = readU32Le bytes 20
+            total_size = readU32Le bytes 24
+            max_align = readU32Le bytes 28
+
+            when USize total_size < pack_header_size or USize total_size > bytes.len.
+                /ctrl/fail 'CorruptPack "tesspack total_size out of bounds"
+            unless isPow2U32 max_align.
+                /ctrl/fail 'CorruptPack "tesspack max_align is not a power of two"
+            when USize dir_offset < pack_header_size or dir_offset % 8 != 0.
+                /ctrl/fail 'CorruptPack "tesspack directory offset is invalid or unaligned"
+            dir_bytes = (/instr/mulChecked U64 (U64 entry_count) (U64 pack_entry_size)) catch
+                /ctrl/fail 'CorruptPack "tesspack directory byte size overflow"
+            dir_end = (/instr/addChecked U64 (U64 dir_offset) dir_bytes) catch
+                /ctrl/fail 'CorruptPack "tesspack directory end overflow"
+            when dir_end > U64 total_size.
+                /ctrl/fail 'CorruptPack "tesspack directory extends past total_size"
+
+            ;; Validate every entry's directory metadata, bounds, alignment, and sort order.
+            prev_hash = local U64 0
+            i = local USize 0
+            while i < USize entry_count.
+                off = USize dir_offset + i * pack_entry_size
+                kind_raw = bytes[off + 38]
+                res_raw = bytes[off + 39]
+                when kind_raw > 1 or res_raw != 0.
+                    /ctrl/fail 'CorruptPack "invalid tesspack entry kind or reserved byte"
+                ent = decodeEntryAt bytes dir_offset i
+                when i > 0 and ent.path_hash.raw () < prev_hash.
+                    /ctrl/fail 'CorruptPack "tesspack directory entries are not sorted by path_hash"
+                prev_hash <- ent.path_hash.raw ()
+
+                p_end = U64 ent.path_offset + U64 ent.path_len
+                when p_end > U64 total_size.
+                    /ctrl/fail 'CorruptPack "tesspack entry path extends past total_size"
+                d_end = U64 ent.data_offset + U64 ent.data_size
+                when d_end > U64 total_size.
+                    /ctrl/fail 'CorruptPack "tesspack entry payload extends past total_size"
+                when ent.root_size > ent.data_size.
+                    /ctrl/fail 'CorruptPack "tesspack entry root_size exceeds data_size"
+                unless isPow2U32 (U32 ent.data_align).
+                    /ctrl/fail 'CorruptPack "tesspack entry data_align is not a power of two"
+                when ent.data_offset % U32 ent.data_align != 0.
+                    /ctrl/fail 'CorruptPack "tesspack entry data_offset is not aligned to data_align"
+                i <- i + 1
+
+            Self{
+                .bytes = bytes[0 ..< USize total_size]
+                .entry_count = entry_count
+                .dir_offset = dir_offset
+                .max_align = max_align
+            }
+
+        ;;; Return the number of asset entries in this pack.
+        entryCount = fun self: Self -> USize.
+            USize self.entry_count
+
+        ;;; Return the maximum alignment in bytes required by any typed entry in this pack.
+        maxAlign = fun self: Self -> U32.
+            self.max_align
+
+        ;;; Return the underlying `.tesspack` byte slice.
+        rawBytes = fun self: Self -> ptr R slice U8.
+            self.bytes
+
+        ;;; Decode metadata for directory entry `idx`.
+        entryAt = fun self: Self, idx: USize -> PackEntryInfo with [/mem/Read R, /ctrl/Err].
+            when idx >= USize self.entry_count.
+                /ctrl/fail 'IndexOutOfBounds "tesspack entry index out of range"
+            decodeEntryAt self.bytes self.dir_offset idx
+
+        ;;; Return the UTF-8 virtual path of directory entry `idx`.
+        entryPath = fun self: Self, idx: USize -> ptr R slice U8 with [/mem/Read R, /ctrl/Err].
+            ent = self.entryAt idx
+            lo = USize ent.path_offset
+            hi = lo + USize ent.path_len
+            self.bytes[lo ..< hi]
+
+        private lowerBoundHash = fun self: Self, target_hash: U64 -> USize with [/mem/Read R].
+            lo = local USize 0
+            hi = local USize self.entry_count
+            while lo < hi.
+                mid = lo + (hi - lo) / 2
+                ent = decodeEntryAt self.bytes self.dir_offset mid
+                if ent.path_hash.raw () < target_hash.
+                    lo <- mid + 1
+                else
+                    hi <- mid
+            lo
+
+        ;;; Look up an entry by normalized virtual path (accepting optional `"res://"` prefix).
+        findEntry = fun self: Self, path: ptr $Rp slice U8 -> opt PackEntryInfo
+            with [/mem/Read R, /mem/Read Rp].
+                target_hash = hashNormalizedPath path
+                idx = local self.lowerBoundHash target_hash
+                n = USize self.entry_count
+                while idx < n.
+                    ent = decodeEntryAt self.bytes self.dir_offset idx
+                    when ent.path_hash.raw () != target_hash. return null
+                    p_lo = USize ent.path_offset
+                    p_hi = p_lo + USize ent.path_len
+                    when pathsMatchNormalized self.bytes[p_lo ..< p_hi] path.
+                        return ent
+                    idx <- idx + 1
+                null
+
+        ;;; Look up an entry by its 64-bit `AssetId`.
+        findById = fun self: Self, id: AssetId -> opt PackEntryInfo with [/mem/Read R].
+            unless id.isValid (). return null
+            target_hash = id.raw ()
+            idx = self.lowerBoundHash target_hash
+            when idx >= USize self.entry_count. return null
+            ent = decodeEntryAt self.bytes self.dir_offset idx
+            if ent.path_hash.raw () == target_hash. ent else null
+
+        ;;; Return `true` when this pack contains an entry matching `path`.
+        has = fun self: Self, path: ptr $Rp slice U8 -> Bool with [/mem/Read R, /mem/Read Rp].
+            self.findEntry path != null
+
+        ;;; Return the raw payload byte slice for `path` (works for both raw and typed entries).
+        getBytes = fun self: Self, path: ptr $Rp slice U8 -> ptr R slice U8
+            with [/mem/Read R, /mem/Read Rp, /ctrl/Err].
+                ent = self.findEntry path orelse /ctrl/fail 'AssetNotFound "asset path not found in tesspack"
+                lo = USize ent.data_offset
+                hi = lo + USize ent.data_size
+                self.bytes[lo ..< hi]
+
+        private castEntryTyped = fun self: Self, T: Type, ent: PackEntryInfo -> ptr R T
+            with [/mem/Read R, /ctrl/Err].
+                when ent.kind != .typed_data.
+                    /ctrl/fail 'AssetNotTyped "tesspack entry is raw bytes, not a typed asset"
+                expected_hash = /refl/layoutHash T
+                when ent.layout_hash != expected_hash.
+                    /ctrl/fail 'LayoutHashMismatch "tesspack entry layout_hash does not match requested type"
+                expected_size = /refl/sizeOf T
+                expected_align = USize (/refl/alignOf T)
+                when USize ent.root_size != expected_size or USize ent.data_align < expected_align.
+                    /ctrl/fail 'LayoutSizeMismatch "tesspack entry size or alignment does not match requested type"
+                base_addr = /unsafe/eraseAction (/refl/bitCast USize self.bytes.ptr)
+                elem_addr = base_addr + USize ent.data_offset
+                when expected_align > 1 and elem_addr % expected_align != 0.
+                    /ctrl/fail 'MisalignedPackBuffer "tesspack memory buffer is insufficiently aligned for requested type"
+                /unsafe/eraseAction (/refl/bitCast (ptr R T) elem_addr)
+
+        ;;; Return a zero-copy typed pointer `ptr R T` to the asset at `path` after verifying `layout_hash` and alignment.
+        getTyped = fun self: Self, T: Type, path: ptr $Rp slice U8 -> ptr R T
+            with [/mem/Read R, /mem/Read Rp, /ctrl/Err].
+                ent = self.findEntry path orelse /ctrl/fail 'AssetNotFound "asset path not found in tesspack"
+                self.castEntryTyped T ent
+
+        ;;; Return a zero-copy typed pointer `ptr R T` for `id` after verifying `layout_hash` and alignment.
+        getTypedById = fun self: Self, T: Type, id: AssetId -> ptr R T
+            with [/mem/Read R, /ctrl/Err].
+                ent = self.findById id orelse /ctrl/fail 'AssetNotFound "asset id not found in tesspack"
+                self.castEntryTyped T ent
+
+        ;;; Resolve a typed `Handle T` inside this pack as a zero-copy `ptr R T`.
+        getTypedByHandle = fun self: Self, T: Type, h: Handle T -> ptr R T
+            with [/mem/Read R, /ctrl/Err].
+                self.getTypedById T h.id
