@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   readCustomSection,
   readAbiManifest,
+  readShadersSection,
   CapPolicy,
   MemAccess,
   ValidationIssueKind,
@@ -317,4 +318,52 @@ public get_val = fun () -> I32 with [/mem/Read 'Shared].
   const compatGuest = await TessHostInstance.create(wCompat);
   assert.equal(compatGuest.abi?.lifecycle?.on_init, true);
   assert.equal(compatGuest.exports.get_val(), 42);
+});
+
+test("JS runtime: readShadersSection decodes embedded tess.shaders and ABI summary", async () => {
+  const shaderModSrc = `
+Uniforms = struct [/attr/std140] {
+    .time: F32
+    .resolution: vec 2 F32
+}
+
+public wave_shader = shader.
+    u = shared 'Uniform [/attr/binding 0 0] Uniforms
+    public compMain = fun () -> () with [/attr/stage .compute, /attr/workgroupSize 8 8 1, /mem/Read 'Uniform].
+        uv: Uniforms = u
+        _ = uv.time
+
+bda_shader = shader [/attr/target .spirv64].
+    pos = shared 'Output [/attr/builtin .position] (vec 4 F32)
+    public vert = fun () -> () with [/attr/stage .vertex, /mem/Write 'Output].
+        pos <- /gpu/vec4 0.0 0.0 0.0 1.0
+
+public first_word = fun () -> U32.
+    wave_shader.blob.spirv[0]
+`;
+
+  const wasmBytes = compileWasm("js_inline_shaders", shaderModSrc);
+  const abi = readAbiManifest(wasmBytes);
+  assert.ok(abi);
+  assert.equal(abi.schema_version, 2);
+  assert.equal(abi.shaders?.length, 2);
+  assert.equal(abi.shaders[0].name, "wave_shader");
+  assert.equal(abi.shaders[0].target, "spirv32");
+  assert.equal(abi.shaders[1].name, "bda_shader");
+  assert.equal(abi.shaders[1].target, "spirv64");
+
+  const shaders = readShadersSection(wasmBytes);
+  assert.equal(shaders.length, 2);
+  assert.equal(shaders[0].name, "wave_shader");
+  assert.equal(shaders[0].target, "spirv32");
+  assert.equal(shaders[0].spirvWords[0], 0x07230203);
+  assert.equal(shaders[0].manifest.stages[0].name, "compMain");
+  assert.deepEqual(shaders[0].manifest.stages[0].workgroup_size, [8, 8, 1]);
+  assert.equal(shaders[1].name, "bda_shader");
+  assert.equal(shaders[1].target, "spirv64");
+  assert.equal(shaders[1].spirvWords[0], 0x07230203);
+  assert.equal(shaders[1].manifest.stages[0].name, "vert");
+
+  const inst = await TessHostInstance.create(wasmBytes);
+  assert.equal(inst.exports.first_word() >>> 0, 0x07230203);
 });

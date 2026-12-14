@@ -84,6 +84,69 @@ export function readAbiManifest(wasmBytes) {
   return JSON.parse(TEXT_DECODER.decode(sec));
 }
 
+/**
+ * Extract and decode all inline SPIR-V shaders from the embedded `tess.shaders` (`TSSH` v1)
+ * custom section of a `.wasm` binary. Returns an empty array when no `tess.shaders` section exists.
+ *
+ * @param {Uint8Array|ArrayBuffer} wasmBytes
+ * @returns {Array<{name: string, target: "spirv32"|"spirv64", spvHash: bigint, manifestJson: string, manifest: object, spirvBytes: Uint8Array, spirvWords: Uint32Array}>}
+ */
+export function readShadersSection(wasmBytes) {
+  const sec = readCustomSection(wasmBytes, "tess.shaders");
+  if (!sec) return [];
+  if (sec.byteLength < 12) {
+    throw new Error("invalid tess.shaders custom section: too short");
+  }
+  const magic = TEXT_DECODER.decode(sec.subarray(0, 4));
+  if (magic !== "TSSH") {
+    throw new Error(`invalid tess.shaders custom section magic: ${magic}`);
+  }
+  const view = new DataView(sec.buffer, sec.byteOffset, sec.byteLength);
+  const version = view.getUint32(4, true);
+  if (version !== 1) {
+    throw new Error(`unsupported tess.shaders section version: ${version}`);
+  }
+  const count = view.getUint32(8, true);
+  let pos = 12;
+  const entries = [];
+  for (let i = 0; i < count; i++) {
+    const nameLen = view.getUint32(pos, true);
+    pos += 4;
+    const name = TEXT_DECODER.decode(sec.subarray(pos, pos + nameLen));
+    pos += nameLen;
+    const targetCode = view.getUint32(pos, true);
+    pos += 4;
+    const spvHash = view.getBigUint64(pos, true);
+    pos += 8;
+    const manifestLen = view.getUint32(pos, true);
+    pos += 4;
+    const manifestJson = TEXT_DECODER.decode(sec.subarray(pos, pos + manifestLen));
+    pos += manifestLen;
+    const spvByteLen = view.getUint32(pos, true);
+    pos += 4;
+    if (spvByteLen % 4 !== 0 || pos + spvByteLen > sec.byteLength) {
+      throw new Error(`invalid SPIR-V byte length for inline shader '${name}'`);
+    }
+    const spirvBytes = new Uint8Array(sec.subarray(pos, pos + spvByteLen));
+    pos += spvByteLen;
+    const spirvWords = new Uint32Array(
+      spirvBytes.buffer,
+      0,
+      spirvBytes.byteLength / 4,
+    );
+    entries.push({
+      name,
+      target: targetCode === 1 ? "spirv64" : "spirv32",
+      spvHash,
+      manifestJson,
+      manifest: JSON.parse(manifestJson),
+      spirvBytes,
+      spirvWords,
+    });
+  }
+  return entries;
+}
+
 export const CapPolicy = Object.freeze({
   ALLOW: "allow",
   DENY: "deny",
