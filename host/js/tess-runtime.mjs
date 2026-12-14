@@ -85,6 +85,18 @@ export function readAbiManifest(wasmBytes) {
 }
 
 /**
+ * Extract and JSON-parse the embedded `tess.mod` custom section from a `.wasm` binary, or return `null`.
+ *
+ * @param {Uint8Array|ArrayBuffer} wasmBytes
+ * @returns {object|null}
+ */
+export function readModSection(wasmBytes) {
+  const sec = readCustomSection(wasmBytes, "tess.mod");
+  if (!sec) return null;
+  return JSON.parse(TEXT_DECODER.decode(sec));
+}
+
+/**
  * Extract and decode all inline SPIR-V shaders from the embedded `tess.shaders` (`TSSH` v1)
  * custom section of a `.wasm` binary. Returns an empty array when no `tess.shaders` section exists.
  *
@@ -1295,6 +1307,76 @@ export class EnvBuilder {
     return this;
   }
 
+  provideGuestForward(abiName, opName, providerGuest, exportName, { wasmParams = null, wasmResults = null, sliceSlotMask = 0 } = {}) {
+    const providerFn = providerGuest?.exports?.[exportName];
+    if (typeof providerFn !== "function") {
+      throw new Error(`provider guest missing export '${exportName}'`);
+    }
+    if (!this._capRules.has(abiName)) {
+      this._capRules.set(abiName, { policy: CapPolicy.ALLOW, reason: "" });
+    }
+    this._providedFuncs.set(`${abiName}/${opName}`, {
+      modName: abiName,
+      symName: opName,
+      raw: false,
+      wasmParams,
+      wasmResults,
+      crossGuest: { providerGuest, providerFn, exportName, sliceSlotMask },
+      fn: null,
+      options: {},
+    });
+    return this;
+  }
+
+  wireCapabilityFromGuest(abiName, providerGuest, consumerAbi) {
+    const cap = (consumerAbi?.capabilities ?? []).find((c) => c.abi_name === abiName);
+    if (!cap) return 0;
+    const defMem = (consumerAbi?.memories?.defined ?? []).find((m) => m.is_default);
+    const defMemIdx = defMem ? defMem.wasm_index : 0;
+    const providerExports = providerGuest?.abi?.functions?.exported ?? [];
+    const prefix = `${abiName.replace(/[.\-/]/g, "_")}_`;
+
+    let wired = 0;
+    for (const op of cap.ops ?? []) {
+      const pexp =
+        providerExports.find((e) => e.name === op.op) ??
+        providerExports.find((e) => e.name === `${prefix}${op.op}`);
+      if (!pexp) {
+        throw new Error(`provider guest missing required capability export for '${abiName}/${op.op}'`);
+      }
+      const pParams = pexp.wasm_params ?? [];
+      const pResults = pexp.wasm_results ?? [];
+      const cParams = op.wasm_params ?? [];
+      const cResults = op.wasm_results ?? [];
+      if (
+        pParams.length !== cParams.length ||
+        pResults.length !== cResults.length ||
+        pParams.some((v, i) => v !== cParams[i]) ||
+        pResults.some((v, i) => v !== cResults[i])
+      ) {
+        throw new Error(`signature mismatch wiring '${abiName}/${op.op}' to '${pexp.name}'`);
+      }
+      let sliceSlotMask = 0;
+      let priorSlices = 0;
+      for (const pm of op.memories ?? []) {
+        if (!pm.is_result && pm.wasm_index === defMemIdx) {
+          const slot = (pm.param_index ?? 0) + priorSlices;
+          if (slot + 1 < cParams.length && cParams[slot] === "i32" && cParams[slot + 1] === "i32" && slot < 31) {
+            sliceSlotMask |= 1 << slot;
+            priorSlices++;
+          }
+        }
+      }
+      this.provideGuestForward(op.module, op.symbol, providerGuest, pexp.name, {
+        wasmParams: cParams,
+        wasmResults: cResults,
+        sliceSlotMask,
+      });
+      wired++;
+    }
+    return wired;
+  }
+
   provideMemory(modName, symName, memory, { maxAccess = MemAccess.READ_WRITE, maxPages = null } = {}) {
     const key = `${modName}/${symName}`;
     this._memRules.set(key, {
@@ -1419,9 +1501,42 @@ export class EnvBuilder {
       if (rule?.policy === CapPolicy.DENY) continue;
       if (!extraImports[pf.modName]) extraImports[pf.modName] = {};
       const opDesc = capOpLookup.get(key) ?? null;
-      extraImports[pf.modName][pf.symName] = pf.raw
-        ? pf.fn
-        : wrapCapOpWithMarshaling(pf.fn, opDesc, getGuest, pf.options);
+      if (pf.crossGuest) {
+        const { providerGuest, providerFn, sliceSlotMask } = pf.crossGuest;
+        extraImports[pf.modName][pf.symName] = (...rawArgs) => {
+          if (!sliceSlotMask) return providerFn(...rawArgs);
+          const consumerGuest = getGuest();
+          const args = rawArgs.slice();
+          const mark = providerGuest.saveScratch();
+          try {
+            let si = 0;
+            while (si + 1 < args.length && si < 31) {
+              if ((sliceSlotMask & (1 << si)) !== 0) {
+                const cOff = args[si] >>> 0;
+                const cLen = args[si + 1] >>> 0;
+                if (cLen > 0) {
+                  const bytes = consumerGuest.readMem0(cOff, cLen);
+                  const pOff = providerGuest.allocScratch(cLen, 8);
+                  providerGuest.writeMem0(pOff, bytes);
+                  args[si] = pOff;
+                } else {
+                  args[si] = 0;
+                }
+                si += 2;
+              } else {
+                si += 1;
+              }
+            }
+            return providerFn(...args);
+          } finally {
+            providerGuest.resetScratch(mark);
+          }
+        };
+      } else {
+        extraImports[pf.modName][pf.symName] = pf.raw
+          ? pf.fn
+          : wrapCapOpWithMarshaling(pf.fn, opDesc, getGuest, pf.options);
+      }
     }
 
     if (this._hooks && !this._providedFuncs.has("tess.hook/next")) {

@@ -484,6 +484,105 @@ private OwnedAlloc = struct {
     .drop_fn: OwnedEnvDrop
 }
 
+private CrossGuestEnv = struct {
+    .rt: ptr 'C wrt/WasmRuntime
+    .provider: ptr 'C (WasmGuest 'C)
+    .export_name: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .nparams: USize = 0
+    .nresults: USize = 0
+    .slice_slot_mask: U32 = 0
+}
+
+private dropCrossGuestEnv : OwnedEnvDrop = fun p: ptr 'C Opaque -> () with [
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+].
+    typed : ptr 'C CrossGuestEnv = /unsafe/eraseAction. /refl/bitCast (ptr 'C CrossGuestEnv) p
+    typed.export_name.deinit ()
+    /mem/destroy typed
+
+private crossGuestForwardCallback : WT/TessHostCallback = fun env, caller, raw_args, nargs, raw_res, nresults, err_buf, err_cap, err_len.
+    cg : ptr 'C CrossGuestEnv = /unsafe/eraseAction. /refl/bitCast (ptr 'C CrossGuestEnv) (env orelse return wrt/writeCallbackErr "null cross-guest env" err_buf err_cap err_len)
+    cg.rt.pushCaller caller
+    defer cg.rt.popCaller ()
+
+    arg_arr = local [wrt/WasmVal{}] ** 16
+    arg_n = if nargs < 16. nargs else 16
+    arg_sl = asCSliceWasmVal @arg_arr arg_n
+    convertRawArgs raw_args nargs arg_sl
+
+    res_arr = local [wrt/WasmVal{}] ** 16
+    res_n = if nresults < 16. nresults else 16
+    res_sl = asCSliceWasmVal @res_arr res_n
+
+    ok = do
+        /c/c_allocator.run. fun () -> Bool with [
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            scratch_mark = cg.provider.saveScratch ()
+            defer when cg.slice_slot_mask != 0. cg.provider.resetScratch scratch_mark
+
+            when cg.slice_slot_mask != 0.
+                si = local USize 0
+                while si + 1 < arg_n and si < 31.
+                    bit = U32 1 bshl (/instr/castWrap U32 si)
+                    when cg.slice_slot_mask band bit != 0.
+                        c_off = wrt/asU32 arg_sl[si]
+                        c_len = wrt/asU32 arg_sl[si + 1]
+                        if c_len > 0.
+                            ms = wrt/callerMemory caller "memory" orelse /ctrl/fail 'WasmMemoryError "cross-guest caller missing default 'memory' export"
+                            c_start = USize c_off
+                            c_n = USize c_len
+                            /ctrl/assert 'OutOfBounds (c_start <= ms.len and c_n <= ms.len - c_start). "cross-guest slice parameter out of bounds"
+                            raw_p = ms.ptr orelse /ctrl/fail 'WasmMemoryError "caller memory pointer is null"
+                            tmp = local (/mem/ArrayList 'C U8).empty
+                            defer tmp.deinit ()
+                            src_sl : ptr 'C slice U8 = /unsafe/eraseAction. raw_p[c_start ..< c_start + c_n]
+                            tmp.appendSlice src_sl
+                            p_off = cg.provider.allocScratch c_len 8
+                            cg.provider.writeMem0 p_off (tmp.slice ())
+                            arg_sl[si] <- wrt/valU32 p_off
+                        else
+                            arg_sl[si] <- wrt/valU32 0
+                        si <- si + 2
+                    else
+                        si <- si + 1
+
+            cg.provider.call (cg.export_name.slice ()) arg_sl res_sl
+            writeBackRawResults res_sl raw_res nresults
+            true
+    where
+        /ctrl/Err => fun e: /ctrl/Error -> Bool. wrt/writeCallbackErr e.msg err_buf err_cap err_len
+    ok
+
+private valTypesMatch = fun a: ptr $Ra slice /ext/ValType, b: ptr $Rb slice /ext/ValType -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i] != b[i]. return false
+            i <- i + 1
+        true
+
+private buildPrefixedExportName = fun
+    R: Region
+    abi_name: ptr $Ra slice U8
+    op_name: ptr $Ro slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Ra, /mem/Read Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    i = local USize 0
+    while i < abi_name.len.
+        c = abi_name[i]
+        out.append (if c == U8 '.' or c == U8 '-' or c == U8 '/'. U8 '_' else c)
+        i <- i + 1
+    out.append (U8 '_')
+    out.appendSlice op_name
+    out
+
 ;;; Live instantiated Wasmtime guest created and managed by `EnvBuilder`.
 public WasmGuest = fun R: Region -> Type.
     newtype struct {
@@ -1579,6 +1678,129 @@ public EnvBuilder = fun R: Region -> Type.
             check_size_align: Bool
         -> () with [/mem/Read Rn, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             self.policy.expectTypeHash name layout_hash size_bytes align_bytes check_size_align
+
+        ;;; Wire imported operation `(abi_name, op_name)` directly to a live provider `WasmGuest 'C` export
+        ;;; via a re-entrant Wasmtime forwarding trampoline (with optional Memory 0 byte-slice marshaling).
+        provideGuestForward = fun
+            self: ptr $Rs Self
+            abi_name: ptr $Ra slice U8
+            op_name: ptr $Ro slice U8
+            provider: ptr 'C (WasmGuest 'C)
+            export_name: ptr $Re slice U8
+            wasm_params: ptr $Rp slice /ext/ValType
+            wasm_results: ptr $Rr slice /ext/ValType
+            slice_slot_mask: U32
+        -> () with [
+            /mem/Read Ra
+            /mem/Read Ro
+            /mem/Read Re
+            /mem/Read Rp
+            /mem/Read Rr
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /ctrl/Err
+        ].
+            pk = local valTypesToKindBytes R wasm_params
+            defer pk.deinit ()
+            rk = local valTypesToKindBytes R wasm_results
+            defer rk.deinit ()
+
+            env_box = /mem/create 'C CrossGuestEnv
+            unwind defer /mem/destroy env_box
+            exp_owned = local dupBytes 'C export_name
+            unwind defer exp_owned.deinit ()
+            env_box.* <- CrossGuestEnv{
+                .rt = self.rt
+                .provider = provider
+                .export_name = exp_owned
+                .nparams = wasm_params.len
+                .nresults = wasm_results.len
+                .slice_slot_mask = slice_slot_mask
+            }
+            self.owned_envs.append OwnedAlloc{ .ptr = env_box, .drop_fn = dropCrossGuestEnv }
+            self.provideFunc abi_name op_name (pk.slice ()) (rk.slice ()) crossGuestForwardCallback env_box
+
+        ;;; Automatically wire every operation of `abi_name` required by `consumer_manifest` to matching
+        ;;; exports of live `provider` (trying exact op name first, then `<abi_underscored>_<op>`).
+        wireCapabilityFromGuest = fun
+            self: ptr $Rs Self
+            abi_name: ptr $Ra slice U8
+            provider: ptr 'C (WasmGuest 'C)
+            consumer_manifest: ptr $Rm (/ext/AbiManifest $R1)
+        -> USize with [
+            /mem/Read Ra
+            /mem/Read Rm
+            /mem/Read R1
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /ctrl/Err
+        ].
+            cap = consumer_manifest.findCapability abi_name orelse return 0
+            def_mem_idx = local U32 0
+            dmi = local USize 0
+            while dmi < consumer_manifest.defined_memories.len ().
+                dm = consumer_manifest.defined_memories.getPtr dmi catch unreachable
+                when dm.is_default.
+                    def_mem_idx <- dm.wasm_index
+                    break
+                dmi <- dmi + 1
+
+            wired = local USize 0
+            oi = local USize 0
+            while oi < cap.ops.len ().
+                op = cap.ops.getPtr oi catch unreachable
+                op_nm = op.op.slice ()
+                pref = local buildPrefixedExportName R abi_name op_nm
+                defer pref.deinit ()
+
+                exp_opt = if provider.manifest.findExport op_nm is val e1.
+                    e1
+                else
+                    provider.manifest.findExport (pref.slice ())
+                pexp = exp_opt orelse /ctrl/fail 'MissingExport "provider guest missing required capability export"
+
+                unless
+                    valTypesMatch (pexp.wasm_params.slice ()) (op.wasm_params.slice ())
+                    valTypesMatch (pexp.wasm_results.slice ()) (op.wasm_results.slice ())
+                .
+                    /ctrl/fail 'SignatureMismatch "provider guest export signature does not match consumer capability op"
+
+                ;; Derive Memory 0 slice slot mask for simple `(ptr, len)` slice parameters
+                mask = local U32 0
+                prior_slices = local USize 0
+                mi = local USize 0
+                while mi < op.memories.len ().
+                    pm = op.memories.getPtr mi catch unreachable
+                    when not pm.is_result and pm.wasm_index == def_mem_idx.
+                        slot = USize pm.param_index + prior_slices
+                        wps = op.wasm_params.slice ()
+                        when
+                            slot + 1 < wps.len
+                            wps[slot] == .i32
+                            wps[slot + 1] == .i32
+                            slot < 31
+                        .
+                            mask <- mask bor (U32 1 bshl (/instr/castWrap U32 slot))
+                            prior_slices <- prior_slices + 1
+                    mi <- mi + 1
+
+                self.provideGuestForward
+                    (op.module.slice ())
+                    (op.symbol.slice ())
+                    provider
+                    (pexp.name.slice ())
+                    (op.wasm_params.slice ())
+                    (op.wasm_results.slice ())
+                    mask
+                wired <- wired + 1
+                oi <- oi + 1
+            wired
 
         ;;; Validate a parsed `AbiManifest` against this builder's capability, memory, and layout policy.
         validateManifest = fun

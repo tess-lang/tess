@@ -469,3 +469,119 @@ test wasmtime_reload_lifecycle_and_state_handoff = fun () -> () with [
             /testing/expect failed
             /testing/expectEqual (U64 2) guest.generation
             /testing/expectEqual (I32 115) (guest.callI32 "get_val")
+
+test wasmtime_cross_guest_abi_trampolines_and_tess_mod = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            comp = local (emb/Compiler 'C).init ()
+            defer comp.deinit ()
+            comp.setStdlibRoot "std"
+
+            ;; Mod A provides `"mod_a.api"` with both scalar (`compute`) and prefixed Memory-0 slice (`mod_a_api_greet_len`) exports.
+            mod_a_src =
+                \\phase_flags = shared U32 0
+                \\
+                \\public mod_declare = fun () -> () with [/mem/ReadWrite 'Shared].
+                \\    phase_flags <- phase_flags bor 1
+                \\
+                \\public mod_wire = fun () -> () with [/mem/ReadWrite 'Shared].
+                \\    phase_flags <- phase_flags bor 2
+                \\
+                \\public mod_ready = fun () -> () with [/mem/ReadWrite 'Shared].
+                \\    phase_flags <- phase_flags bor 4
+                \\
+                \\public get_phases = fun () -> I32 with [/mem/Read 'Shared].
+                \\    /instr/castWrap I32 phase_flags
+                \\
+                \\public compute = fun a: I32, b: I32 -> I32.
+                \\    a * 10 + b
+                \\
+                \\public mod_a_api_greet_len = fun msg: ptr 'Shared slice U8 -> I32 with [/mem/Read 'Shared].
+                \\    sum = local I32 0
+                \\    i = local USize 0
+                \\    while i < msg.len.
+                \\        sum <- sum + I32 msg[i]
+                \\        i <- i + 1
+                \\    sum + /instr/castWrap I32 msg.len
+                \\
+            mod_a_manifest_json =
+                \\{"schema_version":1,"id":"demo.mod_a","version":"1.2.0","entry":"mod_a.tess","deps":[],"provides":["mod_a.api"],"requested_caps":[],"assets":[]}
+            comp.setModManifestJson mod_a_manifest_json
+            wasm_a = local compileGuestWasm @comp "mod_a.tess" mod_a_src
+            defer wasm_a.deinit ()
+
+            ;; Mod B imports `effect [/attr/abi "mod_a.api"]` and delegates directly across the Wasm boundary.
+            mod_b_src =
+                \\ModAApi = effect [/attr/abi "mod_a.api"].
+                \\    compute : fun a: I32, b: I32 -> I32
+                \\    greet_len : fun msg: ptr $R slice U8 -> I32 with [/mem/Read R]
+                \\
+                \\public mod_declare = fun () -> (). ()
+                \\public mod_wire = fun () -> (). ()
+                \\public mod_ready = fun () -> (). ()
+                \\
+                \\public run_b = fun x: I32, y: I32 -> I32 with [ModAApi].
+                \\    c = ModAApi.compute x y
+                \\    g = ModAApi.greet_len "AB"
+                \\    c + g
+                \\
+            mod_b_manifest_json =
+                \\{"schema_version":1,"id":"demo.mod_b","version":"1.0.0","entry":"mod_b.tess","deps":[{"id":"demo.mod_a","version_req":"^1.0.0","optional":false}],"provides":[],"requested_caps":["mod_a.api"],"assets":[]}
+            comp.setModManifestJson mod_b_manifest_json
+            wasm_b = local compileGuestWasm @comp "mod_b.tess" mod_b_src
+            defer wasm_b.deinit ()
+
+            ;; Verify embedded `tess.mod` custom sections are readable via `/ext/readModSection`.
+            sec_a = /ext/readModSection (wasm_a.slice ()) orelse /ctrl/fail 'TestFailed "missing tess.mod on mod_a"
+            /testing/expect. /str/contains sec_a "\"id\":\"demo.mod_a\""
+            sec_b = /ext/readModSection (wasm_b.slice ()) orelse /ctrl/fail 'TestFailed "missing tess.mod on mod_b"
+            /testing/expect. /str/contains sec_b "\"id\":\"demo.mod_b\""
+
+            err_buf = local (/mem/ArrayList 'C U8).empty
+            defer err_buf.deinit ()
+            rt = /mem/create 'C emb/WasmRuntime
+            rt.* <- emb/WasmRuntime.init @err_buf orelse /ctrl/fail 'TestFailed "WasmRuntime.init failed"
+            defer do
+                rt.deinit ()
+                /mem/destroy rt
+
+            no_sidecar : opt ptr 'Constant slice U8 = null
+            builder_a = local (emb/EnvBuilder 'C).init rt
+            defer builder_a.deinit ()
+            guest_a = /mem/create 'C (emb/WasmGuest 'C)
+            guest_a.* <- builder_a.instantiate (wasm_a.slice ()) no_sidecar 1
+            defer do
+                guest_a.deinit ()
+                /mem/destroy guest_a
+
+            ;; Parse Mod B's embedded `tess.abi` and automatically wire `"mod_a.api"` to live `guest_a`.
+            man_b = local (/ext/AbiManifest 'C).parseFromWasm (wasm_b.slice ()) orelse /ctrl/fail 'TestFailed "missing tess.abi on mod_b"
+            defer man_b.deinit ()
+
+            builder_b = local (emb/EnvBuilder 'C).init rt
+            defer builder_b.deinit ()
+            wired = builder_b.wireCapabilityFromGuest "mod_a.api" guest_a @man_b
+            /testing/expectEqual (USize 2) wired
+
+            guest_b = local builder_b.instantiate (wasm_b.slice ()) no_sidecar 2
+            defer guest_b.deinit ()
+
+            ;; Run staged Tier-2 phases in topo order (`mod_a` -> `mod_b`).
+            guest_a.callVoid "mod_declare"
+            guest_b.callVoid "mod_declare"
+            guest_a.callVoid "mod_wire"
+            guest_b.callVoid "mod_wire"
+            guest_a.callVoid "mod_ready"
+            guest_b.callVoid "mod_ready"
+            /testing/expectEqual (I32 7) (guest_a.callI32 "get_phases")
+
+            ;; Invoke `mod_b.run_b(4, 7)`:
+            ;; compute(4, 7) = 47; greet_len("AB") = 65 + 66 + 2 = 133 -> 180!
+            args = local [emb/valI32 4, emb/valI32 7]
+            res = local [emb/valI32 0]
+            guest_b.call "run_b" args[0 ..< 2] res[0 ..< 1]
+            /testing/expectEqual (I32 180) (emb/asI32 res[0])

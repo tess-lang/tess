@@ -10,6 +10,7 @@ import {
   readCustomSection,
   readAbiManifest,
   readShadersSection,
+  readModSection,
   CapPolicy,
   MemAccess,
   ValidationIssueKind,
@@ -366,4 +367,109 @@ public first_word = fun () -> U32.
 
   const inst = await TessHostInstance.create(wasmBytes);
   assert.equal(inst.exports.first_word() >>> 0, 0x07230203);
+});
+
+test("JS runtime: readModSection and EnvBuilder.wireCapabilityFromGuest cross-guest forwarding", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tess-js-mod-"));
+  const pkgA = path.join(dir, "mod_a");
+  const pkgB = path.join(dir, "mod_b");
+  fs.mkdirSync(path.join(pkgA, "src"), { recursive: true });
+  fs.mkdirSync(path.join(pkgB, "src"), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(pkgA, "package.tess"),
+    `{
+  .name = "mod_a"
+  .version = "1.2.0"
+  .src = "src"
+  .entry = "src/main.tess"
+  .target = "wasm32"
+  .mod = {
+    .id = "demo.mod_a"
+    .provides = ["mod_a.api"]
+  }
+}
+`,
+  );
+  fs.writeFileSync(
+    path.join(pkgA, "src/main.tess"),
+    `public compute = fun a: I32, b: I32 -> I32.
+    a * 10 + b
+
+public mod_a_api_greet_len = fun msg: ptr 'Shared slice U8 -> I32 with [/mem/Read 'Shared].
+    sum = local I32 0
+    i = local USize 0
+    while i < msg.len.
+        sum <- sum + I32 msg[i]
+        i <- i + 1
+    sum + /instr/castWrap I32 msg.len
+`,
+  );
+
+  fs.writeFileSync(
+    path.join(pkgB, "package.tess"),
+    `{
+  .name = "mod_b"
+  .version = "1.0.0"
+  .src = "src"
+  .entry = "src/main.tess"
+  .target = "wasm32"
+  .mod = "mod.data.tess"
+}
+`,
+  );
+  fs.writeFileSync(
+    path.join(pkgB, "mod.data.tess"),
+    `{
+  .id = "demo.mod_b"
+  .version = "1.0.0"
+  .deps = [{ .id = "demo.mod_a", .version_req = "^1.0.0", .optional = false }]
+  .requested_caps = ["mod_a.api"]
+}
+`,
+  );
+  fs.writeFileSync(
+    path.join(pkgB, "src/main.tess"),
+    `ModAApi = effect [/attr/abi "mod_a.api"].
+    compute : fun a: I32, b: I32 -> I32
+    greet_len : fun msg: ptr $R slice U8 -> I32 with [/mem/Read R]
+
+public run_b = fun x: I32, y: I32 -> I32 with [ModAApi].
+    ModAApi.compute x y + ModAApi.greet_len "AB"
+`,
+  );
+
+  const outA = path.join(dir, "mod_a.wasm");
+  const outB = path.join(dir, "mod_b.wasm");
+  execFileSync(
+    tessBin,
+    ["build", "--target=wasm32", "--manifest", path.join(pkgA, "package.tess"), "--stdlib-root", stdDir, "-o", outA],
+    { stdio: "pipe" },
+  );
+  execFileSync(
+    tessBin,
+    ["build", "--target=wasm32", "--manifest", path.join(pkgB, "package.tess"), "--stdlib-root", stdDir, "-o", outB],
+    { stdio: "pipe" },
+  );
+
+  const wasmA = fs.readFileSync(outA);
+  const wasmB = fs.readFileSync(outB);
+
+  const modA = readModSection(wasmA);
+  const modB = readModSection(wasmB);
+  assert.equal(modA?.id, "demo.mod_a");
+  assert.equal(modA?.version, "1.2.0");
+  assert.deepEqual(modA?.provides, ["mod_a.api"]);
+  assert.equal(modB?.id, "demo.mod_b");
+  assert.equal(modB?.deps?.[0]?.id, "demo.mod_a");
+
+  const guestA = await new EnvBuilder().instantiate(wasmA, { ownerId: 1 });
+  const abiB = readAbiManifest(wasmB);
+  const builderB = new EnvBuilder();
+  const wired = builderB.wireCapabilityFromGuest("mod_a.api", guestA, abiB);
+  assert.equal(wired, 2);
+
+  const guestB = await builderB.instantiate(wasmB, { ownerId: 2 });
+  // compute(4, 7) = 47; greet_len("AB") = 65 + 66 + 2 = 133 -> 180
+  assert.equal(guestB.exports.run_b(4, 7), 180);
 });
