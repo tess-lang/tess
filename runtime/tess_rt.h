@@ -88,6 +88,13 @@ typedef struct tess_i256 {
 #endif
 #endif
 
+/* Enable OS dynamic library loading (`dlopen` / `LoadLibraryA`) automatically
+ * for standalone libtess_rt.a; single-TU C11 defines TESS_RT_ENABLE_DL only
+ * when the module calls `tess_rt/dl_*` so Stage 0 needs no `-ldl`. */
+#if !defined(TESS_RT_ENABLE_DL) && !defined(TESS_RT_STATIC)
+#define TESS_RT_ENABLE_DL 1
+#endif
+
 /* ---- Exception Handling (Return-Value Status + Cold TLS Payload Sideband) ---- */
 typedef struct tess_exn_t {
     uint32_t tag;
@@ -514,5 +521,13 @@ TESS_RT_API int32_t tess_rt_pipe_create(void* out_fds);
 TESS_RT_API int32_t tess_rt_fd_read(int32_t fd, uint8_t* dst, size_t len, void* out_count);
 TESS_RT_API int32_t tess_rt_fd_write(int32_t fd, const uint8_t* src, size_t len, void* out_count);
 TESS_RT_API void tess_rt_fd_close(int32_t fd);
+
+#ifdef TESS_RT_ENABLE_DL
+/* Dynamic Library Loading (`dlopen`/`dlsym`/`dlclose` on POSIX, `LoadLibraryA`/`GetProcAddress`/`FreeLibrary` on Windows) */
+TESS_RT_API void* tess_rt_dl_open(const uint8_t* path_ptr, size_t path_len);
+TESS_RT_API void* tess_rt_dl_sym(void* handle, const uint8_t* sym_ptr, size_t sym_len);
+TESS_RT_API int32_t tess_rt_dl_close(void* handle);
+TESS_RT_API int32_t tess_rt_dl_error(uint8_t* dst_ptr, size_t dst_len, void* out_len);
+#endif /* TESS_RT_ENABLE_DL */
 
 #endif /* TESS_RT_H */

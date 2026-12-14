@@ -26,6 +26,9 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#ifdef TESS_RT_ENABLE_DL
+#include <dlfcn.h>
+#endif
 #if defined(__linux__)
 #include <linux/futex.h>
 #include <sys/epoll.h>
@@ -5150,3 +5153,138 @@ TESS_RT_API void tess_rt_fd_close(int32_t fd) {
     ReleaseSRWLockExclusive(&tess_win_io_lock);
 #endif
 }
+
+#ifdef TESS_RT_ENABLE_DL
+TESS_RT_TLS char tess_rt_dl_last_err[512];
+TESS_RT_TLS size_t tess_rt_dl_last_err_len = 0;
+
+static void tess_rt_dl_set_err(const char* msg) {
+    if (!msg) {
+        tess_rt_dl_last_err[0] = '\0';
+        tess_rt_dl_last_err_len = 0;
+        return;
+    }
+    size_t n = strlen(msg);
+    if (n >= sizeof(tess_rt_dl_last_err)) n = sizeof(tess_rt_dl_last_err) - 1u;
+    memcpy(tess_rt_dl_last_err, msg, n);
+    tess_rt_dl_last_err[n] = '\0';
+    tess_rt_dl_last_err_len = n;
+}
+
+#if defined(_WIN32)
+static void tess_rt_dl_set_win_err(void) {
+    DWORD err = GetLastError();
+    if (err == 0) {
+        tess_rt_dl_set_err("unknown dynamic library error");
+        return;
+    }
+    DWORD n = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL,
+        err,
+        0,
+        tess_rt_dl_last_err,
+        (DWORD)(sizeof(tess_rt_dl_last_err) - 1u),
+        NULL);
+    while (n > 0 && (tess_rt_dl_last_err[n - 1] == '\r' || tess_rt_dl_last_err[n - 1] == '\n')) {
+        n--;
+    }
+    tess_rt_dl_last_err[n] = '\0';
+    tess_rt_dl_last_err_len = (size_t)n;
+}
+#endif
+
+static int tess_rt_dl_copy_cstr(const uint8_t* ptr, size_t len, char* dst, size_t cap) {
+    if (!ptr || len == 0u || len >= cap) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (ptr[i] == 0u) return 0;
+    }
+    memcpy(dst, ptr, len);
+    dst[len] = '\0';
+    return 1;
+}
+
+TESS_RT_API void* tess_rt_dl_open(const uint8_t* path_ptr, size_t path_len) {
+    char cpath[4096];
+    if (!tess_rt_dl_copy_cstr(path_ptr, path_len, cpath, sizeof(cpath))) {
+        tess_rt_dl_set_err("invalid dynamic library path");
+        return NULL;
+    }
+    tess_rt_dl_set_err(NULL);
+#if !defined(_WIN32)
+    (void)dlerror();
+    void* h = dlopen(cpath, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char* e = dlerror();
+        tess_rt_dl_set_err(e ? e : "dlopen failed");
+    }
+    return h;
+#else
+    HMODULE h = LoadLibraryA(cpath);
+    if (!h) {
+        tess_rt_dl_set_win_err();
+    }
+    return (void*)h;
+#endif
+}
+
+TESS_RT_API void* tess_rt_dl_sym(void* handle, const uint8_t* sym_ptr, size_t sym_len) {
+    if (!handle) {
+        tess_rt_dl_set_err("null dynamic library handle");
+        return NULL;
+    }
+    char csym[1024];
+    if (!tess_rt_dl_copy_cstr(sym_ptr, sym_len, csym, sizeof(csym))) {
+        tess_rt_dl_set_err("invalid dynamic symbol name");
+        return NULL;
+    }
+    tess_rt_dl_set_err(NULL);
+#if !defined(_WIN32)
+    (void)dlerror();
+    void* p = dlsym(handle, csym);
+    const char* e = dlerror();
+    if (e) {
+        tess_rt_dl_set_err(e);
+        return NULL;
+    }
+    return p;
+#else
+    FARPROC p = GetProcAddress((HMODULE)handle, csym);
+    if (!p) {
+        tess_rt_dl_set_win_err();
+    }
+    return (void*)(uintptr_t)p;
+#endif
+}
+
+TESS_RT_API int32_t tess_rt_dl_close(void* handle) {
+    if (!handle) return 0;
+    tess_rt_dl_set_err(NULL);
+#if !defined(_WIN32)
+    (void)dlerror();
+    int rc = dlclose(handle);
+    if (rc != 0) {
+        const char* e = dlerror();
+        tess_rt_dl_set_err(e ? e : "dlclose failed");
+        return -1;
+    }
+    return 0;
+#else
+    if (!FreeLibrary((HMODULE)handle)) {
+        tess_rt_dl_set_win_err();
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+TESS_RT_API int32_t tess_rt_dl_error(uint8_t* dst_ptr, size_t dst_len, void* out_len) {
+    size_t n = tess_rt_dl_last_err_len;
+    size_t copy_n = n < dst_len ? n : dst_len;
+    if (dst_ptr && copy_n > 0u) {
+        memcpy(dst_ptr, tess_rt_dl_last_err, copy_n);
+    }
+    if (out_len) memcpy(out_len, &copy_n, sizeof(copy_n));
+    return 0;
+}
+#endif /* TESS_RT_ENABLE_DL */
