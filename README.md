@@ -125,7 +125,7 @@ When developing the compiler from source, `tess build` builds the production Was
 
 - **[Guided Walkthrough](https://tess-lang.dev/walkthrough/)** ([source](https://github.com/tess-lang/docs/blob/main/walkthrough.md)) — Progressive tour from syntax and regions to effects, concurrency, `patt` extractors, interfaces, and multi-target builds.
 - **[Quick Reference](https://tess-lang.dev/docs/)** ([source](https://github.com/tess-lang/docs/blob/main/reference.md)) — Concise overview of syntax, staging, conversions, operators, concurrency, Unicode, and the standard library (`/` modules).
-- **[Standard Library API](https://tess-lang.dev/docs/std/)** ([source](https://github.com/tess-lang/docs/blob/main/std/index.md)) — Generated API reference for the Prelude, intrinsics, and all 21 standard library modules.
+- **[Standard Library API](https://tess-lang.dev/docs/std/)** ([source](https://github.com/tess-lang/docs/blob/main/std/index.md)) — Generated API reference for the Prelude, intrinsics, and all 23 standard library modules.
 - **[Build System Guide](https://tess-lang.dev/docs/build-guide/)** ([source](https://github.com/tess-lang/docs/blob/main/build-guide.md)) — Guide to `package.tess` manifests, native cached DAG `build.tess` scripts, and sandboxed Wasmtime builds.
 - **[Language Specification](https://tess-lang.dev/docs/spec/)** ([source](https://github.com/tess-lang/docs/blob/main/spec.md)) — Complete specification covering lexical/layout syntax, semantics & NbE, Runtime MIR & backends, the CLI driver, and LSP 3.17.
 
@@ -192,7 +192,7 @@ Editor setup:
 package.tess            # Project manifest (`.targets.min`, `.targets.tess`, `.targets.lib`, `.targets.stage0`, `.build = "build/main.tess"`)
 build/                  # Self-hosted pure-Tess build system (`main.tess`, `qbe.tess`, `cli_tests.tess`, `bootstrap.tess`, `dist.tess`, `publish.tess`, `unicode_gen.tess`)
 src/                    # Self-hosted compiler (`core/`, `text/`, `ir/`, `sema/`, `mir/`, `runtime/`, `qbe/`, `c/`, `wasm/`, `spv/`, `lsp/`, `driver/`, `embed.tess`, `lib_c.tess`)
-std/                    # Standard library (21 modules: `/async`, `/bits`, `/build`, `/c`, `/ctrl`, `/fs`, `/gpu`, `/hash`, `/host`, `/io`, `/json`, `/math`, `/mem`, `/ops`, `/process`, `/refl`, `/str`, `/testing`, `/thread`, `/time`, `/unicode`)
+std/                    # Standard library (23 modules: `/asset`, `/async`, `/bits`, `/build`, `/c`, `/ctrl`, `/ext`, `/fs`, `/gpu`, `/hash`, `/host`, `/io`, `/json`, `/math`, `/mem`, `/ops`, `/process`, `/refl`, `/str`, `/testing`, `/thread`, `/time`, `/unicode`)
 examples/               # Runnable programs (`basics/`, `effects/`, `shaders/`)
 test/                   # Self-hosted unit tests (`*_test.tess`) and conformance fixtures (`fixtures/`)
 deps/                   # Vendored QBE 1.3 sources (`qbe/`) and optional Wasmtime v51 bridge (`wasmtime/`)
@@ -202,6 +202,7 @@ host/js/                # JavaScript multi-memory Wasm guest host runtime (`tess
 Related repositories in [`github.com/tess-lang`](https://github.com/tess-lang):
 - [`tess-lang/tessup`](https://github.com/tess-lang/tessup) — Self-hosted `tessup` toolchain manager and `install.sh` / `install.ps1` installers
 - [`tess-lang/docs`](https://github.com/tess-lang/docs) — Guided walkthrough (`walkthrough.md`), quick reference (`reference.md`), build guide (`build-guide.md`), stdlib API (`std/`), and language specification (`spec.md`)
+- [`tess-lang/kit`](https://github.com/tess-lang/kit) — First-party portable Layer 2 App Kit (multi-world ECS, two-tier mod orchestrator, `.tesspack` asset server, hot reload + `/refl` migration, `/kit/gfx`, vendored GLFW 3.4 `/kit/window`, and WebGPU host demo)
 - [`tess-lang/stage0`](https://github.com/tess-lang/stage0) — Portable C11 Stage 0 bootstrap seed (`tess0.c.xz`)
 - [`tess-lang/site`](https://github.com/tess-lang/site) — Browser Playground (`tess.wasm` + `naga.wasm`) and `tess-lang.dev` static site generator
 - [`tess-lang/vscode-tess`](https://github.com/tess-lang/vscode-tess) — VS Code syntax highlighting & LSP extension
