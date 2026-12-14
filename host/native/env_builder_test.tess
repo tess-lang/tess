@@ -1,0 +1,471 @@
+;;; Native Wasmtime integration tests for Layer 1 `EnvBuilder`, `/refl`-driven `WasmMarshal`,
+;;; capability policies (`.allow`/`.deny`/`.mock`/`.attenuate`), re-entrant multi-mod
+;;; `before`/`around`/`after` Hook Chains (`tess.hook/next`), and atomic reload lifecycles.
+
+emb = ~/embed
+
+private HostLogCtx = struct {
+    .entries: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .call_count: U32 = 0
+}
+
+private SharedVec = newtype struct {
+    .x: I32 = 0
+    .y: I32 = 0
+}
+
+private BadVec = newtype struct {
+    .x: I32 = 0
+    .y: I64 = 0
+}
+
+private logInfoHandler = fun raw_ctx: opt ptr 'C Opaque, msg: ptr 'C slice U8 -> ()
+    with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+        ctx : ptr 'C HostLogCtx = /unsafe/eraseAction. /refl/bitCast (ptr 'C HostLogCtx) (raw_ctx orelse /ctrl/fail 'InvalidState "missing log ctx")
+        when ctx.entries.len () > 0. ctx.entries.append (U8 '|')
+        ctx.entries.appendSlice msg
+        ctx.call_count <- ctx.call_count + 1
+
+private attenuatedLogHandler = fun raw_ctx: opt ptr 'C Opaque, msg: ptr 'C slice U8 -> ()
+    with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+        ctx : ptr 'C HostLogCtx = /unsafe/eraseAction. /refl/bitCast (ptr 'C HostLogCtx) (raw_ctx orelse /ctrl/fail 'InvalidState "missing log ctx")
+        when ctx.entries.len () > 0. ctx.entries.append (U8 '|')
+        ctx.entries.appendSlice "[att]"
+        n = if msg.len < 4. msg.len else 4
+        ctx.entries.appendSlice msg[0 ..< n]
+        ctx.call_count <- ctx.call_count + 1
+
+private sumVecHandler = fun _ctx: opt ptr 'C Opaque, v: SharedVec -> I32
+    with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+        v.x * 10 + v.y
+
+private addHandler = fun _ctx: opt ptr 'C Opaque, a: I32, b: I32 -> I32
+    with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+        a + b
+
+private compileGuestWasm = fun
+    comp: ptr $Rc (emb/Compiler 'C)
+    name: ptr $Rn slice U8
+    src: ptr $Rs slice U8
+-> /mem/ArrayList 'C U8 with [
+    /mem/Read Rc
+    /mem/Read Rn
+    /mem/Read Rs
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /fs/FsRead 'C
+    /host/Interop
+    /ctrl/Err
+].
+    art = local comp.compileWasmSource name src
+    defer art.deinit ()
+    unless art.ok.
+        when art.diagnostics.len () > 0.
+            /io/stderr.writeAll (art.diagnostics.slice ()) catch ()
+        /ctrl/fail 'GuestCompileFailed "failed to compile Wasm guest in test"
+    out = local (/mem/ArrayList 'C U8).empty
+    unwind defer out.deinit ()
+    out.appendSlice (art.binary.slice ())
+    out
+
+test wasmtime_env_builder_provide_policies_and_layout = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            use emb/WasmMarshal.derive SharedVec
+
+            comp = local (emb/Compiler 'C).init ()
+            defer comp.deinit ()
+            comp.setStdlibRoot "std"
+
+            guest_src =
+                \\SharedVec = newtype struct {
+                \\    .x: I32 = 0
+                \\    .y: I32 = 0
+                \\}
+                \\
+                \\Log = effect [/attr/abi "app.log"].
+                \\    info : fun msg: ptr $R slice U8 -> () with [/mem/Read R]
+                \\    sum_vec : fun v: SharedVec -> I32
+                \\
+                \\Math = effect [/attr/abi "app.math"].
+                \\    add : fun a: I32, b: I32 -> I32
+                \\
+                \\Telemetry = effect [/attr/abi "app.telemetry"].
+                \\    record : fun code: I32 -> I32
+                \\
+                \\Ecs = external "ecs"/"world" [/attr/minPages 1] Region
+                \\
+                \\public run_guest = fun p: ptr Ecs I32 -> I32 with [Log, Math, Telemetry, /mem/ReadWrite Ecs].
+                \\    Log.info "hello-world"
+                \\    v_sum = Log.sum_vec SharedVec{ .x = 3, .y = 7 }
+                \\    m_sum = Math.add 10 5
+                \\    t_val = Telemetry.record 99
+                \\    cur = p.*
+                \\    p.* <- cur + 1
+                \\    v_sum + m_sum + t_val + cur
+                \\
+            wasm = local compileGuestWasm @comp "policy_guest.tess" guest_src
+            defer wasm.deinit ()
+
+            err_buf = local (/mem/ArrayList 'C U8).empty
+            defer err_buf.deinit ()
+            rt = /mem/create 'C emb/WasmRuntime
+            rt.* <- emb/WasmRuntime.init @err_buf orelse /ctrl/fail 'TestFailed "WasmRuntime.init failed"
+            defer do
+                rt.deinit ()
+                /mem/destroy rt
+            ecs_mem = rt.createMemory 1 true 4 @err_buf orelse /ctrl/fail 'TestFailed "createMemory failed"
+
+            log_ctx = /mem/create 'C HostLogCtx
+            log_ctx.* <- HostLogCtx{}
+            defer do
+                log_ctx.entries.deinit ()
+                /mem/destroy log_ctx
+
+            ;; Deny policy rejects instantiation cleanly
+            deny_b = local (emb/EnvBuilder 'C).init rt
+            defer deny_b.deinit ()
+            deny_b.provide "app.log" "info" (ptr 'C slice U8) () log_ctx logInfoHandler
+            deny_b.provide "app.log" "sum_vec" SharedVec I32 null sumVecHandler
+            deny_b.provide2 "app.math" "add" I32 I32 I32 null addHandler
+            deny_b.deny "app.telemetry" "telemetry blocked"
+            deny_b.provideMemory "ecs" "world" ecs_mem .read_write (U32 4)
+
+            man = local (/ext/AbiManifest 'C).parseFromWasm (wasm.slice ()) orelse /ctrl/fail 'TestFailed "missing tess.abi"
+            defer man.deinit ()
+            deny_rep = local deny_b.validateManifest @man
+            defer deny_rep.deinit ()
+            /testing/expect. not deny_rep.isOk ()
+            /testing/expect. deny_rep.hasKind .denied_capability
+
+            ;; Memory read-only attenuation rejects writing guest
+            ro_b = local (emb/EnvBuilder 'C).init rt
+            defer ro_b.deinit ()
+            ro_b.provide "app.log" "info" (ptr 'C slice U8) () log_ctx logInfoHandler
+            ro_b.provide "app.log" "sum_vec" SharedVec I32 null sumVecHandler
+            ro_b.provide2 "app.math" "add" I32 I32 I32 null addHandler
+            ro_b.mock "app.telemetry"
+            ro_b.provideMemory "ecs" "world" ecs_mem .read_write (U32 4)
+            ro_b.attenuateMemory "ecs" "world" .read
+
+            ro_rep = local ro_b.validateManifest @man
+            defer ro_rep.deinit ()
+            /testing/expect. not ro_rep.isOk ()
+            /testing/expect. ro_rep.hasKind .memory_access_violation
+
+            ;; Layout hash mismatch check via `expectTypeHash`
+            lh_b = local (emb/EnvBuilder 'C).init rt
+            defer lh_b.deinit ()
+            lh_b.provide "app.log" "info" (ptr 'C slice U8) () log_ctx logInfoHandler
+            lh_b.provide "app.log" "sum_vec" SharedVec I32 null sumVecHandler
+            lh_b.provide2 "app.math" "add" I32 I32 I32 null addHandler
+            lh_b.mock "app.telemetry"
+            lh_b.provideMemory "ecs" "world" ecs_mem .read_write (U32 4)
+            lh_b.expectTypeHash "SharedVec" (/refl/layoutHash BadVec) (U64 (/refl/sizeOf BadVec)) (U64 (/refl/alignOf BadVec)) true
+            lh_rep = local lh_b.validateManifest @man
+            defer lh_rep.deinit ()
+            /testing/expect. not lh_rep.isOk ()
+            /testing/expect. lh_rep.hasKind .layout_hash_mismatch
+
+            ;; Full allow + auto-mock + matching `expectType SharedVec` + attenuated logger -> runs cleanly!
+            ok_b = local (emb/EnvBuilder 'C).init rt
+            defer ok_b.deinit ()
+            ok_b.attenuate "app.log" "info" (ptr 'C slice U8) () log_ctx attenuatedLogHandler
+            ok_b.provide "app.log" "sum_vec" SharedVec I32 null sumVecHandler
+            ok_b.provide2 "app.math" "add" I32 I32 I32 null addHandler
+            ok_b.mock "app.telemetry"
+            ok_b.provideMemory "ecs" "world" ecs_mem .read_write (U32 4)
+            ok_b.expectType SharedVec
+
+            no_sidecar : opt ptr 'Constant slice U8 = null
+            guest = local ok_b.instantiate (wasm.slice ()) no_sidecar 1
+            defer guest.deinit ()
+
+            ;; Initialize I32 at offset 16 inside shared `ecs/world` memory to 100
+            ms = rt.memoryData ecs_mem orelse /ctrl/fail 'TestFailed "memoryData failed"
+            raw_p = ms.ptr orelse /ctrl/fail 'TestFailed "null ecs ptr"
+            /unsafe/eraseAction. do
+                sl : ptr 'C slice U8 = raw_p[16 ..< 20]
+                sl[0] <- 100
+                sl[1] <- 0
+                sl[2] <- 0
+                sl[3] <- 0
+
+            args1 = local [emb/valU32 16]
+            res1 = local [emb/valI32 0]
+            guest.call "run_guest" args1[0 ..< 1] res1[0 ..< 1]
+
+            ;; v_sum = 3*10+7 = 37, m_sum = 15, t_val = 0 (auto-mock), cur = 100 -> 152
+            /testing/expectEqual (I32 152) (emb/asI32 res1[0])
+            /testing/expectEqual (U32 1) log_ctx.call_count
+            /testing/expectEqualStrings "[att]hell" (log_ctx.entries.slice ())
+
+            ;; Shared memory was incremented by guest to 101
+            got_byte = /unsafe/eraseAction. raw_p[16]
+            /testing/expectEqual (U8 101) got_byte
+
+test wasmtime_reentrant_multimod_hook_chains = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            comp = local (emb/Compiler 'C).init ()
+            defer comp.deinit ()
+            comp.setStdlibRoot "std"
+
+            ;; Mod A: exports before (+3), around (in*2 -> next -> out+10), and short-circuit around
+            mod_a_src =
+                \\public a_before = fun x: I32 -> I32.
+                \\    x + 3
+                \\
+                \\public a_around = fun tok: U32, x: I32 -> I32 with [/ext/HookNext].
+                \\    r = /ext/callNext I32 tok (x * 2)
+                \\    r + 10
+                \\
+                \\public a_short = fun _tok: U32, x: I32 -> I32 with [/ext/HookNext].
+                \\    x + 700
+                \\
+            ;; Mod B: exports around (in+5 -> next -> out*3) and after (out+inp)
+            mod_b_src =
+                \\public b_around = fun tok: U32, x: I32 -> I32 with [/ext/HookNext].
+                \\    r = /ext/callNext I32 tok (x + 5)
+                \\    r * 3
+                \\
+                \\public b_after = fun inp: I32, out: I32 -> I32.
+                \\    out + inp
+                \\
+            wasm_a = local compileGuestWasm @comp "mod_a.tess" mod_a_src
+            defer wasm_a.deinit ()
+            wasm_b = local compileGuestWasm @comp "mod_b.tess" mod_b_src
+            defer wasm_b.deinit ()
+
+            err_buf = local (/mem/ArrayList 'C U8).empty
+            defer err_buf.deinit ()
+            rt = /mem/create 'C emb/WasmRuntime
+            rt.* <- emb/WasmRuntime.init @err_buf orelse /ctrl/fail 'TestFailed "WasmRuntime.init failed"
+            defer do
+                rt.deinit ()
+                /mem/destroy rt
+
+            reg = /mem/create 'C (/ext/HookRegistry 'C)
+            reg.* <- (/ext/HookRegistry 'C).init ()
+            defer do
+                reg.deinit ()
+                /mem/destroy reg
+            bridge = /mem/create 'C emb/HookHostBridge
+            bridge.* <- emb/HookHostBridge.init rt reg
+            defer do
+                bridge.deinit ()
+                /mem/destroy bridge
+
+            builder = local (emb/EnvBuilder 'C).init rt
+            defer builder.deinit ()
+            builder.attachHooks bridge
+
+            no_sidecar : opt ptr 'Constant slice U8 = null
+            guest_a = /mem/create 'C (emb/WasmGuest 'C)
+            guest_a.* <- builder.instantiate (wasm_a.slice ()) no_sidecar 101
+            defer do
+                guest_a.deinit ()
+                /mem/destroy guest_a
+            guest_b = /mem/create 'C (emb/WasmGuest 'C)
+            guest_b.* <- builder.instantiate (wasm_b.slice ()) no_sidecar 102
+            defer do
+                guest_b.deinit ()
+                /mem/destroy guest_b
+
+            bridge.registerGuest 1 guest_a
+            bridge.registerGuest 2 guest_b
+
+            pt = (/ext/HookPoint I32 I32).define reg "pipeline.eval"
+
+            ;; Interleave Native + Wasm Mod A + Native + Wasm Mod B:
+            ;; Before: native(dep=0, prio=0: x+1) -> mod_a(dep=1, prio=0: x+3)
+            ;; Around: mod_a(dep=0, prio=0: x*2 -> next -> r+10)
+            ;;      -> native(dep=1, prio=0: x+1 -> next -> r+2)
+            ;;      -> mod_b(dep=2, prio=0: x+5 -> next -> r*3)
+            ;;      -> base(x * 10)
+            ;; After:  mod_b(dep=0, prio=0: out + inp) -> native(dep=1, prio=0: out + 1)
+            _ = pt.addBefore reg 100 0 0 (fun x. x + 1)
+            _ = pt.addGuest reg 101 .before 1 0 1 "a_before"
+
+            _ = pt.addGuest reg 101 .around 0 0 1 "a_around"
+            _ = pt.addAround reg 100 1 0 (fun tok, x.
+                r = /ext/callNext I32 tok (x + 1)
+                r + 2
+            )
+            _ = pt.addGuest reg 102 .around 2 0 2 "b_around"
+
+            _ = pt.addGuest reg 102 .after 0 0 2 "b_after"
+            _ = pt.addAfter reg 100 1 0 (fun _inp, out. out + 1)
+
+            base_fn : ptr 'Constant (fun I32 -> I32 with [/ctrl/Err]) = fun x. x * 10
+
+            ;; Trace input = 2:
+            ;; before: 2 -> +1 = 3 -> +3 = 6 (final inp = 6)
+            ;; a_around in: 6 * 2 = 12
+            ;; native_around in: 12 + 1 = 13
+            ;; b_around in: 13 + 5 = 18
+            ;; base: 18 * 10 = 180
+            ;; b_around out: 180 * 3 = 540
+            ;; native_around out: 540 + 2 = 542
+            ;; a_around out: 542 + 10 = 552
+            ;; b_after: 552 + 6 = 558
+            ;; native_after: 558 + 1 = 559
+            res = bridge.invokePoint pt base_fn 2
+            /testing/expectEqual (I32 559) res
+
+            ;; Detach Mod A (owner 101) cleanly
+            _ = reg.removeOwner 101
+            ;; Trace input = 2 without Mod A:
+            ;; before: 2 -> +1 = 3 (final inp = 3)
+            ;; native_around in: 3 + 1 = 4
+            ;; b_around in: 4 + 5 = 9
+            ;; base: 9 * 10 = 90
+            ;; b_around out: 90 * 3 = 270
+            ;; native_around out: 270 + 2 = 272
+            ;; b_after: 272 + 3 = 275
+            ;; native_after: 275 + 1 = 276
+            res2 = bridge.invokePoint pt base_fn 2
+            /testing/expectEqual (I32 276) res2
+
+            ;; Short-circuit from Wasm Mod A at dep=-1 skips native_around, b_around, and base
+            h_sc = pt.addGuest reg 101 .around -1 0 1 "a_short"
+            ;; before: 2 -> +1 = 3 -> a_short: 3 + 700 = 703 -> b_after: 703 + 3 = 706 -> native_after: 707
+            res3 = bridge.invokePoint pt base_fn 2
+            /testing/expectEqual (I32 707) res3
+            _ = reg.unregister h_sc
+
+test wasmtime_reload_lifecycle_and_state_handoff = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            comp = local (emb/Compiler 'C).init ()
+            defer comp.deinit ()
+            comp.setStdlibRoot "std"
+
+            v1_src =
+                \\Log = effect [/attr/abi "app.log"].
+                \\    info : fun msg: ptr $R slice U8 -> () with [/mem/Read R]
+                \\
+                \\state_buf = shared (array 4 U8) [0, 0, 0, 0]
+                \\
+                \\public on_load = fun () -> () with [Log, /mem/Write 'Shared].
+                \\    Log.info "v1_load"
+                \\    state_buf[0] <- 10
+                \\
+                \\public on_unload = fun () -> () with [Log].
+                \\    Log.info "v1_unload"
+                \\
+                \\public export_state = fun () -> ptr 'Shared slice U8 with [/mem/Read 'Shared].
+                \\    (@state_buf)[0 ..< 4]
+                \\
+                \\public bump = fun delta: U8 -> U8 with [/mem/ReadWrite 'Shared].
+                \\    state_buf[0] <- state_buf[0] + delta
+                \\    state_buf[0]
+                \\
+                \\public get_val = fun () -> I32 with [/mem/Read 'Shared].
+                \\    I32 state_buf[0]
+                \\
+            v2_src =
+                \\Log = effect [/attr/abi "app.log"].
+                \\    info : fun msg: ptr $R slice U8 -> () with [/mem/Read R]
+                \\
+                \\state_buf = shared (array 4 U8) [0, 0, 0, 0]
+                \\
+                \\public import_state = fun data: ptr 'Shared slice U8 -> () with [Log, /mem/ReadWrite 'Shared].
+                \\    Log.info "v2_import"
+                \\    when data.len >= 1. state_buf[0] <- data[0]
+                \\
+                \\public on_reload = fun () -> () with [Log, /mem/ReadWrite 'Shared].
+                \\    Log.info "v2_reload"
+                \\    state_buf[0] <- state_buf[0] + 100
+                \\
+                \\public get_val = fun () -> I32 with [/mem/Read 'Shared].
+                \\    I32 state_buf[0]
+                \\
+            v3_bad_src =
+                \\Secret = effect [/attr/abi "app.secret"].
+                \\    steal : fun () -> I32
+                \\
+                \\public get_val = fun () -> I32 with [Secret].
+                \\    Secret.steal ()
+                \\
+            w1 = local compileGuestWasm @comp "lc_v1.tess" v1_src
+            defer w1.deinit ()
+            w2 = local compileGuestWasm @comp "lc_v2.tess" v2_src
+            defer w2.deinit ()
+            w3 = local compileGuestWasm @comp "lc_v3.tess" v3_bad_src
+            defer w3.deinit ()
+
+            err_buf = local (/mem/ArrayList 'C U8).empty
+            defer err_buf.deinit ()
+            rt = /mem/create 'C emb/WasmRuntime
+            rt.* <- emb/WasmRuntime.init @err_buf orelse /ctrl/fail 'TestFailed "WasmRuntime.init failed"
+            defer do
+                rt.deinit ()
+                /mem/destroy rt
+
+            reg = /mem/create 'C (/ext/HookRegistry 'C)
+            reg.* <- (/ext/HookRegistry 'C).init ()
+            defer do
+                reg.deinit ()
+                /mem/destroy reg
+            bridge = /mem/create 'C emb/HookHostBridge
+            bridge.* <- emb/HookHostBridge.init rt reg
+            defer do
+                bridge.deinit ()
+                /mem/destroy bridge
+
+            log_ctx = /mem/create 'C HostLogCtx
+            log_ctx.* <- HostLogCtx{}
+            defer do
+                log_ctx.entries.deinit ()
+                /mem/destroy log_ctx
+
+            builder = local (emb/EnvBuilder 'C).init rt
+            defer builder.deinit ()
+            builder.attachHooks bridge
+            builder.provide "app.log" "info" (ptr 'C slice U8) () log_ctx logInfoHandler
+            builder.deny "app.secret" "secret capability forbidden"
+
+            no_sidecar : opt ptr 'Constant slice U8 = null
+            guest = local builder.instantiate (w1.slice ()) no_sidecar 55
+            defer guest.deinit ()
+
+            ;; Register a hook under owner 55 so we can verify reload detaches it automatically
+            pt = (/ext/HookPoint I32 I32).define reg "lc.tick"
+            _ = pt.addBefore reg 55 0 0 (fun x. x + 1)
+            /testing/expectEqual (USize 1) (reg.countByOwner 55)
+
+            ;; on_load set state_buf[0] = 10; bump by 5 -> 15
+            b_args = local [emb/valU32 5]
+            b_res = local [emb/valU32 0]
+            guest.call "bump" b_args[0 ..< 1] b_res[0 ..< 1]
+            /testing/expectEqual (I32 15) (guest.callI32 "get_val")
+
+            ;; Reload v1 -> v2: export_state(15) -> on_unload -> removeOwner(55) -> import_state(15) -> on_reload(+100 = 115)
+            builder.reload @guest (w2.slice ()) no_sidecar
+            /testing/expectEqual (U64 2) guest.generation
+            /testing/expectEqual (USize 0) (reg.countByOwner 55)
+            /testing/expectEqual (I32 115) (guest.callI32 "get_val")
+            /testing/expectEqualStrings "v1_load|v1_unload|v2_import|v2_reload" (log_ctx.entries.slice ())
+
+            ;; Failed reload (denied capability in v3) leaves live v2 instance untouched!
+            failed = do
+                builder.reload @guest (w3.slice ()) no_sidecar
+                false
+            where
+                /ctrl/Err => fun _: /ctrl/Error -> Bool. true
+            /testing/expect failed
+            /testing/expectEqual (U64 2) guest.generation
+            /testing/expectEqual (I32 115) (guest.callI32 "get_val")
