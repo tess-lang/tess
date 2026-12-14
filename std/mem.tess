@@ -98,6 +98,15 @@ public sliceAsBytes = fun s: ptr $R slice $T -> ptr R slice U8 with [/unsafe/Tra
     buf: ptr R buffer U8 = /refl/bitCast s.ptr
     buf[0 ..< s.len * /refl/sizeOf T]
 
+;;; Copy `/refl/sizeOf T` raw bytes from `src` into `dst`.
+public copyFromBytes = fun dst: ptr $Rd $T, src: ptr $Rs slice U8 -> ()
+    with [/mem/Write Rd, /mem/Read Rs, /ctrl/Err, /unsafe/Transmute].
+        sz = /refl/sizeOf T
+        /ctrl/assert 'InvalidArgument (src.len >= sz). "source byte slice smaller than target type"
+        when sz > 0.
+            dst_b: ptr Rd buffer U8 = /refl/bitCast dst
+            /mem/move dst_b[0 ..< sz] src[0 ..< sz]
+
 ;;; Zero-initialize the memory pointed to by `target`.
 public zero = fun target: ptr $R $T -> () with [/mem/Write R].
     fill (/unsafe/eraseAction (asBytes target)) 0
@@ -824,6 +833,20 @@ public ArrayList = fun R: Region, T: Type -> Type.
         ;;; Empty `ArrayList` with no heap allocation.
         empty = Self{}
 
+        ;;; Construct a new `ArrayList` populated with a copy of `items`.
+        fromSlice = fun items: ptr $R2 slice T -> Self
+            with [/mem/Read R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
+                out = local empty
+                unwind defer out.deinit ()
+                when items.len > 0.
+                    out.appendSlice items
+                out
+
+        ;;; Return a shallow copy of this list backed by a fresh allocation in region `R`.
+        clone = fun self: ptr $R2 Self -> Self
+            with [/mem/Read R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
+                fromSlice (self.slice ())
+
         ;;; Return the current number of stored elements.
         len = fun self: ptr $R2 Self -> USize with [/mem/Read R2].
             self.count
@@ -957,6 +980,116 @@ public ArrayList = fun R: Region, T: Type -> Type.
             Result = ptr R T
             Effects = [/mem/Read R2]
             getChecked = fun self, idx. self.getPtrChecked idx
+
+;;; Generational handle returned by `SlotMap` identifying a slot index and ABA-protection generation.
+public SlotHandle = struct {
+    ;;; Zero-based index inside the backing slot array.
+    .storage_index: U32 = 0
+    ;;; Generation counter incremented on every removal to detect stale handles.
+    .generation: U32 = 0
+}
+
+;;; Generational slot pool in region `R` storing values of type `T` with O(1) slot reuse and use-after-free detection.
+public SlotMap = fun R: Region, T: Type -> Type.
+    SlotT = struct {
+        .generation: U32 = 0
+        .alive: Bool = false
+        .value: T = undefined
+    }
+    SlotList = ArrayList R SlotT
+    FreeList = ArrayList R U32
+
+    newtype struct {
+        ;;; Contiguous backing array of generational slots.
+        .slots: SlotList = SlotList.empty
+        ;;; Stack of recycled slot indices available for O(1) reuse.
+        .freelist: FreeList = FreeList.empty
+    } with
+        ;;; Construct an empty `SlotMap` with no heap allocation.
+        init = fun () -> Self.
+            Self{
+                .slots = SlotList.empty
+                .freelist = FreeList.empty
+            }
+
+        ;;; Return the total number of backing slot entries (live and recycled).
+        len = fun self: ptr $R2 Self -> U32 with [/mem/Read R2].
+            /refl/convert (self.slots.len ())
+
+        ;;; Release backing slot and freelist allocations via ambient `/mem/Alloc R`.
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, Alloc R].
+                self.slots.deinit ()
+                self.freelist.deinit ()
+
+        ;;; Reserve an unused slot index (up to optional `max_cap`) without yet marking it live.
+        reserveSlot = fun self: ptr $R2 Self, max_cap: opt U32 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
+                when self.freelist.pop () is val reused.
+                    return reused
+                idx: U32 = /refl/convert (self.slots.len ())
+                when max_cap is val limit.
+                    /ctrl/assert 'OutOfMemory (idx < limit). "SlotMap reached maximum capacity"
+                self.slots.append {
+                    .generation = 0
+                    .alive = false
+                    .value = undefined
+                }
+                idx
+
+        ;;; Return a previously reserved but uncommitted slot index back to the freelist.
+        releaseUnusedSlot = fun self: ptr $R2 Self, idx: U32 -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
+                self.freelist.append idx
+
+        ;;; Populate a reserved slot `idx` with `value`, mark it live, and return its `SlotHandle`.
+        commitSlot = fun self: ptr $R2 Self, idx: U32, value: T -> SlotHandle
+            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+                slot_ptr = @self.slots[idx]
+                gen = slot_ptr.generation
+                slot_ptr.* <- {
+                    .generation = gen
+                    .alive = true
+                    .value = value
+                }
+                SlotHandle{
+                    .storage_index = idx
+                    .generation = gen
+                }
+
+        ;;; Insert `value` into a free or newly appended slot and return its `SlotHandle`.
+        insert = fun self: ptr $R2 Self, value: T -> SlotHandle
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
+                idx = self.reserveSlot null
+                self.commitSlot idx value
+
+        ;;; Borrow a pointer to the live value at `(idx, gen)`, unwinding `'UseAfterFree` if stale.
+        getPtr = fun self: ptr $R2 Self, idx: U32, gen: U32 -> ptr R T
+            with [/mem/Read R2, /mem/Read R, /ctrl/Err].
+                /ctrl/assert 'UseAfterFree (idx < self.slots.len ()). "handle index out of bounds"
+                slot_ptr = @self.slots[idx]
+                /ctrl/assert 'UseAfterFree (slot_ptr.alive and slot_ptr.generation == gen). "stale or freed handle"
+                @slot_ptr.value
+
+        ;;; Read a copy of the live value at `(idx, gen)`, unwinding `'UseAfterFree` if stale.
+        get = fun self: ptr $R2 Self, idx: U32, gen: U32 -> T
+            with [/mem/Read R2, /mem/Read R, /ctrl/Err].
+                (self.getPtr idx gen).*
+
+        ;;; Remove and return the live value at `(idx, gen)`, incrementing its generation for ABA safety.
+        remove = fun self: ptr $R2 Self, idx: U32, gen: U32 -> T
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
+                /ctrl/assert 'UseAfterFree (idx < self.slots.len ()). "handle index out of bounds"
+                slot_ptr = @self.slots[idx]
+                /ctrl/assert 'UseAfterFree (slot_ptr.alive and slot_ptr.generation == gen). "stale or freed handle"
+                out = slot_ptr.value
+                slot_ptr.* <- {
+                    .generation = slot_ptr.generation + 1
+                    .alive = false
+                    .value = undefined
+                }
+                self.freelist.append idx
+                out
 
 ;;; Open-addressing hash map with explicit custom `hashKey` and `eqlKey` callbacks.
 ;;;
