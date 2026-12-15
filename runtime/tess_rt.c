@@ -3682,14 +3682,21 @@ static TESS_UNUSED HANDLE tess_rt_win_open_redirect(const char* path) {
     memset(&sa, 0, sizeof(sa));
     sa.nLength = (DWORD)sizeof(sa);
     sa.bInheritHandle = TRUE;
-    return CreateFileA(
-        path,
-        GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        &sa,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        HANDLE h = CreateFileA(
+            path,
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &sa,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL);
+        if (h != INVALID_HANDLE_VALUE) return h;
+        DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) break;
+        Sleep(5u);
+    }
+    return INVALID_HANDLE_VALUE;
 }
 
 static TESS_UNUSED int32_t tess_rt_win_spawn_impl(
