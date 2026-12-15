@@ -16,17 +16,38 @@
  * Freestanding Memory & String Primitives
  * ========================================================================= */
 
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint64_t __attribute__((__may_alias__)) tess_alias_u64;
+#endif
+
 void* memcpy(void* dst, const void* src, size_t n) {
     uint8_t* d = (uint8_t*)dst;
     const uint8_t* s = (const uint8_t*)src;
-    while (n >= 8u) {
-        uint64_t w = 0;
-        for (size_t k = 0; k < 8u; k++) ((uint8_t*)&w)[k] = s[k];
-        for (size_t k = 0; k < 8u; k++) d[k] = ((const uint8_t*)&w)[k];
-        d += 8u;
-        s += 8u;
-        n -= 8u;
+#if defined(__GNUC__) || defined(__clang__)
+    if (n >= 16u && (((uintptr_t)d ^ (uintptr_t)s) & 7u) == 0u) {
+        while (((uintptr_t)d & 7u) != 0u) {
+            *d++ = *s++;
+            n--;
+        }
+        tess_alias_u64* dw = (tess_alias_u64*)d;
+        const tess_alias_u64* sw = (const tess_alias_u64*)s;
+        while (n >= 32u) {
+            dw[0] = sw[0];
+            dw[1] = sw[1];
+            dw[2] = sw[2];
+            dw[3] = sw[3];
+            dw += 4;
+            sw += 4;
+            n -= 32u;
+        }
+        while (n >= 8u) {
+            *dw++ = *sw++;
+            n -= 8u;
+        }
+        d = (uint8_t*)dw;
+        s = (const uint8_t*)sw;
     }
+#endif
     while (n--) *d++ = *s++;
     return dst;
 }
@@ -36,10 +57,42 @@ void* memmove(void* dst, const void* src, size_t n) {
     const uint8_t* s = (const uint8_t*)src;
     if (d == s || n == 0u) return dst;
     if (d < s) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (n >= 16u && (((uintptr_t)d ^ (uintptr_t)s) & 7u) == 0u) {
+            while (((uintptr_t)d & 7u) != 0u) {
+                *d++ = *s++;
+                n--;
+            }
+            tess_alias_u64* dw = (tess_alias_u64*)d;
+            const tess_alias_u64* sw = (const tess_alias_u64*)s;
+            while (n >= 8u) {
+                *dw++ = *sw++;
+                n -= 8u;
+            }
+            d = (uint8_t*)dw;
+            s = (const uint8_t*)sw;
+        }
+#endif
         while (n--) *d++ = *s++;
     } else {
         d += n;
         s += n;
+#if defined(__GNUC__) || defined(__clang__)
+        if (n >= 16u && (((uintptr_t)d ^ (uintptr_t)s) & 7u) == 0u) {
+            while (((uintptr_t)d & 7u) != 0u) {
+                *--d = *--s;
+                n--;
+            }
+            tess_alias_u64* dw = (tess_alias_u64*)d;
+            const tess_alias_u64* sw = (const tess_alias_u64*)s;
+            while (n >= 8u) {
+                *--dw = *--sw;
+                n -= 8u;
+            }
+            d = (uint8_t*)dw;
+            s = (const uint8_t*)sw;
+        }
+#endif
         while (n--) *--d = *--s;
     }
     return dst;
@@ -48,6 +101,29 @@ void* memmove(void* dst, const void* src, size_t n) {
 void* memset(void* dst, int c, size_t n) {
     uint8_t* d = (uint8_t*)dst;
     uint8_t v = (uint8_t)c;
+#if defined(__GNUC__) || defined(__clang__)
+    if (n >= 16u) {
+        while (((uintptr_t)d & 7u) != 0u) {
+            *d++ = v;
+            n--;
+        }
+        uint64_t w = (uint64_t)v * 0x0101010101010101ULL;
+        tess_alias_u64* dw = (tess_alias_u64*)d;
+        while (n >= 32u) {
+            dw[0] = w;
+            dw[1] = w;
+            dw[2] = w;
+            dw[3] = w;
+            dw += 4;
+            n -= 32u;
+        }
+        while (n >= 8u) {
+            *dw++ = w;
+            n -= 8u;
+        }
+        d = (uint8_t*)dw;
+    }
+#endif
     while (n--) *d++ = v;
     return dst;
 }
@@ -2754,6 +2830,7 @@ typedef TESS_DWORD (__stdcall *TESS_THREAD_FN)(TESS_LPVOID);
 #define TESS_FILE_ATTRIBUTE_DIRECTORY 0x10u
 #define TESS_FILE_ATTRIBUTE_NORMAL    0x80u
 #define TESS_FILE_ATTRIBUTE_REPARSE_POINT 0x400u
+#define TESS_FILE_FLAG_BACKUP_SEMANTICS   0x02000000u
 #define TESS_GENERIC_READ  0x80000000u
 #define TESS_GENERIC_WRITE 0x40000000u
 #define TESS_FILE_SHARE_READ   0x1u
@@ -2906,6 +2983,7 @@ TESS_WINAPI TESS_BOOL __stdcall RemoveDirectoryA(TESS_LPCSTR);
 TESS_WINAPI TESS_BOOL __stdcall CreateDirectoryA(TESS_LPCSTR, tess_win_sec_attr_t*);
 TESS_WINAPI TESS_DWORD __stdcall GetCurrentDirectoryA(TESS_DWORD, TESS_LPSTR);
 TESS_WINAPI TESS_DWORD __stdcall GetFullPathNameA(TESS_LPCSTR, TESS_DWORD, TESS_LPSTR, TESS_LPSTR*);
+TESS_WINAPI TESS_DWORD __stdcall GetFinalPathNameByHandleA(TESS_HANDLE, TESS_LPSTR, TESS_DWORD, TESS_DWORD);
 TESS_WINAPI TESS_DWORD __stdcall GetModuleFileNameA(TESS_HMODULE, TESS_LPSTR, TESS_DWORD);
 TESS_WINAPI TESS_HANDLE __stdcall FindFirstFileA(TESS_LPCSTR, tess_win_find_data_a_t*);
 TESS_WINAPI TESS_BOOL __stdcall FindNextFileA(TESS_HANDLE, tess_win_find_data_a_t*);
@@ -3579,14 +3657,37 @@ TESS_RT_API int32_t tess_rt_fs_realpath(const uint8_t* path_ptr, size_t path_len
             cap *= 2u;
         }
     } else {
-        TESS_DWORD need = GetFullPathNameA(path, 0u, NULL, NULL);
-        if (need > 0u) {
-            char* buf = (char*)tess_rt_alloc((size_t)need + 1u);
-            if (buf) {
-                TESS_DWORD got = GetFullPathNameA(path, need, buf, NULL);
-                if (got > 0u && got < need) resolved = buf;
-                else tess_rt_free(buf);
+        TESS_HANDLE fh = CreateFileA(
+            path,
+            0u,
+            TESS_FILE_SHARE_READ | TESS_FILE_SHARE_WRITE | TESS_FILE_SHARE_DELETE,
+            NULL,
+            TESS_OPEN_EXISTING,
+            TESS_FILE_FLAG_BACKUP_SEMANTICS,
+            NULL
+        );
+        if (fh != TESS_INVALID_HANDLE_VALUE) {
+            TESS_DWORD need = GetFinalPathNameByHandleA(fh, NULL, 0u, 0u);
+            if (need > 0u) {
+                char* buf = (char*)tess_rt_alloc((size_t)need + 1u);
+                if (buf) {
+                    TESS_DWORD got = GetFinalPathNameByHandleA(fh, buf, need, 0u);
+                    if (got > 0u && got < need) {
+                        if (got >= 8u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\' &&
+                            buf[4] == 'U' && buf[5] == 'N' && buf[6] == 'C' && buf[7] == '\\') {
+                            buf[0] = '\\';
+                            buf[1] = '\\';
+                            memmove(buf + 2, buf + 8, (size_t)(got - 8u) + 1u);
+                        } else if (got >= 4u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\') {
+                            memmove(buf, buf + 4, (size_t)(got - 4u) + 1u);
+                        }
+                        resolved = buf;
+                    } else {
+                        tess_rt_free(buf);
+                    }
+                }
             }
+            CloseHandle(fh);
         }
     }
     tess_rt_free(path);
@@ -3666,6 +3767,12 @@ TESS_RT_API int32_t tess_rt_fs_symlink(const uint8_t* target_ptr, size_t target_
     char* t = tess_nl_cstr(target_ptr, target_len);
     char* lp = tess_nl_cstr(link_ptr, link_len);
     if (!t || !lp) { tess_rt_free(t); tess_rt_free(lp); return 1; }
+    for (char* p = t; *p; p++) {
+        if (*p == '/') *p = '\\';
+    }
+    for (char* p = lp; *p; p++) {
+        if (*p == '/') *p = '\\';
+    }
     TESS_DWORD attr = GetFileAttributesA(t);
     TESS_DWORD flags = (attr != TESS_INVALID_FILE_ATTRIBUTES && (attr & TESS_FILE_ATTRIBUTE_DIRECTORY)) ? 0x1u : 0x0u;
     uint8_t ok = CreateSymbolicLinkA(lp, t, flags | 0x2u);

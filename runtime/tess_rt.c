@@ -38,6 +38,9 @@
 #include <sys/event.h>
 #endif
 #else
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <direct.h>
 #include <fcntl.h>
 #include <io.h>
@@ -2979,7 +2982,38 @@ TESS_RT_API int32_t tess_rt_fs_realpath(const uint8_t* path_ptr, size_t path_len
             cap *= 2u;
         }
     } else {
-        resolved = _fullpath(NULL, path, 0);
+        HANDLE fh = CreateFileA(
+            path,
+            0u,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            NULL
+        );
+        if (fh != INVALID_HANDLE_VALUE) {
+            DWORD need = GetFinalPathNameByHandleA(fh, NULL, 0u, 0u);
+            if (need > 0u) {
+                char* buf = (char*)malloc((size_t)need + 1u);
+                if (buf) {
+                    DWORD got = GetFinalPathNameByHandleA(fh, buf, need, 0u);
+                    if (got > 0u && got < need) {
+                        if (got >= 8u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\' &&
+                            buf[4] == 'U' && buf[5] == 'N' && buf[6] == 'C' && buf[7] == '\\') {
+                            buf[0] = '\\';
+                            buf[1] = '\\';
+                            memmove(buf + 2, buf + 8, (size_t)(got - 8u) + 1u);
+                        } else if (got >= 4u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\') {
+                            memmove(buf, buf + 4, (size_t)(got - 4u) + 1u);
+                        }
+                        resolved = buf;
+                    } else {
+                        free(buf);
+                    }
+                }
+            }
+            CloseHandle(fh);
+        }
     }
 #endif
     free(path);
@@ -3137,6 +3171,12 @@ TESS_RT_API int32_t tess_rt_fs_symlink(const uint8_t* target_ptr, size_t target_
         free(t);
         free(lp);
         return 1;
+    }
+    for (char* p = t; *p; p++) {
+        if (*p == '/') *p = '\\';
+    }
+    for (char* p = lp; *p; p++) {
+        if (*p == '/') *p = '\\';
     }
     DWORD attr = GetFileAttributesA(t);
     DWORD flags = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) ? 0x1u : 0x0u;

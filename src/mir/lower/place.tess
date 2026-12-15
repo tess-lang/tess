@@ -2,8 +2,10 @@
 
 ids = ~/core/ids
 sp = ~/core/span
+tgt = ~/core/target
 iop = ~/ir/op
 tm = ~/ir/term
+tir = ~/ir/intern
 sem = ~/sema/tc/sem
 tc = ~/sema/tc/tc
 mids = ../ids
@@ -1245,6 +1247,183 @@ public emitBoundsCheckGt = fun
     fc.fb.setRegion saved
     _ = fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = oob, .then_region = trap_reg, .hint = .unlikely })
 
+private placeTargetType = fun place: lctx/PlaceTarget -> mids/MirTypeId.
+    match place.
+        .stack_slot ss => ss.ty
+        .wasm_global wg => wg.ty
+        .mem_ptr mp => mp.ty
+        .bitfield bf => bf.ty
+
+private readLoweredPlace = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    place: lctx/PlaceTarget
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    match place.
+        .stack_slot ss => do
+            ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = ss.ty }
+            ap = fc.fb.emit ptr_ty span (.slot_addr ss.slot)
+            fc.fb.emit ss.ty span (.load minst/LoadData{
+                .ptr_val = ap
+                .memory = lo.mb.default_memory
+                .alignment = (lo.mb.getType ss.ty).layout.align
+            })
+        .wasm_global wg => fc.fb.emit wg.ty span (.global_get wg.global)
+        .mem_ptr mp => fc.fb.emit mp.ty span (.load minst/LoadData{
+            .ptr_val = mp.ptr_inst
+            .memory = mp.memory
+            .alignment = mp.alignment
+        })
+        .bitfield _ => lctx/fail lo span "cannot read bitfield via read_place"
+
+private isPromotableConstElemType = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    ty: mids/MirTypeId
+    depth: U32
+-> Bool with [/mem/Read Rl, /mem/Read Rm].
+    when depth > 8. return false
+    e = lo.mb.getType ty
+    match e.kind.
+        .int_ty _ | .float_ty _ | .bool_ty | .unit | .enum_ty _ => true
+        .array_ty a => a.sentinel == null and isPromotableConstElemType lo a.elem (depth + 1)
+        _ => false
+
+private isPureConstTerm = fun
+    p: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner $Rdb)
+    term: ids/TermId
+    depth: U32
+-> Bool with [/mem/Read Rp, /mem/Read Rd, /mem/Read Ri, /mem/Read Rdb].
+    when depth > 16. return false
+    match p.getNode term.
+        .undef | .bool_val _ | .int_val _ | .float_val _ => true
+        .builtin b => b == .unit
+        .array rng => do
+            xs = p.getArgs rng
+            i = local USize 0
+            while i < xs.len.
+                unless isPureConstTerm p interner xs[i] (depth + 1). return false
+                i <- i + 1
+            true
+        .app _ => do
+            when p.asBuiltinApp term is val ba.
+                when ba.builtin == .enumerant and ba.args.len == 1.
+                    return p.asIdent ba.args[0] != null
+            when p.asOpApp term is val oa.
+                when oa.op == .convert and oa.args.len == 2.
+                    return isPureConstTerm p interner oa.args[1] (depth + 1)
+                when oa.op == .construct and oa.args.len == 2.
+                    when lctx/asArray p oa.args[1] is val xs.
+                        i = local USize 0
+                        while i < xs.len.
+                            unless isPureConstTerm p interner xs[i] (depth + 1). return false
+                            i <- i + 1
+                        return true
+            false
+        _ => false
+
+private ConstArrayGlobal = struct {
+    .gid: mids/GlobalId = mids/GlobalId.invalid
+    .arr_ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .elem_ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .len: U64 = 0
+    .stride_bytes: U64 = 0
+    .align: iop/Alignment = iop/Alignment.one
+}
+
+private tryPromoteConstArrayGlobal = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    target_term: ids/TermId
+    span: sp/Span
+-> opt ConstArrayGlobal with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    when tgt/isSpirv lo.mb.target. return null
+    p = lctx/poolPtr lo
+    interner = lctx/internerPtr lo
+
+    t = local target_term
+    steps = local U32 0
+    while steps < 8.
+        steps <- steps + 1
+        when p.asVar t is val vd.
+            match lookupBinding fc vd.
+                val (.comptime_val cv) => do
+                    t <- cv
+                    continue
+                val _ => return null
+                null => do
+                    ev = tc/whnf lo.tc fc.sem_env fc.depth t
+                    when ev == t. return null
+                    t <- ev
+                    continue
+        break
+
+    arr_ty_opt : opt mids/MirTypeId = local null
+    xs_opt : opt (ptr Rd slice ids/TermId) = local null
+    when p.asOpApp t is val oa.
+        when oa.op == .construct and oa.args.len == 2.
+            when lctx/asArray p oa.args[1] is val xs, xs.len > 0.
+                when lty/tryLowerType lo fc.sem_env fc.depth oa.args[0] span is val tid.
+                    arr_ty_opt <- tid
+                    xs_opt <- xs
+    when xs_opt == null.
+        when lctx/asArray p t is val xs, xs.len > 0.
+            core_ty = tc/typeofInCtx lo.tc fc.sem_env @fc.type_ctx fc.depth t
+            when lty/tryLowerType lo fc.sem_env fc.depth core_ty span is val tid.
+                arr_ty_opt <- tid
+                xs_opt <- xs
+
+    arr_ty = arr_ty_opt orelse return null
+    xs = xs_opt orelse return null
+    arr_entry = lo.mb.getType arr_ty
+    arr = match arr_entry.kind.
+        .array_ty a => a
+        _ => return null
+    when arr.sentinel != null or arr.len != U64 xs.len. return null
+    unless isPromotableConstElemType lo arr.elem 0. return null
+
+    ;; Verify every element is a pure compile-time constant before committing to constant lowering
+    ;; so we never emit speculative diagnostics or evaluate runtime expressions.
+    ci = local USize 0
+    while ci < xs.len.
+        unless isPureConstTerm p interner xs[ci] 0. return null
+        ci <- ci + 1
+
+    cache_key = (U64 (arr_ty.raw ()) bshl 32) bor U64 (t.raw ())
+    gid = match lo.const_arr_globals.get cache_key.
+        val existing => existing
+        null => do
+            elems = local (/mem/ArrayList Re mids/ConstId).empty
+            defer elems.deinit ()
+            ei = local USize 0
+            while ei < xs.len.
+                elems.append (lty/lowerConstValueTyped lo fc.sem_env fc.depth xs[ei] arr.elem span)
+                ei <- ei + 1
+            arr_cid = lo.mb.addConstAggregate (elems.slice ())
+            gnm = interner.intern "__const_arr"
+            new_gid = lo.mb.addGlobal mmod/MirGlobal{
+                .name = gnm
+                .visibility = .private
+                .ty = arr_ty
+                .memory = lo.mb.default_memory
+                .mutable = false
+                .storage = .static_memory_slot
+                .init = .const_val arr_cid
+                .span = span
+            }
+            lo.const_arr_globals.put cache_key new_gid
+            new_gid
+
+    ConstArrayGlobal{
+        .gid = gid
+        .arr_ty = arr_ty
+        .elem_ty = arr.elem
+        .len = arr.len
+        .stride_bytes = arr.stride_bytes
+        .align = arr_entry.layout.align
+    }
+
 public lowerSelectMember = fun
     lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
     fc: ptr Re (lctx/FnCtx Rm Re)
@@ -1271,8 +1450,113 @@ public lowerSelectMember = fun
         when not still_sel and folded != full_app.
             return h.lower_expr lo fc folded expected_ty span
 
-    ;; auto-deref field load: `(deref ptr).field`
+    read_place_inst : opt mids/InstId = local null
+
+    ;; auto-deref field load: `(deref ptr).field`, and zero-copy projection on `(read_place place).field`
     when p.asOpApp target_term is val ta.
+        when ta.op == .read_place and ta.args.len == 1.
+            pl = lowerPlace lo fc ta.args[0] span
+            pl_ty = placeTargetType pl
+            pl_e = lo.mb.getType pl_ty
+            unless pl is .bitfield _.
+                when pl_e.kind is .struct_ty st.
+                    when findStructField lo st key_term is val found.
+                        ai = materializePlacePtr lo fc pl span
+                        if st.kind == .bitpacked.
+                            fe = lo.mb.getType found.field.ty
+                            f_signed = mty/entryIsSignedInt fe or (match fe.kind.
+                                .enum_ty en => match en.backing_int.
+                                    val bi => mty/entryIsSignedInt (lo.mb.getType bi)
+                                    null => false
+                                _ => false)
+                            return fc.fb.emit found.field.ty span (.load_bits minst/LoadBitsData{
+                                .ptr_val = ai.ptr_inst
+                                .memory = ai.memory
+                                .bit_offset = found.field.bit_offset
+                                .bit_size = /instr/castWrap U16 fe.layout.size_bits
+                                .signed = f_signed
+                            })
+                        else
+                            byte_off = /instr/castWrap U32 (found.field.bit_offset / 8)
+                            eff_al = if byte_off == 0. ai.alignment else indexedElemAlign ai.alignment (U64 byte_off)
+                            fnat = (lo.mb.getType found.field.ty).layout.align
+                            al_ov : opt iop/Alignment = if eff_al != fnat. eff_al else null
+                            fptr_ty = lo.mb.types.internPtr mty/PtrType{
+                                .memory = ai.memory
+                                .pointee = found.field.ty
+                                .align_override = al_ov
+                            }
+                            fptr = fc.fb.emit fptr_ty span (.ptr_offset minst/PtrOffsetData{
+                                .base = ai.ptr_inst
+                                .memory = ai.memory
+                                .byte_offset = byte_off
+                            })
+                            return fc.fb.emit found.field.ty span (.load minst/LoadData{
+                                .ptr_val = fptr
+                                .memory = ai.memory
+                                .alignment = eff_al
+                            })
+
+                when pl_e.kind is .union_ty ut, ut.tag_ty == null.
+                    when p.asIdent key_term is val vnm.
+                        uvs = lo.mb.types.union_variants.getSlice ut.variants
+                        vi = local USize 0
+                        while vi < uvs.len.
+                            when uvs[vi].name == vnm.
+                                ai = materializePlacePtr lo fc pl span
+                                v_ty = uvs[vi].ty
+                                vnat = (lo.mb.getType v_ty).layout.align
+                                eff_al = ai.alignment.min vnat
+                                al_ov : opt iop/Alignment = if eff_al != vnat. eff_al else null
+                                vptr_ty = lo.mb.types.internPtr mty/PtrType{
+                                    .memory = ai.memory
+                                    .pointee = v_ty
+                                    .align_override = al_ov
+                                }
+                                vptr = fc.fb.emit vptr_ty span (.ptr_offset minst/PtrOffsetData{
+                                    .base = ai.ptr_inst
+                                    .memory = ai.memory
+                                    .byte_offset = 0
+                                })
+                                return fc.fb.emit v_ty span (.load minst/LoadData{
+                                    .ptr_val = vptr
+                                    .memory = ai.memory
+                                    .alignment = eff_al
+                                })
+                            vi <- vi + 1
+
+                when pl_e.kind is .array_ty arr.
+                    when p.asInt key_term is val ki.
+                        ai = materializePlacePtr lo fc pl span
+                        idx_inst = emitIntConst lo fc ki lo.mb.usize_ty span
+                        stat_safe = ki >= 0 and (if arr.sentinel != null. ki <= I256 arr.len else ki < I256 arr.len)
+                        unless stat_safe.
+                            len_inst = emitIntConst lo fc (I256 arr.len) lo.mb.usize_ty span
+                            if arr.sentinel != null. emitBoundsCheckGt lo fc idx_inst len_inst span
+                            else emitBoundsCheckGe lo fc idx_inst len_inst span
+                        eff_al = effectiveIndexedAlign lo ai.alignment arr.elem key_term
+                        enat = (lo.mb.getType arr.elem).layout.align
+                        al_ov : opt iop/Alignment = if eff_al != enat. eff_al else null
+                        ep_ty = lo.mb.types.internPtr mty/PtrType{ .memory = ai.memory, .pointee = arr.elem, .align_override = al_ov }
+                        ep = fc.fb.emit ep_ty span (.ptr_index minst/PtrIndexData{
+                            .base = ai.ptr_inst
+                            .index = idx_inst
+                            .memory = ai.memory
+                            .elem_stride_bytes = /instr/castWrap U32 arr.stride_bytes
+                        })
+                        return fc.fb.emit arr.elem span (.load minst/LoadData{ .ptr_val = ep, .memory = ai.memory, .alignment = eff_al })
+
+                when p.asIdent key_term is val kn, /str/eql (interner.get kn) "len".
+                    len_ty = match expected_ty.
+                        val et => if mty/entryIsInt (lo.mb.getType et). et else lo.mb.usize_ty
+                        null => lo.mb.usize_ty
+                    match pl_e.kind.
+                        .array_ty arr => return emitIntConst lo fc (I256 arr.len) len_ty span
+                        .vec_ty vc => return emitIntConst lo fc (I256 vc.len) len_ty span
+                        _ => ()
+
+            read_place_inst <- readLoweredPlace lo fc pl span
+
         when ta.op == .deref and ta.args.len == 1.
             ptr_inst = h.lower_expr lo fc ta.args[0] null span
             ptr_e = lo.mb.getType fc.fb.insts[ptr_inst.toUSize ()].ty
@@ -1345,7 +1629,7 @@ public lowerSelectMember = fun
                                 })
                             vi <- vi + 1
 
-    target_inst = h.lower_expr lo fc target_term null span
+    target_inst = read_place_inst orelse h.lower_expr lo fc target_term null span
     target_e = lo.mb.getType fc.fb.insts[target_inst.toUSize ()].ty
 
     when target_e.kind is .struct_ty st.
@@ -1440,7 +1724,9 @@ public lowerSelectExpr = fun
                     when iv < 0 or iv >= I256 ps.len. lctx/fail lo span "pack index out of bounds"
                     return (emitRuntimeBindingValue lo fc ps[/instr/castWrap USize iv] span).inst
 
-    ;; Direct indexing of a GPU runtime-array global (`shared 'Storage (buffer T)`)
+    read_place_inst : opt mids/InstId = local null
+
+    ;; Direct zero-copy indexing of addressable places (GPU runtime-array globals & local/memory arrays)
     when p.asOpApp target_term is val ta.
         when ta.op == .read_place and ta.args.len == 1.
             pl = lowerPlace lo fc ta.args[0] span
@@ -1464,7 +1750,59 @@ public lowerSelectExpr = fun
                         })
                         return fc.fb.emit buf.elem span (.load minst/LoadData{ .ptr_val = ep, .memory = buf.memory, .alignment = eff_al })
 
-    target_inst = h.lower_expr lo fc target_term null span
+            unless pl is .bitfield _.
+                pl_ty = placeTargetType pl
+                when (lo.mb.getType pl_ty).kind is .array_ty arr.
+                    ai = materializePlacePtr lo fc pl span
+                    raw_idx = h.lower_expr lo fc idx_term null span
+                    idx_inst = coerceInst lo fc raw_idx lo.mb.usize_ty span
+                    stat_safe = match p.asInt idx_term.
+                        val ki => ki >= 0 and (if arr.sentinel != null. ki <= I256 arr.len else ki < I256 arr.len)
+                        null => false
+                    unless stat_safe.
+                        len_inst = emitIntConst lo fc (I256 arr.len) lo.mb.usize_ty span
+                        if arr.sentinel != null. emitBoundsCheckGt lo fc idx_inst len_inst span
+                        else emitBoundsCheckGe lo fc idx_inst len_inst span
+                    eff_al = effectiveIndexedAlign lo ai.alignment arr.elem idx_term
+                    enat = (lo.mb.getType arr.elem).layout.align
+                    al_ov : opt iop/Alignment = if eff_al != enat. eff_al else null
+                    ep_ty = lo.mb.types.internPtr mty/PtrType{ .memory = ai.memory, .pointee = arr.elem, .align_override = al_ov }
+                    ep = fc.fb.emit ep_ty span (.ptr_index minst/PtrIndexData{
+                        .base = ai.ptr_inst
+                        .index = idx_inst
+                        .memory = ai.memory
+                        .elem_stride_bytes = /instr/castWrap U32 arr.stride_bytes
+                    })
+                    return fc.fb.emit arr.elem span (.load minst/LoadData{ .ptr_val = ep, .memory = ai.memory, .alignment = eff_al })
+
+            read_place_inst <- readLoweredPlace lo fc pl span
+
+    ;; Promote compile-time constant arrays indexed dynamically into deduplicated immutable `.rodata` globals
+    when read_place_inst == null.
+        when tryPromoteConstArrayGlobal lo fc target_term span is val cg.
+            g_ptr_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = cg.arr_ty }
+            base_ptr = fc.fb.emit g_ptr_ty span (.global_addr cg.gid)
+            raw_idx = h.lower_expr lo fc idx_term null span
+            idx_inst = coerceInst lo fc raw_idx lo.mb.usize_ty span
+            stat_safe = match p.asInt idx_term.
+                val ki => ki >= 0 and ki < I256 cg.len
+                null => false
+            unless stat_safe.
+                len_inst = emitIntConst lo fc (I256 cg.len) lo.mb.usize_ty span
+                emitBoundsCheckGe lo fc idx_inst len_inst span
+            eff_al = effectiveIndexedAlign lo cg.align cg.elem_ty idx_term
+            enat = (lo.mb.getType cg.elem_ty).layout.align
+            al_ov : opt iop/Alignment = if eff_al != enat. eff_al else null
+            ep_ty = lo.mb.types.internPtr mty/PtrType{ .memory = lo.mb.default_memory, .pointee = cg.elem_ty, .align_override = al_ov }
+            ep = fc.fb.emit ep_ty span (.ptr_index minst/PtrIndexData{
+                .base = base_ptr
+                .index = idx_inst
+                .memory = lo.mb.default_memory
+                .elem_stride_bytes = /instr/castWrap U32 cg.stride_bytes
+            })
+            return fc.fb.emit cg.elem_ty span (.load minst/LoadData{ .ptr_val = ep, .memory = lo.mb.default_memory, .alignment = eff_al })
+
+    target_inst = read_place_inst orelse h.lower_expr lo fc target_term null span
     target_tid = fc.fb.insts[target_inst.toUSize ()].ty
     target_e = lo.mb.getType target_tid
 
