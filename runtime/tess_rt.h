@@ -10,6 +10,16 @@
 #ifndef TESS_RT_H
 #define TESS_RT_H
 
+/* Work around a GCC IPA bit-value constant propagation (`-fipa-bit-cp`) wrong-code
+ * bug at `-O2`/`-O3` (observed in GCC 15.2.0): when propagating known bits across a
+ * `MAX_EXPR` pass-through jump function (e.g. `tess_qbe_ext_to_256` -> `loadLimbs`
+ * with `nbytes = max(src_bytes, 0)` where `src_bytes == 8`), GCC drops the `0x8` bit
+ * from the merged callee bitmask `{8, 16, 32}` (`mask = 0x...30`), falsely proving
+ * `nbytes` is a multiple of 16 and vectorizing `loadLimbs` into an OOB 32-byte load. */
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 7) && defined(__OPTIMIZE__)
+#pragma GCC optimize ("no-ipa-bit-cp")
+#endif
+
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #endif
