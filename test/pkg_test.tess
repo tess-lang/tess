@@ -1,0 +1,583 @@
+;;; Unit and end-to-end tests for hash-pinned `package.tess` dependencies,
+;;; canonical tree hashing (`pkg_hash`), `package.lock.tess`, `~/.tess/pkg/` cache,
+;;; vendoring, `--offline`, `--locked`, and local path overrides.
+
+dg = ~/core/diag
+db = ~/core/db
+proj = ~/core/project
+fmt = ~/text/format
+cli = ~/driver/cli
+ph = ~/driver/pkg_hash
+pkg = ~/driver/pkg
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private runCmdChecked = fun
+    R: Region
+    prog: ptr 'Constant slice U8
+    cwd_opt: opt ptr $Rc slice U8
+    args: ptr $Ra slice (ptr $Rs slice U8)
+-> /process/CapturedOutput R with [
+    /mem/Read Rc
+    /mem/Read Ra
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    cmd = local (/process/Command R).init prog
+    defer cmd.deinit ()
+    when cwd_opt is val cw. cmd.setCwd cw
+    i = local USize 0
+    while i < args.len.
+        cmd.arg args[i]
+        i <- i + 1
+    cmd.runCaptureExt ()
+
+private runTessWithHome = fun
+    R: Region
+    tess_bin: ptr $Rb slice U8
+    tess_home: ptr $Rh slice U8
+    std_root: ptr $Rst slice U8
+    cwd: ptr $Rc slice U8
+    args: ptr $Ra slice (ptr $Rs slice U8)
+-> /process/CapturedOutput R with [
+    /mem/Read Rb
+    /mem/Read Rh
+    /mem/Read Rst
+    /mem/Read Rc
+    /mem/Read Ra
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    cmd = local (/process/Command R).init tess_bin
+    defer cmd.deinit ()
+    cmd.setCwd cwd
+    cmd.setEnv "TESS_HOME" tess_home
+    cmd.setEnv "TESS_STDLIB_ROOT" std_root
+    cmd.unsetEnv "TESS_PKG_CACHE_DIR"
+    cmd.unsetEnv "TESS_OFFLINE"
+    i = local USize 0
+    while i < args.len.
+        cmd.arg args[i]
+        i <- i + 1
+    cmd.runCaptureExt ()
+
+test pkg_hash_deterministic_and_safety = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                base = "/tmp/tess_pkg_hash_unit_test"
+                _ = (/fs/removeTree 'C base) catch false
+                /fs/mkdir 'C base
+                defer _ = (/fs/removeTree 'C base) catch false
+
+                dir_a = "/tmp/tess_pkg_hash_unit_test/a"
+                dir_b = "/tmp/tess_pkg_hash_unit_test/b"
+                /fs/mkdir 'C "/tmp/tess_pkg_hash_unit_test/a/src"
+                /fs/mkdir 'C "/tmp/tess_pkg_hash_unit_test/b/src"
+
+                ;; Create files in opposite orders in `a` vs `b`
+                /fs/writeBytes 'C "/tmp/tess_pkg_hash_unit_test/a/package.tess" "{ .name = \"demo\" }\n"
+                /fs/writeBytes 'C "/tmp/tess_pkg_hash_unit_test/a/src/lib.tess" "public x : I32 = 42\n"
+
+                /fs/writeBytes 'C "/tmp/tess_pkg_hash_unit_test/b/src/lib.tess" "public x : I32 = 42\n"
+                /fs/writeBytes 'C "/tmp/tess_pkg_hash_unit_test/b/package.tess" "{ .name = \"demo\" }\n"
+
+                ;; Add ignored VCS/build dirs to `b` — must not affect canonical tree hash
+                /fs/mkdir 'C "/tmp/tess_pkg_hash_unit_test/b/.git"
+                /fs/writeBytes 'C "/tmp/tess_pkg_hash_unit_test/b/.git/HEAD" "ref: refs/heads/main\n"
+                /fs/mkdir 'C "/tmp/tess_pkg_hash_unit_test/b/.tess-cache"
+                /fs/writeBytes 'C "/tmp/tess_pkg_hash_unit_test/b/.tess-cache/junk" "ignored"
+                /fs/mkdir 'C "/tmp/tess_pkg_hash_unit_test/b/tess-out"
+                /fs/writeBytes 'C "/tmp/tess_pkg_hash_unit_test/b/tess-out/bin" "ignored"
+
+                ha = local ph/hashPackageTree 'C dir_a
+                defer ha.deinit ()
+                hb = local ph/hashPackageTree 'C dir_b
+                defer hb.deinit ()
+                /testing/expect. ph/isValidHashStr (ha.slice ())
+                /testing/expectEqualStrings (ha.slice ()) (hb.slice ())
+                /testing/expect. ph/verifyPackageTree 'C dir_a (ha.slice ())
+
+                ;; Mutating a source file changes the hash
+                /fs/writeBytes 'C "/tmp/tess_pkg_hash_unit_test/b/src/lib.tess" "public x : I32 = 99\n"
+                hc = local ph/hashPackageTree 'C dir_b
+                defer hc.deinit ()
+                /testing/expect. not /str/eql (ha.slice ()) (hc.slice ())
+                /testing/expect. not ph/verifyPackageTree 'C dir_b (ha.slice ())
+
+                ;; Single-file SHA-256
+                fh = local ph/hashFileSha256 'C "/tmp/tess_pkg_hash_unit_test/a/package.tess"
+                defer fh.deinit ()
+                /testing/expect. ph/isValidHashStr (fh.slice ())
+
+                ;; Archive traversal validation
+                /testing/expect. ph/isSafeArchiveEntry "pkg-1.0/src/lib.tess"
+                /testing/expect. not ph/isSafeArchiveEntry "../escape.tess"
+                /testing/expect. not ph/isSafeArchiveEntry "foo/../../escape.tess"
+                /testing/expect. not ph/isSafeArchiveEntry "/etc/passwd"
+                /testing/expect. not ph/isSafeArchiveEntry "C:\\Windows\\win.ini"
+
+                ;; Escaping symlink is rejected
+                /fs/writeBytes 'C "/tmp/tess_pkg_hash_unit_test/outside.txt" "secret"
+                /fs/symlink "/tmp/tess_pkg_hash_unit_test/outside.txt" "/tmp/tess_pkg_hash_unit_test/a/escape_link"
+                sym_ok = local true
+                (do
+                    bad_h = local ph/hashPackageTree 'C dir_a
+                    bad_h.deinit ()) catch do
+                        sym_ok <- false
+                /testing/expect. not sym_ok
+
+test manifest_remote_schema_overrides_and_conflicts = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                base = "/tmp/tess_pkg_schema_unit_test"
+                _ = (/fs/removeTree 'C base) catch false
+                /fs/mkdir 'C base
+                defer _ = (/fs/removeTree 'C base) catch false
+
+                ;; Valid hash helper
+                h_ok = "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                h_b = "sha256-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                /testing/expect. proj/isValidPackageHash h_ok
+                /testing/expect. not proj/isValidPackageHash "sha256-short"
+                /testing/expect. not proj/isValidPackageHash "md5-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+                ;; Local override + cached remote dep resolution via `LoadOptions`
+                cache_dir = "/tmp/tess_pkg_schema_unit_test/cache"
+                cache_pkg = "/tmp/tess_pkg_schema_unit_test/cache/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                /fs/mkdir 'C "/tmp/tess_pkg_schema_unit_test/cache/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/src"
+                /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/cache/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/package.tess" "{ .name = \"rem_a\", .src = \"src\" }\n"
+                /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/cache/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/src/lib.tess" "public v : I32 = 7\n"
+
+                /fs/mkdir 'C "/tmp/tess_pkg_schema_unit_test/local_ov/src"
+                /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/local_ov/package.tess" "{ .name = \"ov_pkg\", .src = \"src\" }\n"
+                /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/local_ov/src/lib.tess" "public k : I32 = 9\n"
+
+                /fs/mkdir 'C "/tmp/tess_pkg_schema_unit_test/app/src"
+                /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/app/package.tess"
+                    \\{
+                    \\    .name = "app"
+                    \\    .deps = {
+                    \\        .rem_a = {
+                    \\            .url = "https://example.com/rem_a.tar.gz"
+                    \\            .hash = "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    \\        }
+                    \\        .rem_b = {
+                    \\            .git = "https://example.com/rem_b.git"
+                    \\            .tag = "v1.0.0"
+                    \\            .hash = "sha256-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                    \\        }
+                    \\    }
+                    \\    .overrides = {
+                    \\        .rem_b = "../local_ov"
+                    \\    }
+                    \\}
+                    \\
+
+                db/runDiskLoader 'C. fun ().
+                    dlist = local (dg/DiagList 'C).empty
+                    defer dlist.deinit ()
+                    dg/collectDiags 'C @dlist. fun ().
+                        lo = local (proj/LoadOptions 'C){}
+                        defer lo.deinit ()
+                        lo.pkg_cache_dir.appendSlice cache_dir
+                        lo.has_pkg_cache_dir <- true
+                        lo.offline <- true
+                        man = local (proj/runOfflineDepFetcher 'C. fun ().
+                            proj/loadWithOptions 'C "/tmp/tess_pkg_schema_unit_test/app/package.tess" @lo)
+                        defer man.deinit ()
+                        /testing/expectEqual (USize 2) (man.deps.len ())
+                        ds = man.deps.slice ()
+                        /testing/expectEqualStrings "rem_a" (ds[0].name.slice ())
+                        /testing/expect ds[0].is_cached
+                        /testing/expectEqualStrings cache_pkg (ds[0].root_dir.slice ())
+                        /testing/expectEqualStrings "rem_b" (ds[1].name.slice ())
+                        /testing/expect ds[1].is_overridden
+                        /testing/expectEqualStrings "/tmp/tess_pkg_schema_unit_test/local_ov" (ds[1].root_dir.slice ())
+
+                        ;; Format lockfile and verify canonical `tess fmt` parity + round-trip parse
+                        lf_txt = local pkg/formatLockfile 'C @man
+                        defer lf_txt.deinit ()
+                        lf_fmt_opt : opt (/mem/ArrayList 'C U8) = (fmt/formatSource 'C "package.lock.tess" (lf_txt.slice ())) catch null
+                        lf_fmt = local lf_fmt_opt orelse /ctrl/fail 'FormatError "lockfile failed to format"
+                        defer lf_fmt.deinit ()
+                        /testing/expectEqualStrings (lf_fmt.slice ()) (lf_txt.slice ())
+                        /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/app/package.lock.tess" (lf_txt.slice ())
+                        lf = local proj/parseLockfile 'C "/tmp/tess_pkg_schema_unit_test/app/package.lock.tess"
+                        defer lf.deinit ()
+                        /testing/expectEqual (U32 1) lf.lock_version
+                        /testing/expectEqual (USize 1) (lf.entries.len ())
+                        match lf.find "rem_a".
+                            val ent => /testing/expectEqualStrings h_ok (ent.hash.slice ())
+                            null => /testing/expect false
+
+                        ;; Schema rejection: conflicting git + url, invalid hash, unsafe subdir
+                        /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/bad1.tess" "{ .deps = { .x = { .git = \"a\", .url = \"b\" } } }\n"
+                        bad1_failed = local false
+                        (do
+                            m1 = local proj/load 'C "/tmp/tess_pkg_schema_unit_test/bad1.tess"
+                            m1.deinit ()) catch do
+                                bad1_failed <- true
+                        /testing/expect bad1_failed
+
+                        /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/bad2.tess" "{ .deps = { .x = { .url = \"https://a/b.tar.gz\", .hash = \"not-a-hash\" } } }\n"
+                        bad2_failed = local false
+                        (do
+                            m2 = local proj/load 'C "/tmp/tess_pkg_schema_unit_test/bad2.tess"
+                            m2.deinit ()) catch do
+                                bad2_failed <- true
+                        /testing/expect bad2_failed
+
+                        /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/bad3.tess" "{ .deps = { .x = { .git = \"https://a/b.git\", .subdir = \"../escape\" } } }\n"
+                        bad3_failed = local false
+                        (do
+                            m3 = local proj/load 'C "/tmp/tess_pkg_schema_unit_test/bad3.tess"
+                            m3.deinit ()) catch do
+                                bad3_failed <- true
+                        /testing/expect bad3_failed
+
+                        ;; Diamond conflict detection (two deps pull different hashes for `shared_dep`)
+                        /fs/mkdir 'C "/tmp/tess_pkg_schema_unit_test/cache/sha256-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210/src"
+                        /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/cache/sha256-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210/package.tess" "{ .name = \"sh2\", .src = \"src\" }\n"
+                        /fs/mkdir 'C "/tmp/tess_pkg_schema_unit_test/p1"
+                        /fs/mkdir 'C "/tmp/tess_pkg_schema_unit_test/p2"
+                        /fs/mkdir 'C "/tmp/tess_pkg_schema_unit_test/conflict_root"
+                        /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/p1/package.tess" "{ .name = \"p1\", .deps = { .sh = { .url = \"https://ex/a.tar.gz\", .hash = \"sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" } } }\n"
+                        /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/p2/package.tess" "{ .name = \"p2\", .deps = { .sh = { .url = \"https://ex/b.tar.gz\", .hash = \"sha256-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\" } } }\n"
+                        /fs/writeBytes 'C "/tmp/tess_pkg_schema_unit_test/conflict_root/package.tess" "{ .name = \"root\", .deps = { .p1 = \"../p1\", .p2 = \"../p2\" } }\n"
+
+                        conflict_failed = local false
+                        (do
+                            mc = local (proj/runOfflineDepFetcher 'C. fun ().
+                                proj/loadWithOptions 'C "/tmp/tess_pkg_schema_unit_test/conflict_root/package.tess" @lo)
+                            mc.deinit ()) catch do
+                                conflict_failed <- true
+                        /testing/expect conflict_failed
+
+                        ;; Adding a root override resolves the conflict cleanly
+                        ov = local (proj/DepOverride 'C){}
+                        ov.name.appendSlice "sh"
+                        ov.path.appendSlice "/tmp/tess_pkg_schema_unit_test/local_ov"
+                        lo.overrides.append ov
+                        mc_ok = local (proj/runOfflineDepFetcher 'C. fun ().
+                            proj/loadWithOptions 'C "/tmp/tess_pkg_schema_unit_test/conflict_root/package.tess" @lo)
+                        defer mc_ok.deinit ()
+                        /testing/expectEqual (USize 3) (mc_ok.deps.len ())
+
+test cli_parse_pkg_commands_and_flags = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    /c/c_allocator.run. fun ().
+        ;; `tess pkg fetch https://example.com/a.tar.gz --subdir pkg --no-strip-prefix`
+        a1 = local (array 6 (ptr 'Constant slice U8)) [
+            "pkg"
+            "fetch"
+            "https://example.com/a.tar.gz"
+            "--subdir"
+            "pkg"
+            "--no-strip-prefix"
+        ]
+        r1 = local cli/parseArgsSlice 'C a1[0 ..< 6]
+        defer r1.deinit ()
+        /testing/expectEqual (I32 0) r1.exit_code
+        /testing/expect. r1.opts.cmd == .pkg
+        /testing/expect. r1.opts.pkg_subcmd == .fetch
+        /testing/expect r1.opts.pkg_no_strip_prefix
+        /testing/expectEqual (USize 1) (r1.opts.pkg_args.len ())
+        /testing/expectEqualStrings "https://example.com/a.tar.gz" r1.opts.pkg_args[0]
+        match r1.opts.pkg_subdir.
+            val s => /testing/expectEqualStrings "pkg" s
+            null => /testing/expect false
+
+        ;; `tess build --offline --locked --override-dep kit=../kit --vendor-dir ./v`
+        a2 = local (array 7 (ptr 'Constant slice U8)) [
+            "build"
+            "--offline"
+            "--locked"
+            "--override-dep"
+            "kit=../kit"
+            "--vendor-dir=./v"
+            "src/main.tess"
+        ]
+        r2 = local cli/parseArgsSlice 'C a2[0 ..< 7]
+        defer r2.deinit ()
+        /testing/expectEqual (I32 0) r2.exit_code
+        /testing/expect. r2.opts.cmd == .build
+        /testing/expect r2.opts.offline
+        /testing/expect r2.opts.locked
+        /testing/expectEqual (USize 1) (r2.opts.dep_overrides.len ())
+        /testing/expectEqualStrings "kit=../kit" r2.opts.dep_overrides[0]
+        match r2.opts.vendor_dir_flag.
+            val vd => /testing/expectEqualStrings "./v" vd
+            null => /testing/expect false
+
+        ;; `--rev` is rejected on `build`
+        a3 = local (array 3 (ptr 'Constant slice U8)) ["build", "--rev", "abc"]
+        r3 = local cli/parseArgsSlice 'C a3[0 ..< 3]
+        defer r3.deinit ()
+        /testing/expectEqual (I32 2) r3.exit_code
+
+test pkg_e2e_git_tarball_lockfile_vendor_offline_and_update = fun () -> () with [
+    /mem/ReadWrite 'C
+    /ctrl/Err
+    /host/Interop
+].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                (/process/hostProcess 'C).run. fun ().
+                    ;; Locate compiled tess binary (`tess-out/bin/tess-min` or `tess-out/bin/tess`)
+                    tess_bin_buf = local (OwnedStr 'C).empty
+                    defer tess_bin_buf.deinit ()
+                    cwd_raw = /fs/cwd 'C
+                    defer when cwd_raw.len > 0. /mem/free cwd_raw
+                    cand1 = local proj/resolveJoin 'C cwd_raw "tess-out/bin/tess-min"
+                    defer cand1.deinit ()
+                    cand2 = local proj/resolveJoin 'C cwd_raw "tess-out/bin/tess"
+                    defer cand2.deinit ()
+                    if /fs/exists 'C (cand1.slice ()).
+                        tess_bin_buf.appendSlice (cand1.slice ())
+                    else if /fs/exists 'C (cand2.slice ()).
+                        tess_bin_buf.appendSlice (cand2.slice ())
+                    else
+                        ;; Running outside `tess/` root without prebuilt binary; skip E2E subprocess portion.
+                        return
+                    tess_bin = tess_bin_buf.slice ()
+                    std_root = local proj/resolveJoin 'C cwd_raw "std"
+                    defer std_root.deinit ()
+
+                    base = "/tmp/tess_pkg_e2e_test"
+                    _ = (/fs/removeTree 'C base) catch false
+                    /fs/mkdir 'C base
+                    defer _ = (/fs/removeTree 'C base) catch false
+
+                    tess_home = "/tmp/tess_pkg_e2e_test/home"
+                    /fs/mkdir 'C tess_home
+
+                    ;; Create tarball package `tarlib` wrapped in a single top-level directory `tarlib-1.0.0/`
+                    /fs/mkdir 'C "/tmp/tess_pkg_e2e_test/src_tar/tarlib-1.0.0/src"
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/src_tar/tarlib-1.0.0/package.tess" "{ .name = \"tarlib\", .version = \"1.0.0\", .src = \"src\" }\n"
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/src_tar/tarlib-1.0.0/src/lib.tess" "public tarVal = fun () -> I32. 10\n"
+
+                    tar_args = local (array 5 (ptr 'Constant slice U8)) [
+                        "-czf"
+                        "/tmp/tess_pkg_e2e_test/tarlib.tar.gz"
+                        "-C"
+                        "/tmp/tess_pkg_e2e_test/src_tar"
+                        "tarlib-1.0.0"
+                    ]
+                    no_cwd : opt ptr 'Constant slice U8 = null
+                    c_tar = local runCmdChecked 'C "tar" no_cwd tar_args[0 ..< 5]
+                    defer c_tar.deinit ()
+                    /testing/expectEqual (I32 0) c_tar.exit_code
+
+                    ;; Compute expected tree hash and archive hash for `tarlib`
+                    tar_tree_hash = local ph/hashPackageTree 'C "/tmp/tess_pkg_e2e_test/src_tar/tarlib-1.0.0"
+                    defer tar_tree_hash.deinit ()
+                    tar_arch_hash = local ph/hashFileSha256 'C "/tmp/tess_pkg_e2e_test/tarlib.tar.gz"
+                    defer tar_arch_hash.deinit ()
+
+                    ;; Verify `tess pkg hash <dir>` matches `ph/hashPackageTree`
+                    h_args = local (array 3 (ptr 'Constant slice U8)) [
+                        "pkg"
+                        "hash"
+                        "/tmp/tess_pkg_e2e_test/src_tar/tarlib-1.0.0"
+                    ]
+                    c_hash = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) base h_args[0 ..< 3]
+                    defer c_hash.deinit ()
+                    /testing/expectEqual (I32 0) c_hash.exit_code
+                    /testing/expectEqualStrings (tar_tree_hash.slice ()) (/str/trim c_hash.stdout)
+
+                    ;; Verify ad-hoc `tess pkg fetch <url>` prints copy-pasteable `.deps` table with `.hash` and `.archive_hash`
+                    adhoc_args = local (array 3 (ptr 'Constant slice U8)) [
+                        "pkg"
+                        "fetch"
+                        "file:///tmp/tess_pkg_e2e_test/tarlib.tar.gz"
+                    ]
+                    c_adhoc = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) base adhoc_args[0 ..< 3]
+                    defer c_adhoc.deinit ()
+                    /testing/expectEqual (I32 0) c_adhoc.exit_code
+                    /testing/expect. /str/contains c_adhoc.stdout (tar_tree_hash.slice ())
+                    /testing/expect. /str/contains c_adhoc.stdout (tar_arch_hash.slice ())
+                    ;; Clear cache so subsequent offline-miss check starts from an empty cache
+                    _ = (/fs/removeTree 'C "/tmp/tess_pkg_e2e_test/home/pkg") catch false
+
+                    ;; Create local git repository `gitlib` with `.subdir = "pkgs/gitlib"` and transitive dep on `tarlib`
+                    repo_dir = "/tmp/tess_pkg_e2e_test/gitrepo"
+                    /fs/mkdir 'C "/tmp/tess_pkg_e2e_test/gitrepo/pkgs/gitlib/src"
+                    git_pkg_man = local (OwnedStr 'C).empty
+                    defer git_pkg_man.deinit ()
+                    git_pkg_man.appendSlice "{\n    .name = \"gitlib\"\n    .version = \"0.1.0\"\n    .src = \"src\"\n    .deps = {\n        .tarlib = {\n            .url = \"file:///tmp/tess_pkg_e2e_test/tarlib.tar.gz\"\n            .hash = \""
+                    git_pkg_man.appendSlice (tar_tree_hash.slice ())
+                    git_pkg_man.appendSlice "\"\n            .archive_hash = \""
+                    git_pkg_man.appendSlice (tar_arch_hash.slice ())
+                    git_pkg_man.appendSlice "\"\n        }\n    }\n}\n"
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/gitrepo/pkgs/gitlib/package.tess" (git_pkg_man.slice ())
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/gitrepo/pkgs/gitlib/src/lib.tess" "public gitVal = fun () -> I32. /tarlib/tarVal () + 32\n"
+
+                    g0 = local (array 4 (ptr 'Constant slice U8)) ["init", "-q", "-b", "main"]
+                    c_g0 = local runCmdChecked 'C "git" repo_dir g0[0 ..< 4]
+                    defer c_g0.deinit ()
+                    /testing/expectEqual (I32 0) c_g0.exit_code
+
+                    g1 = local (array 3 (ptr 'Constant slice U8)) ["config", "user.email", "test@tess-lang.dev"]
+                    c_g1 = local runCmdChecked 'C "git" repo_dir g1[0 ..< 3]
+                    defer c_g1.deinit ()
+                    g2 = local (array 3 (ptr 'Constant slice U8)) ["config", "user.name", "Tess Test"]
+                    c_g2 = local runCmdChecked 'C "git" repo_dir g2[0 ..< 3]
+                    defer c_g2.deinit ()
+                    g3 = local (array 2 (ptr 'Constant slice U8)) ["add", "."]
+                    c_g3 = local runCmdChecked 'C "git" repo_dir g3[0 ..< 2]
+                    defer c_g3.deinit ()
+                    g4 = local (array 4 (ptr 'Constant slice U8)) ["commit", "-q", "-m", "v1"]
+                    c_g4 = local runCmdChecked 'C "git" repo_dir g4[0 ..< 4]
+                    defer c_g4.deinit ()
+                    /testing/expectEqual (I32 0) c_g4.exit_code
+                    g5 = local (array 2 (ptr 'Constant slice U8)) ["tag", "v1.0.0"]
+                    c_g5 = local runCmdChecked 'C "git" repo_dir g5[0 ..< 2]
+                    defer c_g5.deinit ()
+
+                    git_v1_hash = local ph/hashPackageTree 'C "/tmp/tess_pkg_e2e_test/gitrepo/pkgs/gitlib"
+                    defer git_v1_hash.deinit ()
+
+                    ;; Consumer project `app` depending on `gitlib` (which transitively depends on `tarlib`) + direct diamond `tarlib`
+                    app_dir = "/tmp/tess_pkg_e2e_test/app"
+                    /fs/mkdir 'C "/tmp/tess_pkg_e2e_test/app/src"
+                    app_man = local (OwnedStr 'C).empty
+                    defer app_man.deinit ()
+                    app_man.appendSlice "{\n    .name = \"app\"\n    .src = \"src\"\n    .entry = \"src/main.tess\"\n    .target = \"native\"\n    .deps = {\n        .gitlib = {\n            .git = \"file:///tmp/tess_pkg_e2e_test/gitrepo\"\n            .tag = \"v1.0.0\"\n            .subdir = \"pkgs/gitlib\"\n            .hash = \""
+                    app_man.appendSlice (git_v1_hash.slice ())
+                    app_man.appendSlice "\"\n        }\n        .tarlib = {\n            .url = \"file:///tmp/tess_pkg_e2e_test/tarlib.tar.gz\"\n            .hash = \""
+                    app_man.appendSlice (tar_tree_hash.slice ())
+                    app_man.appendSlice "\"\n        }\n    }\n}\n"
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/app/package.tess" (app_man.slice ())
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/app/src/main.tess" "public main = fun () -> I32.\n    /gitlib/gitVal () + /tarlib/tarVal () - 52\n"
+
+                    ;; Offline mode fails before cache/vendor is populated
+                    off_fail_args = local (array 2 (ptr 'Constant slice U8)) ["check", "--offline"]
+                    c_off1 = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir off_fail_args[0 ..< 2]
+                    defer c_off1.deinit ()
+                    /testing/expect. c_off1.exit_code != 0
+
+                    ;; `tess pkg fetch` downloads git + tarball into `$TESS_HOME/pkg/` and writes `package.lock.tess`
+                    fetch_args = local (array 2 (ptr 'Constant slice U8)) ["pkg", "fetch"]
+                    c_fetch = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir fetch_args[0 ..< 2]
+                    defer c_fetch.deinit ()
+                    /testing/expectEqual (I32 0) c_fetch.exit_code
+                    /testing/expect. /fs/exists 'C "/tmp/tess_pkg_e2e_test/app/package.lock.tess"
+
+                    ;; Generated `package.lock.tess` passes `tess fmt --check`
+                    fmt_args = local (array 3 (ptr 'Constant slice U8)) ["fmt", "--check", "package.lock.tess"]
+                    c_fmt = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir fmt_args[0 ..< 3]
+                    defer c_fmt.deinit ()
+                    /testing/expectEqual (I32 0) c_fmt.exit_code
+
+                    ;; `tess check --offline --locked` and `tess pkg verify` succeed from cache
+                    chk_args = local (array 3 (ptr 'Constant slice U8)) ["check", "--offline", "--locked"]
+                    c_chk = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir chk_args[0 ..< 3]
+                    defer c_chk.deinit ()
+                    /testing/expectEqual (I32 0) c_chk.exit_code
+
+                    ver_args = local (array 2 (ptr 'Constant slice U8)) ["pkg", "verify"]
+                    c_ver = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir ver_args[0 ..< 2]
+                    defer c_ver.deinit ()
+                    /testing/expectEqual (I32 0) c_ver.exit_code
+
+                    ;; `tess pkg tree` prints resolved git + url deps with hashes
+                    tree_args = local (array 2 (ptr 'Constant slice U8)) ["pkg", "tree"]
+                    c_tree = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir tree_args[0 ..< 2]
+                    defer c_tree.deinit ()
+                    /testing/expectEqual (I32 0) c_tree.exit_code
+                    /testing/expect. /str/contains c_tree.stdout "/gitlib"
+                    /testing/expect. /str/contains c_tree.stdout "/tarlib"
+
+                    ;; `tess pkg vendor` + wipe `$TESS_HOME/pkg` + `tess check --offline --locked` succeeds purely from `./vendor/`
+                    vend_args = local (array 2 (ptr 'Constant slice U8)) ["pkg", "vendor"]
+                    c_vend = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir vend_args[0 ..< 2]
+                    defer c_vend.deinit ()
+                    /testing/expectEqual (I32 0) c_vend.exit_code
+                    _ = (/fs/removeTree 'C "/tmp/tess_pkg_e2e_test/home/pkg") catch false
+
+                    c_vend_chk = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir chk_args[0 ..< 3]
+                    defer c_vend_chk.deinit ()
+                    /testing/expectEqual (I32 0) c_vend_chk.exit_code
+
+                    ;; Tampering with vendored file triggers hash verification failure
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/app/vendor/tarlib/src/lib.tess" "public tarVal = fun () -> I32. 999\n"
+                    c_tamp = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir chk_args[0 ..< 3]
+                    defer c_tamp.deinit ()
+                    /testing/expect. c_tamp.exit_code != 0
+
+                    ;; CLI `--override-dep` works offline even with empty cache and removed vendor dir
+                    _ = (/fs/removeTree 'C "/tmp/tess_pkg_e2e_test/app/vendor") catch false
+                    ov_args = local (array 6 (ptr 'Constant slice U8)) [
+                        "check"
+                        "--offline"
+                        "--override-dep"
+                        "gitlib=/tmp/tess_pkg_e2e_test/gitrepo/pkgs/gitlib"
+                        "--override-dep"
+                        "tarlib=/tmp/tess_pkg_e2e_test/src_tar/tarlib-1.0.0"
+                    ]
+                    c_ov = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir ov_args[0 ..< 6]
+                    defer c_ov.deinit ()
+                    /testing/expectEqual (I32 0) c_ov.exit_code
+
+                    ;; Hash mismatch in `package.tess` fails loudly
+                    bad_man = local (OwnedStr 'C).empty
+                    defer bad_man.deinit ()
+                    bad_man.appendSlice "{\n    .name = \"app\"\n    .deps = {\n        .tarlib = {\n            .url = \"file:///tmp/tess_pkg_e2e_test/tarlib.tar.gz\"\n            .hash = \"sha256-0000000000000000000000000000000000000000000000000000000000000000\"\n        }\n    }\n}\n"
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/app/package.tess" (bad_man.slice ())
+                    c_badh = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir fetch_args[0 ..< 2]
+                    defer c_badh.deinit ()
+                    /testing/expect. c_badh.exit_code != 0
+                    /testing/expect. /str/contains c_badh.stderr "hash mismatch"
+
+                    ;; Branch dep + `tess pkg update` advances lockfile to commit 2
+                    br_man = "{\n    .name = \"app\"\n    .deps = {\n        .gitlib = {\n            .git = \"file:///tmp/tess_pkg_e2e_test/gitrepo\"\n            .branch = \"main\"\n            .subdir = \"pkgs/gitlib\"\n        }\n    }\n}\n"
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/app/package.tess" br_man
+                    (/fs/remove 'C "/tmp/tess_pkg_e2e_test/app/package.lock.tess") catch ()
+                    c_br1 = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir fetch_args[0 ..< 2]
+                    defer c_br1.deinit ()
+                    /testing/expectEqual (I32 0) c_br1.exit_code
+                    lock1_raw = /fs/readFile 'C "/tmp/tess_pkg_e2e_test/app/package.lock.tess"
+                    defer when lock1_raw.len > 0. /mem/free lock1_raw
+                    /testing/expect. /str/contains lock1_raw (git_v1_hash.slice ())
+
+                    ;; Push a second commit on `main`
+                    /fs/writeBytes 'C "/tmp/tess_pkg_e2e_test/gitrepo/pkgs/gitlib/src/lib.tess" "public gitVal = fun () -> I32. /tarlib/tarVal () + 100\n"
+                    c_g3b = local runCmdChecked 'C "git" repo_dir g3[0 ..< 2]
+                    defer c_g3b.deinit ()
+                    g4b = local (array 4 (ptr 'Constant slice U8)) ["commit", "-q", "-m", "v2"]
+                    c_g4b = local runCmdChecked 'C "git" repo_dir g4b[0 ..< 4]
+                    defer c_g4b.deinit ()
+                    /testing/expectEqual (I32 0) c_g4b.exit_code
+                    git_v2_hash = local ph/hashPackageTree 'C "/tmp/tess_pkg_e2e_test/gitrepo/pkgs/gitlib"
+                    defer git_v2_hash.deinit ()
+                    /testing/expect. not /str/eql (git_v1_hash.slice ()) (git_v2_hash.slice ())
+
+                    upd_args = local (array 2 (ptr 'Constant slice U8)) ["pkg", "update"]
+                    c_upd = local runTessWithHome 'C tess_bin tess_home (std_root.slice ()) app_dir upd_args[0 ..< 2]
+                    defer c_upd.deinit ()
+                    /testing/expectEqual (I32 0) c_upd.exit_code
+                    lock2_raw = /fs/readFile 'C "/tmp/tess_pkg_e2e_test/app/package.lock.tess"
+                    defer when lock2_raw.len > 0. /mem/free lock2_raw
+                    /testing/expect. /str/contains lock2_raw (git_v2_hash.slice ())

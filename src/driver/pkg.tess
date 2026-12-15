@@ -1,0 +1,1583 @@
+;;; Hash-pinned dependency fetcher, `~/.tess/pkg/` content-addressed cache,
+;;; `package.lock.tess` lockfile serializer, and `tess pkg` CLI subcommands.
+
+sp = ~/core/span
+dg = ~/core/diag
+db = ~/core/db
+proj = ~/core/project
+cli = ~/driver/cli
+ph = ~/driver/pkg_hash
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private isWindows = fun () -> Bool with [/host/Interop].
+    /host/os () == .windows
+
+private isGitHubUrl = fun url: ptr $Ru slice U8 -> Bool with [/mem/Read Ru].
+    /str/startsWith url "https://api.github.com/" or /str/startsWith url "https://github.com/"
+
+;;; Returns `true` when `$TESS_OFFLINE` requests offline mode (`1`, `true`, `yes`).
+public isEnvOffline = fun () -> Bool with [/host/Interop].
+    v_opt : opt ptr 'Constant slice U8 = (/host/envGet "TESS_OFFLINE") catch null
+    when v_opt is val v.
+        when /str/eql v "1" or /str/eql v "true" or /str/eql v "yes".
+            return true
+    false
+
+;;; Resolves the package cache directory in priority order:
+;;; `$TESS_PKG_CACHE_DIR` > `$TESS_HOME/pkg` > `$TESSUP_HOME/pkg` > `~/.tess/pkg`.
+public resolvePkgCacheDir = fun R: Region -> opt (OwnedStr R)
+    with [/mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        env_pkg : opt ptr 'Constant slice U8 = (/host/envGet "TESS_PKG_CACHE_DIR") catch null
+        when env_pkg is val ep, ep.len > 0.
+            return proj/normalizePath R ep
+
+        env_home : opt ptr 'Constant slice U8 = (/host/envGet "TESS_HOME") catch null
+        when env_home is val eh, eh.len > 0.
+            return proj/resolveJoin R eh "pkg"
+
+        env_up : opt ptr 'Constant slice U8 = (/host/envGet "TESSUP_HOME") catch null
+        when env_up is val eu, eu.len > 0.
+            return proj/resolveJoin R eu "pkg"
+
+        when isWindows ().
+            up : opt ptr 'Constant slice U8 = (/host/envGet "USERPROFILE") catch null
+            when up is val u, u.len > 0.
+                return proj/resolveJoin R u ".tess/pkg"
+
+        home_opt : opt ptr 'Constant slice U8 = (/host/envGet "HOME") catch null
+        when home_opt is val h, h.len > 0.
+            return proj/resolveJoin R h ".tess/pkg"
+
+        null
+
+private resolveAbsPath = fun R: Region, path: ptr $Rp slice U8 -> OwnedStr R
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        rp_opt : opt ptr R slice U8 = (/fs/realpath R path) catch null
+        when rp_opt is val rp.
+            defer when rp.len > 0. /mem/free rp
+            return proj/normalizePath R rp
+        cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+        when cwd_opt is val cwd_p.
+            defer when cwd_p.len > 0. /mem/free cwd_p
+            return proj/resolveJoin R cwd_p path
+        proj/normalizePath R path
+
+private emitDiagErr = fun
+    R: Region
+    msg: ptr $Rm slice U8
+-> () with [/mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, dg/DiagSink R, /ctrl/Err].
+    buf = local (OwnedStr R).empty
+    defer buf.deinit ()
+    buf.appendSlice msg
+    dg/emitErrorBuf R sp/SourceSpan{} (buf.slice ())
+
+private makeTempStageDir = fun
+    R: Region
+    cache_dir: ptr $Rc slice U8
+    prefix: ptr 'Constant slice U8
+-> OwnedStr R with [
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsWrite R
+    /host/Interop
+    /ctrl/Err
+].
+    tmp_root = local proj/resolveJoin R cache_dir "tmp"
+    defer tmp_root.deinit ()
+    /fs/mkdir R (tmp_root.slice ())
+
+    ts_ns = /instr/castWrap U64 (/host/clockNow128 ())
+    addr_tag = /unsafe/eraseAction (/refl/bitCast USize @tmp_root)
+    name = local (OwnedStr R).empty
+    defer name.deinit ()
+    name.appendSlice prefix
+    name.append (U8 '-')
+    w = /io/arrayListWriter @name
+    w.writeUInt (U64 addr_tag)
+    w.writeAll "-"
+    w.writeUInt ts_ns
+
+    stage = local proj/resolveJoin R (tmp_root.slice ()) (name.slice ())
+    unwind defer stage.deinit ()
+    /fs/mkdir R (stage.slice ())
+    stage
+
+private installTreeIntoCache = fun
+    R: Region
+    cache_dir: ptr $Rc slice U8
+    hash_str: ptr $Rh slice U8
+    src_dir: ptr $Rs slice U8
+-> OwnedStr R with [
+    /mem/Read Rc
+    /mem/Read Rh
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /ctrl/Err
+].
+    /fs/mkdir R cache_dir
+    dst = local proj/resolveJoin R cache_dir hash_str
+    unwind defer dst.deinit ()
+
+    when /fs/exists R (dst.slice ()).
+        return dst
+
+    ;; Move staged tree into place atomically; tolerate concurrent winner creating the same content-addressed dir.
+    moved = local true
+    (/fs/rename R src_dir (dst.slice ())) catch do
+        moved <- false
+    unless moved.
+        unless /fs/exists R (dst.slice ()).
+            ;; Cross-device fallback (e.g. if src_dir wasn't under cache_dir/tmp)
+            /fs/copyDirRecursive R src_dir (dst.slice ())
+    dst
+
+private fetchGitIntoCache = fun
+    R: Region
+    cache_dir: ptr $Rc slice U8
+    dep_name: ptr $Rn slice U8
+    url: ptr $Ru slice U8
+    rev_spec: ptr $Rrev slice U8
+    tag_spec: ptr $Rtag slice U8
+    branch_spec: ptr $Rbr slice U8
+    subdir: ptr $Rsub slice U8
+    expected_hash: ptr $Reh slice U8
+    locked_rev: ptr $Rlr slice U8
+    quiet: Bool
+    verbose: Bool
+-> opt (proj/FetchedDep R) with [
+    /mem/Read Rc
+    /mem/Read Rn
+    /mem/Read Ru
+    /mem/Read Rrev
+    /mem/Read Rtag
+    /mem/Read Rbr
+    /mem/Read Rsub
+    /mem/Read Reh
+    /mem/Read Rlr
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    dg/DiagSink R
+    /host/Interop
+    /ctrl/Err
+].
+    unless quiet.
+        /io/stderr.writeAll "tess: fetching git dependency `"
+        /io/stderr.writeAll dep_name
+        /io/stderr.writeAll "` from "
+        /io/stderr.writeAll url
+        /io/stderr.writeAll "\n"
+
+    stage = local makeTempStageDir R cache_dir "git"
+    defer do
+        _ = (/fs/removeTree R (stage.slice ())) catch false
+        stage.deinit ()
+
+    repo_dir = local proj/resolveJoin R (stage.slice ()) "repo"
+    defer repo_dir.deinit ()
+
+    target_rev_buf = local (OwnedStr R).empty
+    defer target_rev_buf.deinit ()
+    if rev_spec.len > 0.
+        target_rev_buf.appendSlice rev_spec
+    else
+        target_rev_buf.appendSlice locked_rev
+    target_rev = target_rev_buf.slice ()
+
+    target_ref_buf = local (OwnedStr R).empty
+    defer target_ref_buf.deinit ()
+    if tag_spec.len > 0.
+        target_ref_buf.appendSlice tag_spec
+    else
+        target_ref_buf.appendSlice branch_spec
+    target_ref = target_ref_buf.slice ()
+    cloned_ok = local false
+    last_err = local (OwnedStr R).empty
+    defer last_err.deinit ()
+
+    if target_rev.len > 0.
+        ;; Try fast shallow fetch of exact commit OID first.
+        /fs/mkdir R (repo_dir.slice ())
+        init_cmd = local (/process/Command R).init "git"
+        defer init_cmd.deinit ()
+        init_cmd.setEnv "GIT_TERMINAL_PROMPT" "0"
+        init_cmd.arg "init"
+        init_cmd.arg "-q"
+        init_cmd.arg (repo_dir.slice ())
+        c_init = local init_cmd.runCaptureExt ()
+        defer c_init.deinit ()
+
+        when c_init.exit_code == 0.
+            rem_cmd = local (/process/Command R).init "git"
+            defer rem_cmd.deinit ()
+            rem_cmd.setEnv "GIT_TERMINAL_PROMPT" "0"
+            rem_cmd.setCwd (repo_dir.slice ())
+            rem_cmd.arg "remote"
+            rem_cmd.arg "add"
+            rem_cmd.arg "origin"
+            rem_cmd.arg url
+            c_rem = local rem_cmd.runCaptureExt ()
+            defer c_rem.deinit ()
+
+            when c_rem.exit_code == 0.
+                f_cmd = local (/process/Command R).init "git"
+                defer f_cmd.deinit ()
+                f_cmd.setEnv "GIT_TERMINAL_PROMPT" "0"
+                f_cmd.setCwd (repo_dir.slice ())
+                f_cmd.arg "fetch"
+                f_cmd.arg "-q"
+                f_cmd.arg "--depth"
+                f_cmd.arg "1"
+                f_cmd.arg "origin"
+                f_cmd.arg target_rev
+                c_f = local f_cmd.runCaptureExt ()
+                defer c_f.deinit ()
+
+                when c_f.exit_code == 0.
+                    co_cmd = local (/process/Command R).init "git"
+                    defer co_cmd.deinit ()
+                    co_cmd.setEnv "GIT_TERMINAL_PROMPT" "0"
+                    co_cmd.setCwd (repo_dir.slice ())
+                    co_cmd.arg "checkout"
+                    co_cmd.arg "-q"
+                    co_cmd.arg "--detach"
+                    co_cmd.arg "FETCH_HEAD"
+                    c_co = local co_cmd.runCaptureExt ()
+                    defer c_co.deinit ()
+                    when c_co.exit_code == 0.
+                        cloned_ok <- true
+
+        ;; Fallback to full no-checkout clone + detach checkout for servers rejecting SHA-in-want.
+        unless cloned_ok.
+            _ = (/fs/removeTree R (repo_dir.slice ())) catch false
+            cl_cmd = local (/process/Command R).init "git"
+            defer cl_cmd.deinit ()
+            cl_cmd.setEnv "GIT_TERMINAL_PROMPT" "0"
+            cl_cmd.arg "clone"
+            cl_cmd.arg "-q"
+            cl_cmd.arg "--no-checkout"
+            cl_cmd.arg "--"
+            cl_cmd.arg url
+            cl_cmd.arg (repo_dir.slice ())
+            c_cl = local cl_cmd.runCaptureExt ()
+            defer c_cl.deinit ()
+            if c_cl.exit_code == 0.
+                co2 = local (/process/Command R).init "git"
+                defer co2.deinit ()
+                co2.setEnv "GIT_TERMINAL_PROMPT" "0"
+                co2.setCwd (repo_dir.slice ())
+                co2.arg "checkout"
+                co2.arg "-q"
+                co2.arg "--detach"
+                co2.arg target_rev
+                c_co2 = local co2.runCaptureExt ()
+                defer c_co2.deinit ()
+                if c_co2.exit_code == 0.
+                    cloned_ok <- true
+                else
+                    last_err.appendSlice c_co2.stderr
+            else
+                last_err.appendSlice c_cl.stderr
+    else if target_ref.len > 0.
+        cl_cmd = local (/process/Command R).init "git"
+        defer cl_cmd.deinit ()
+        cl_cmd.setEnv "GIT_TERMINAL_PROMPT" "0"
+        cl_cmd.arg "clone"
+        cl_cmd.arg "-q"
+        cl_cmd.arg "--depth"
+        cl_cmd.arg "1"
+        cl_cmd.arg "--branch"
+        cl_cmd.arg target_ref
+        cl_cmd.arg "--single-branch"
+        cl_cmd.arg "--"
+        cl_cmd.arg url
+        cl_cmd.arg (repo_dir.slice ())
+        c_cl = local cl_cmd.runCaptureExt ()
+        defer c_cl.deinit ()
+        if c_cl.exit_code == 0.
+            cloned_ok <- true
+        else
+            ;; Fallback to full clone + explicit checkout
+            _ = (/fs/removeTree R (repo_dir.slice ())) catch false
+            cl2 = local (/process/Command R).init "git"
+            defer cl2.deinit ()
+            cl2.setEnv "GIT_TERMINAL_PROMPT" "0"
+            cl2.arg "clone"
+            cl2.arg "-q"
+            cl2.arg "--"
+            cl2.arg url
+            cl2.arg (repo_dir.slice ())
+            c_cl2 = local cl2.runCaptureExt ()
+            defer c_cl2.deinit ()
+            if c_cl2.exit_code == 0.
+                co = local (/process/Command R).init "git"
+                defer co.deinit ()
+                co.setEnv "GIT_TERMINAL_PROMPT" "0"
+                co.setCwd (repo_dir.slice ())
+                co.arg "checkout"
+                co.arg "-q"
+                co.arg "--detach"
+                co.arg target_ref
+                c_co = local co.runCaptureExt ()
+                defer c_co.deinit ()
+                if c_co.exit_code == 0.
+                    cloned_ok <- true
+                else
+                    last_err.appendSlice c_co.stderr
+            else
+                last_err.appendSlice c_cl2.stderr
+    else
+        cl_cmd = local (/process/Command R).init "git"
+        defer cl_cmd.deinit ()
+        cl_cmd.setEnv "GIT_TERMINAL_PROMPT" "0"
+        cl_cmd.arg "clone"
+        cl_cmd.arg "-q"
+        cl_cmd.arg "--depth"
+        cl_cmd.arg "1"
+        cl_cmd.arg "--"
+        cl_cmd.arg url
+        cl_cmd.arg (repo_dir.slice ())
+        c_cl = local cl_cmd.runCaptureExt ()
+        defer c_cl.deinit ()
+        if c_cl.exit_code == 0.
+            cloned_ok <- true
+        else
+            last_err.appendSlice c_cl.stderr
+
+    unless cloned_ok.
+        msg = local (OwnedStr R).empty
+        defer msg.deinit ()
+        msg.appendSlice "failed to fetch git dependency '"
+        msg.appendSlice dep_name
+        msg.appendSlice "' from '"
+        msg.appendSlice url
+        msg.append '\''
+        trimmed_e = /str/trim (last_err.slice ())
+        when trimmed_e.len > 0.
+            msg.appendSlice ": "
+            msg.appendSlice trimmed_e
+        emitDiagErr R (msg.slice ())
+        return null
+
+    ;; Resolve exact 40-char commit OID
+    rp_cmd = local (/process/Command R).init "git"
+    defer rp_cmd.deinit ()
+    rp_cmd.setEnv "GIT_TERMINAL_PROMPT" "0"
+    rp_cmd.setCwd (repo_dir.slice ())
+    rp_cmd.arg "rev-parse"
+    rp_cmd.arg "HEAD"
+    c_rp = local rp_cmd.runCaptureExt ()
+    defer c_rp.deinit ()
+    when c_rp.exit_code != 0.
+        emitDiagErr R "failed to resolve git commit SHA via `git rev-parse HEAD`"
+        return null
+    resolved_rev = local (OwnedStr R).empty
+    defer resolved_rev.deinit ()
+    resolved_rev.appendSlice (/str/trim c_rp.stdout)
+
+    ;; Strip `.git/` metadata so tree hash matches tarballs and stays deterministic
+    git_meta = local proj/resolveJoin R (repo_dir.slice ()) ".git"
+    defer git_meta.deinit ()
+    _ = (/fs/removeTree R (git_meta.slice ())) catch false
+
+    pkg_root = local (OwnedStr R).empty
+    defer pkg_root.deinit ()
+    if subdir.len > 0.
+        sub_p = local proj/resolveJoin R (repo_dir.slice ()) subdir
+        defer sub_p.deinit ()
+        st_opt : opt /fs/FileStat = (/fs/stat R (sub_p.slice ())) catch null
+        is_dir = match st_opt.
+            val st => st.kind == .directory
+            null => false
+        unless is_dir.
+            msg = local (OwnedStr R).empty
+            defer msg.deinit ()
+            msg.appendSlice "git dependency '"
+            msg.appendSlice dep_name
+            msg.appendSlice "' missing configured `.subdir = \""
+            msg.appendSlice subdir
+            msg.appendSlice "\"`"
+            emitDiagErr R (msg.slice ())
+            return null
+        pkg_root.appendSlice (sub_p.slice ())
+    else
+        pkg_root.appendSlice (repo_dir.slice ())
+
+    actual_hash_opt : opt (OwnedStr R) = (ph/hashPackageTree R (pkg_root.slice ())) catch null
+    actual_hash = local (actual_hash_opt orelse do
+        emitDiagErr R "failed to compute canonical SHA-256 tree hash for git dependency"
+        return null)
+    defer actual_hash.deinit ()
+
+    when expected_hash.len > 0 and not ph/hashesEqual (actual_hash.slice ()) expected_hash.
+        msg = local (OwnedStr R).empty
+        defer msg.deinit ()
+        msg.appendSlice "hash mismatch for git dependency '"
+        msg.appendSlice dep_name
+        msg.appendSlice "' ("
+        msg.appendSlice url
+        msg.appendSlice "): expected "
+        msg.appendSlice expected_hash
+        msg.appendSlice ", got "
+        msg.appendSlice (actual_hash.slice ())
+        emitDiagErr R (msg.slice ())
+        return null
+
+    when expected_hash.len == 0 and not quiet.
+        /io/stderr.writeAll "tess: pinned `"
+        /io/stderr.writeAll dep_name
+        /io/stderr.writeAll "` -> .hash = \""
+        /io/stderr.writeAll (actual_hash.slice ())
+        /io/stderr.writeAll "\"\n"
+
+    cached_dir = local installTreeIntoCache R cache_dir (actual_hash.slice ()) (pkg_root.slice ())
+    unwind defer cached_dir.deinit ()
+
+    when verbose and not quiet.
+        /io/stderr.writeAll "tess: cached `"
+        /io/stderr.writeAll dep_name
+        /io/stderr.writeAll "` -> "
+        /io/stderr.writeAll (cached_dir.slice ())
+        /io/stderr.writeAll "\n"
+
+    out = local (proj/FetchedDep R){
+        .root_dir = cached_dir
+    }
+    unwind defer out.deinit ()
+    out.hash.appendSlice (actual_hash.slice ())
+    out.rev.appendSlice (resolved_rev.slice ())
+    out
+
+private urlPathWithoutQuery = fun url: ptr $Ru slice U8 -> ptr Ru slice U8 with [/mem/Read Ru].
+    end = local url.len
+    when /str/indexOfByte url '?' is val q, q < end.
+        end <- q
+    when /str/indexOfByte url '#' is val h, h < end.
+        end <- h
+    url[0 ..< end]
+
+private ArchiveKind = enum {
+    .tar_gz
+    .tar_xz
+    .tar_bz2
+    .tar_zst
+    .tar_raw
+    .zip
+}
+
+private detectArchiveKind = fun url: ptr $Ru slice U8 -> ArchiveKind with [/mem/Read Ru].
+    p = urlPathWithoutQuery url
+    if /str/endsWith p ".zip". .zip
+    else if /str/endsWith p ".tar.xz" or /str/endsWith p ".txz". .tar_xz
+    else if /str/endsWith p ".tar.bz2" or /str/endsWith p ".tbz2". .tar_bz2
+    else if /str/endsWith p ".tar.zst". .tar_zst
+    else if /str/endsWith p ".tar". .tar_raw
+    else .tar_gz
+
+private archiveExtForKind = fun k: ArchiveKind -> ptr 'Constant slice U8.
+    match k.
+        .tar_gz => ".tar.gz"
+        .tar_xz => ".tar.xz"
+        .tar_bz2 => ".tar.bz2"
+        .tar_zst => ".tar.zst"
+        .tar_raw => ".tar"
+        .zip => ".zip"
+
+private configureCurlAuth = fun R: Region, cmd: ptr $Rc (/process/Command R), url: ptr $Ru slice U8 -> ()
+    with [
+        /mem/ReadWrite Rc
+        /mem/Read Ru
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /host/Interop
+        /ctrl/Err
+    ].
+        unless isGitHubUrl url. return
+        tok_opt : opt ptr 'Constant slice U8 = (/host/envGet "GITHUB_TOKEN") catch null
+        when tok_opt is val tok, tok.len > 0.
+            cfg = local (OwnedStr R).empty
+            defer cfg.deinit ()
+            cfg.appendSlice "header = \"Authorization: Bearer "
+            i = local USize 0
+            while i < tok.len.
+                ch = tok[i]
+                when ch == U8 '"' or ch == U8 '\\'. cfg.append (U8 '\\')
+                when ch >= 0x20. cfg.append ch
+                i <- i + 1
+            cfg.appendSlice "\"\n"
+            cmd.arg "-K"
+            cmd.arg "-"
+            cmd.setStdin (cfg.slice ())
+
+private downloadUrlToFile = fun
+    R: Region
+    url: ptr $Ru slice U8
+    dst_path: ptr $Rd slice U8
+    err_out: ptr $Re (OwnedStr R)
+-> Bool with [
+    /mem/Read Ru
+    /mem/Read Rd
+    /mem/ReadWrite Re
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    when /str/startsWith url "file://".
+        local_p = url[7 ..< url.len]
+        unless /fs/exists R local_p.
+            err_out.appendSlice "local archive file not found: "
+            err_out.appendSlice local_p
+            return false
+        (/fs/copyFile R local_p dst_path) catch do
+            err_out.appendSlice "failed to copy local archive file: "
+            err_out.appendSlice local_p
+            return false
+        return true
+
+    curl_prog : ptr 'Constant slice U8 = if isWindows (). "curl.exe" else "curl"
+    cmd = local (/process/Command R).init curl_prog
+    defer cmd.deinit ()
+    cmd.arg "-fsSL"
+    cmd.arg "--retry"
+    cmd.arg "3"
+    cmd.arg "-H"
+    cmd.arg "User-Agent: tess/0.1.0"
+    configureCurlAuth R @cmd url
+    cmd.arg "-o"
+    cmd.arg dst_path
+    cmd.arg "--"
+    cmd.arg url
+    cap = local cmd.runCaptureExt ()
+    defer cap.deinit ()
+    when cap.exit_code != 0.
+        trimmed = /str/trim cap.stderr
+        if trimmed.len > 0.
+            err_out.appendSlice trimmed
+        else
+            err_out.appendSlice "curl download failed"
+        return false
+    true
+
+private extractArchiveChecked = fun
+    R: Region
+    kind: ArchiveKind
+    archive_path: ptr $Ra slice U8
+    dst_dir: ptr $Rd slice U8
+    err_out: ptr $Re (OwnedStr R)
+-> Bool with [
+    /mem/Read Ra
+    /mem/Read Rd
+    /mem/ReadWrite Re
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    /fs/mkdir R dst_dir
+
+    when kind == .zip and not isWindows ().
+        lcmd = local (/process/Command R).init "unzip"
+        defer lcmd.deinit ()
+        lcmd.arg "-Z1"
+        lcmd.arg "--"
+        lcmd.arg archive_path
+        lcap = local lcmd.runCaptureExt ()
+        defer lcap.deinit ()
+        when lcap.exit_code != 0.
+            err_out.appendSlice "failed to inspect zip archive entries"
+            return false
+        (ph/validateArchiveListing lcap.stdout) catch do
+            err_out.appendSlice "zip archive contains unsafe path traversal entry"
+            return false
+
+        cmd = local (/process/Command R).init "unzip"
+        defer cmd.deinit ()
+        cmd.arg "-q"
+        cmd.arg "-d"
+        cmd.arg dst_dir
+        cmd.arg "--"
+        cmd.arg archive_path
+        cap = local cmd.runCaptureExt ()
+        defer cap.deinit ()
+        when cap.exit_code != 0.
+            trimmed = /str/trim cap.stderr
+            if trimmed.len > 0. err_out.appendSlice trimmed else err_out.appendSlice "unzip extraction failed"
+            return false
+        return true
+
+    tar_prog = local (OwnedStr R).empty
+    defer tar_prog.deinit ()
+    if isWindows ().
+        sysroot = (/host/envGet "SystemRoot") catch ""
+        if sysroot.len > 0.
+            tar_prog.appendSlice sysroot
+            tar_prog.appendSlice "\\System32\\tar.exe"
+        else
+            tar_prog.appendSlice "tar.exe"
+    else
+        tar_prog.appendSlice "tar"
+
+    ;; List archive entries first to block Zip Slip / path traversal.
+    lcmd = local (/process/Command R).init (tar_prog.slice ())
+    defer lcmd.deinit ()
+    match kind.
+        .tar_gz => lcmd.arg "-tzf"
+        .tar_xz => lcmd.arg "-tJf"
+        .tar_bz2 => lcmd.arg "-tjf"
+        .tar_zst => do
+            lcmd.arg "--zstd"
+            lcmd.arg "-tf"
+        .tar_raw => lcmd.arg "-tf"
+        .zip => lcmd.arg "-tf"
+    lcmd.arg archive_path
+    lcap = local lcmd.runCaptureExt ()
+    defer lcap.deinit ()
+    when lcap.exit_code != 0.
+        trimmed = /str/trim lcap.stderr
+        if trimmed.len > 0. err_out.appendSlice trimmed else err_out.appendSlice "failed to inspect archive entries"
+        return false
+    (ph/validateArchiveListing lcap.stdout) catch do
+        err_out.appendSlice "archive contains unsafe path traversal entry"
+        return false
+
+    cmd = local (/process/Command R).init (tar_prog.slice ())
+    defer cmd.deinit ()
+    match kind.
+        .tar_gz => cmd.arg "-xzf"
+        .tar_xz => cmd.arg "-xJf"
+        .tar_bz2 => cmd.arg "-xjf"
+        .tar_zst => do
+            cmd.arg "--zstd"
+            cmd.arg "-xf"
+        .tar_raw => cmd.arg "-xf"
+        .zip => cmd.arg "-xf"
+    cmd.arg archive_path
+    cmd.arg "-C"
+    cmd.arg dst_dir
+    cap = local cmd.runCaptureExt ()
+    defer cap.deinit ()
+    when cap.exit_code != 0.
+        trimmed = /str/trim cap.stderr
+        if trimmed.len > 0. err_out.appendSlice trimmed else err_out.appendSlice "tar extraction failed"
+        return false
+    true
+
+;;; Unwraps a single top-level directory inside `extract_dir` when `package.tess` is not at top level
+;;; (matching GitHub/tarball release archive conventions).
+private findUnwrappedRoot = fun
+    R: Region
+    extract_dir: ptr $Re slice U8
+    strip_prefix: opt Bool
+-> OwnedStr R with [/mem/Read Re, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+    want_strip = strip_prefix orelse true
+    when want_strip.
+        top_man = local proj/resolveJoin R extract_dir proj/manifest_filename
+        defer top_man.deinit ()
+        unless /fs/exists R (top_man.slice ()).
+            packed_opt : opt ptr R slice U8 = (/fs/readDirPacked R extract_dir) catch null
+            when packed_opt is val packed.
+                defer when packed.len > 0. /mem/free packed
+                it = local /fs/dirIter packed
+                count = local USize 0
+                only_dir = local (OwnedStr R).empty
+                defer only_dir.deinit ()
+                while true.
+                    nm = it.next () orelse break
+                    when nm.len == 0 or /str/eql nm "." or /str/eql nm "..". continue
+                    count <- count + 1
+                    when count == 1.
+                        only_dir.appendSlice nm
+                when count == 1 and only_dir.len () > 0.
+                    cand = local proj/resolveJoin R extract_dir (only_dir.slice ())
+                    st_opt : opt /fs/FileStat = (/fs/stat R (cand.slice ())) catch null
+                    if st_opt is val st, st.kind == .directory.
+                        return cand
+                    else
+                        cand.deinit ()
+    out = local (OwnedStr R).empty
+    unwind defer out.deinit ()
+    out.appendSlice extract_dir
+    out
+
+private fetchUrlIntoCache = fun
+    R: Region
+    cache_dir: ptr $Rc slice U8
+    dep_name: ptr $Rn slice U8
+    url: ptr $Ru slice U8
+    subdir: ptr $Rsub slice U8
+    strip_prefix: opt Bool
+    expected_hash: ptr $Reh slice U8
+    expected_archive_hash: ptr $Reah slice U8
+    quiet: Bool
+    verbose: Bool
+-> opt (proj/FetchedDep R) with [
+    /mem/Read Rc
+    /mem/Read Rn
+    /mem/Read Ru
+    /mem/Read Rsub
+    /mem/Read Reh
+    /mem/Read Reah
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    dg/DiagSink R
+    /host/Interop
+    /ctrl/Err
+].
+    unless quiet.
+        /io/stderr.writeAll "tess: fetching archive dependency `"
+        /io/stderr.writeAll dep_name
+        /io/stderr.writeAll "` from "
+        /io/stderr.writeAll url
+        /io/stderr.writeAll "\n"
+
+    stage = local makeTempStageDir R cache_dir "url"
+    defer do
+        _ = (/fs/removeTree R (stage.slice ())) catch false
+        stage.deinit ()
+
+    akind = detectArchiveKind url
+    aname = local (OwnedStr R).empty
+    defer aname.deinit ()
+    aname.appendSlice "download"
+    aname.appendSlice (archiveExtForKind akind)
+    archive_path = local proj/resolveJoin R (stage.slice ()) (aname.slice ())
+    defer archive_path.deinit ()
+
+    dl_err = local (OwnedStr R).empty
+    defer dl_err.deinit ()
+    unless downloadUrlToFile R url (archive_path.slice ()) @dl_err.
+        msg = local (OwnedStr R).empty
+        defer msg.deinit ()
+        msg.appendSlice "failed to download dependency '"
+        msg.appendSlice dep_name
+        msg.appendSlice "' from '"
+        msg.appendSlice url
+        msg.appendSlice "': "
+        msg.appendSlice (dl_err.slice ())
+        emitDiagErr R (msg.slice ())
+        return null
+
+    arch_hash_opt : opt (OwnedStr R) = (ph/hashFileSha256 R (archive_path.slice ())) catch null
+    actual_arch_hash = local (arch_hash_opt orelse do
+        emitDiagErr R "failed to compute SHA-256 digest of downloaded archive"
+        return null)
+    defer actual_arch_hash.deinit ()
+
+    when
+        expected_archive_hash.len > 0
+        not ph/hashesEqual (actual_arch_hash.slice ()) expected_archive_hash
+    .
+        msg = local (OwnedStr R).empty
+        defer msg.deinit ()
+        msg.appendSlice "archive hash mismatch for dependency '"
+        msg.appendSlice dep_name
+        msg.appendSlice "' ("
+        msg.appendSlice url
+        msg.appendSlice "): expected "
+        msg.appendSlice expected_archive_hash
+        msg.appendSlice ", got "
+        msg.appendSlice (actual_arch_hash.slice ())
+        emitDiagErr R (msg.slice ())
+        return null
+
+    extract_dir = local proj/resolveJoin R (stage.slice ()) "extract"
+    defer extract_dir.deinit ()
+    ext_err = local (OwnedStr R).empty
+    defer ext_err.deinit ()
+    unless extractArchiveChecked R akind (archive_path.slice ()) (extract_dir.slice ()) @ext_err.
+        msg = local (OwnedStr R).empty
+        defer msg.deinit ()
+        msg.appendSlice "failed to extract dependency '"
+        msg.appendSlice dep_name
+        msg.appendSlice "': "
+        msg.appendSlice (ext_err.slice ())
+        emitDiagErr R (msg.slice ())
+        return null
+
+    base_root = local findUnwrappedRoot R (extract_dir.slice ()) strip_prefix
+    defer base_root.deinit ()
+
+    pkg_root = local (OwnedStr R).empty
+    defer pkg_root.deinit ()
+    if subdir.len > 0.
+        sub_p = local proj/resolveJoin R (base_root.slice ()) subdir
+        defer sub_p.deinit ()
+        st_opt : opt /fs/FileStat = (/fs/stat R (sub_p.slice ())) catch null
+        is_dir = match st_opt.
+            val st => st.kind == .directory
+            null => false
+        unless is_dir.
+            msg = local (OwnedStr R).empty
+            defer msg.deinit ()
+            msg.appendSlice "archive dependency '"
+            msg.appendSlice dep_name
+            msg.appendSlice "' missing configured `.subdir = \""
+            msg.appendSlice subdir
+            msg.appendSlice "\"`"
+            emitDiagErr R (msg.slice ())
+            return null
+        pkg_root.appendSlice (sub_p.slice ())
+    else
+        pkg_root.appendSlice (base_root.slice ())
+
+    actual_hash_opt : opt (OwnedStr R) = (ph/hashPackageTree R (pkg_root.slice ())) catch null
+    actual_hash = local (actual_hash_opt orelse do
+        emitDiagErr R "failed to compute canonical SHA-256 tree hash for archive dependency"
+        return null)
+    defer actual_hash.deinit ()
+
+    when expected_hash.len > 0 and not ph/hashesEqual (actual_hash.slice ()) expected_hash.
+        msg = local (OwnedStr R).empty
+        defer msg.deinit ()
+        msg.appendSlice "hash mismatch for dependency '"
+        msg.appendSlice dep_name
+        msg.appendSlice "' ("
+        msg.appendSlice url
+        msg.appendSlice "): expected "
+        msg.appendSlice expected_hash
+        msg.appendSlice ", got "
+        msg.appendSlice (actual_hash.slice ())
+        emitDiagErr R (msg.slice ())
+        return null
+
+    when expected_hash.len == 0 and not quiet.
+        /io/stderr.writeAll "tess: pinned `"
+        /io/stderr.writeAll dep_name
+        /io/stderr.writeAll "` -> .hash = \""
+        /io/stderr.writeAll (actual_hash.slice ())
+        /io/stderr.writeAll "\"\n"
+
+    cached_dir = local installTreeIntoCache R cache_dir (actual_hash.slice ()) (pkg_root.slice ())
+    unwind defer cached_dir.deinit ()
+
+    when verbose and not quiet.
+        /io/stderr.writeAll "tess: cached `"
+        /io/stderr.writeAll dep_name
+        /io/stderr.writeAll "` -> "
+        /io/stderr.writeAll (cached_dir.slice ())
+        /io/stderr.writeAll "\n"
+
+    out = local (proj/FetchedDep R){
+        .root_dir = cached_dir
+    }
+    unwind defer out.deinit ()
+    out.hash.appendSlice (actual_hash.slice ())
+    out.archive_hash.appendSlice (actual_arch_hash.slice ())
+    out
+
+private appendEscapedTessStr = fun
+    out: ptr $Ro (OwnedStr $R)
+    s: ptr $Rs slice U8
+-> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.append (U8 '"')
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        if c == U8 '"'. out.appendSlice "\\\""
+        else if c == U8 '\\'. out.appendSlice "\\\\"
+        else if c == U8 '\n'. out.appendSlice "\\n"
+        else if c == U8 '\r'. out.appendSlice "\\r"
+        else if c == U8 '\t'. out.appendSlice "\\t"
+        else out.append c
+        i <- i + 1
+    out.append (U8 '"')
+
+;;; Formats resolved remote dependencies of `man` into canonical `tess fmt`-compatible `package.lock.tess` source.
+public formatLockfile = fun
+    R: Region
+    man: ptr $Rm (proj/Manifest R)
+-> OwnedStr R with [/mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    ds = man.deps.slice ()
+    idxs = local (/mem/ArrayList R USize).empty
+    defer idxs.deinit ()
+    i = local USize 0
+    while i < ds.len.
+        when ds[i].source_kind != .path and not ds[i].is_overridden and ds[i].hash.len () > 0.
+            idxs.append i
+        i <- i + 1
+
+    /mem/sort (idxs.slice ()). fun a: USize, b: USize -> Bool with [/mem/Read R].
+        /str/cmp (ds[a].name.slice ()) (ds[b].name.slice ()) < 0
+
+    out = local (OwnedStr R).empty
+    unwind defer out.deinit ()
+    out.appendSlice ";;; Auto-generated by `tess` — do not edit by hand.\n\n{\n"
+    out.appendSlice "    .lock_version = 1\n"
+    if idxs.len () == 0.
+        out.appendSlice "    .packages = {}\n"
+    else
+        out.appendSlice "    .packages = {\n"
+        si = local USize 0
+        sorted = idxs.slice ()
+        while si < sorted.len.
+            dp = @ds[sorted[si]]
+            out.appendSlice "        ."
+            out.appendSlice (dp.name.slice ())
+            out.appendSlice " = {\n"
+            out.appendSlice "            .source = "
+            appendEscapedTessStr @out (if dp.source_kind == .git. "git" else "url")
+            out.append (U8 '\n')
+            out.appendSlice "            .url = "
+            appendEscapedTessStr @out (dp.url.slice ())
+            out.append (U8 '\n')
+            when dp.rev.len () > 0.
+                out.appendSlice "            .rev = "
+                appendEscapedTessStr @out (dp.rev.slice ())
+                out.append (U8 '\n')
+            when dp.ref_str.len () > 0.
+                out.appendSlice "            .ref = "
+                appendEscapedTessStr @out (dp.ref_str.slice ())
+                out.append (U8 '\n')
+            out.appendSlice "            .hash = "
+            appendEscapedTessStr @out (dp.hash.slice ())
+            out.append (U8 '\n')
+            when dp.archive_hash.len () > 0.
+                out.appendSlice "            .archive_hash = "
+                appendEscapedTessStr @out (dp.archive_hash.slice ())
+                out.append (U8 '\n')
+            when dp.subdir.len () > 0.
+                out.appendSlice "            .subdir = "
+                appendEscapedTessStr @out (dp.subdir.slice ())
+                out.append (U8 '\n')
+            when dp.strip_prefix is val sp_b, not sp_b.
+                out.appendSlice "            .strip_prefix = false\n"
+            out.appendSlice "        }\n"
+            si <- si + 1
+        out.appendSlice "    }\n"
+    out.appendSlice "}\n"
+    out
+
+;;; Atomically writes `package.lock.tess` alongside `man.manifest_path` when content changed.
+public writeLockfileForManifest = fun
+    R: Region
+    man: ptr $Rm (proj/Manifest R)
+-> Bool with [
+    /mem/Read Rm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /ctrl/Err
+].
+    lock_path = local proj/resolveJoin R (man.root_dir.slice ()) proj/lockfile_filename
+    defer lock_path.deinit ()
+
+    content = local formatLockfile R man
+    defer content.deinit ()
+
+    existing_opt : opt ptr R slice U8 = (/fs/readFile R (lock_path.slice ())) catch null
+    when existing_opt is val ex.
+        defer when ex.len > 0. /mem/free ex
+        when /str/eql ex (content.slice ()).
+            return false
+
+    tmp = local (OwnedStr R).empty
+    defer tmp.deinit ()
+    tmp.appendSlice (lock_path.slice ())
+    tmp.appendSlice ".tmp"
+    /fs/writeBytes R (tmp.slice ()) (content.slice ())
+    (/fs/rename R (tmp.slice ()) (lock_path.slice ())) catch do
+        (/fs/remove R (tmp.slice ())) catch ()
+        /ctrl/fail 'IoError "failed to write package.lock.tess"
+    true
+
+;;; Parses a CLI `--override-dep <name>=<path>` spec into a `DepOverride R`.
+public parseCliOverride = fun
+    R: Region
+    raw: ptr $Rr slice U8
+-> opt (proj/DepOverride R) with [
+    /mem/Read Rr
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    eq = /str/indexOfByte raw '=' orelse return null
+    nm = raw[0 ..< eq]
+    pth = raw[(eq + 1) ..< raw.len]
+    when nm.len == 0 or pth.len == 0. return null
+    abs_p = resolveAbsPath R pth
+    ov = local (proj/DepOverride R){ .path = abs_p }
+    unwind defer ov.deinit ()
+    ov.name.appendSlice nm
+    ov
+
+;;; Builds `proj/LoadOptions R` from CLI flags, environment variables, and optional stdlib root.
+public buildLoadOptions = fun
+    R: Region
+    opts: ptr $Ro (cli/CliOpts $Rc)
+    stdlib_root: opt ptr $Rstd slice U8
+-> proj/LoadOptions R with [
+    /mem/Read Ro
+    /mem/Read Rc
+    /mem/Read Rstd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /host/Interop
+    /ctrl/Err
+].
+    lo = local (proj/LoadOptions R){}
+    ok = local false
+    defer when not ok. lo.deinit ()
+
+    when stdlib_root is val sr, sr.len > 0.
+        lo.stdlib_root.appendSlice sr
+        lo.has_stdlib_root <- true
+
+    when resolvePkgCacheDir R is val cd0.
+        cd = local cd0
+        lo.pkg_cache_dir <- cd
+        lo.has_pkg_cache_dir <- true
+
+    when opts.vendor_dir_flag is val vd, vd.len > 0.
+        avd = resolveAbsPath R vd
+        lo.vendor_dir <- avd
+        lo.has_vendor_dir <- true
+
+    lo.offline <- opts.offline or isEnvOffline ()
+    lo.locked <- opts.locked
+
+    ovs = opts.dep_overrides.slice ()
+    i = local USize 0
+    while i < ovs.len.
+        when parseCliOverride R ovs[i] is val ov.
+            lo.overrides.append ov
+        i <- i + 1
+
+    ok <- true
+    lo
+
+;;; Loads `manifest_path` with full driver dependency resolution (cache, vendor, overrides, git/url fetch, lockfile write).
+public loadManifestForDriver = fun
+    R: Region
+    manifest_path: ptr $Rp slice U8
+    opts: ptr $Ro (cli/CliOpts $Rc)
+    stdlib_root: opt ptr $Rstd slice U8
+    force_update_all: Bool
+    update_names: ptr $Ru slice (ptr 'Constant slice U8)
+    verify_cache: Bool
+-> proj/Manifest R with [
+    /mem/Read Rp
+    /mem/Read Ro
+    /mem/Read Rc
+    /mem/Read Rstd
+    /mem/Read Ru
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    db/SourceLoader R
+    dg/DiagSink R
+    /host/Interop
+    /ctrl/Err
+].
+    lo = local buildLoadOptions R opts stdlib_root
+    defer lo.deinit ()
+    lo.update_all <- force_update_all
+    lo.verify_cache <- verify_cache
+
+    ui = local USize 0
+    while ui < update_names.len.
+        un = local (OwnedStr R).empty
+        unwind defer un.deinit ()
+        un.appendSlice update_names[ui]
+        lo.update_names.append un
+        ui <- ui + 1
+
+    quiet = opts.quiet
+    verbose = opts.verbose
+    has_cache = lo.has_pkg_cache_dir
+    cache_sl = if has_cache. lo.pkg_cache_dir.slice () else /mem/emptySlice R U8
+
+    man = local (do
+        proj/loadWithOptions R manifest_path @lo
+    where
+        (proj/DepFetcher R).verifyTreeHash dir_p exp_h =>
+            ph/verifyPackageTree R dir_p exp_h
+        (proj/DepFetcher R).fetchRemote spec locked_opt => do
+            unless has_cache.
+                emitDiagErr R "could not determine package cache directory (set `$TESS_HOME` or `$HOME`)"
+                return null
+            exp_h = if spec.hash.len () > 0.
+                spec.hash.slice ()
+            else match locked_opt.
+                val le => le.hash.slice ()
+                null => /mem/emptySlice R U8
+            lock_rev = match locked_opt.
+                val le => le.rev.slice ()
+                null => /mem/emptySlice R U8
+            exp_ah = if spec.archive_hash.len () > 0.
+                spec.archive_hash.slice ()
+            else match locked_opt.
+                val le => le.archive_hash.slice ()
+                null => /mem/emptySlice R U8
+
+            if spec.kind == .git.
+                fetchGitIntoCache R cache_sl (spec.name.slice ()) (spec.url.slice ()) (spec.rev.slice ()) (spec.tag.slice ()) (spec.branch.slice ()) (spec.subdir.slice ()) exp_h lock_rev quiet verbose
+            else
+                fetchUrlIntoCache R cache_sl (spec.name.slice ()) (spec.url.slice ()) (spec.subdir.slice ()) spec.strip_prefix exp_h exp_ah quiet verbose)
+    unwind defer man.deinit ()
+
+    ;; Write/update `package.lock.tess` when remote deps exist and lockfile updates are permitted.
+    when
+        man.has_remote_deps
+        man.lockfile_dirty or force_update_all or update_names.len > 0
+        not lo.offline
+        not lo.locked
+        opts.dep_overrides.len () == 0
+    .
+        _ = writeLockfileForManifest R @man
+
+    man
+
+;;; Loads `manifest_path` using CLI overrides, vendor dir, and `~/.tess/pkg/` cache without network fetches.
+public loadManifestOffline = fun
+    R: Region
+    manifest_path: ptr $Rp slice U8
+    opts: ptr $Ro (cli/CliOpts $Rc)
+    stdlib_root: opt ptr $Rstd slice U8
+-> proj/Manifest R with [
+    /mem/Read Rp
+    /mem/Read Ro
+    /mem/Read Rc
+    /mem/Read Rstd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    db/SourceLoader R
+    dg/DiagSink R
+    /host/Interop
+    /ctrl/Err
+].
+    lo = local buildLoadOptions R opts stdlib_root
+    defer lo.deinit ()
+    lo.offline <- true
+    proj/runOfflineDepFetcher R. fun ().
+        proj/loadWithOptions R manifest_path @lo
+
+private looksLikeGitUrl = fun url: ptr $Ru slice U8, opts: ptr $Ro (cli/CliOpts $Rc) -> Bool
+    with [/mem/Read Ru, /mem/Read Ro].
+        when opts.pkg_rev != null or opts.pkg_tag != null or opts.pkg_branch != null.
+            return true
+        p = urlPathWithoutQuery url
+        when /str/endsWith p ".git". return true
+        when /str/startsWith url "git@" or /str/startsWith url "ssh://". return true
+        false
+
+private discoverManifestPath = fun
+    R: Region
+    opts: ptr $Ro (cli/CliOpts $Rc)
+-> opt (OwnedStr R) with [
+    /mem/Read Ro
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    db/SourceLoader R
+    /ctrl/Err
+].
+    when opts.no_manifest. return null
+    when opts.manifest_flag is val mf.
+        return resolveAbsPath R mf
+    cwd_opt : opt ptr R slice U8 = (/fs/cwd R) catch null
+    start = local (OwnedStr R).empty
+    defer start.deinit ()
+    match cwd_opt.
+        val cp => do
+            defer when cp.len > 0. /mem/free cp
+            start.appendSlice cp
+        null => start.append (U8 '.')
+    proj/discover R (start.slice ())
+
+private renderDiagList = fun
+    dlist: ptr $Rd (dg/DiagList $R)
+    render_opts: dg/RenderOptions
+-> () with [/mem/Read Rd, /mem/Read R, /host/Interop].
+    ds = dlist.items ()
+    i = local USize 0
+    while i < ds.len.
+        dp = dlist.items_buf.getPtr i catch unreachable
+        no_sf : opt ptr R (sp/SourceFile R) = null
+        dg/renderDiagnosticWithOpts R dp "pkg" no_sf render_opts
+        i <- i + 1
+
+private cmdPkgFetchUrl = fun
+    R: Region
+    url: ptr $Ru slice U8
+    opts: ptr $Ro (cli/CliOpts $Rc)
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ru
+    /mem/Read Ro
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    when opts.offline or isEnvOffline ().
+        dg/renderPlainErrorWithOpts "pkg" "cannot fetch remote URL in `--offline` mode" render_opts
+        return I32 1
+
+    cache_opt = resolvePkgCacheDir R
+    cache_dir = local (cache_opt orelse do
+        dg/renderPlainErrorWithOpts "pkg" "could not determine package cache directory (set `$TESS_HOME` or `$HOME`)" render_opts
+        return I32 1)
+    defer cache_dir.deinit ()
+
+    subdir = opts.pkg_subdir orelse ""
+    when subdir.len > 0 and not proj/isSafeRelPath subdir.
+        dg/renderPlainErrorWithOpts "pkg" "`--subdir` must be a safe relative path" render_opts
+        return I32 2
+
+    dlist = local (dg/DiagList R).empty
+    defer dlist.deinit ()
+
+    is_git = looksLikeGitUrl url opts
+    fetched_opt = dg/collectDiags R @dlist. fun ().
+        if is_git.
+            fetchGitIntoCache R (cache_dir.slice ()) "pkg" url (opts.pkg_rev orelse "") (opts.pkg_tag orelse "") (opts.pkg_branch orelse "") subdir "" "" opts.quiet opts.verbose
+        else
+            sp_opt : opt Bool = if opts.pkg_no_strip_prefix. false else null
+            fetchUrlIntoCache R (cache_dir.slice ()) "pkg" url subdir sp_opt "" "" opts.quiet opts.verbose
+
+    fetched = local (fetched_opt orelse do
+        renderDiagList @dlist render_opts
+        return I32 1)
+    defer fetched.deinit ()
+
+    /io/stdout.writeAll "{\n"
+    if is_git.
+        /io/stdout.writeAll "    .git = \""
+        /io/stdout.writeAll url
+        /io/stdout.writeAll "\"\n"
+        when fetched.rev.len () > 0.
+            /io/stdout.writeAll "    .rev = \""
+            /io/stdout.writeAll (fetched.rev.slice ())
+            /io/stdout.writeAll "\"\n"
+    else
+        /io/stdout.writeAll "    .url = \""
+        /io/stdout.writeAll url
+        /io/stdout.writeAll "\"\n"
+    /io/stdout.writeAll "    .hash = \""
+    /io/stdout.writeAll (fetched.hash.slice ())
+    /io/stdout.writeAll "\"\n"
+    when fetched.archive_hash.len () > 0.
+        /io/stdout.writeAll "    .archive_hash = \""
+        /io/stdout.writeAll (fetched.archive_hash.slice ())
+        /io/stdout.writeAll "\"\n"
+    when subdir.len > 0.
+        /io/stdout.writeAll "    .subdir = \""
+        /io/stdout.writeAll subdir
+        /io/stdout.writeAll "\"\n"
+    when opts.pkg_no_strip_prefix.
+        /io/stdout.writeAll "    .strip_prefix = false\n"
+    /io/stdout.writeAll "}\n"
+    I32 0
+
+private cmdPkgHash = fun
+    R: Region
+    opts: ptr $Ro (cli/CliOpts $Rc)
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    args = opts.pkg_args.slice ()
+    target = if args.len > 0. args[0] else "."
+
+    ;; Remote URL or git URL
+    is_remote = /str/startsWith target "http://"
+        or /str/startsWith target "https://"
+        or /str/startsWith target "file://"
+        or /str/startsWith target "git@"
+        or /str/startsWith target "ssh://"
+
+    when is_remote.
+        when opts.offline or isEnvOffline ().
+            dg/renderPlainErrorWithOpts "pkg" "cannot hash remote URL in `--offline` mode" render_opts
+            return I32 1
+        cache_opt = resolvePkgCacheDir R
+        cache_dir = local (cache_opt orelse do
+            dg/renderPlainErrorWithOpts "pkg" "could not determine package cache directory" render_opts
+            return I32 1)
+        defer cache_dir.deinit ()
+        subdir = opts.pkg_subdir orelse ""
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+        is_git = looksLikeGitUrl target opts
+        fetched_opt = dg/collectDiags R @dlist. fun ().
+            if is_git.
+                fetchGitIntoCache R (cache_dir.slice ()) "pkg" target (opts.pkg_rev orelse "") (opts.pkg_tag orelse "") (opts.pkg_branch orelse "") subdir "" "" true false
+            else
+                sp_opt : opt Bool = if opts.pkg_no_strip_prefix. false else null
+                fetchUrlIntoCache R (cache_dir.slice ()) "pkg" target subdir sp_opt "" "" true false
+        fetched = local (fetched_opt orelse do
+            renderDiagList @dlist render_opts
+            return I32 1)
+        defer fetched.deinit ()
+        /io/stdout.writeAll (fetched.hash.slice ())
+        /io/stdout.writeAll "\n"
+        return I32 0
+
+    ;; Local directory or single file
+    st_opt : opt /fs/FileStat = (/fs/stat R target) catch null
+    st = st_opt orelse do
+        dg/renderPlainErrorWithOpts "pkg" "target path does not exist" render_opts
+        return I32 2
+
+    if st.kind == .directory.
+        h_opt : opt (OwnedStr R) = (ph/hashPackageTree R target) catch null
+        h = local (h_opt orelse do
+            dg/renderPlainErrorWithOpts "pkg" "failed to hash package directory (check for escaping symlinks)" render_opts
+            return I32 1)
+        defer h.deinit ()
+        /io/stdout.writeAll (h.slice ())
+        /io/stdout.writeAll "\n"
+        return I32 0
+    else if st.kind == .file.
+        h_opt : opt (OwnedStr R) = (ph/hashFileSha256 R target) catch null
+        h = local (h_opt orelse do
+            dg/renderPlainErrorWithOpts "pkg" "failed to hash file" render_opts
+            return I32 1)
+        defer h.deinit ()
+        /io/stdout.writeAll (h.slice ())
+        /io/stdout.writeAll "\n"
+        return I32 0
+    else
+        dg/renderPlainErrorWithOpts "pkg" "unsupported file type for `tess pkg hash`" render_opts
+        return I32 2
+
+;;; Dispatches `tess pkg <fetch|update|vendor|hash|tree|verify>`.
+public cmdPkg = fun
+    R: Region
+    opts: ptr $Ro (cli/CliOpts $Rc)
+    stdlib_root: opt ptr $Rstd slice U8
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/Read Rc
+    /mem/Read Rstd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /process/Process R
+    /host/Interop
+    /ctrl/Err
+].
+    when opts.pkg_subcmd == .hash.
+        return cmdPkgHash R opts render_opts
+
+    when opts.pkg_subcmd == .fetch and opts.pkg_args.len () > 0.
+        return cmdPkgFetchUrl R opts.pkg_args[0] opts render_opts
+
+    dlist = local (dg/DiagList R).empty
+    defer dlist.deinit ()
+
+    db/runDiskLoader R. fun ().
+        dg/collectDiags R @dlist. fun ().
+            mp_opt = discoverManifestPath R opts
+            mp = local (mp_opt orelse do
+                dg/renderPlainErrorWithOpts "pkg" "no `package.tess` found (pass `--manifest <path>` or run inside a project)" render_opts
+                return I32 2)
+            defer mp.deinit ()
+
+            empty_names = /mem/emptySlice R (ptr 'Constant slice U8)
+            match opts.pkg_subcmd.
+                .fetch => do
+                    man_opt : opt (proj/Manifest R) = (loadManifestForDriver R (mp.slice ()) opts stdlib_root false empty_names false) catch null
+                    man = local (man_opt orelse do
+                        renderDiagList @dlist render_opts
+                        return I32 1)
+                    defer man.deinit ()
+                    when
+                        man.has_remote_deps
+                        not opts.locked
+                        not opts.offline
+                        not isEnvOffline ()
+                    .
+                        _ = writeLockfileForManifest R @man
+                    unless opts.quiet.
+                        /io/stdout.writeAll "Resolved "
+                        /io/stdout.writeUInt (U64 (man.deps.len ()))
+                        /io/stdout.writeAll " dependency package(s) for `"
+                        /io/stdout.writeAll (man.name.slice ())
+                        /io/stdout.writeAll "`.\n"
+                    I32 0
+
+                .update => do
+                    when opts.offline or isEnvOffline ().
+                        dg/renderPlainErrorWithOpts "pkg" "cannot run `tess pkg update` in `--offline` mode" render_opts
+                        return I32 1
+                    when opts.locked.
+                        dg/renderPlainErrorWithOpts "pkg" "cannot run `tess pkg update` with `--locked`" render_opts
+                        return I32 2
+                    pargs = opts.pkg_args.slice ()
+                    update_all = pargs.len == 0
+                    man_opt : opt (proj/Manifest R) = (loadManifestForDriver R (mp.slice ()) opts stdlib_root update_all pargs false) catch null
+                    man = local (man_opt orelse do
+                        renderDiagList @dlist render_opts
+                        return I32 1)
+                    defer man.deinit ()
+                    when man.has_remote_deps.
+                        _ = writeLockfileForManifest R @man
+                    unless opts.quiet.
+                        /io/stdout.writeAll "Updated dependencies and `package.lock.tess` for `"
+                        /io/stdout.writeAll (man.name.slice ())
+                        /io/stdout.writeAll "`.\n"
+                    I32 0
+
+                .vendor => do
+                    man_opt : opt (proj/Manifest R) = (loadManifestForDriver R (mp.slice ()) opts stdlib_root false empty_names false) catch null
+                    man = local (man_opt orelse do
+                        renderDiagList @dlist render_opts
+                        return I32 1)
+                    defer man.deinit ()
+
+                    vout = local (OwnedStr R).empty
+                    defer vout.deinit ()
+                    if opts.out_path is val op.
+                        ap = resolveAbsPath R op
+                        vout <- ap
+                    else if opts.vendor_dir_flag is val vd.
+                        ap = resolveAbsPath R vd
+                        vout <- ap
+                    else if man.has_vendor_dir.
+                        vout.appendSlice (man.vendor_dir.slice ())
+                    else
+                        def_v = proj/resolveJoin R (man.root_dir.slice ()) "vendor"
+                        vout <- def_v
+
+                    /fs/mkdir R (vout.slice ())
+                    vendored_count = local USize 0
+                    ds = man.deps.slice ()
+                    di = local USize 0
+                    while di < ds.len.
+                        dp = @ds[di]
+                        when dp.source_kind != .path and not dp.is_overridden.
+                            dst_dep = local proj/resolveJoin R (vout.slice ()) (dp.name.slice ())
+                            defer dst_dep.deinit ()
+                            unless /str/eql (dp.root_dir.slice ()) (dst_dep.slice ()).
+                                _ = (/fs/removeTree R (dst_dep.slice ())) catch false
+                                /fs/copyDirRecursive R (dp.root_dir.slice ()) (dst_dep.slice ())
+                            vendored_count <- vendored_count + 1
+                        di <- di + 1
+
+                    unless opts.quiet.
+                        /io/stdout.writeAll "Vendored "
+                        /io/stdout.writeUInt (U64 vendored_count)
+                        /io/stdout.writeAll " remote dependency package(s) into "
+                        /io/stdout.writeAll (vout.slice ())
+                        /io/stdout.writeAll "\n"
+                    I32 0
+
+                .tree => do
+                    man_opt : opt (proj/Manifest R) = (loadManifestForDriver R (mp.slice ()) opts stdlib_root false empty_names false) catch null
+                    man = local (man_opt orelse do
+                        renderDiagList @dlist render_opts
+                        return I32 1)
+                    defer man.deinit ()
+
+                    /io/stdout.writeAll (man.name.slice ())
+                    /io/stdout.writeAll " "
+                    /io/stdout.writeAll (man.version.slice ())
+                    /io/stdout.writeAll " ("
+                    /io/stdout.writeAll (man.root_dir.slice ())
+                    /io/stdout.writeAll ")\n"
+                    ds = man.deps.slice ()
+                    di = local USize 0
+                    while di < ds.len.
+                        dp = @ds[di]
+                        /io/stdout.writeAll "  /"
+                        /io/stdout.writeAll (dp.name.slice ())
+                        /io/stdout.writeAll " ["
+                        if dp.is_overridden.
+                            /io/stdout.writeAll "override"
+                        else if dp.source_kind == .path.
+                            /io/stdout.writeAll "path"
+                        else if dp.source_kind == .git.
+                            /io/stdout.writeAll "git"
+                        else
+                            /io/stdout.writeAll "url"
+                        when dp.is_vendored. /io/stdout.writeAll ", vendor"
+                        when dp.is_cached. /io/stdout.writeAll ", cache"
+                        unless dp.is_direct. /io/stdout.writeAll ", transitive"
+                        /io/stdout.writeAll "]"
+                        when dp.hash.len () > 0.
+                            /io/stdout.writeAll " "
+                            /io/stdout.writeAll (dp.hash.slice ())
+                        /io/stdout.writeAll " -> "
+                        /io/stdout.writeAll (dp.root_dir.slice ())
+                        /io/stdout.writeAll "\n"
+                        di <- di + 1
+                    I32 0
+
+                .verify => do
+                    ;; Strictly offline + locked + full cryptographic tree hash verification of cache & vendor dirs
+                    v_opts = local (cli/CliOpts R).empty
+                    defer v_opts.deinit ()
+                    v_opts.offline <- true
+                    v_opts.locked <- true
+                    v_opts.quiet <- opts.quiet
+                    v_opts.verbose <- opts.verbose
+                    v_opts.manifest_flag <- opts.manifest_flag
+                    v_opts.vendor_dir_flag <- opts.vendor_dir_flag
+                    ovs = opts.dep_overrides.slice ()
+                    oi = local USize 0
+                    while oi < ovs.len.
+                        v_opts.dep_overrides.append ovs[oi]
+                        oi <- oi + 1
+
+                    man_opt : opt (proj/Manifest R) = (loadManifestForDriver R (mp.slice ()) @v_opts stdlib_root false empty_names true) catch null
+                    man = local (man_opt orelse do
+                        renderDiagList @dlist render_opts
+                        return I32 1)
+                    defer man.deinit ()
+
+                    checked = local USize 0
+                    ds = man.deps.slice ()
+                    di = local USize 0
+                    while di < ds.len.
+                        when ds[di].source_kind != .path and not ds[di].is_overridden.
+                            checked <- checked + 1
+                        di <- di + 1
+                    unless opts.quiet.
+                        /io/stdout.writeAll "Verified "
+                        /io/stdout.writeUInt (U64 checked)
+                        /io/stdout.writeAll " hash-pinned dependency package(s) for `"
+                        /io/stdout.writeAll (man.name.slice ())
+                        /io/stdout.writeAll "`.\n"
+                    I32 0
+
+                _ => do
+                    dg/renderPlainErrorWithOpts "pkg" "unknown `pkg` subcommand" render_opts
+                    I32 2

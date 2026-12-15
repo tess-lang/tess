@@ -1,0 +1,296 @@
+;;; Canonical OS-independent SHA-256 package tree hashing (`tess-pkg-tree-v1`)
+;;; and single-file SHA-256 / archive entry path validation for hash-pinned dependencies.
+
+proj = ~/core/project
+sha = ~/driver/sha256
+
+public hash_prefix : ptr 'Constant slice U8 = "sha256-"
+
+private isSkippedDirName = fun name: ptr $Rn slice U8 -> Bool with [/mem/Read Rn].
+    /str/eql name ".git" or /str/eql name ".tess-cache" or /str/eql name "tess-out"
+
+private toLowerHexByte = fun ch: U8 -> U8.
+    if ch >= U8 'A' and ch <= U8 'F'. ch + (U8 'a' - U8 'A') else ch
+
+;;; Returns `true` when `s` is a valid `"sha256-<64-lowercase-hex>"` digest string.
+public isValidHashStr = fun s: ptr $Rs slice U8 -> Bool with [/mem/Read Rs].
+    proj/isValidPackageHash s
+
+;;; Compares two `"sha256-..."` strings case-insensitively on their hex payloads.
+public hashesEqual = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool with [
+    /mem/Read Ra
+    /mem/Read Rb
+].
+    when a.len != b.len. return false
+    i = local USize 0
+    while i < a.len.
+        when toLowerHexByte a[i] != toLowerHexByte b[i]. return false
+        i <- i + 1
+    true
+
+;;; Validates that an archive entry path does not escape its extraction root.
+public isSafeArchiveEntry = fun entry: ptr $Re slice U8 -> Bool with [/mem/Read Re].
+    when entry.len == 0. return true
+    when entry[0] == U8 '/' or entry[0] == U8 '\\'. return false
+    when entry.len >= 2 and entry[1] == U8 ':'. return false
+    i = local USize 0
+    while i < entry.len.
+        while i < entry.len, entry[i] == U8 '/' or entry[i] == U8 '\\'.
+            i <- i + 1
+        start : USize = i
+        while i < entry.len, entry[i] != U8 '/' and entry[i] != U8 '\\'.
+            i <- i + 1
+        when i - start == 2 and entry[start] == U8 '.' and entry[start + 1] == U8 '.'.
+            return false
+    true
+
+;;; Validates every newline-delimited entry emitted by `tar -tf` or `unzip -Z1`.
+public validateArchiveListing = fun listing: ptr $Rl slice U8 -> () with [/mem/Read Rl, /ctrl/Err].
+    pos = local USize 0
+    while pos < listing.len.
+        start : USize = pos
+        while pos < listing.len, listing[pos] != U8 '\n'.
+            pos <- pos + 1
+        line = /str/trim listing[start ..< pos]
+        when pos < listing.len. pos <- pos + 1
+        when line.len > 0.
+            unless isSafeArchiveEntry line.
+                /ctrl/fail 'UnsafeArchive "archive contains unsafe path traversal entry"
+
+private formatSha256Prefixed = fun
+    R: Region
+    hex_ptr: ptr $Rh sha/HexDigest
+-> /mem/ArrayList R U8 with [/mem/Read Rh, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.appendSlice hash_prefix
+    out.appendSlice hex_ptr[0 ..< 64]
+    out
+
+;;; Computes `"sha256-<64-hex>"` over a single file's raw bytes using streaming reads.
+public hashFileSha256 = fun R: Region, path: ptr $Rp slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        h = local sha/Hasher.init ()
+        buf = /mem/alloc R U8 65536
+        defer /mem/free buf
+        r = local /fs/openRead R path buf
+        defer r.close ()
+        chunk = /mem/alloc R U8 65536
+        defer /mem/free chunk
+        while true.
+            n = r.read chunk
+            when n == 0. break
+            h.update chunk[0 ..< n]
+        hex = local h.finalHex ()
+        formatSha256Prefixed R @hex
+
+private TreeEntryKind = enum {
+    .file
+    .directory
+    .symlink
+}
+
+private TreeEntry = fun R: Region -> Type.
+    newtype struct {
+        .rel_path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .disk_path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .kind: TreeEntryKind = .file
+        .size: U64 = 0
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.rel_path.deinit ()
+            self.disk_path.deinit ()
+
+private deinitTreeEntries = fun list: ptr $Rl (/mem/ArrayList $R (TreeEntry R)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        es = list.slice ()
+        i = local USize 0
+        while i < es.len.
+            es[i].deinit ()
+            i <- i + 1
+        list.deinit ()
+
+private collectTreeEntries = fun
+    R: Region
+    dir_disk: ptr $Rd slice U8
+    rel_prefix: ptr $Rp slice U8
+    out: ptr $Ro (/mem/ArrayList R (TreeEntry R))
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    packed = /fs/readDirPacked R dir_disk
+    defer when packed.len > 0. /mem/free packed
+    it = local /fs/dirIter packed
+    while true.
+        name = it.next () orelse break
+        when name.len == 0 or /str/eql name "." or /str/eql name "..". continue
+        when isSkippedDirName name. continue
+
+        child_disk = local proj/resolveJoin R dir_disk name
+        child_disk_owned = local true
+        defer when child_disk_owned. child_disk.deinit ()
+
+        child_rel = local (/mem/ArrayList R U8).empty
+        child_rel_owned = local true
+        defer when child_rel_owned. child_rel.deinit ()
+        when rel_prefix.len > 0.
+            child_rel.appendSlice rel_prefix
+            child_rel.append (U8 '/')
+        ni = local USize 0
+        while ni < name.len.
+            b = name[ni]
+            child_rel.append (if b == U8 '\\'. U8 '/' else b)
+            ni <- ni + 1
+
+        st = /fs/lstat R (child_disk.slice ())
+        match st.kind.
+            .directory => do
+                ent = local (TreeEntry R){ .kind = .directory }
+                ent_ok = local false
+                defer when not ent_ok. ent.deinit ()
+                ent.rel_path.appendSlice (child_rel.slice ())
+                ent.disk_path.appendSlice (child_disk.slice ())
+                out.append ent
+                ent_ok <- true
+                collectTreeEntries R (child_disk.slice ()) (child_rel.slice ()) out
+            .file => do
+                ent = local (TreeEntry R){ .kind = .file, .size = st.size }
+                ent_ok = local false
+                defer when not ent_ok. ent.deinit ()
+                ent.rel_path <- child_rel
+                child_rel_owned <- false
+                ent.disk_path <- child_disk
+                child_disk_owned <- false
+                out.append ent
+                ent_ok <- true
+            .symlink => do
+                ent = local (TreeEntry R){ .kind = .symlink }
+                ent_ok = local false
+                defer when not ent_ok. ent.deinit ()
+                ent.rel_path <- child_rel
+                child_rel_owned <- false
+                ent.disk_path <- child_disk
+                child_disk_owned <- false
+                out.append ent
+                ent_ok <- true
+            .unknown => ()
+
+private updateU64Le = fun h: ptr $Rh sha/Hasher, v: U64 -> () with [/mem/ReadWrite Rh].
+    h.updateU32Le (/instr/castWrap U32 (v band 0xFFFFFFFF))
+    h.updateU32Le (/instr/castWrap U32 ((v bshr 32) band 0xFFFFFFFF))
+
+private isWithinCanonicalRoot = fun canon_root: ptr $Rr slice U8, canon_target: ptr $Rt slice U8 -> Bool
+    with [/mem/Read Rr, /mem/Read Rt].
+        when /str/eql canon_root canon_target. return true
+        unless /str/startsWith canon_target canon_root. return false
+        when canon_target.len <= canon_root.len. return false
+        sep = canon_target[canon_root.len]
+        sep == U8 '/' or sep == U8 '\\'
+
+;;; Computes the canonical OS-independent `"sha256-<64-hex>"` tree hash (`tess-pkg-tree-v1`)
+;;; over `root_dir`, excluding `.git`, `.tess-cache`, and `tess-out`, and rejecting symlinks
+;;; that escape `root_dir`.
+public hashPackageTree = fun R: Region, root_dir: ptr $Rr slice U8 -> /mem/ArrayList R U8
+    with [/mem/Read Rr, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        root_st = /fs/stat R root_dir
+        when root_st.kind != .directory.
+            /ctrl/fail 'NotDirectory "package hash target is not a directory"
+
+        canon_root_raw = /fs/realpath R root_dir
+        defer when canon_root_raw.len > 0. /mem/free canon_root_raw
+        canon_root = local proj/normalizePath R canon_root_raw
+        defer canon_root.deinit ()
+
+        entries = local (/mem/ArrayList R (TreeEntry R)).empty
+        defer deinitTreeEntries @entries
+
+        collectTreeEntries R (canon_root.slice ()) "" @entries
+
+        ;; Sort by index so owned `TreeEntry` structs never move during sorting.
+        n = entries.len ()
+        idxs = local (/mem/ArrayList R USize).empty
+        defer idxs.deinit ()
+        ii = local USize 0
+        while ii < n.
+            idxs.append ii
+            ii <- ii + 1
+
+        es = entries.slice ()
+        /mem/sort (idxs.slice ()). fun a: USize, b: USize -> Bool with [/mem/Read R].
+            /str/cmp (es[a].rel_path.slice ()) (es[b].rel_path.slice ()) < 0
+
+        h = local sha/Hasher.init ()
+        h.update "tess-pkg-tree-v1"
+        h.updateByte 0
+
+        read_buf = /mem/alloc R U8 65536
+        defer /mem/free read_buf
+        chunk_buf = /mem/alloc R U8 65536
+        defer /mem/free chunk_buf
+
+        sorted = idxs.slice ()
+        si = local USize 0
+        while si < sorted.len.
+            idx = sorted[si]
+            rel = es[idx].rel_path.slice ()
+            disk = es[idx].disk_path.slice ()
+            match es[idx].kind.
+                .directory => do
+                    h.updateByte (U8 'D')
+                    h.updateU32Le (/instr/castWrap U32 rel.len)
+                    h.update rel
+                .file => do
+                    h.updateByte (U8 'F')
+                    h.updateU32Le (/instr/castWrap U32 rel.len)
+                    h.update rel
+                    updateU64Le @h es[idx].size
+                    r = local /fs/openRead R disk read_buf
+                    defer r.close ()
+                    total = local U64 0
+                    while true.
+                        got = r.read chunk_buf
+                        when got == 0. break
+                        h.update chunk_buf[0 ..< got]
+                        total <- total + U64 got
+                    when total != es[idx].size.
+                        /ctrl/fail 'IoError "file size changed while hashing package tree"
+                .symlink => do
+                    tgt_raw_opt : opt ptr R slice U8 = (/fs/realpath R disk) catch null
+                    tgt_raw = tgt_raw_opt orelse /ctrl/fail 'UnsafePackageTree "package contains dangling symlink"
+                    defer when tgt_raw.len > 0. /mem/free tgt_raw
+                    tgt_norm = local proj/normalizePath R tgt_raw
+                    defer tgt_norm.deinit ()
+                    cr = canon_root.slice ()
+                    tn = tgt_norm.slice ()
+                    unless isWithinCanonicalRoot cr tn.
+                        /ctrl/fail 'UnsafePackageTree "package contains symlink escaping package root"
+                    rel_tgt = if tn.len > cr.len + 1. tn[(cr.len + 1) ..< tn.len] else /mem/emptySlice R U8
+                    h.updateByte (U8 'L')
+                    h.updateU32Le (/instr/castWrap U32 rel.len)
+                    h.update rel
+                    h.updateU32Le (/instr/castWrap U32 rel_tgt.len)
+                    h.update rel_tgt
+            si <- si + 1
+
+        hex = local h.finalHex ()
+        formatSha256Prefixed R @hex
+
+;;; Verifies that `root_dir`'s canonical package tree hash matches `expected_hash`.
+public verifyPackageTree = fun
+    R: Region
+    root_dir: ptr $Rr slice U8
+    expected_hash: ptr $Re slice U8
+-> Bool with [/mem/Read Rr, /mem/Read Re, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R].
+    actual_opt : opt (/mem/ArrayList R U8) = (hashPackageTree R root_dir) catch null
+    match actual_opt.
+        val act0 => do
+            act = local act0
+            defer act.deinit ()
+            hashesEqual (act.slice ()) expected_hash
+        null => false
