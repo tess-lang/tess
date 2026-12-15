@@ -2992,27 +2992,31 @@ TESS_RT_API int32_t tess_rt_fs_realpath(const uint8_t* path_ptr, size_t path_len
             NULL
         );
         if (fh != INVALID_HANDLE_VALUE) {
-            DWORD need = GetFinalPathNameByHandleA(fh, NULL, 0u, 0u);
-            if (need > 0u) {
-                char* buf = (char*)malloc((size_t)need + 1u);
-                if (buf) {
-                    DWORD got = GetFinalPathNameByHandleA(fh, buf, need, 0u);
-                    if (got > 0u && got < need) {
-                        if (got >= 8u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\' &&
-                            buf[4] == 'U' && buf[5] == 'N' && buf[6] == 'C' && buf[7] == '\\') {
-                            buf[0] = '\\';
-                            buf[1] = '\\';
-                            memmove(buf + 2, buf + 8, (size_t)(got - 8u) + 1u);
-                        } else if (got >= 4u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\') {
-                            memmove(buf, buf + 4, (size_t)(got - 4u) + 1u);
-                        }
-                        resolved = buf;
-                    } else {
-                        free(buf);
+            DWORD cap = 4096u;
+            for (int tries = 0; tries < 4; ++tries) {
+                char* buf = (char*)malloc((size_t)cap);
+                if (!buf) break;
+                DWORD got = GetFinalPathNameByHandleA(fh, buf, cap, 0u);
+                if (got > 0u && got < cap) {
+                    if (got >= 8u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\' &&
+                        buf[4] == 'U' && buf[5] == 'N' && buf[6] == 'C' && buf[7] == '\\') {
+                        buf[0] = '\\';
+                        buf[1] = '\\';
+                        memmove(buf + 2, buf + 8, (size_t)(got - 8u) + 1u);
+                    } else if (got >= 4u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\') {
+                        memmove(buf, buf + 4, (size_t)(got - 4u) + 1u);
                     }
+                    resolved = buf;
+                    break;
                 }
+                free(buf);
+                if (got == 0u) break;
+                cap = got + 1u;
             }
             CloseHandle(fh);
+        }
+        if (!resolved && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+            resolved = _fullpath(NULL, path, 0);
         }
     }
 #endif

@@ -3667,27 +3667,42 @@ TESS_RT_API int32_t tess_rt_fs_realpath(const uint8_t* path_ptr, size_t path_len
             NULL
         );
         if (fh != TESS_INVALID_HANDLE_VALUE) {
-            TESS_DWORD need = GetFinalPathNameByHandleA(fh, NULL, 0u, 0u);
+            TESS_DWORD cap = 4096u;
+            for (int tries = 0; tries < 4; ++tries) {
+                char* buf = (char*)tess_rt_alloc((size_t)cap);
+                if (!buf) break;
+                TESS_DWORD got = GetFinalPathNameByHandleA(fh, buf, cap, 0u);
+                if (got > 0u && got < cap) {
+                    if (got >= 8u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\' &&
+                        buf[4] == 'U' && buf[5] == 'N' && buf[6] == 'C' && buf[7] == '\\') {
+                        buf[0] = '\\';
+                        buf[1] = '\\';
+                        memmove(buf + 2, buf + 8, (size_t)(got - 8u) + 1u);
+                    } else if (got >= 4u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\') {
+                        memmove(buf, buf + 4, (size_t)(got - 4u) + 1u);
+                    }
+                    resolved = buf;
+                    break;
+                }
+                tess_rt_free(buf);
+                if (got == 0u) break;
+                cap = got + 1u;
+            }
+            CloseHandle(fh);
+        }
+        if (!resolved && GetFileAttributesA(path) != TESS_INVALID_FILE_ATTRIBUTES) {
+            TESS_DWORD need = GetFullPathNameA(path, 0u, NULL, NULL);
             if (need > 0u) {
                 char* buf = (char*)tess_rt_alloc((size_t)need + 1u);
                 if (buf) {
-                    TESS_DWORD got = GetFinalPathNameByHandleA(fh, buf, need, 0u);
+                    TESS_DWORD got = GetFullPathNameA(path, need, buf, NULL);
                     if (got > 0u && got < need) {
-                        if (got >= 8u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\' &&
-                            buf[4] == 'U' && buf[5] == 'N' && buf[6] == 'C' && buf[7] == '\\') {
-                            buf[0] = '\\';
-                            buf[1] = '\\';
-                            memmove(buf + 2, buf + 8, (size_t)(got - 8u) + 1u);
-                        } else if (got >= 4u && buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\') {
-                            memmove(buf, buf + 4, (size_t)(got - 4u) + 1u);
-                        }
                         resolved = buf;
                     } else {
                         tess_rt_free(buf);
                     }
                 }
             }
-            CloseHandle(fh);
         }
     }
     tess_rt_free(path);
