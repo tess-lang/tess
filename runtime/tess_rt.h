@@ -23,13 +23,80 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include <math.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifndef TESS_RT_NO_LIBC
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#else
+#ifndef TESS_F128_FORCE_SOFT
+#define TESS_F128_FORCE_SOFT 1
+#endif
+extern void* memcpy(void* dst, const void* src, size_t n);
+extern void* memmove(void* dst, const void* src, size_t n);
+extern void* memset(void* dst, int c, size_t n);
+extern int memcmp(const void* a, const void* b, size_t n);
+extern void* memchr(const void* s, int c, size_t n);
+extern size_t strlen(const char* s);
+extern int strcmp(const char* a, const char* b);
+extern double fabs(double x);
+extern float fabsf(float x);
+extern double floor(double x);
+extern float floorf(float x);
+extern double ceil(double x);
+extern float ceilf(float x);
+extern double trunc(double x);
+extern float truncf(float x);
+extern double round(double x);
+extern float roundf(float x);
+extern double fmin(double x, double y);
+extern float fminf(float x, float y);
+extern double fmax(double x, double y);
+extern float fmaxf(float x, float y);
+extern double sqrt(double x);
+extern float sqrtf(float x);
+extern double fmod(double x, double y);
+extern float fmodf(float x, float y);
+extern double fma(double a, double b, double c);
+extern float fmaf(float a, float b, float c);
+extern double exp(double x);
+extern float expf(float x);
+extern double exp2(double x);
+extern float exp2f(float x);
+extern double log(double x);
+extern float logf(float x);
+extern double log2(double x);
+extern float log2f(float x);
+extern double sin(double x);
+extern float sinf(float x);
+extern double cos(double x);
+extern float cosf(float x);
+extern double tan(double x);
+extern float tanf(float x);
+extern double pow(double x, double y);
+extern float powf(float x, float y);
+static inline int tess_rt_isnan_f64(double x) {
+    uint64_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    return ((u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) && ((u & 0x000FFFFFFFFFFFFFULL) != 0ULL);
+}
+static inline int tess_rt_isinf_f64(double x) {
+    uint64_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    return (u & 0x7FFFFFFFFFFFFFFFULL) == 0x7FF0000000000000ULL;
+}
+#ifndef isnan
+#define isnan(x) tess_rt_isnan_f64((double)(x))
+#endif
+#ifndef isinf
+#define isinf(x) tess_rt_isinf_f64((double)(x))
+#endif
+#endif
 
 typedef __int128 tess_i128;
 typedef unsigned __int128 tess_u128;
@@ -88,12 +155,9 @@ typedef struct tess_i256 {
 #endif
 #endif
 
-/* Enable OS dynamic library loading (`dlopen` / `LoadLibraryA`) automatically
- * for standalone libtess_rt.a; single-TU C11 defines TESS_RT_ENABLE_DL only
- * when the module calls `tess_rt/dl_*` so Stage 0 needs no `-ldl`. */
-#if !defined(TESS_RT_ENABLE_DL) && !defined(TESS_RT_STATIC)
-#define TESS_RT_ENABLE_DL 1
-#endif
+/* OS dynamic library loading (`dlopen` / `LoadLibraryA`) is opt-in:
+ * enabled only when `TESS_RT_ENABLE_DL` is explicitly defined by the driver
+ * (when the module calls `tess_rt/dl_*` or links native libraries). */
 
 /* ---- Exception Handling (Return-Value Status + Cold TLS Payload Sideband) ---- */
 typedef struct tess_exn_t {
@@ -122,8 +186,28 @@ typedef struct tess_eh_d {
     uint8_t unwound;
 } tess_eh_d;
 
+#if defined(_WIN32) && defined(TESS_RT_NO_LIBC)
+typedef struct tess_rt_tls_block {
+    tess_exn_t eh_cur;
+    void** ev_heads_buf;
+    size_t ev_heads_cap;
+    void* cur_cont;
+    uint64_t tid;
+    char dl_last_err[512];
+    size_t dl_last_err_len;
+} tess_rt_tls_block_t;
+
+TESS_RT_API tess_rt_tls_block_t* tess_rt_tls_get(void);
+#define tess_eh_cur (tess_rt_tls_get()->eh_cur)
+#define tess_rt_ev_heads_buf (tess_rt_tls_get()->ev_heads_buf)
+#define tess_rt_ev_heads_cap (tess_rt_tls_get()->ev_heads_cap)
+#define tess_rt_tls_tid (tess_rt_tls_get()->tid)
+#define tess_rt_dl_last_err (tess_rt_tls_get()->dl_last_err)
+#define tess_rt_dl_last_err_len (tess_rt_tls_get()->dl_last_err_len)
+#else
 #ifndef TESS_RT_STATIC
 extern _Thread_local tess_exn_t tess_eh_cur;
+#endif
 #endif
 
 /* ---- Core Trap / Unwind / Test Runner ---- */
@@ -155,6 +239,7 @@ TESS_RT_API uint32_t tess_eh_take_cur(void* exn_out);
 TESS_RT_API const void* tess_eh_exn_payload(const void* exn_ptr);
 TESS_RT_API int tess_run_one_test(void (*fn)(void), const char* name);
 TESS_RT_API int tess_run_one_test_eh(uint8_t (*fn)(void), const char* name);
+TESS_RT_API void tess_rt_report_unknown_test(const char* name);
 
 /* ---- IEEE-754 f16 <-> f32 ---- */
 TESS_RT_API float tess_f16_to_f32(uint16_t h);
@@ -250,18 +335,19 @@ TESS_RT_API uint64_t tess_qbe_f64_to_u64(double f, unsigned dst_bits, int mode);
 TESS_RT_API tess_eh_l tess_qbe_f64_to_i64_checked(double f, unsigned dst_bits);
 TESS_RT_API tess_eh_l tess_qbe_f64_to_u64_checked(double f, unsigned dst_bits);
 
-TESS_RT_API uint8_t tess_qbe_add_i128(const void* a, const void* b, void* out, int checked);
-TESS_RT_API uint8_t tess_qbe_add_u128(const void* a, const void* b, void* out, int checked);
-TESS_RT_API uint8_t tess_qbe_sub_i128(const void* a, const void* b, void* out, int checked);
-TESS_RT_API uint8_t tess_qbe_sub_u128(const void* a, const void* b, void* out, int checked);
-TESS_RT_API uint8_t tess_qbe_mul_i128(const void* a, const void* b, void* out, int checked);
-TESS_RT_API uint8_t tess_qbe_mul_u128(const void* a, const void* b, void* out, int checked);
+/* QBE pointer-based 128-bit helpers (return uint32_t so full 32-bit `w` reg is zero-extended at -O0) */
+TESS_RT_API uint32_t tess_qbe_add_i128(const void* a, const void* b, void* out, int checked);
+TESS_RT_API uint32_t tess_qbe_add_u128(const void* a, const void* b, void* out, int checked);
+TESS_RT_API uint32_t tess_qbe_sub_i128(const void* a, const void* b, void* out, int checked);
+TESS_RT_API uint32_t tess_qbe_sub_u128(const void* a, const void* b, void* out, int checked);
+TESS_RT_API uint32_t tess_qbe_mul_i128(const void* a, const void* b, void* out, int checked);
+TESS_RT_API uint32_t tess_qbe_mul_u128(const void* a, const void* b, void* out, int checked);
 TESS_RT_API uint8_t tess_qbe_binop_128_ex(uint8_t* a, uint8_t* b, uint8_t* out, int32_t op, int32_t is_signed, int32_t mode, uint32_t bits);
 TESS_RT_API void tess_qbe_wrap_u128(const void* a, const void* b, void* out, int op);
-TESS_RT_API uint8_t tess_qbe_shift_128(const void* a, const void* b, void* out, int is_signed, int is_shr, int mode, unsigned bits);
-TESS_RT_API uint8_t tess_qbe_divrem_128(const void* a, const void* b, void* out, int is_signed, int is_rem, int checked);
+TESS_RT_API uint32_t tess_qbe_shift_128(const void* a, const void* b, void* out, int is_signed, int is_shr, int mode, unsigned bits);
+TESS_RT_API uint32_t tess_qbe_divrem_128(const void* a, const void* b, void* out, int is_signed, int is_rem, int checked);
 TESS_RT_API void tess_qbe_minmax_128(const void* a, const void* b, void* out, int is_signed, int is_max);
-TESS_RT_API uint8_t tess_qbe_unop_128(const void* a, void* out, int op, unsigned bits);
+TESS_RT_API uint32_t tess_qbe_unop_128(const void* a, void* out, int op, unsigned bits);
 TESS_RT_API void tess_qbe_abs_128(const void* a, void* out, int is_signed);
 TESS_RT_API uint32_t tess_qbe_cmp_128(const void* a, const void* b, int is_signed, int op);
 TESS_RT_API uint8_t tess_qbe_cast_wide_check(uint8_t* src, uint32_t src_bits, int32_t src_signed, uint32_t dst_bits, int32_t dst_signed, int32_t mode, uint8_t* out);
@@ -270,7 +356,7 @@ TESS_RT_API void tess_qbe_store_bits_128(uint8_t* ptr, uint64_t bit_off, unsigne
 TESS_RT_API double tess_qbe_128_to_f64(const void* a, int is_signed);
 TESS_RT_API float tess_qbe_128_to_f32(const void* a, int is_signed);
 TESS_RT_API void tess_qbe_f64_to_128(double f, int is_signed, void* out);
-TESS_RT_API uint8_t tess_qbe_f64_to_128_ex(double f, unsigned dst_bits, int is_signed, int mode, void* out);
+TESS_RT_API uint32_t tess_qbe_f64_to_128_ex(double f, unsigned dst_bits, int is_signed, int mode, void* out);
 TESS_RT_API tess_f128 tess_f128_from_bits(uint64_t lo, uint64_t hi);
 TESS_RT_API void tess_f128_from_bits_out(uint64_t lo, uint64_t hi, uint8_t* out);
 TESS_RT_API void tess_f128_to_bits_out(uint8_t* src, uint8_t* lo_out, uint8_t* hi_out);
@@ -412,13 +498,13 @@ TESS_RT_API void tess_rt_set_ev_provider(tess_ev_base_fn_t fn, size_t count);
 TESS_RT_API tess_cont_t* tess_cont_create(uint8_t (*entry_fn)(tess_cont_t*));
 TESS_RT_API void tess_cont_destroy(tess_cont_t* c);
 TESS_RT_API tess_cont_t* tess_cont_bind_val(tess_cont_t* c, const void* val, size_t sz);
-TESS_RT_API uint8_t tess_cont_suspend(uint32_t tag, const void* payload, size_t payload_sz, void* reply_out, size_t reply_sz);
+TESS_RT_API uint32_t tess_cont_suspend(uint32_t tag, const void* payload, size_t payload_sz, void* reply_out, size_t reply_sz);
 TESS_RT_API uint32_t tess_cont_step(tess_cont_t* c);
-TESS_RT_API uint8_t tess_cont_abort(tess_cont_t* c, uint32_t abort_tag);
+TESS_RT_API uint32_t tess_cont_abort(tess_cont_t* c, uint32_t abort_tag);
 TESS_RT_API uint32_t tess_cont_suspend_tag(const tess_cont_t* c);
 TESS_RT_API void* tess_cont_xfer_ptr(tess_cont_t* c);
 TESS_RT_API void tess_cont_take_throw(tess_cont_t* c);
-TESS_RT_API uint8_t tess_cont_propagate_suspend(tess_cont_t* c);
+TESS_RT_API uint32_t tess_cont_propagate_suspend(tess_cont_t* c);
 #endif /* TESS_RT_ENABLE_FIBERS */
 
 /* ---- Fixed-ABI Host Runtime Primitives (`external "tess_rt"/"..."`) ---- */
@@ -474,10 +560,15 @@ TESS_RT_API int32_t tess_rt_proc_kill(int64_t pid);
 TESS_RT_API int32_t tess_rt_proc_wait(int64_t pid, void* out_exit);
 TESS_RT_API int32_t tess_rt_proc_wait_any(void* out_pid, void* out_exit);
 
-/* Virtual Memory */
+/* Virtual Memory & Freestanding Heap Allocator */
 TESS_RT_API uint8_t* tess_rt_vmem_map(size_t size);
 TESS_RT_API void tess_rt_vmem_unmap(void* ptr, size_t size);
 TESS_RT_API int32_t tess_rt_vmem_protect(void* ptr, size_t size, uint32_t flags);
+TESS_RT_API size_t tess_rt_page_size(void);
+TESS_RT_API void* tess_rt_alloc(size_t size);
+TESS_RT_API void* tess_rt_calloc(size_t nmemb, size_t size);
+TESS_RT_API void* tess_rt_realloc(void* ptr, size_t size);
+TESS_RT_API void tess_rt_free(void* ptr);
 
 /* Atomics (order: 0=relaxed, 1=acquire, 2=release, 3=acq_rel, 4=seq_cst; op: 0=add, 1=sub, 2=and, 3=or, 4=xor) */
 TESS_RT_API uint8_t tess_rt_atomic_load_u8(const void* ptr, uint32_t order);
@@ -503,7 +594,7 @@ TESS_RT_API uint64_t tess_rt_atomic_rmw_u64(void* ptr, uint32_t op, uint64_t val
 TESS_RT_API void tess_rt_atomic_fence(uint32_t order);
 
 /* OS Threads, Futex Wait/Wake & Readiness Polling */
-TESS_RT_API int32_t tess_rt_thread_spawn(void (*entry)(void*), void* arg, void* out_handle);
+TESS_RT_API int32_t tess_rt_thread_spawn(void (*entry)(uint8_t*), void* arg, void* out_handle);
 TESS_RT_API int32_t tess_rt_thread_join(uint64_t handle);
 TESS_RT_API int32_t tess_rt_thread_detach(uint64_t handle);
 TESS_RT_API void tess_rt_thread_yield(void);

@@ -7,6 +7,7 @@
 #include "tess_rt.h"
 #endif
 
+#ifndef TESS_RT_NO_LIBC
 #include <errno.h>
 #include <limits.h>
 #include <sys/stat.h>
@@ -46,6 +47,7 @@
 #if !defined(__GNUC__) && !defined(__clang__)
 #include <stdatomic.h>
 #endif
+#endif /* !TESS_RT_NO_LIBC */
 
 /* =========================================================================
  * Core Trap, Exception Handling & Test Runner
@@ -57,7 +59,9 @@ _Static_assert(offsetof(tess_eh_l, unwound) == 8, "tess_eh_l unwound offset mism
 _Static_assert(offsetof(tess_eh_s, unwound) == 4, "tess_eh_s unwound offset mismatch");
 _Static_assert(offsetof(tess_eh_d, unwound) == 8, "tess_eh_d unwound offset mismatch");
 
+#if !(defined(_WIN32) && defined(TESS_RT_NO_LIBC))
 TESS_RT_TLS tess_exn_t tess_eh_cur;
+#endif
 
 TESS_RT_NORETURN void tess_trap(void) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -123,6 +127,28 @@ TESS_RT_API const void* tess_eh_exn_payload(const void* exn_ptr) {
     return ((const tess_exn_t*)exn_ptr)->payload;
 }
 
+static TESS_UNUSED void tess_rt_stderr_cstr(const char* s) {
+    if (!s) return;
+    tess_rt_stderr_write((const uint8_t*)s, strlen(s));
+}
+
+static TESS_UNUSED void tess_rt_stderr_u32(uint32_t v) {
+    uint8_t buf[16];
+    size_t n = 0u;
+    if (v == 0u) {
+        buf[n++] = (uint8_t)'0';
+    } else {
+        uint8_t rev[16];
+        size_t rn = 0u;
+        while (v > 0u) {
+            rev[rn++] = (uint8_t)('0' + (v % 10u));
+            v /= 10u;
+        }
+        while (rn > 0u) buf[n++] = rev[--rn];
+    }
+    tess_rt_stderr_write(buf, n);
+}
+
 TESS_RT_API int tess_run_one_test(void (*fn)(void), const char* name) {
     (void)name;
     fn();
@@ -133,10 +159,19 @@ TESS_RT_API int tess_run_one_test_eh(uint8_t (*fn)(void), const char* name) {
     if (fn() == 0u) {
         return 0;
     } else {
-        fprintf(stderr, "test '%s' failed (unhandled exception tag=%u)\n", name, tess_eh_cur.tag);
-        fflush(stderr);
+        tess_rt_stderr_cstr("test '");
+        tess_rt_stderr_cstr(name ? name : "");
+        tess_rt_stderr_cstr("' failed (unhandled exception tag=");
+        tess_rt_stderr_u32(tess_eh_cur.tag);
+        tess_rt_stderr_cstr(")\n");
         return 1;
     }
+}
+
+TESS_RT_API void tess_rt_report_unknown_test(const char* name) {
+    tess_rt_stderr_cstr("unknown test '");
+    tess_rt_stderr_cstr(name ? name : "");
+    tess_rt_stderr_cstr("'\n");
 }
 
 /* =========================================================================
@@ -620,7 +655,7 @@ TESS_RT_API tess_eh_l tess_qbe_f64_to_u64_checked(double f, unsigned dst_bits) {
 
 /* Pointer-based 128-bit Integer & f128 Bridges for QBE */
 
-TESS_RT_API uint8_t tess_qbe_add_i128(const void* a, const void* b, void* out, int checked) {
+TESS_RT_API uint32_t tess_qbe_add_i128(const void* a, const void* b, void* out, int checked) {
     tess_i128 x, y, r;
     memcpy(&x, a, 16);
     memcpy(&y, b, 16);
@@ -633,7 +668,7 @@ TESS_RT_API uint8_t tess_qbe_add_i128(const void* a, const void* b, void* out, i
     return 0u;
 }
 
-TESS_RT_API uint8_t tess_qbe_add_u128(const void* a, const void* b, void* out, int checked) {
+TESS_RT_API uint32_t tess_qbe_add_u128(const void* a, const void* b, void* out, int checked) {
     tess_u128 x, y, r;
     memcpy(&x, a, 16);
     memcpy(&y, b, 16);
@@ -646,7 +681,7 @@ TESS_RT_API uint8_t tess_qbe_add_u128(const void* a, const void* b, void* out, i
     return 0u;
 }
 
-TESS_RT_API uint8_t tess_qbe_sub_i128(const void* a, const void* b, void* out, int checked) {
+TESS_RT_API uint32_t tess_qbe_sub_i128(const void* a, const void* b, void* out, int checked) {
     tess_i128 x, y, r;
     memcpy(&x, a, 16);
     memcpy(&y, b, 16);
@@ -659,7 +694,7 @@ TESS_RT_API uint8_t tess_qbe_sub_i128(const void* a, const void* b, void* out, i
     return 0u;
 }
 
-TESS_RT_API uint8_t tess_qbe_sub_u128(const void* a, const void* b, void* out, int checked) {
+TESS_RT_API uint32_t tess_qbe_sub_u128(const void* a, const void* b, void* out, int checked) {
     tess_u128 x, y, r;
     memcpy(&x, a, 16);
     memcpy(&y, b, 16);
@@ -672,7 +707,7 @@ TESS_RT_API uint8_t tess_qbe_sub_u128(const void* a, const void* b, void* out, i
     return 0u;
 }
 
-TESS_RT_API uint8_t tess_qbe_mul_i128(const void* a, const void* b, void* out, int checked) {
+TESS_RT_API uint32_t tess_qbe_mul_i128(const void* a, const void* b, void* out, int checked) {
     tess_i128 x, y, r;
     memcpy(&x, a, 16);
     memcpy(&y, b, 16);
@@ -685,7 +720,7 @@ TESS_RT_API uint8_t tess_qbe_mul_i128(const void* a, const void* b, void* out, i
     return 0u;
 }
 
-TESS_RT_API uint8_t tess_qbe_mul_u128(const void* a, const void* b, void* out, int checked) {
+TESS_RT_API uint32_t tess_qbe_mul_u128(const void* a, const void* b, void* out, int checked) {
     tess_u128 x, y, r;
     memcpy(&x, a, 16);
     memcpy(&y, b, 16);
@@ -714,7 +749,7 @@ TESS_RT_API void tess_qbe_wrap_u128(const void* a, const void* b, void* out, int
     memcpy(out, &r, 16);
 }
 
-TESS_RT_API uint8_t tess_qbe_shift_128(const void* a, const void* b, void* out, int is_signed, int is_shr, int mode, unsigned bits) {
+TESS_RT_API uint32_t tess_qbe_shift_128(const void* a, const void* b, void* out, int is_signed, int is_shr, int mode, unsigned bits) {
     tess_u128 x, y, r = 0;
     memcpy(&x, a, 16);
     memcpy(&y, b, 16);
@@ -741,7 +776,7 @@ TESS_RT_API uint8_t tess_qbe_shift_128(const void* a, const void* b, void* out, 
     return 0u;
 }
 
-TESS_RT_API uint8_t tess_qbe_divrem_128(const void* a, const void* b, void* out, int is_signed, int is_rem, int checked) {
+TESS_RT_API uint32_t tess_qbe_divrem_128(const void* a, const void* b, void* out, int is_signed, int is_rem, int checked) {
     if (is_signed) {
         tess_i128 x, y, r;
         memcpy(&x, a, 16);
@@ -781,7 +816,7 @@ TESS_RT_API void tess_qbe_minmax_128(const void* a, const void* b, void* out, in
     }
 }
 
-TESS_RT_API uint8_t tess_qbe_unop_128(const void* a, void* out, int op, unsigned bits) {
+TESS_RT_API uint32_t tess_qbe_unop_128(const void* a, void* out, int op, unsigned bits) {
     tess_u128 x, r = 0;
     memcpy(&x, a, 16);
     if (op == 0) r = (tess_u128)tess_sub_i128(0, (tess_i128)x);
@@ -884,7 +919,7 @@ TESS_RT_API float tess_qbe_128_to_f32(const void* a, int is_signed) {
     return (float)x;
 }
 
-TESS_RT_API uint8_t tess_qbe_f64_to_128_ex(double f, unsigned dst_bits, int is_signed, int mode, void* out) {
+TESS_RT_API uint32_t tess_qbe_f64_to_128_ex(double f, unsigned dst_bits, int is_signed, int mode, void* out) {
     /* mode: 0 = trap, 1 = checked, 2 = sat */
     if (dst_bits == 0u || dst_bits > 128u) dst_bits = 128u;
     tess_u128 umax = (dst_bits >= 128u) ? ~(tess_u128)0u : (((tess_u128)1u << dst_bits) - 1u);
@@ -1812,12 +1847,14 @@ TESS_RT_API uint32_t tess_qbe_f128_cmp(const void* a, const void* b, int op) {
 }
 
 /* Portable thread-local evidence heads storage (used on Windows amd64_win where QBE lacks TLS) */
+#if !(defined(_WIN32) && defined(TESS_RT_NO_LIBC))
 static _Thread_local void** tess_rt_ev_heads_buf = NULL;
 static _Thread_local size_t tess_rt_ev_heads_cap = 0u;
+#endif
 
 TESS_RT_API void** tess_rt_ev_heads_ptr(size_t count) {
     if (count > tess_rt_ev_heads_cap) {
-        void** nb = (void**)realloc(tess_rt_ev_heads_buf, count * sizeof(void*));
+        void** nb = (void**)tess_rt_realloc(tess_rt_ev_heads_buf, count * sizeof(void*));
         if (!nb) tess_trap();
         memset(nb + tess_rt_ev_heads_cap, 0, (count - tess_rt_ev_heads_cap) * sizeof(void*));
         tess_rt_ev_heads_buf = nb;
@@ -1992,7 +2029,11 @@ __asm__(
 #undef TESS_ASM_ELF_TYPE
 #endif
 
+#if defined(_WIN32) && defined(TESS_RT_NO_LIBC)
+#define tess_cur_cont (*(tess_cont_t**)&tess_rt_tls_get()->cur_cont)
+#else
 TESS_RT_TLS tess_cont_t* tess_cur_cont = NULL;
+#endif
 static tess_ev_base_fn_t tess_ev_base_fn = NULL;
 static size_t tess_ev_count = 0u;
 
@@ -2024,16 +2065,11 @@ void tess_fiber_trampoline(tess_cont_t* c) {
 }
 
 static size_t tess_fiber_guard_size(void) {
-#if !defined(_WIN32)
-    long pg = sysconf(_SC_PAGESIZE);
-    return (pg > 0) ? (size_t)pg : 4096u;
-#else
-    return 4096u;
-#endif
+    return tess_rt_page_size();
 }
 
 TESS_RT_API tess_cont_t* tess_cont_create(uint8_t (*entry_fn)(tess_cont_t*)) {
-    tess_cont_t* c = (tess_cont_t*)calloc(1u, sizeof(tess_cont_t));
+    tess_cont_t* c = (tess_cont_t*)tess_rt_calloc(1u, sizeof(tess_cont_t));
     if (!c) tess_trap();
     size_t guard = tess_fiber_guard_size();
     size_t total_sz = TESS_FIBER_STACK_SIZE + guard;
@@ -2044,7 +2080,7 @@ TESS_RT_API tess_cont_t* tess_cont_create(uint8_t (*entry_fn)(tess_cont_t*)) {
     c->entry_fn = entry_fn;
     c->state = TESS_CONT_NEW;
     if (tess_ev_base_fn && tess_ev_count > 0u) {
-        c->ev_heads = (void**)malloc(tess_ev_count * sizeof(void*));
+        c->ev_heads = (void**)tess_rt_alloc(tess_ev_count * sizeof(void*));
         if (!c->ev_heads) tess_trap();
         c->ev_count = tess_ev_count;
         memcpy(c->ev_heads, tess_ev_base_fn(), tess_ev_count * sizeof(void*));
@@ -2068,12 +2104,12 @@ TESS_RT_API tess_cont_t* tess_cont_create(uint8_t (*entry_fn)(tess_cont_t*)) {
 
 TESS_RT_API void tess_cont_destroy(tess_cont_t* c) {
     if (!c) return;
-    free(c->ev_heads);
+    tess_rt_free(c->ev_heads);
     if (c->stack_base) {
         size_t guard = tess_fiber_guard_size();
         tess_rt_vmem_unmap(c->stack_base - guard, TESS_FIBER_STACK_SIZE + guard);
     }
-    free(c);
+    tess_rt_free(c);
 }
 
 TESS_RT_API tess_cont_t* tess_cont_bind_val(tess_cont_t* c, const void* val, size_t sz) {
@@ -2092,7 +2128,7 @@ TESS_RT_API tess_cont_t* tess_cont_bind_val(tess_cont_t* c, const void* val, siz
     return c;
 }
 
-TESS_RT_API uint8_t tess_cont_suspend(uint32_t tag, const void* payload, size_t payload_sz, void* reply_out, size_t reply_sz) {
+TESS_RT_API uint32_t tess_cont_suspend(uint32_t tag, const void* payload, size_t payload_sz, void* reply_out, size_t reply_sz) {
     tess_cont_t* c = tess_cur_cont;
     if (!c) tess_trap();
     if (payload_sz > sizeof(c->xfer) || reply_sz > sizeof(c->xfer)) tess_trap();
@@ -2130,7 +2166,7 @@ TESS_RT_API uint32_t tess_cont_step(tess_cont_t* c) {
     return c->outcome;
 }
 
-TESS_RT_API uint8_t tess_cont_abort(tess_cont_t* c, uint32_t abort_tag) {
+TESS_RT_API uint32_t tess_cont_abort(tess_cont_t* c, uint32_t abort_tag) {
     if (!c) return 0u;
     if (c->state == TESS_CONT_DONE || c->state == TESS_CONT_NEW) {
         tess_cont_destroy(c);
@@ -2162,7 +2198,7 @@ TESS_RT_API void tess_cont_take_throw(tess_cont_t* c) {
     tess_eh_set_ref(exn);
 }
 
-TESS_RT_API uint8_t tess_cont_propagate_suspend(tess_cont_t* c) {
+TESS_RT_API uint32_t tess_cont_propagate_suspend(tess_cont_t* c) {
     _Alignas(16) uint8_t prop_reply[256];
     if (tess_cont_suspend(c->suspend_tag, c->xfer, c->xfer_size, prop_reply, sizeof(prop_reply)) != 0u) {
         tess_exn_t outer_exn = tess_eh_cur;
@@ -2180,6 +2216,8 @@ TESS_RT_API uint8_t tess_cont_propagate_suspend(tess_cont_t* c) {
 /* =========================================================================
  * Fixed-ABI Host Runtime Primitives (`external "tess_rt"/"..."`)
  * ========================================================================= */
+
+#ifndef TESS_RT_NO_LIBC
 
 static int tess_rt_argc = 0;
 static char** tess_rt_argv = NULL;
@@ -4267,6 +4305,33 @@ TESS_RT_API int32_t tess_rt_vmem_protect(void* ptr, size_t size, uint32_t flags)
 #endif
 }
 
+TESS_RT_API size_t tess_rt_page_size(void) {
+#if !defined(_WIN32)
+    long pg = sysconf(_SC_PAGESIZE);
+    return (pg > 0) ? (size_t)pg : 4096u;
+#else
+    return 4096u;
+#endif
+}
+
+TESS_RT_API void* tess_rt_alloc(size_t size) {
+    return malloc(size == 0u ? 1u : size);
+}
+
+TESS_RT_API void* tess_rt_calloc(size_t nmemb, size_t size) {
+    return calloc(nmemb == 0u ? 1u : nmemb, size == 0u ? 1u : size);
+}
+
+TESS_RT_API void* tess_rt_realloc(void* ptr, size_t size) {
+    return realloc(ptr, size == 0u ? 1u : size);
+}
+
+TESS_RT_API void tess_rt_free(void* ptr) {
+    free(ptr);
+}
+
+#endif /* !TESS_RT_NO_LIBC */
+
 /* =========================================================================
  * Atomics, OS Threads, Futex Wait/Wake & Readiness Polling
  * ========================================================================= */
@@ -4408,10 +4473,12 @@ TESS_RT_API void tess_rt_atomic_fence(uint32_t order) {
 }
 #endif
 
+#ifndef TESS_RT_NO_LIBC
+
 /* ---- OS Threads ---- */
 
 typedef struct tess_rt_thread_start {
-    void (*entry)(void*);
+    void (*entry)(uint8_t*);
     void* arg;
     uint64_t tid;
 } tess_rt_thread_start_t;
@@ -4423,21 +4490,21 @@ typedef struct tess_rt_thread_handle {
 
 static void* tess_rt_thread_trampoline(void* raw) {
     tess_rt_thread_start_t* st = (tess_rt_thread_start_t*)raw;
-    void (*entry)(void*) = st->entry;
+    void (*entry)(uint8_t*) = st->entry;
     void* arg = st->arg;
     tess_rt_tls_tid = st->tid;
     free(st);
-    entry(arg);
+    entry((uint8_t*)arg);
     return NULL;
 }
 #else
 static unsigned __stdcall tess_rt_thread_trampoline(void* raw) {
     tess_rt_thread_start_t* st = (tess_rt_thread_start_t*)raw;
-    void (*entry)(void*) = st->entry;
+    void (*entry)(uint8_t*) = st->entry;
     void* arg = st->arg;
     tess_rt_tls_tid = st->tid;
     free(st);
-    entry(arg);
+    entry((uint8_t*)arg);
     return 0u;
 }
 #endif
@@ -4458,7 +4525,7 @@ TESS_RT_API uint8_t tess_rt_thread_is_main(void) {
     return tess_rt_thread_current_id() == 1u ? 1u : 0u;
 }
 
-TESS_RT_API int32_t tess_rt_thread_spawn(void (*entry)(void*), void* arg, void* out_handle) {
+TESS_RT_API int32_t tess_rt_thread_spawn(void (*entry)(uint8_t*), void* arg, void* out_handle) {
     uint64_t zero = 0u;
     if (!entry) {
         if (out_handle) memcpy(out_handle, &zero, sizeof(zero));
@@ -5288,3 +5355,4 @@ TESS_RT_API int32_t tess_rt_dl_error(uint8_t* dst_ptr, size_t dst_len, void* out
     return 0;
 }
 #endif /* TESS_RT_ENABLE_DL */
+#endif /* !TESS_RT_NO_LIBC */

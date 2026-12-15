@@ -25,6 +25,8 @@ public CompileOptions = fun Rc: Region -> Type.
         .lib_dirs: ptr Rc slice (ptr Rc slice U8) = /mem/emptySlice Rc (ptr Rc slice U8)
         .libs: ptr Rc slice (ptr Rc slice U8) = /mem/emptySlice Rc (ptr Rc slice U8)
         .link_cpp: Bool = false
+        .no_libc: Bool = false
+        .uses_dl: Bool = false
         .emit_qbe: Bool = false
         .emit_qbe_path: opt ptr 'Constant slice U8 = null
         .emit_rt_c: Bool = false
@@ -43,6 +45,63 @@ public CompileResult = fun R: Region -> Type.
     } with
         deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
             self.stderr.deinit ()
+
+public LibcResolution = struct {
+    .ok: Bool = true
+    .no_libc: Bool = false
+    .err_msg: ptr 'Constant slice U8 = ""
+}
+
+;;; Resolves whether a native build runs in freestanding (`no_libc`) or system `libc` mode.
+public resolveEffectiveNoLibc = fun
+    mode: tgt/LibcMode
+    target: tgt/Target
+    kind: ArtifactKind
+    is_c_only: Bool
+    uses_external_c: Bool
+    uses_dl: Bool
+    has_external_libs: Bool
+-> LibcResolution with [/host/Interop].
+    os = tgt/resolvedOs target
+    reason : opt (ptr 'Constant slice U8) = if os == .macos.
+        "`--libc=none` is not supported on macOS because Apple's ABI requires `libSystem`; use `--libc=auto` or `--libc=system`"
+    else if kind != .exe.
+        "`--libc=none` is only supported for native executables (`--emit=exe`); libraries require host linkage (`--libc=auto` or `--libc=system`)"
+    else if uses_external_c.
+        "`--libc=none` cannot be used because this module imports `external \"c\"` symbols; remove `/c/*` imports or use `--libc=auto`/`--libc=system`"
+    else if has_external_libs.
+        "`--libc=none` cannot be used with external C/C++ libraries (`-l`/`-L`/`.c_headers`/`link_cpp`); use `--libc=auto` or `--libc=system`"
+    else if os == .linux and uses_dl.
+        "`--libc=none` cannot be used with `/host/dlOpen` on Linux because `dlopen` requires the dynamic loader (`libc`/`libdl`); use `--libc=auto` or `--libc=system`"
+    else null
+
+    match mode.
+        .system => LibcResolution{ .ok = true, .no_libc = false }
+        .none => match reason.
+            val msg => LibcResolution{ .ok = false, .no_libc = false, .err_msg = msg }
+            null => LibcResolution{ .ok = true, .no_libc = true }
+        .auto => if is_c_only or reason != null.
+            LibcResolution{ .ok = true, .no_libc = false }
+        else
+            LibcResolution{ .ok = true, .no_libc = true }
+
+private runtimeNeedsDl = fun opts: CompileOptions $Rc -> Bool with [/mem/Read Rc, /host/Interop].
+    if opts.no_libc.
+        opts.uses_dl and tgt/isWindowsResolved opts.target
+    else
+        opts.uses_dl or opts.kind != .exe or opts.libs.len > 0 or opts.link_cpp
+
+private appendFreestandingCompileFlags = fun
+    cmd: ptr $Rcmd (/process/Command $R)
+    target: tgt/Target
+    no_builtin: Bool
+-> () with [/mem/ReadWrite Rcmd, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+    cmd.arg "-fno-stack-protector"
+    cmd.arg "-fno-sanitize=undefined"
+    cmd.arg "-fno-math-errno"
+    when no_builtin. cmd.arg "-fno-builtin"
+    unless tgt/isWindowsResolved target.
+        cmd.arg "-ftls-model=local-exec"
 
 ;;; Resolves the QBE command specification in priority order:
 ;;; - `$QBE`
@@ -531,7 +590,7 @@ public computeRuntimeCacheKey = fun
     defer rt_hex.deinit ()
     appendHexU64 @rt_hex (ert/runtimeHash ())
     h <- fnv1aStr h (rt_hex.slice ())
-    h <- fnv1aStr h "|v2|"
+    h <- fnv1aStr h "|v3|"
     h <- fnv1aStr h (cc_spec.prog.slice ())
     ex_sl = cc_spec.extra_args.slice ()
     ei = local USize 0
@@ -548,6 +607,8 @@ public computeRuntimeCacheKey = fun
         .release_fast => "release-fast"
     h <- fnv1aStr h mode_s
     h <- fnv1aStr h (if is_pic. "|pic" else "|nopic")
+    h <- fnv1aStr h (if opts.no_libc. "|nolibc" else "|libc")
+    h <- fnv1aStr h (if runtimeNeedsDl opts. "|dl" else "|nodl")
     out = local (/mem/ArrayList R U8).empty
     appendHexU64 @out h
     out
@@ -601,9 +662,16 @@ private compileCRuntimeObjTo = fun
 ].
     src = local (/mem/ArrayList R U8).empty
     defer src.deinit ()
+    when opts.no_libc.
+        src.appendSlice "#define TESS_RT_NO_LIBC 1\n"
+    when runtimeNeedsDl opts.
+        src.appendSlice "#define TESS_RT_ENABLE_DL 1\n"
     src.appendSlice ert/tess_rt_h
     src.append (U8 '\n')
     src.appendSlice ert/tess_rt_c
+    when opts.no_libc.
+        src.append (U8 '\n')
+        src.appendSlice ert/tess_rt_nolibc_c
     (/fs/writeBytes R tmp_c_path (src.slice ())) catch do
         return makeFailResult R "failed to write tess_rt.c source"
     defer (/fs/remove R tmp_c_path) catch ()
@@ -613,6 +681,8 @@ private compileCRuntimeObjTo = fun
     defer cmd.deinit ()
     appendCompilerBase @cmd opts
     cmd.arg "-std=c11"
+    when opts.no_libc.
+        appendFreestandingCompileFlags @cmd opts.target true
     when is_pic and not is_win. cmd.arg "-fPIC"
     cmd.arg "-c"
     cmd.arg tmp_c_path
@@ -1028,10 +1098,15 @@ private appendLinkLibs = fun
         cmd.arg "-l"
         cmd.arg (if tgt/resolvedOs opts.target == .macos. "c++" else "stdc++")
 
+    when opts.no_libc.
+        when is_win.
+            cmd.arg "-lkernel32"
+        return
+
     unless is_win.
         cmd.arg "-lm"
         cmd.arg "-lpthread"
-        when tgt/resolvedOs opts.target == .linux.
+        when tgt/resolvedOs opts.target == .linux and runtimeNeedsDl opts.
             cmd.arg "-ldl"
 
 private linkObjectsExeOrShared = fun
@@ -1062,10 +1137,20 @@ private linkObjectsExeOrShared = fun
     if opts.kind == .shared_lib.
         cmd.arg "-shared"
         unless is_win. cmd.arg "-fPIC"
+    else if opts.no_libc.
+        cmd.arg "-nostdlib"
+        if is_win.
+            cmd.arg "-Wl,--subsystem,console"
+            cmd.arg "-Wl,--stack,16777216"
+            cmd.arg "-e"
+            cmd.arg "mainCRTStartup"
+        else
+            cmd.arg "-static"
+            when tgt/resolvedOs opts.target == .linux. cmd.arg "-no-pie"
     else
         when tgt/resolvedOs opts.target == .linux. cmd.arg "-no-pie"
         when is_win. cmd.arg "-Wl,--stack,16777216"
-    when is_win. cmd.arg "-static-libgcc"
+    when is_win and not opts.no_libc. cmd.arg "-static-libgcc"
 
     oi = local USize 0
     while oi < obj_paths.len.
@@ -1104,15 +1189,27 @@ private compileExeOrShared = fun
     defer cmd.deinit ()
     appendCompilerBase @cmd opts
     cmd.arg "-std=c11"
+    when opts.no_libc.
+        appendFreestandingCompileFlags @cmd opts.target false
     if opts.kind == .shared_lib.
         cmd.arg "-shared"
         unless is_win. cmd.arg "-fPIC"
+    else if opts.no_libc.
+        cmd.arg "-nostdlib"
+        if is_win.
+            cmd.arg "-Wl,--subsystem,console"
+            cmd.arg "-Wl,--stack,16777216"
+            cmd.arg "-e"
+            cmd.arg "mainCRTStartup"
+        else
+            cmd.arg "-static"
+            when tgt/resolvedOs opts.target == .linux. cmd.arg "-no-pie"
     else
         ;; QBE 1.3 emits non-PIC R_X86_64_PC32 relocations for external symbol addresses;
         ;; pass `-no-pie` only on Linux GCC toolchains (macOS clang rejects `-no-pie`).
         when tgt/resolvedOs opts.target == .linux. cmd.arg "-no-pie"
         when is_win. cmd.arg "-Wl,--stack,16777216"
-    when is_win. cmd.arg "-static-libgcc"
+    when is_win and not opts.no_libc. cmd.arg "-static-libgcc"
 
     ii = local USize 0
     while ii < opts.include_dirs.len.
@@ -1377,6 +1474,8 @@ public compileQbeShards = fun
     defer rt_cmd.deinit ()
     appendCompilerBase @rt_cmd opts
     rt_cmd.arg "-std=c11"
+    when opts.no_libc.
+        appendFreestandingCompileFlags @rt_cmd opts.target false
     rt_cmd.arg "-c"
     ii = local USize 0
     while ii < opts.include_dirs.len.
@@ -1507,13 +1606,25 @@ private compileCExeOrShared = fun
     defer cmd.deinit ()
     appendCompilerBase @cmd opts
     cmd.arg "-std=c11"
+    when opts.no_libc.
+        appendFreestandingCompileFlags @cmd opts.target true
     if opts.kind == .shared_lib.
         cmd.arg "-shared"
         unless is_win. cmd.arg "-fPIC"
+    else if opts.no_libc.
+        cmd.arg "-nostdlib"
+        if is_win.
+            cmd.arg "-Wl,--subsystem,console"
+            cmd.arg "-Wl,--stack,16777216"
+            cmd.arg "-e"
+            cmd.arg "mainCRTStartup"
+        else
+            cmd.arg "-static"
+            when tgt/resolvedOs opts.target == .linux. cmd.arg "-no-pie"
     else
         when tgt/resolvedOs opts.target == .linux. cmd.arg "-no-pie"
         when is_win. cmd.arg "-Wl,--stack,16777216"
-    when is_win. cmd.arg "-static-libgcc"
+    when is_win and not opts.no_libc. cmd.arg "-static-libgcc"
 
     ii = local USize 0
     while ii < opts.include_dirs.len.
@@ -1524,45 +1635,7 @@ private compileCExeOrShared = fun
     cmd.arg c_path
     cmd.arg "-o"
     cmd.arg out_path
-
-    li = local USize 0
-    while li < opts.lib_dirs.len.
-        cmd.arg "-L"
-        cmd.arg opts.lib_dirs[li]
-        li <- li + 1
-
-    links_wasmtime = local false
-    ki = local USize 0
-    while ki < opts.libs.len.
-        lib_name = opts.libs[ki]
-        when /str/eql lib_name "tess_wasmtime". links_wasmtime <- true
-        skip_win_unix_lib = is_win and (/str/eql lib_name "dl" or /str/eql lib_name "pthread" or /str/eql lib_name "m")
-        unless skip_win_unix_lib.
-            cmd.arg "-l"
-            cmd.arg lib_name
-        ki <- ki + 1
-
-    when is_win and links_wasmtime.
-        cmd.arg "-l"
-        cmd.arg "ws2_32"
-        cmd.arg "-l"
-        cmd.arg "bcrypt"
-        cmd.arg "-l"
-        cmd.arg "userenv"
-        cmd.arg "-l"
-        cmd.arg "ntdll"
-        cmd.arg "-l"
-        cmd.arg "advapi32"
-
-    when opts.link_cpp.
-        cmd.arg "-l"
-        cmd.arg (if tgt/resolvedOs opts.target == .macos. "c++" else "stdc++")
-
-    unless is_win.
-        cmd.arg "-lm"
-        cmd.arg "-lpthread"
-        when tgt/resolvedOs opts.target == .linux.
-            cmd.arg "-ldl"
+    appendLinkLibs @cmd opts
     runToolCapture R @cmd "C compiler/linker failed"
 
 ;;; Writes C11 source and compiles/links/archives it into `out_path` via `$CC` (default `cc`).
