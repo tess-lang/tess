@@ -395,12 +395,27 @@ emitins(Ins *i, E *e)
 			t = T.apple ? -1 : R18;
 			if (fixarg(&i->arg[1], storesz(i), t, e)) {
 				if (req(i->arg[0], TMP(IP1))) {
-					fprintf(e->f,
-						"\tfmov\t%c31, %c17\n",
-						"ds"[i->cls == Kw],
-						"xw"[i->cls == Kw]);
-					i->arg[0] = TMP(V31);
-					i->op = Ostores + (i->cls-Kw);
+					switch (i->op) {
+					case Ostorel:
+						fputs("\tfmov\td31, x17\n", e->f);
+						i->arg[0] = TMP(V31);
+						i->op = Ostored;
+						break;
+					case Ostorew:
+						fputs("\tfmov\ts31, w17\n", e->f);
+						i->arg[0] = TMP(V31);
+						i->op = Ostores;
+						break;
+					case Ostoreb:
+					case Ostoreh:
+						fputs("\tfmov\ts31, w17\n", e->f);
+						fixarg(&i->arg[1], storesz(i), IP1, e);
+						fprintf(e->f, "\tstr\t%c31, [x17]\n",
+							i->op == Ostoreb ? 'b' : 'h');
+						return;
+					default:
+						die("unreachable");
+					}
 				}
 				fixarg(&i->arg[1], storesz(i), IP1, e);
 			}
