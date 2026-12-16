@@ -498,6 +498,163 @@ private writeAtomicCacheBytes = fun
         (/fs/remove R (tmp.slice ())) catch ()
         /ctrl/fail 'IoError "failed to atomically rename cache file"
 
+;;; Default maximum total size (1 GiB) for managed `.tess-cache/` artifacts before LRU pruning.
+public default_cache_max_bytes : U64 = U64 1073741824
+
+;;; Resolves the configured cache size limit in bytes from `$TESS_CACHE_MAX_MB`
+;;; (defaults to 1024 MiB; `0` disables automatic pruning).
+public resolveMaxCacheBytes = fun () -> U64 with [/host/Interop].
+    env_opt : opt ptr 'Constant slice U8 = (/host/envGet "TESS_CACHE_MAX_MB") catch null
+    raw = env_opt orelse return default_cache_max_bytes
+    trimmed = /str/trim raw
+    when trimmed.len == 0. return default_cache_max_bytes
+    acc = local U64 0
+    i = local USize 0
+    while i < trimmed.len.
+        ch = trimmed[i]
+        when ch < U8 '0' or ch > U8 '9'. return default_cache_max_bytes
+        digit = U64 (ch - U8 '0')
+        if acc > U64 1048576.
+            acc <- U64 1048576
+        else
+            acc <- acc * U64 10 + digit
+        i <- i + 1
+    when acc == 0. return U64 0
+    capped = if acc > U64 1048576. U64 1048576 else acc
+    capped * U64 1048576
+
+private CacheFileEntry = fun R: Region -> Type.
+    newtype struct {
+        .path: /mem/ArrayList R U8
+        .size: U64 = 0
+        .mtime_ns: I128 = 0
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.path.deinit ()
+
+private collectManagedCacheFiles = fun
+    R: Region
+    dir: ptr $Rd slice U8
+    only_versioned: Bool
+    out: ptr $Ro (/mem/ArrayList R (CacheFileEntry R))
+    total_bytes: ptr $Rt U64
+-> () with [
+    /mem/Read Rd
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    packed_opt : opt ptr R slice U8 = (/fs/readDirPacked R dir) catch null
+    packed = packed_opt orelse return
+    defer when packed.len > 0. /mem/free packed
+    it = local /fs/dirIter packed
+    while it.next () is val name.
+        when only_versioned, not (/str/startsWith name "v2-" or /str/startsWith name "v1-").
+            continue
+        full = local proj/resolveJoin R dir name
+        st_opt : opt /fs/FileStat = (/fs/lstat R (full.slice ())) catch null
+        match st_opt.
+            val st => do
+                if st.kind == .file.
+                    total_bytes.* <- total_bytes.* + st.size
+                    out.append (CacheFileEntry R){
+                        .path = full
+                        .size = st.size
+                        .mtime_ns = st.mtime_ns
+                    }
+                else
+                    full.deinit ()
+            null => full.deinit ()
+
+;;; Prunes oldest managed cache files under `cache_dir` (top-level `v1-*`/`v2-*` files plus
+;;; `tests/` and `build/` subdirectories) when total size exceeds `max_bytes`, evicting down
+;;; to 75% of `max_bytes` while leaving unmanaged subdirectories such as `ucd/` untouched.
+public pruneCacheDirWithLimit = fun
+    R: Region
+    cache_dir: ptr $Rcd slice U8
+    max_bytes: U64
+-> () with [
+    /mem/Read Rcd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /ctrl/Err
+].
+    when max_bytes == 0. return
+    entries = local (/mem/ArrayList R (CacheFileEntry R)).empty
+    defer do
+        es = entries.slice ()
+        ei = local USize 0
+        while ei < es.len.
+            es[ei].deinit ()
+            ei <- ei + 1
+        entries.deinit ()
+
+    total_bytes = local U64 0
+    collectManagedCacheFiles R cache_dir true @entries @total_bytes
+
+    tests_dir = local proj/resolveJoin R cache_dir "tests"
+    defer tests_dir.deinit ()
+    collectManagedCacheFiles R (tests_dir.slice ()) false @entries @total_bytes
+
+    build_dir = local proj/resolveJoin R cache_dir "build"
+    defer build_dir.deinit ()
+    collectManagedCacheFiles R (build_dir.slice ()) false @entries @total_bytes
+
+    when total_bytes <= max_bytes. return
+
+    target_bytes = (max_bytes * U64 3) / U64 4
+    order = local (/mem/ArrayList R USize).empty
+    defer order.deinit ()
+    oi = local USize 0
+    while oi < entries.len ().
+        order.append oi
+        oi <- oi + 1
+
+    es = entries.slice ()
+    /mem/sort (order.slice ()). fun a: USize, b: USize -> Bool with [/mem/Read R].
+        if es[a].mtime_ns != es[b].mtime_ns.
+            es[a].mtime_ns < es[b].mtime_ns
+        else
+            /str/cmp (es[a].path.slice ()) (es[b].path.slice ()) < 0
+
+    ord_sl = order.slice ()
+    k = local USize 0
+    while k < ord_sl.len and total_bytes > target_bytes.
+        idx = ord_sl[k]
+        p = es[idx].path.slice ()
+        (/fs/remove R p) catch ()
+        if total_bytes > es[idx].size.
+            total_bytes <- total_bytes - es[idx].size
+        else
+            total_bytes <- 0
+        k <- k + 1
+
+;;; Prunes `cache_dir` using the `$TESS_CACHE_MAX_MB` limit (1024 MiB default; `0` disables).
+public pruneCacheDir = fun
+    R: Region
+    cache_dir: ptr $Rcd slice U8
+-> () with [
+    /mem/Read Rcd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /host/Interop
+    /ctrl/Err
+].
+    limit = resolveMaxCacheBytes ()
+    when limit > 0.
+        pruneCacheDirWithLimit R cache_dir limit
+
 private removeTree = fun R: Region, path: ptr $Rp slice U8 -> ()
     with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /fs/FsWrite R, /ctrl/Err].
         _ = /fs/removeTree R path
@@ -580,3 +737,59 @@ test cache_hit_config_and_transitive_invalidation = fun () -> () with [/host/Int
                             u = local unexpected
                             u.deinit ()
                             /testing/expect false
+
+test cache_prune_evicts_oldest_and_preserves_unmanaged_subdirs = fun () -> () with [
+    /host/Interop
+    /ctrl/Err
+].
+    :'Test do
+        (/c/cAllocator 'Test).run. fun ().
+            (/fs/hostFsRead 'Test).run. fun ().
+                (/fs/hostFsWrite 'Test).run. fun ().
+                    root_dir = "/tmp/tessc_cache_prune_test"
+                    cache_dir = "/tmp/tessc_cache_prune_test/.tess-cache"
+                    tests_dir = "/tmp/tessc_cache_prune_test/.tess-cache/tests"
+                    build_dir = "/tmp/tessc_cache_prune_test/.tess-cache/build"
+                    ucd_dir = "/tmp/tessc_cache_prune_test/.tess-cache/ucd"
+
+                    removeTree 'Test root_dir
+                    /fs/mkdir 'Test root_dir
+                    /fs/mkdir 'Test cache_dir
+                    /fs/mkdir 'Test tests_dir
+                    /fs/mkdir 'Test build_dir
+                    /fs/mkdir 'Test ucd_dir
+                    defer (removeTree 'Test root_dir) catch ()
+
+                    payload = local [U8 'x'] ** 100
+                    psl = (@payload)[0 ..< 100]
+
+                    old_wasm = "/tmp/tessc_cache_prune_test/.tess-cache/v2-aaa.wasm"
+                    old_test = "/tmp/tessc_cache_prune_test/.tess-cache/tests/t1.bin"
+                    old_build = "/tmp/tessc_cache_prune_test/.tess-cache/build/v1-bbb.bin"
+                    new_wasm = "/tmp/tessc_cache_prune_test/.tess-cache/v2-zzz.wasm"
+                    ucd_file = "/tmp/tessc_cache_prune_test/.tess-cache/ucd/UnicodeData.txt"
+
+                    /fs/writeBytes 'Test old_wasm psl
+                    /fs/writeBytes 'Test old_test psl
+                    /fs/writeBytes 'Test old_build psl
+                    /fs/writeBytes 'Test new_wasm psl
+                    /fs/writeBytes 'Test ucd_file psl
+
+                    ;; Limit above total (400 managed bytes) leaves everything intact
+                    pruneCacheDirWithLimit 'Test cache_dir (U64 500)
+                    /testing/expect. /fs/exists 'Test old_wasm
+                    /testing/expect. /fs/exists 'Test old_test
+                    /testing/expect. /fs/exists 'Test old_build
+                    /testing/expect. /fs/exists 'Test new_wasm
+                    /testing/expect. /fs/exists 'Test ucd_file
+
+                    ;; Limit of 200 bytes (target 150 bytes) evicts oldest managed files while keeping ucd/
+                    pruneCacheDirWithLimit 'Test cache_dir (U64 200)
+                    /testing/expect. /fs/exists 'Test ucd_file
+                    /testing/expect. /fs/exists 'Test new_wasm
+                    surviving = local U32 0
+                    when /fs/exists 'Test old_wasm. surviving <- surviving + 1
+                    when /fs/exists 'Test old_test. surviving <- surviving + 1
+                    when /fs/exists 'Test old_build. surviving <- surviving + 1
+                    when /fs/exists 'Test new_wasm. surviving <- surviving + 1
+                    /testing/expect. surviving <= 1
