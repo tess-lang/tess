@@ -1,0 +1,437 @@
+;;; Per-function MIR -> `/ssa` lowering context, memory/slot helpers, safety checks, and EH helpers.
+
+mids = ~/mir/ids
+mty = ~/mir/types
+minst = ~/mir/inst
+mmod = ~/mir/module
+nty = ~/native/types
+nci = ~/native/const_init
+stgt = /ssa/target
+sids = /ssa/ir/ids
+sop = /ssa/ir/op
+sm = /ssa/ir/module
+sb = /ssa/ir/builder
+
+public FnCtx = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rsm: Region, Rtc: Region, Rs: Region, Re: Region -> Type.
+    newtype struct {
+        .mod: ptr Rmod (mmod/MirModule Rm)
+        .interner: ptr Ri (/mem/StringInterner Rd)
+        .fid: mids/FuncId
+        .func: ptr Rm (mmod/MirFunction Rm)
+        .body: ptr Rm (mmod/MirDefinedBody Rm)
+        .smod: ptr Rsm (sm/Module Rs)
+        .tc: ptr Rtc (nty/TypeCache Rs)
+        .b: sb/FuncBuilder Rs
+        .cc: stgt/CallConv
+        .can_unwind: ptr Rs slice Bool
+        .fn_can_unwind: Bool
+        .ret_out_ptr: sids/ValueId = sids/ValueId.invalid
+        .scratch_slot: sids/SlotId = sids/SlotId.invalid
+        .exn_slot: sids/SlotId = sids/SlotId.invalid
+        .eh_ret_slot: sids/SlotId = sids/SlotId.invalid
+        .trap_blk: sids/BlockId = sids/BlockId.invalid
+        .unwind_blk: sids/BlockId = sids/BlockId.invalid
+        .used_trap: Bool = false
+        .used_unwind: Bool = false
+        .terminated: Bool = false
+        .local_ptrs: /mem/ArrayList Re sids/ValueId = (/mem/ArrayList Re sids/ValueId).empty
+        .stack_slot_ptrs: /mem/ArrayList Re sids/ValueId = (/mem/ArrayList Re sids/ValueId).empty
+        .lbl_head: /mem/ArrayList Re sids/BlockId = (/mem/ArrayList Re sids/BlockId).empty
+        .lbl_end: /mem/ArrayList Re sids/BlockId = (/mem/ArrayList Re sids/BlockId).empty
+        .lbl_slot: /mem/ArrayList Re sids/SlotId = (/mem/ArrayList Re sids/SlotId).empty
+        .lbl_targeted: /mem/ArrayList Re Bool = (/mem/ArrayList Re Bool).empty
+        .inst_val: /mem/ArrayList Re sids/ValueId = (/mem/ArrayList Re sids/ValueId).empty
+        .unwind_stack: /mem/ArrayList Re sids/BlockId = (/mem/ArrayList Re sids/BlockId).empty
+        .empty_args: ptr 'Constant slice sids/ValueId = /mem/emptySlice 'Constant sids/ValueId
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite Re
+            /mem/Alloc Re
+        ].
+            self.local_ptrs.deinit ()
+            self.stack_slot_ptrs.deinit ()
+            self.lbl_head.deinit ()
+            self.lbl_end.deinit ()
+            self.lbl_slot.deinit ()
+            self.lbl_targeted.deinit ()
+            self.inst_val.deinit ()
+            self.unwind_stack.deinit ()
+
+public FnEffects = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rsm: Region, Rtc: Region, Rs: Region, Re: Region, Rc: Region -> Row.
+    [
+        /mem/Read Rm
+        /mem/Read Rmod
+        /mem/Read Rd
+        /mem/Read Ri
+        /mem/Read Rtc
+        /mem/ReadWrite Rsm
+        /mem/ReadWrite Rs
+        /mem/Alloc Rs
+        /mem/ReadWrite Re
+        /mem/Alloc Re
+        /mem/ReadWrite Rc
+        /ctrl/Err
+    ]
+
+;;; Declares or resolves an imported C/runtime function symbol inside `ctx.smod`.
+public rtSym = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    name: ptr $Rn slice U8
+-> sids/SymId with [/mem/Read Rn, ...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    ctx.smod.declareSymbol name .func .import false
+
+;;; Allocates a stack slot in `ctx.b`, returning an aligned entry-block pointer (`align > 16` manually aligned).
+public allocAlignedSlotPtr = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    size: U64
+    align_b: U64
+-> sids/ValueId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    sz = if size > 0. size else U64 1
+    al = if align_b > 0. align_b else U64 1
+    if al <= 16.
+        sid = ctx.b.addStackSlot (/instr/castWrap U32 sz) (/instr/castWrap U32 al) sids/StrId.invalid
+        ctx.b.slotAddr sid 0
+    else
+        ;; Over-aligned slot (>16B): over-allocate and round up `(raw + (al - 1)) & ~(al - 1)`.
+        raw_sz = sz + al
+        sid = ctx.b.addStackSlot (/instr/castWrap U32 raw_sz) 16 sids/StrId.invalid
+        raw_p = ctx.b.slotAddr sid 0
+        raw_i = ctx.b.unary .bitcast .i64 raw_p
+        add_i = ctx.b.binary .add .i64 raw_i (ctx.b.iconst .i64 (al - 1))
+        aligned_i = ctx.b.binary .and_op .i64 add_i (ctx.b.iconst .i64 (bnot al - 1))
+        ctx.b.unary .bitcast .ptr aligned_i
+
+;;; Returns the SSA `ValueId` for a MIR instruction (scalar value or aggregate pointer).
+public instVal = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    iid: mids/InstId
+-> sids/ValueId with [/mem/Read Rc, /mem/Read Re].
+    ctx.inst_val[iid.toUSize ()]
+
+;;; Sets the SSA `ValueId` for a MIR instruction.
+public setInstVal = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    iid: mids/InstId
+    v: sids/ValueId
+-> () with [/mem/ReadWrite Rc, /mem/ReadWrite Re].
+    (ctx.inst_val.slice ())[iid.toUSize ()] <- v
+
+;;; Returns a pointer to the function's 16-byte scratch stack slot.
+public scratchPtr = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+-> sids/ValueId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    ctx.b.slotAddr ctx.scratch_slot 0
+
+;;; Returns a pointer to the shared 272-byte exception-capture stack slot (lazily allocated once per function).
+public exnSlotPtr = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+-> sids/ValueId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    unless ctx.exn_slot.isValid ().
+        ctx.exn_slot <- ctx.b.addStackSlot 272 16 sids/StrId.invalid
+    ctx.b.slotAddr ctx.exn_slot 0
+
+;;; Ensures the current block is open (creating a fresh unreachable block if `ctx.terminated`).
+public ensureOpen = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    when ctx.terminated.
+        dead = ctx.b.createBlock ()
+        ctx.b.switchTo dead
+        ctx.terminated <- false
+
+;;; Converts a scalar integer/ptr/bool/enum SSA value to `.i64` (sign- or zero-extending as requested).
+public toI64 = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    v: sids/ValueId
+    ty: mids/MirTypeId
+    signed_mode: Bool
+-> sids/ValueId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    vty = ctx.b.fn_ptr.valueType v
+    when vty == .i64. return v
+    when vty == .ptr. return ctx.b.unary .bitcast .i64 v
+    if signed_mode.
+        ext0 = ctx.b.unary .sext .i64 v
+        match nty/intBits ctx.mod ty.
+            val ii => do
+                if ii.bits == 8 or ii.bits == 16 or ii.bits == 32 or ii.bits >= 64.
+                    ext0
+                else
+                    sh = ctx.b.iconst .i64 (U64 (64 - ii.bits))
+                    ctx.b.binary .ashr .i64 (ctx.b.binary .shl .i64 ext0 sh) sh
+            null => ext0
+    else
+        ext0 = ctx.b.unary .zext .i64 v
+        match nty/intBits ctx.mod ty.
+            val ii => do
+                if ii.bits == 8 or ii.bits == 16 or ii.bits == 32 or ii.bits >= 64.
+                    ext0
+                else
+                    mask = ((U64 1) bshl U64 ii.bits) - 1
+                    ctx.b.binary .and_op .i64 ext0 (ctx.b.iconst .i64 mask)
+            null => ext0
+
+public toI64Unsigned = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    iid: mids/InstId
+    ty: mids/MirTypeId
+-> sids/ValueId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    toI64 ctx (instVal ctx iid) ty false
+
+public toI64Signed = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    iid: mids/InstId
+    ty: mids/MirTypeId
+-> sids/ValueId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    signed_mode = match nty/intBits ctx.mod ty.
+        val ii => ii.signed
+        null => false
+    toI64 ctx (instVal ctx iid) ty signed_mode
+
+;;; Converts an `.i64` SSA value back to the scalar SSA type of MIR type `ty`.
+public fromI64 = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    v64: sids/ValueId
+    ty: mids/MirTypeId
+-> sids/ValueId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    sty = nty/scalarSsaType ctx.mod ty
+    match sty.
+        .i64 => v64
+        .ptr => ctx.b.unary .bitcast .ptr v64
+        .i8 | .i16 | .i32 => ctx.b.unary .trunc sty v64
+        _ => v64
+
+;;; Copies `size` bytes from `src_ptr` to `dst_ptr` (inline load/store for `<= 32B`, `b.memcpy` otherwise).
+public copyMem = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    src_ptr: sids/ValueId
+    dst_ptr: sids/ValueId
+    size: U64
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    when size == 0. return
+    when size > 32.
+        _ = ctx.b.memcpy dst_ptr src_ptr (ctx.b.iconst .i64 size) 1
+        return
+    off = local U64 0
+    while off < size.
+        rem = size - off
+        if rem >= 8.
+            w = ctx.b.load .i64 src_ptr (/instr/castWrap I64 off) 1
+            _ = ctx.b.store dst_ptr w (/instr/castWrap I64 off) 1
+            off <- off + 8
+        else if rem >= 4.
+            w = ctx.b.load .i32 src_ptr (/instr/castWrap I64 off) 1
+            _ = ctx.b.store dst_ptr w (/instr/castWrap I64 off) 1
+            off <- off + 4
+        else if rem >= 2.
+            w = ctx.b.load .i16 src_ptr (/instr/castWrap I64 off) 1
+            _ = ctx.b.store dst_ptr w (/instr/castWrap I64 off) 1
+            off <- off + 2
+        else
+            w = ctx.b.load .i8 src_ptr (/instr/castWrap I64 off) 1
+            _ = ctx.b.store dst_ptr w (/instr/castWrap I64 off) 1
+            off <- off + 1
+
+;;; Zero-fills trailing padding `raw_sz ..< abi_sz` inside `dst_ptr`.
+public fillMemTailZero = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    dst_ptr: sids/ValueId
+    raw_sz: U64
+    abi_sz: U64
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    when raw_sz >= abi_sz. return
+    tail_p = nci/ptrAddConst @ctx.b dst_ptr raw_sz
+    nci/emitFillConstToPtr @ctx.b tail_p 0 (abi_sz - raw_sz) 1
+
+;;; Loads a MIR value of type `ty` from `src_ptr` (returns scalar `ValueId` or copies into `agg_dst_ptr`).
+public loadMirValue = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    ty: mids/MirTypeId
+    src_ptr: sids/ValueId
+    agg_dst_ptr: sids/ValueId
+-> sids/ValueId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    match nty/storageClass ctx.mod ty.
+        .void_sc => sids/ValueId.invalid
+        .scalar => do
+            if nty/isPartialByteInt ctx.mod ty is val ii.
+                hname : ptr 'Constant slice U8 = if ii.signed. "tess_load_bits_i64" else "tess_load_bits_u64"
+                hsym = rtSym ctx hname
+                cargs = local [src_ptr, ctx.b.iconst .i64 0, ctx.b.iconst .i32 (U64 ii.bits)]
+                v64 = ctx.b.call .i64 hsym (@cargs)[0 ..< 3]
+                fromI64 ctx v64 ty
+            else
+                sty = nty/scalarSsaType ctx.mod ty
+                ctx.b.load sty src_ptr 0 (stgt/typeByteSize sty)
+        .aggregate => do
+            raw_sz = nty/byteSize ctx.mod ty
+            abi_sz = nty/abiByteSize ctx.mod ty
+            copyMem ctx src_ptr agg_dst_ptr raw_sz
+            when raw_sz < abi_sz.
+                fillMemTailZero ctx agg_dst_ptr raw_sz abi_sz
+            agg_dst_ptr
+
+;;; Stores a MIR value (`val_v`: scalar value or aggregate pointer) of type `ty` into `dst_ptr`.
+public storeMirValue = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    val_v: sids/ValueId
+    ty: mids/MirTypeId
+    dst_ptr: sids/ValueId
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    match nty/storageClass ctx.mod ty.
+        .void_sc => ()
+        .scalar => do
+            if nty/isPartialByteInt ctx.mod ty is val ii.
+                bsz_bits = ((U64 ii.bits + 7) / 8) * 8
+                v64 = toI64 ctx val_v ty ii.signed
+                hsym = rtSym ctx "tess_store_bits_u64"
+                cargs = local [dst_ptr, ctx.b.iconst .i64 0, ctx.b.iconst .i32 bsz_bits, v64]
+                _ = ctx.b.call .void_ty hsym (@cargs)[0 ..< 4]
+            else
+                sty = nty/scalarSsaType ctx.mod ty
+                vty = ctx.b.fn_ptr.valueType val_v
+                v_cast = if vty == sty. val_v
+                    else if sty == .ptr and vty == .i64. ctx.b.unary .bitcast .ptr val_v
+                    else if sty == .i64 and vty == .ptr. ctx.b.unary .bitcast .i64 val_v
+                    else val_v
+                _ = ctx.b.store dst_ptr v_cast 0 (stgt/typeByteSize sty)
+        .aggregate => copyMem ctx val_v dst_ptr (nty/byteSize ctx.mod ty)
+
+;;; Branches to the shared trap block if `cond_i8 != 0`.
+public emitTrapIf = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    cond_i8: sids/ValueId
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    ctx.used_trap <- true
+    ok_blk = ctx.b.createBlock ()
+    _ = ctx.b.brIf cond_i8 ctx.trap_blk ctx.empty_args ok_blk ctx.empty_args
+    ctx.b.switchTo ok_blk
+
+;;; Traps in `.safe` mode if a `Bool` byte is neither `0` nor `1`.
+public emitBoolRangeTrapVal = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    b_val: sids/ValueId
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    when ctx.mod.safety != .safe. return
+    bad = ctx.b.icmp .ugt b_val (ctx.b.iconst .i8 1)
+    emitTrapIf ctx bad
+
+;;; Checks whether a pointer is provably non-null and aligned from a stack slot or global address.
+public isProvablyValidAlignedPtr = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    ptr_id: mids/InstId
+    req_align: U64
+-> Bool with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rb].
+    cur = local ptr_id
+    acc_off = local U64 0
+    depth = local USize 0
+    while depth < 16.
+        match body.insts[cur.toUSize ()].op.
+            .slot_addr sid => do
+                slot_align = body.stack_slots[sid.toUSize ()].layout.align.toByteUnits ()
+                return req_align <= 1 or (slot_align >= req_align and acc_off % req_align == 0)
+            .global_addr gid => do
+                g_align = (mod.getType (mod.getGlobal gid).ty).layout.align.toByteUnits ()
+                return req_align <= 1 or (g_align >= req_align and acc_off % req_align == 0)
+            .ptr_offset po => do
+                acc_off <- acc_off + U64 po.byte_offset
+                cur <- po.base
+            .ptr_index pi => do
+                when req_align > 1 and U64 pi.elem_stride_bytes % req_align != 0. return false
+                cur <- pi.base
+            _ => return false
+        depth <- depth + 1
+    false
+
+;;; Emits a null and alignment trap check for pointer `ptr_v` in `.safe` mode.
+public emitPtrCheck = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    ptr_id: mids/InstId
+    ptr_v: sids/ValueId
+    req_align: U64
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    when ctx.mod.safety != .safe. return
+    eff_align : U64 = if req_align > 1. req_align else U64 1
+    when isProvablyValidAlignedPtr ctx.mod ctx.body ptr_id eff_align. return
+    pi = toI64 ctx ptr_v (ctx.body.insts[ptr_id.toUSize ()].ty) false
+    is_null = ctx.b.icmp .eq pi (ctx.b.iconst .i64 0)
+    if eff_align <= 1.
+        emitTrapIf ctx is_null
+    else
+        masked = ctx.b.binary .and_op .i64 pi (ctx.b.iconst .i64 (eff_align - 1))
+        misaligned = ctx.b.icmp .ne masked (ctx.b.iconst .i64 0)
+        bad = ctx.b.binary .or_op .i8 is_null misaligned
+        emitTrapIf ctx bad
+
+;;; Traps in `.safe` mode if a niche optional holds the `0xAA...AA` uninitialized poison pattern.
+public emitNicheOptCheck = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    val_id: mids/InstId
+    opt_v: sids/ValueId
+    opt_ty: mids/MirTypeId
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    when ctx.mod.safety != .safe. return
+    ptr_bytes = nty/byteSize ctx.mod opt_ty
+    when ptr_bytes < 4. return
+    match ctx.body.insts[val_id.toUSize ()].op.
+        .opt_some _ | .opt_none => return
+        _ => ()
+    vty = ctx.b.fn_ptr.valueType opt_v
+    if vty == .ptr or vty == .i64.
+        vi = toI64 ctx opt_v opt_ty false
+        bad = ctx.b.icmp .eq vi (ctx.b.iconst .i64 0xAAAAAAAAAAAAAAAA)
+        emitTrapIf ctx bad
+    else when vty == .i32.
+        bad = ctx.b.icmp .eq opt_v (ctx.b.iconst .i32 0xAAAAAAAA)
+        emitTrapIf ctx bad
+
+;;; Unconditionally branches to the active `try_table` unwind dispatch block (or function unwind exit).
+public emitUnwindJump = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    n = ctx.unwind_stack.len ()
+    if n > 0.
+        target = ctx.unwind_stack[n - 1]
+        _ = ctx.b.jmp target ctx.empty_args
+    else
+        ctx.used_unwind <- true
+        _ = ctx.b.jmp ctx.unwind_blk ctx.empty_args
+
+;;; Branches to active unwind handler if `unwound_i8 != 0`.
+public emitUnwindCheckI8 = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    unwound_i8: sids/ValueId
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    ok_blk = ctx.b.createBlock ()
+    n = ctx.unwind_stack.len ()
+    tgt_blk = if n > 0. ctx.unwind_stack[n - 1]
+        else do
+            ctx.used_unwind <- true
+            ctx.unwind_blk
+    _ = ctx.b.brIf unwound_i8 tgt_blk ctx.empty_args ok_blk ctx.empty_args
+    ctx.b.switchTo ok_blk
+
+;;; Branches to active unwind handler if `unwound_i32 != 0`.
+public emitUnwindCheckI32 = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    unwound_i32: sids/ValueId
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    c = ctx.b.icmp .ne unwound_i32 (ctx.b.iconst .i32 0)
+    emitUnwindCheckI8 ctx c
+
+;;; Raises the module's built-in `reject_tag` (`tess_eh_set(reject_tag, 0, 0)`) and unwinds.
+public emitCheckedReject = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    cond_i8: sids/ValueId
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    rej_blk = ctx.b.createBlock ()
+    ok_blk = ctx.b.createBlock ()
+    _ = ctx.b.brIf cond_i8 rej_blk ctx.empty_args ok_blk ctx.empty_args
+    ctx.b.switchTo rej_blk
+    eh_set = rtSym ctx "tess_eh_set"
+    tag_raw : U32 = ctx.mod.reject_tag.raw ()
+    z_ptr = ctx.b.iconst .ptr 0
+    cargs = local [ctx.b.iconst .i32 (U64 tag_raw), z_ptr, ctx.b.iconst .i64 0]
+    _ = ctx.b.call .void_ty eh_set (@cargs)[0 ..< 3]
+    emitUnwindJump ctx
+    ctx.b.switchTo ok_blk

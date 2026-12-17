@@ -1,0 +1,1130 @@
+;;; MIR function body lowering to `/ssa/ir/Function`: frame layout, calls, aggregates, and structured CF.
+
+mids = ~/mir/ids
+mty = ~/mir/types
+minst = ~/mir/inst
+mmod = ~/mir/module
+nty = ~/native/types
+nci = ~/native/const_init
+fctx = ~/native/fn_ctx
+fops = ~/native/fn_ops
+fcast = ~/native/fn_cast
+feh = ~/native/fn_eh_cont
+stgt = /ssa/target
+sids = /ssa/ir/ids
+sop = /ssa/ir/op
+sm = /ssa/ir/module
+sb = /ssa/ir/builder
+
+private CalleeTarget = union [/attr/tagged] {
+    .direct: mids/FuncId
+    .indirect: sids/ValueId
+}
+
+private emitNormalRet = fun
+    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    rv: opt mids/InstId
+-> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    ret_ty = ctx.func.sig.result
+    rsc = nty/storageClass ctx.mod ret_ty
+    unless ctx.fn_can_unwind.
+        match rsc.
+            .void_sc => _ = ctx.b.ret null
+            .scalar => do
+                if rv is val rid.
+                    _ = ctx.b.ret (fctx/instVal ctx rid)
+                else
+                    _ = ctx.b.ret (ctx.b.iconst (nty/scalarSsaType ctx.mod ret_ty) 0)
+            .aggregate => do
+                if rv is val rid.
+                    _ = ctx.b.ret (fctx/instVal ctx rid)
+                else
+                    sp = fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod ret_ty) (nty/alignBytes ctx.mod ret_ty)
+                    nci/emitFillConstToPtr @ctx.b sp 0 (nty/abiByteSize ctx.mod ret_ty) (nty/alignBytes ctx.mod ret_ty)
+                    _ = ctx.b.ret sp
+        return
+
+    match rsc.
+        .void_sc => _ = ctx.b.ret (ctx.b.iconst .i32 0)
+        .aggregate => do
+            when rv is val rid.
+                fctx/copyMem ctx (fctx/instVal ctx rid) ctx.ret_out_ptr (nty/abiByteSize ctx.mod ret_ty)
+            _ = ctx.b.ret (ctx.b.iconst .i32 0)
+        .scalar => do
+            ep = ctx.b.slotAddr ctx.eh_ret_slot 0
+            ;; Zero the 16-byte `tess_eh_{w,l,s,d}` slot so padding & `unwound` are guaranteed 0.
+            _ = ctx.b.store ep (ctx.b.iconst .i64 0) 0 8
+            _ = ctx.b.store ep (ctx.b.iconst .i64 0) 8 8
+            when rv is val rid.
+                fctx/storeMirValue ctx (fctx/instVal ctx rid) ret_ty ep
+            _ = ctx.b.ret ep
+
+private emitCall = fun
+    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    iid: mids/InstId
+    ret_ty: mids/MirTypeId
+    callee: CalleeTarget
+    param_tys: ptr Rm slice mids/MirTypeId
+    args: ptr Rm slice mids/InstId
+    env_arg: opt sids/ValueId
+    callee_unwinds: Bool
+-> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    rsc = nty/storageClass ctx.mod ret_ty
+    cargs = local (/mem/ArrayList Re sids/ValueId).empty
+    defer cargs.deinit ()
+    pabis = local (/mem/ArrayList Re stgt/AbiParam).empty
+    defer pabis.deinit ()
+    need_sig = local false
+
+    ;; Unwinding aggregate returns pass destination pointer as first explicit parameter.
+    when callee_unwinds and rsc == .aggregate.
+        cargs.append (fctx/instVal ctx iid)
+        pabis.append stgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+
+    ;; Closure environment pointer precedes user parameters.
+    when env_arg is val ev.
+        cargs.append ev
+        pabis.append stgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+
+    ai = local USize 0
+    while ai < args.len.
+        pty = param_tys[ai]
+        unless nty/isVoidType ctx.mod pty.
+            abi_p = ctx.tc.abiParamForType ctx.mod pty
+            when abi_p.kind == .by_val. need_sig <- true
+            cargs.append (fctx/instVal ctx args[ai])
+            pabis.append abi_p
+        ai <- ai + 1
+
+    unless callee_unwinds.
+        match rsc.
+            .void_sc => do
+                if need_sig.
+                    sig = ctx.smod.addCallSig (pabis.slice ()) stgt/AbiParam{ .ty = .void_ty }
+                    match callee.
+                        .direct fid => _ = ctx.b.callWithSig .void_ty (nci/symForFunc ctx.mod ctx.interner ctx.smod fid) (cargs.slice ()) sig null
+                        .indirect fp => _ = ctx.b.callIndirectWithSig .void_ty fp (cargs.slice ()) ctx.cc sig null
+                else
+                    match callee.
+                        .direct fid => _ = ctx.b.call .void_ty (nci/symForFunc ctx.mod ctx.interner ctx.smod fid) (cargs.slice ())
+                        .indirect fp => _ = ctx.b.callIndirect .void_ty fp (cargs.slice ()) ctx.cc
+            .scalar => do
+                sty = nty/scalarSsaType ctx.mod ret_ty
+                res = if need_sig. do
+                    sig = ctx.smod.addCallSig (pabis.slice ()) (ctx.tc.abiParamForType ctx.mod ret_ty)
+                    match callee.
+                        .direct fid => ctx.b.callWithSig sty (nci/symForFunc ctx.mod ctx.interner ctx.smod fid) (cargs.slice ()) sig null
+                        .indirect fp => ctx.b.callIndirectWithSig sty fp (cargs.slice ()) ctx.cc sig null
+                else
+                    match callee.
+                        .direct fid => ctx.b.call sty (nci/symForFunc ctx.mod ctx.interner ctx.smod fid) (cargs.slice ())
+                        .indirect fp => ctx.b.callIndirect sty fp (cargs.slice ()) ctx.cc
+                fctx/setInstVal ctx iid res
+            .aggregate => do
+                rabi = ctx.tc.abiParamForType ctx.mod ret_ty
+                sig = ctx.smod.addCallSig (pabis.slice ()) rabi
+                dst_p = fctx/instVal ctx iid
+                match callee.
+                    .direct fid => _ = ctx.b.callWithSig .void_ty (nci/symForFunc ctx.mod ctx.interner ctx.smod fid) (cargs.slice ()) sig dst_p
+                    .indirect fp => _ = ctx.b.callIndirectWithSig .void_ty fp (cargs.slice ()) ctx.cc sig dst_p
+        return
+
+    ;; Unwinding calling convention
+    match rsc.
+        .void_sc | .aggregate => do
+            unw = if need_sig. do
+                sig = ctx.smod.addCallSig (pabis.slice ()) stgt/AbiParam{ .ty = .i32 }
+                match callee.
+                    .direct fid => ctx.b.callWithSig .i32 (nci/symForFunc ctx.mod ctx.interner ctx.smod fid) (cargs.slice ()) sig null
+                    .indirect fp => ctx.b.callIndirectWithSig .i32 fp (cargs.slice ()) ctx.cc sig null
+            else
+                match callee.
+                    .direct fid => ctx.b.call .i32 (nci/symForFunc ctx.mod ctx.interner ctx.smod fid) (cargs.slice ())
+                    .indirect fp => ctx.b.callIndirect .i32 fp (cargs.slice ()) ctx.cc
+            fctx/emitUnwindCheckI32 ctx unw
+        .scalar => do
+            eh_rabi = ctx.tc.ehRetAbiParam ctx.mod ret_ty
+            sig = ctx.smod.addCallSig (pabis.slice ()) eh_rabi
+            sp = fctx/scratchPtr ctx
+            match callee.
+                .direct fid => _ = ctx.b.callWithSig .void_ty (nci/symForFunc ctx.mod ctx.interner ctx.smod fid) (cargs.slice ()) sig sp
+                .indirect fp => _ = ctx.b.callIndirectWithSig .void_ty fp (cargs.slice ()) ctx.cc sig sp
+            unw = ctx.b.load .i8 sp (nty/ehReturnFlagOffset ctx.mod ret_ty) 1
+            fctx/emitUnwindCheckI8 ctx unw
+            val_v = fctx/loadMirValue ctx ret_ty sp sids/ValueId.invalid
+            fctx/setInstVal ctx iid val_v
+
+private emitEvSlotAddr = fun
+    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    slot: U32
+-> sids/ValueId with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    base = if ctx.mod.target.os == .windows. do
+        hsym = fctx/rtSym ctx "tess_rt_ev_heads_ptr"
+        cargs = local [ctx.b.iconst .i64 (U64 ctx.mod.ev_slot_count)]
+        ctx.b.call .ptr hsym (@cargs)[0 ..< 1]
+    else do
+        enm = local (/mem/ArrayList Rs U8).empty
+        defer enm.deinit ()
+        ctx.mod.writeSymPrefix @enm
+        enm.appendSlice "ev_heads"
+        esym = ctx.smod.declareSymbol (enm.slice ()) .data .export true
+        ctx.b.tlsAddr esym
+    nci/ptrAddConst @ctx.b base (U64 slot * 8)
+
+private emitInst = fun
+    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    iid: mids/InstId
+-> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    when ctx.terminated. return
+    inst = ctx.body.insts[iid.toUSize ()]
+    sc = nty/storageClass ctx.mod inst.ty
+    is_void = sc == .void_sc
+    entry = ctx.mod.getType inst.ty
+
+    needs_agg_slot = sc == .aggregate and (match inst.op.
+        .extract_field ef => match (ctx.mod.getType ctx.body.insts[ef.agg.toUSize ()].ty).kind.
+            .struct_ty st => st.kind != .standard
+            _ => true
+        .extract_elem _ | .opt_unwrap_unchecked _ | .union_payload _ => false
+        _ => true)
+    when needs_agg_slot.
+        ap = fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod inst.ty) (nty/alignBytes ctx.mod inst.ty)
+        fctx/setInstVal ctx iid ap
+
+    match inst.op.
+        .const_unit => ()
+        .const_undef => do
+            unless is_void.
+                fill : U8 = if ctx.mod.safety == .safe. U8 170 else U8 0
+                if sc == .aggregate.
+                    nci/emitFillConstToPtr @ctx.b (fctx/instVal ctx iid) fill (nty/abiByteSize ctx.mod inst.ty) (nty/alignBytes ctx.mod inst.ty)
+                else
+                    sty = nty/scalarSsaType ctx.mod inst.ty
+                    pat : U64 = if ctx.mod.safety == .safe. 0xAAAAAAAAAAAAAAAA else 0
+                    if sty == .f32.
+                        fctx/setInstVal ctx iid (ctx.b.fconst32 0.0)
+                    else if sty == .f64.
+                        fctx/setInstVal ctx iid (ctx.b.fconst64 0.0)
+                    else
+                        fctx/setInstVal ctx iid (ctx.b.iconst sty pat)
+        .const_bool bv => do
+            unless is_void.
+                fctx/setInstVal ctx iid (ctx.b.iconst .i8 (if bv. U64 1 else U64 0))
+        .const_i64 iv => do
+            unless is_void.
+                if sc == .aggregate.
+                    nci/emitIntConstToPtr ctx.mod @ctx.b inst.ty (I256 iv) (fctx/instVal ctx iid)
+                else
+                    sty = nty/scalarSsaType ctx.mod inst.ty
+                    fctx/setInstVal ctx iid (ctx.b.iconst sty (/refl/bitCast U64 iv))
+        .const_f64 fv => do
+            unless is_void.
+                when entry.kind is .float_ty ft.
+                    match ft.
+                        .f16 => do
+                            h = /refl/convert F16 fv
+                            fctx/setInstVal ctx iid (ctx.b.iconst .i16 (U64 (/refl/bitCast U16 h)))
+                        .f32 => fctx/setInstVal ctx iid (ctx.b.fconst32 (/refl/convert F32 fv))
+                        .f64 => fctx/setInstVal ctx iid (ctx.b.fconst64 fv)
+                        .f128 => do
+                            cargs = local [ctx.b.fconst64 fv, fctx/instVal ctx iid]
+                            _ = ctx.b.call .void_ty (fctx/rtSym ctx "tess_qbe_f128_from_f64") (@cargs)[0 ..< 2]
+        .const_ref cid => do
+            unless is_void.
+                if sc == .aggregate.
+                    nci/emitConstInitToPtr ctx.mod ctx.interner ctx.smod @ctx.b cid inst.ty (fctx/instVal ctx iid)
+                else
+                    sp = fctx/scratchPtr ctx
+                    nci/emitConstInitToPtr ctx.mod ctx.interner ctx.smod @ctx.b cid inst.ty sp
+                    fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty sp sids/ValueId.invalid)
+        .func_ref fid => do
+            unless is_void.
+                fctx/setInstVal ctx iid (ctx.b.symAddr (nci/symForFunc ctx.mod ctx.interner ctx.smod fid))
+
+        .local_get lid => do
+            unless is_void.
+                lp = ctx.local_ptrs[lid.toUSize ()]
+                if sc == .scalar.
+                    fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty lp sids/ValueId.invalid)
+                else
+                    _ = fctx/loadMirValue ctx inst.ty lp (fctx/instVal ctx iid)
+        .local_set ls => do
+            lty = ctx.body.locals[ls.local_id.toUSize ()].ty
+            unless nty/isVoidType ctx.mod lty.
+                fctx/storeMirValue ctx (fctx/instVal ctx ls.val) lty ctx.local_ptrs[ls.local_id.toUSize ()]
+        .global_get gid => do
+            unless is_void.
+                g = ctx.mod.getGlobal gid
+                if g.ev_slot is val slot.
+                    ep = emitEvSlotAddr ctx slot
+                    sty = nty/scalarSsaType ctx.mod inst.ty
+                    fctx/setInstVal ctx iid (ctx.b.load sty ep 0 8)
+                else
+                    gp = ctx.b.symAddr (nci/symForGlobal ctx.mod ctx.interner ctx.smod gid)
+                    if sc == .scalar.
+                        fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty gp sids/ValueId.invalid)
+                    else
+                        _ = fctx/loadMirValue ctx inst.ty gp (fctx/instVal ctx iid)
+        .global_set gs => do
+            g = ctx.mod.getGlobal gs.global
+            if g.ev_slot is val slot.
+                ep = emitEvSlotAddr ctx slot
+                _ = ctx.b.store ep (fctx/instVal ctx gs.val) 0 8
+            else unless nty/isVoidType ctx.mod g.ty.
+                gp = ctx.b.symAddr (nci/symForGlobal ctx.mod ctx.interner ctx.smod gs.global)
+                fctx/storeMirValue ctx (fctx/instVal ctx gs.val) g.ty gp
+        .global_addr gid => do
+            unless is_void.
+                if nty/isVoidType ctx.mod (ctx.mod.getGlobal gid).ty.
+                    fctx/setInstVal ctx iid (ctx.b.iconst .ptr 16)
+                else
+                    fctx/setInstVal ctx iid (ctx.b.symAddr (nci/symForGlobal ctx.mod ctx.interner ctx.smod gid))
+
+        .slot_addr sid => do
+            unless is_void.
+                fctx/setInstVal ctx iid ctx.stack_slot_ptrs[sid.toUSize ()]
+        .ptr_offset po => do
+            unless is_void.
+                fctx/setInstVal ctx iid (nci/ptrAddConst @ctx.b (fctx/instVal ctx po.base) (U64 po.byte_offset))
+        .ptr_index pi => do
+            unless is_void.
+                idx_l = fctx/toI64Unsigned ctx pi.index ctx.body.insts[pi.index.toUSize ()].ty
+                off_v = if pi.elem_stride_bytes == 1.
+                    idx_l
+                else
+                    ctx.b.binary .mul .i64 idx_l (ctx.b.iconst .i64 (U64 pi.elem_stride_bytes))
+                fctx/setInstVal ctx iid (ctx.b.binary .add .ptr (fctx/instVal ctx pi.base) off_v)
+        .load ld => do
+            unless is_void.
+                psrc = fctx/instVal ctx ld.ptr_val
+                fctx/emitPtrCheck ctx ld.ptr_val psrc (ld.alignment.toByteUnits ())
+                if sc == .scalar.
+                    fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty psrc sids/ValueId.invalid)
+                else
+                    _ = fctx/loadMirValue ctx inst.ty psrc (fctx/instVal ctx iid)
+        .store st => do
+            vty = ctx.body.insts[st.val.toUSize ()].ty
+            unless nty/isVoidType ctx.mod vty.
+                pdst = fctx/instVal ctx st.ptr_val
+                fctx/emitPtrCheck ctx st.ptr_val pdst (st.alignment.toByteUnits ())
+                fctx/storeMirValue ctx (fctx/instVal ctx st.val) vty pdst
+        .load_bits lb => do
+            unless is_void.
+                if lb.bit_size <= 64.
+                    hname : ptr 'Constant slice U8 = if lb.signed. "tess_load_bits_i64" else "tess_load_bits_u64"
+                    cargs = local [fctx/instVal ctx lb.ptr_val, ctx.b.iconst .i64 lb.bit_offset, ctx.b.iconst .i32 (U64 lb.bit_size)]
+                    v64 = ctx.b.call .i64 (fctx/rtSym ctx hname) (@cargs)[0 ..< 3]
+                    fctx/setInstVal ctx iid (fctx/fromI64 ctx v64 inst.ty)
+                else
+                    cargs = local [
+                        fctx/instVal ctx lb.ptr_val
+                        ctx.b.iconst .i64 lb.bit_offset
+                        ctx.b.iconst .i32 (U64 lb.bit_size)
+                        ctx.b.iconst .i32 (if lb.signed. U64 1 else U64 0)
+                        fctx/instVal ctx iid
+                    ]
+                    _ = ctx.b.call .void_ty (fctx/rtSym ctx "tess_qbe_load_bits_128") (@cargs)[0 ..< 5]
+        .store_bits sb => do
+            vty = ctx.body.insts[sb.val.toUSize ()].ty
+            if sb.bit_size <= 64.
+                val_l = fctx/toI64Unsigned ctx sb.val vty
+                cargs = local [fctx/instVal ctx sb.ptr_val, ctx.b.iconst .i64 sb.bit_offset, ctx.b.iconst .i32 (U64 sb.bit_size), val_l]
+                _ = ctx.b.call .void_ty (fctx/rtSym ctx "tess_store_bits_u64") (@cargs)[0 ..< 4]
+            else
+                cargs = local [
+                    fctx/instVal ctx sb.ptr_val
+                    ctx.b.iconst .i64 sb.bit_offset
+                    ctx.b.iconst .i32 (U64 sb.bit_size)
+                    fctx/instVal ctx sb.val
+                ]
+                _ = ctx.b.call .void_ty (fctx/rtSym ctx "tess_qbe_store_bits_128") (@cargs)[0 ..< 4]
+        .mem_copy mc => do
+            len_l = fctx/toI64Unsigned ctx mc.byte_len ctx.body.insts[mc.byte_len.toUSize ()].ty
+            do_b = ctx.b.createBlock ()
+            done_b = ctx.b.createBlock ()
+            cond = ctx.b.icmp .ugt len_l (ctx.b.iconst .i64 0)
+            _ = ctx.b.brIf cond do_b ctx.empty_args done_b ctx.empty_args
+            ctx.b.switchTo do_b
+            cargs = local [fctx/instVal ctx mc.dst_ptr, fctx/instVal ctx mc.src_ptr, len_l]
+            _ = ctx.b.call .ptr (fctx/rtSym ctx "memmove") (@cargs)[0 ..< 3]
+            _ = ctx.b.jmp done_b ctx.empty_args
+            ctx.b.switchTo done_b
+        .mem_fill mf => do
+            len_l = fctx/toI64Unsigned ctx mf.byte_len ctx.body.insts[mf.byte_len.toUSize ()].ty
+            do_b = ctx.b.createBlock ()
+            done_b = ctx.b.createBlock ()
+            cond = ctx.b.icmp .ugt len_l (ctx.b.iconst .i64 0)
+            _ = ctx.b.brIf cond do_b ctx.empty_args done_b ctx.empty_args
+            ctx.b.switchTo do_b
+            bv32 = ctx.b.unary .zext .i32 (fctx/instVal ctx mf.byte_val)
+            cargs = local [fctx/instVal ctx mf.dst_ptr, bv32, len_l]
+            _ = ctx.b.call .ptr (fctx/rtSym ctx "memset") (@cargs)[0 ..< 3]
+            _ = ctx.b.jmp done_b ctx.empty_args
+            ctx.b.switchTo done_b
+
+        .unary u => fops/emitUnary ctx iid inst.ty u.kind u.operand
+        .binary b => fops/emitBinary ctx iid inst.ty b.kind b.lhs b.rhs
+        .ternary t => fops/emitTernary ctx iid inst.ty t.kind t.a t.b t.c
+        .cast c => fcast/emitCast ctx iid inst.ty c.kind c.val
+
+        .make_struct rng => do
+            unless is_void.
+                dst_p = fctx/instVal ctx iid
+                elems = ctx.body.getInstArgs rng
+                when entry.kind is .struct_ty st.
+                    abi_sz = nty/abiByteSize ctx.mod inst.ty
+                    unless nty/isDenseStandardStruct ctx.mod st abi_sz.
+                        nci/emitFillConstToPtr @ctx.b dst_p 0 abi_sz (nty/alignBytes ctx.mod inst.ty)
+                    flds = ctx.mod.types.getStructFields st.fields
+                    if st.kind == .standard.
+                        fi = local USize 0
+                        while fi < flds.len.
+                            fld = flds[fi]
+                            unless nty/isVoidType ctx.mod fld.ty.
+                                fp = nci/ptrAddConst @ctx.b dst_p (fld.bit_offset / 8)
+                                fctx/storeMirValue ctx (fctx/instVal ctx elems[fi]) fld.ty fp
+                            fi <- fi + 1
+                    else
+                        fi = local USize 0
+                        while fi < flds.len.
+                            fld = flds[fi]
+                            unless nty/isVoidType ctx.mod fld.ty.
+                                fbits = /instr/castWrap U16 (ctx.mod.getType fld.ty).layout.size_bits
+                                if fbits <= 64.
+                                    vl = fctx/toI64Unsigned ctx elems[fi] fld.ty
+                                    cargs = local [dst_p, ctx.b.iconst .i64 fld.bit_offset, ctx.b.iconst .i32 (U64 fbits), vl]
+                                    _ = ctx.b.call .void_ty (fctx/rtSym ctx "tess_store_bits_u64") (@cargs)[0 ..< 4]
+                                else
+                                    cargs = local [dst_p, ctx.b.iconst .i64 fld.bit_offset, ctx.b.iconst .i32 (U64 fbits), fctx/instVal ctx elems[fi]]
+                                    _ = ctx.b.call .void_ty (fctx/rtSym ctx "tess_qbe_store_bits_128") (@cargs)[0 ..< 4]
+                            fi <- fi + 1
+        .make_array rng => do
+            unless is_void.
+                dst_p = fctx/instVal ctx iid
+                elems = ctx.body.getInstArgs rng
+                when entry.kind is .array_ty a.
+                    abi_sz = nty/abiByteSize ctx.mod inst.ty
+                    unless nty/isDenseArray ctx.mod a elems.len abi_sz.
+                        nci/emitFillConstToPtr @ctx.b dst_p 0 abi_sz (nty/alignBytes ctx.mod inst.ty)
+                    unless nty/isVoidType ctx.mod a.elem.
+                        ei = local USize 0
+                        while ei < elems.len.
+                            ep = nci/ptrAddConst @ctx.b dst_p ((U64 ei) * a.stride_bytes)
+                            fctx/storeMirValue ctx (fctx/instVal ctx elems[ei]) a.elem ep
+                            ei <- ei + 1
+                        when a.sentinel is val sent_cid.
+                            sp = nci/ptrAddConst @ctx.b dst_p (a.len * a.stride_bytes)
+                            nci/emitConstInitToPtr ctx.mod ctx.interner ctx.smod @ctx.b sent_cid a.elem sp
+        .make_vec rng => do
+            unless is_void.
+                dst_p = fctx/instVal ctx iid
+                elems = ctx.body.getInstArgs rng
+                when entry.kind is .vec_ty v.
+                    esz = nty/byteSize ctx.mod v.elem
+                    abi_sz = nty/abiByteSize ctx.mod inst.ty
+                    unless nty/isDenseVec ctx.mod v abi_sz.
+                        nci/emitFillConstToPtr @ctx.b dst_p 0 abi_sz (nty/alignBytes ctx.mod inst.ty)
+                    ei = local USize 0
+                    while ei < elems.len.
+                        ep = nci/ptrAddConst @ctx.b dst_p ((U64 ei) * esz)
+                        fctx/storeMirValue ctx (fctx/instVal ctx elems[ei]) v.elem ep
+                        ei <- ei + 1
+        .make_slice ms => do
+            unless is_void.
+                dst_p = fctx/instVal ctx iid
+                when entry.kind is .slice_ty sl.
+                    dl = ctx.mod.target.layout
+                    len_off = mty/sliceLenByteOffset sl dl
+                    len_bits = mty/sliceLenBits sl dl
+                    abi_sz = nty/abiByteSize ctx.mod inst.ty
+                    unless nty/isDenseSlice ctx.mod sl abi_sz.
+                        nci/emitFillConstToPtr @ctx.b dst_p 0 abi_sz (nty/alignBytes ctx.mod inst.ty)
+                    fctx/storeMirValue ctx (fctx/instVal ctx ms.ptr_val) ctx.body.insts[ms.ptr_val.toUSize ()].ty dst_p
+                    lp = nci/ptrAddConst @ctx.b dst_p (U64 len_off)
+                    ms_len_ty = ctx.body.insts[ms.len.toUSize ()].ty
+                    len_u = fctx/toI64Unsigned ctx ms.len ms_len_ty
+                    if len_bits <= 8. _ = ctx.b.store lp (ctx.b.unary .trunc .i8 len_u) 0 1
+                    else if len_bits <= 16. _ = ctx.b.store lp (ctx.b.unary .trunc .i16 len_u) 0 2
+                    else if len_bits <= 32. _ = ctx.b.store lp (ctx.b.unary .trunc .i32 len_u) 0 4
+                    else _ = ctx.b.store lp len_u 0 8
+        .extract_field ef => do
+            unless is_void.
+                agg_ty = ctx.body.insts[ef.agg.toUSize ()].ty
+                agg_p = fctx/instVal ctx ef.agg
+                when (ctx.mod.getType agg_ty).kind is .struct_ty st.
+                    flds = ctx.mod.types.getStructFields st.fields
+                    fld = flds[USize ef.field_idx]
+                    if st.kind == .standard.
+                        fp = nci/ptrAddConst @ctx.b agg_p (fld.bit_offset / 8)
+                        if sc == .scalar.
+                            fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty fp sids/ValueId.invalid)
+                        else
+                            fctx/setInstVal ctx iid fp
+                    else
+                        fentry = ctx.mod.getType fld.ty
+                        fbits = /instr/castWrap U16 fentry.layout.size_bits
+                        signed = mty/entryIsSignedInt fentry
+                        if fbits <= 64.
+                            hname : ptr 'Constant slice U8 = if signed. "tess_load_bits_i64" else "tess_load_bits_u64"
+                            cargs = local [agg_p, ctx.b.iconst .i64 fld.bit_offset, ctx.b.iconst .i32 (U64 fbits)]
+                            v64 = ctx.b.call .i64 (fctx/rtSym ctx hname) (@cargs)[0 ..< 3]
+                            fctx/setInstVal ctx iid (fctx/fromI64 ctx v64 inst.ty)
+                        else
+                            cargs = local [agg_p, ctx.b.iconst .i64 fld.bit_offset, ctx.b.iconst .i32 (U64 fbits), ctx.b.iconst .i32 (if signed. U64 1 else U64 0), fctx/instVal ctx iid]
+                            _ = ctx.b.call .void_ty (fctx/rtSym ctx "tess_qbe_load_bits_128") (@cargs)[0 ..< 5]
+        .extract_elem ee => do
+            unless is_void.
+                agg_ty = ctx.body.insts[ee.agg.toUSize ()].ty
+                stride : U64 = match (ctx.mod.getType agg_ty).kind.
+                    .vec_ty v => nty/byteSize ctx.mod v.elem
+                    .array_ty a => a.stride_bytes
+                    _ => /ctrl/fail 'UnsupportedNativeOp "extract_elem on non-vec/array"
+                idx_l = fctx/toI64Unsigned ctx ee.index ctx.body.insts[ee.index.toUSize ()].ty
+                off_v = ctx.b.binary .mul .i64 idx_l (ctx.b.iconst .i64 stride)
+                ep = ctx.b.binary .add .ptr (fctx/instVal ctx ee.agg) off_v
+                if sc == .scalar.
+                    fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty ep sids/ValueId.invalid)
+                else
+                    fctx/setInstVal ctx iid ep
+        .slice_ptr s => do
+            unless is_void.
+                fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty (fctx/instVal ctx s) sids/ValueId.invalid)
+        .slice_len s => do
+            unless is_void.
+                when (ctx.mod.getType ctx.body.insts[s.toUSize ()].ty).kind is .slice_ty st.
+                    len_off = mty/sliceLenByteOffset st ctx.mod.target.layout
+                    lp = nci/ptrAddConst @ctx.b (fctx/instVal ctx s) (U64 len_off)
+                    fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty lp sids/ValueId.invalid)
+
+        .opt_none => do
+            unless is_void.
+                when entry.kind is .optional_ty o.
+                    if o.repr == .null_pointer_niche.
+                        fctx/setInstVal ctx iid (ctx.b.iconst (nty/scalarSsaType ctx.mod inst.ty) 0)
+                    else
+                        nci/emitFillConstToPtr @ctx.b (fctx/instVal ctx iid) 0 (nty/abiByteSize ctx.mod inst.ty) (nty/alignBytes ctx.mod inst.ty)
+        .opt_some val_id => do
+            unless is_void.
+                when entry.kind is .optional_ty o.
+                    if o.repr == .null_pointer_niche.
+                        fctx/setInstVal ctx iid (fctx/instVal ctx val_id)
+                    else
+                        dst_p = fctx/instVal ctx iid
+                        abi_sz = nty/abiByteSize ctx.mod inst.ty
+                        align_b = nty/alignBytes ctx.mod inst.ty
+                        tag_off = o.tag_byte_offset orelse U64 0
+                        pay_void = nty/isVoidType ctx.mod o.payload
+                        nci/emitFillConstToPtr @ctx.b dst_p 0 abi_sz align_b
+                        unless pay_void.
+                            fctx/storeMirValue ctx (fctx/instVal ctx val_id) o.payload dst_p
+                        _ = ctx.b.store dst_p (ctx.b.iconst .i8 1) (/instr/castWrap I64 tag_off) 1
+        .opt_is_some val_id => do
+            unless is_void.
+                opt_ty = ctx.body.insts[val_id.toUSize ()].ty
+                opt_v = fctx/instVal ctx val_id
+                when (ctx.mod.getType opt_ty).kind is .optional_ty o.
+                    if o.repr == .null_pointer_niche.
+                        fctx/emitNicheOptCheck ctx val_id opt_v opt_ty
+                        sty = nty/scalarSsaType ctx.mod opt_ty
+                        fctx/setInstVal ctx iid (ctx.b.icmp .ne opt_v (ctx.b.iconst sty 0))
+                    else
+                        tag_off = o.tag_byte_offset orelse U64 0
+                        tb = ctx.b.load .i8 opt_v (/instr/castWrap I64 tag_off) 1
+                        fctx/emitBoolRangeTrapVal ctx tb
+                        fctx/setInstVal ctx iid (ctx.b.icmp .ne tb (ctx.b.iconst .i8 0))
+        .opt_unwrap_unchecked val_id => do
+            unless is_void.
+                opt_ty = ctx.body.insts[val_id.toUSize ()].ty
+                opt_v = fctx/instVal ctx val_id
+                when (ctx.mod.getType opt_ty).kind is .optional_ty o.
+                    if o.repr == .null_pointer_niche.
+                        fctx/emitNicheOptCheck ctx val_id opt_v opt_ty
+                        fctx/setInstVal ctx iid opt_v
+                    else if sc == .scalar.
+                        fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty opt_v sids/ValueId.invalid)
+                    else
+                        fctx/setInstVal ctx iid opt_v
+
+        .union_init ui => do
+            unless is_void.
+                dst_p = fctx/instVal ctx iid
+                when entry.kind is .union_ty u.
+                    vars = ctx.mod.types.getUnionVariants u.variants
+                    vinfo = vars[USize ui.variant_idx]
+                    abi_sz = nty/abiByteSize ctx.mod inst.ty
+                    align_b = nty/alignBytes ctx.mod inst.ty
+                    nci/emitFillConstToPtr @ctx.b dst_p 0 abi_sz align_b
+                    unless nty/isVoidType ctx.mod vinfo.ty.
+                        fctx/storeMirValue ctx (fctx/instVal ctx ui.payload) vinfo.ty dst_p
+                    when u.tag_ty is val tt.
+                        unless nty/isVoidType ctx.mod tt.
+                            tag_off = u.tag_byte_offset orelse U64 0
+                            tv : I256 = if vinfo.has_tag_value. vinfo.tag_value else I256 ui.variant_idx
+                            tp = nci/ptrAddConst @ctx.b dst_p tag_off
+                            nci/emitIntConstToPtr ctx.mod @ctx.b tt tv tp
+        .union_tag u_id => do
+            unless is_void.
+                u_ty = ctx.body.insts[u_id.toUSize ()].ty
+                u_p = fctx/instVal ctx u_id
+                when (ctx.mod.getType u_ty).kind is .union_ty u.
+                    tag_off = u.tag_byte_offset orelse U64 0
+                    tp = nci/ptrAddConst @ctx.b u_p tag_off
+                    fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty tp sids/ValueId.invalid)
+        .union_payload up => do
+            unless is_void.
+                u_p = fctx/instVal ctx up.agg
+                if sc == .scalar.
+                    fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty u_p sids/ValueId.invalid)
+                else
+                    fctx/setInstVal ctx iid u_p
+
+        .call_direct cd => do
+            callee = ctx.mod.getFuncPtr cd.func
+            ptys = ctx.mod.types.getTypeList callee.sig.params
+            args = ctx.body.getInstArgs cd.args
+            emitCall ctx iid inst.ty (.direct cd.func) ptys args null ctx.can_unwind[cd.func.toUSize ()]
+        .make_closure mc => do
+            unless is_void.
+                dst_p = fctx/instVal ctx iid
+                fp = ctx.b.symAddr (nci/symForFunc ctx.mod ctx.interner ctx.smod mc.func)
+                _ = ctx.b.store dst_p fp 0 8
+                ep = if nty/isVoidType ctx.mod ctx.body.insts[mc.env_ptr.toUSize ()].ty.
+                    ctx.b.iconst .ptr 0
+                else
+                    fctx/instVal ctx mc.env_ptr
+                _ = ctx.b.store dst_p ep 8 8
+        .call_closure cc => do
+            cl_ty = ctx.body.insts[cc.closure.toUSize ()].ty
+            when (ctx.mod.getType cl_ty).kind is .closure cl.
+                ptys = ctx.mod.types.getTypeList cl.sig.params
+                args = ctx.body.getInstArgs cc.args
+                cl_p = fctx/instVal ctx cc.closure
+                fn_p = ctx.b.load .ptr cl_p 0 8
+                env_p = ctx.b.load .ptr cl_p 8 8
+                emitCall ctx iid inst.ty (.indirect fn_p) ptys args env_p true
+        .call_indirect ci => do
+            fn_ty = ctx.body.insts[ci.callee.toUSize ()].ty
+            when (ctx.mod.getType fn_ty).kind is .fn_ref sig.
+                ptys = ctx.mod.types.getTypeList sig.params
+                args = ctx.body.getInstArgs ci.args
+                emitCall ctx iid inst.ty (.indirect (fctx/instVal ctx ci.callee)) ptys args null sig.can_unwind
+
+        .block blk => do
+            lid = blk.label.toUSize ()
+            lbl = ctx.body.labels[lid]
+            lbl_void = nty/isVoidType ctx.mod lbl.payload_ty
+            lr_p : opt sids/ValueId = if not lbl_void. ctx.b.slotAddr ctx.lbl_slot[lid] 0 else null
+            lr_ty : opt mids/MirTypeId = if not lbl_void. lbl.payload_ty else null
+            emitRegion ctx blk.body lr_p lr_ty
+            reachable = not ctx.terminated or ctx.lbl_targeted[lid]
+            if reachable.
+                unless ctx.terminated.
+                    _ = ctx.b.jmp ctx.lbl_end[lid] ctx.empty_args
+                ctx.b.switchTo ctx.lbl_end[lid]
+                ctx.terminated <- false
+                when not is_void and not lbl_void.
+                    lp = ctx.b.slotAddr ctx.lbl_slot[lid] 0
+                    if sc == .scalar.
+                        fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty lp sids/ValueId.invalid)
+                    else
+                        _ = fctx/loadMirValue ctx inst.ty lp (fctx/instVal ctx iid)
+            else
+                ctx.terminated <- true
+        .loop_expr lp => do
+            lid = lp.label.toUSize ()
+            _ = ctx.b.jmp ctx.lbl_head[lid] ctx.empty_args
+            ctx.b.switchTo ctx.lbl_head[lid]
+            ctx.terminated <- false
+            merge_p : opt sids/ValueId = if is_void. null
+                else if sc == .aggregate. fctx/instVal ctx iid
+                else fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod inst.ty) (nty/alignBytes ctx.mod inst.ty)
+            merge_ty : opt mids/MirTypeId = if not is_void. inst.ty else null
+            emitRegion ctx lp.body merge_p merge_ty
+            when not ctx.terminated and sc == .scalar, merge_p is val mp.
+                fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty mp sids/ValueId.invalid)
+        .if_expr ie => do
+            cond_v = fctx/instVal ctx ie.cond
+            fctx/emitBoolRangeTrapVal ctx cond_v
+            merge_p : opt sids/ValueId = if is_void. null
+                else if sc == .aggregate. fctx/instVal ctx iid
+                else fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod inst.ty) (nty/alignBytes ctx.mod inst.ty)
+            merge_ty : opt mids/MirTypeId = if not is_void. inst.ty else null
+            tb = ctx.b.createBlock ()
+            end_b = ctx.b.createBlock ()
+            match ie.else_region.
+                val er => do
+                    eb = ctx.b.createBlock ()
+                    _ = ctx.b.brIf cond_v tb ctx.empty_args eb ctx.empty_args
+                    ctx.b.switchTo tb
+                    ctx.terminated <- false
+                    emitRegion ctx ie.then_region merge_p merge_ty
+                    then_term = ctx.terminated
+                    unless then_term. _ = ctx.b.jmp end_b ctx.empty_args
+                    ctx.b.switchTo eb
+                    ctx.terminated <- false
+                    emitRegion ctx er merge_p merge_ty
+                    else_term = ctx.terminated
+                    unless else_term. _ = ctx.b.jmp end_b ctx.empty_args
+                    if not then_term or not else_term.
+                        ctx.b.switchTo end_b
+                        ctx.terminated <- false
+                        when sc == .scalar, merge_p is val mp.
+                            fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty mp sids/ValueId.invalid)
+                    else
+                        ctx.terminated <- true
+                null => do
+                    _ = ctx.b.brIf cond_v tb ctx.empty_args end_b ctx.empty_args
+                    ctx.b.switchTo tb
+                    ctx.terminated <- false
+                    emitRegion ctx ie.then_region merge_p merge_ty
+                    unless ctx.terminated. _ = ctx.b.jmp end_b ctx.empty_args
+                    ctx.b.switchTo end_b
+                    ctx.terminated <- false
+                    when sc == .scalar, merge_p is val mp.
+                        fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty mp sids/ValueId.invalid)
+        .switch_int sw => do
+            merge_p : opt sids/ValueId = if is_void. null
+                else if sc == .aggregate. fctx/instVal ctx iid
+                else fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod inst.ty) (nty/alignBytes ctx.mod inst.ty)
+            merge_ty : opt mids/MirTypeId = if not is_void. inst.ty else null
+            scr_ty = ctx.body.insts[sw.scrutinee.toUSize ()].ty
+            scr_l = fctx/toI64Signed ctx sw.scrutinee scr_ty
+            cases = ctx.body.getSwitchCases sw.cases
+
+            case_blks = local (/mem/ArrayList Re sids/BlockId).empty
+            defer case_blks.deinit ()
+            case_blks.ensureCapacity cases.len
+            ci0 = local USize 0
+            while ci0 < cases.len.
+                case_blks.append (ctx.b.createBlock ())
+                ci0 <- ci0 + 1
+            def_b = ctx.b.createBlock ()
+            end_b = ctx.b.createBlock ()
+
+            if cases.len == 0.
+                _ = ctx.b.jmp def_b ctx.empty_args
+            else
+                ci = local USize 0
+                while ci < cases.len.
+                    cs = cases[ci]
+                    cmp_v = ctx.b.icmp .eq scr_l (ctx.b.iconst .i64 (/refl/bitCast U64 cs.value))
+                    next_chk = if ci + 1 < cases.len. ctx.b.createBlock () else def_b
+                    _ = ctx.b.brIf cmp_v case_blks[ci] ctx.empty_args next_chk ctx.empty_args
+                    when ci + 1 < cases.len. ctx.b.switchTo next_chk
+                    ci <- ci + 1
+
+            any_live = local false
+            ci2 = local USize 0
+            while ci2 < cases.len.
+                ctx.b.switchTo case_blks[ci2]
+                ctx.terminated <- false
+                emitRegion ctx cases[ci2].body merge_p merge_ty
+                unless ctx.terminated.
+                    _ = ctx.b.jmp end_b ctx.empty_args
+                    any_live <- true
+                ci2 <- ci2 + 1
+
+            ctx.b.switchTo def_b
+            ctx.terminated <- false
+            emitRegion ctx sw.default_region merge_p merge_ty
+            unless ctx.terminated.
+                _ = ctx.b.jmp end_b ctx.empty_args
+                any_live <- true
+
+            if any_live.
+                ctx.b.switchTo end_b
+                ctx.terminated <- false
+                when sc == .scalar, merge_p is val mp.
+                    fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty mp sids/ValueId.invalid)
+            else
+                ctx.terminated <- true
+        .br br => do
+            lid = br.target.toUSize ()
+            lbl = ctx.body.labels[lid]
+            if lbl.kind != .loop_lbl.
+                when br.val is val vid.
+                    unless nty/isVoidType ctx.mod lbl.payload_ty.
+                        fctx/storeMirValue ctx (fctx/instVal ctx vid) lbl.payload_ty (ctx.b.slotAddr ctx.lbl_slot[lid] 0)
+                _ = ctx.b.jmp ctx.lbl_end[lid] ctx.empty_args
+            else
+                _ = ctx.b.jmp ctx.lbl_head[lid] ctx.empty_args
+            ctx.terminated <- true
+        .br_if br => do
+            cond_v = fctx/instVal ctx br.cond
+            fctx/emitBoolRangeTrapVal ctx cond_v
+            lid = br.target.toUSize ()
+            lbl = ctx.body.labels[lid]
+            tb = ctx.b.createBlock ()
+            fb = ctx.b.createBlock ()
+            _ = ctx.b.brIf cond_v tb ctx.empty_args fb ctx.empty_args
+            ctx.b.switchTo tb
+            if lbl.kind != .loop_lbl.
+                when br.val is val vid.
+                    unless nty/isVoidType ctx.mod lbl.payload_ty.
+                        fctx/storeMirValue ctx (fctx/instVal ctx vid) lbl.payload_ty (ctx.b.slotAddr ctx.lbl_slot[lid] 0)
+                _ = ctx.b.jmp ctx.lbl_end[lid] ctx.empty_args
+            else
+                _ = ctx.b.jmp ctx.lbl_head[lid] ctx.empty_args
+            ctx.b.switchTo fb
+            ctx.terminated <- false
+        .ret rv => do
+            emitNormalRet ctx rv
+            ctx.terminated <- true
+        .trap => do
+            ctx.used_trap <- true
+            _ = ctx.b.jmp ctx.trap_blk ctx.empty_args
+            ctx.terminated <- true
+        .unreachable_hint => do
+            _ = ctx.b.unreachableInst ()
+            ctx.terminated <- true
+
+        .try_table tt => do
+            merge_p : opt sids/ValueId = if is_void. null
+                else if sc == .aggregate. fctx/instVal ctx iid
+                else fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod inst.ty) (nty/alignBytes ctx.mod inst.ty)
+            merge_ty : opt mids/MirTypeId = if not is_void. inst.ty else null
+
+            catch_blk = ctx.b.createBlock ()
+            done_blk = ctx.b.createBlock ()
+
+            ctx.unwind_stack.append catch_blk
+            emitRegion ctx tt.body merge_p merge_ty
+            _ = ctx.unwind_stack.pop ()
+            try_term = ctx.terminated
+            unless try_term. _ = ctx.b.jmp done_blk ctx.empty_args
+
+            ctx.b.switchTo catch_blk
+            ctx.terminated <- false
+            exn_p = fctx/exnSlotPtr ctx
+            tc_args = local [exn_p]
+            ttag = ctx.b.call .i32 (fctx/rtSym ctx "tess_eh_take_cur") (@tc_args)[0 ..< 1]
+
+            has_catch_all = local false
+            catches = ctx.body.getCatchClauses tt.catches
+            ci = local USize 0
+            while ci < catches.len.
+                match catches[ci].
+                    .catch_tag c => do
+                        arm_b = ctx.b.createBlock ()
+                        nxt_b = ctx.b.createBlock ()
+                        cmp_t = ctx.b.icmp .eq ttag (ctx.b.iconst .i32 (U64 (c.tag.raw ())))
+                        _ = ctx.b.brIf cmp_t arm_b ctx.empty_args nxt_b ctx.empty_args
+                        ctx.b.switchTo arm_b
+                        feh/emitCatchTransfer ctx c.target exn_p (ctx.mod.getTag c.tag).payload_ty false
+                        ctx.b.switchTo nxt_b
+                    .catch_tag_ref c => do
+                        arm_b = ctx.b.createBlock ()
+                        nxt_b = ctx.b.createBlock ()
+                        cmp_t = ctx.b.icmp .eq ttag (ctx.b.iconst .i32 (U64 (c.tag.raw ())))
+                        _ = ctx.b.brIf cmp_t arm_b ctx.empty_args nxt_b ctx.empty_args
+                        ctx.b.switchTo arm_b
+                        feh/emitCatchTransfer ctx c.target exn_p (ctx.mod.getTag c.tag).payload_ty true
+                        ctx.b.switchTo nxt_b
+                    .catch_all target => do
+                        has_catch_all <- true
+                        feh/emitCatchTransfer ctx target exn_p null false
+                        break
+                    .catch_all_ref target => do
+                        has_catch_all <- true
+                        feh/emitCatchTransfer ctx target exn_p null true
+                        break
+                ci <- ci + 1
+            unless has_catch_all.
+                re_args = local [exn_p]
+                _ = ctx.b.call .void_ty (fctx/rtSym ctx "tess_eh_set_ref_ptr") (@re_args)[0 ..< 1]
+                fctx/emitUnwindJump ctx
+
+            if not try_term.
+                ctx.b.switchTo done_blk
+                ctx.terminated <- false
+                when sc == .scalar, merge_p is val mp.
+                    fctx/setInstVal ctx iid (fctx/loadMirValue ctx inst.ty mp sids/ValueId.invalid)
+            else
+                ctx.terminated <- true
+
+        .throw th => feh/emitThrow ctx th
+        .throw_ref exn => feh/emitThrowRef ctx exn
+
+        .effect_suspend es => feh/emitEffectSuspend ctx iid inst.ty sc es
+        .cont_new target_fn => feh/emitContNew ctx iid is_void target_fn
+        .cont_bind cb => feh/emitContBind ctx iid is_void cb
+        .cont_resume cr => feh/emitContResume ctx iid inst.ty sc cr
+        .cont_resume_throw rt => feh/emitContResumeThrow ctx rt
+        .cont_stack_alloc => feh/emitContStackAlloc ctx iid inst.ty is_void
+        .cont_stack_free _ => ()
+
+        .gpu_barrier _ | .gpu_sample _ | .wasm_heap_base | .wasm_memory_size | .wasm_memory_grow _ =>
+            /ctrl/fail 'UnsupportedNativeOp "target-specific op unsupported on native SSA backend"
+
+private emitRegion = fun
+    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    rid: mids/RegionId
+    dst_ptr: opt sids/ValueId
+    dst_ty: opt mids/MirTypeId
+-> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    reg = ctx.body.regions[rid.toUSize ()]
+    iids = ctx.body.getRegionInsts reg
+    i = local USize 0
+    while i < iids.len.
+        emitInst ctx iids[i]
+        i <- i + 1
+    when not ctx.terminated, dst_ptr is val dp, dst_ty is val dt, reg.result is val res_id.
+        unless nty/isVoidType ctx.mod dt.
+            fctx/storeMirValue ctx (fctx/instVal ctx res_id) dt dp
+
+private computeLabelTargets = fun
+    Re: Region
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+-> /mem/ArrayList Re Bool with [
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n = body.labels.len ()
+    res = local (/mem/ArrayList Re Bool).empty
+    unwind defer res.deinit ()
+    res.ensureCapacity n
+    i0 = local USize 0
+    while i0 < n.
+        res.append false
+        i0 <- i0 + 1
+    sl = res.slice ()
+    insts = body.insts.slice ()
+    ii = local USize 0
+    while ii < insts.len.
+        match insts[ii].op.
+            .br b => sl[b.target.toUSize ()] <- true
+            .br_if b => sl[b.target.toUSize ()] <- true
+            .try_table tt => do
+                cs = body.getCatchClauses tt.catches
+                ci = local USize 0
+                while ci < cs.len.
+                    sl[(minst/catchTargetLabel cs[ci]).toUSize ()] <- true
+                    ci <- ci + 1
+            .cont_resume cr => do
+                hs = body.getResumeHandlers cr.handlers
+                hi = local USize 0
+                while hi < hs.len.
+                    sl[hs[hi].target.toUSize ()] <- true
+                    hi <- hi + 1
+            _ => ()
+        ii <- ii + 1
+    res
+
+;;; Lowers a single defined MIR function into `smod`.
+public emitFunction = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    smod: ptr $Rsm (sm/Module $Rs)
+    tc: ptr $Rtc (nty/TypeCache Rs)
+    fid: mids/FuncId
+    func: ptr Rm (mmod/MirFunction Rm)
+    is_exported: Bool
+    can_unwind: ptr Rs slice Bool
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rtc
+    /mem/ReadWrite Rsm
+    /mem/ReadWrite Rs
+    /mem/Alloc Rs
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    body = func.defined_body orelse return
+    cc = stgt/defaultCallConv smod.target
+    link : sop/Linkage = if is_exported. .export else .internal
+
+    fn_nm = local (/mem/ArrayList Rs U8).empty
+    defer fn_nm.deinit ()
+    nty/writeFuncSym mod interner fid @fn_nm
+    sfid = smod.addFunc (fn_nm.slice ()) link cc
+    sfp = smod.getFuncPtr sfid
+    b = local (sb/FuncBuilder Rs).init sfp
+
+    fn_unw = can_unwind[fid.toUSize ()]
+    ret_ty = func.sig.result
+    ret_sc = nty/storageClass mod ret_ty
+
+    ;; Configure ABI return signature
+    if fn_unw.
+        b.setAbiRet (tc.ehRetAbiParam mod ret_ty)
+    else
+        b.setAbiRet (tc.abiParamForType mod ret_ty)
+
+    entry_blk = b.createBlock ()
+    b.switchTo entry_blk
+
+    ;; Add incoming ABI parameters + entry block SSA parameters
+    ret_out_v = local sids/ValueId.invalid
+    when fn_unw and ret_sc == .aggregate.
+        b.addAbiParam stgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+        ret_out_v <- b.addBlockParam entry_blk .ptr
+
+    params = mod.types.getTypeList func.sig.params
+    param_vals = local (/mem/ArrayList Re sids/ValueId).empty
+    defer param_vals.deinit ()
+    param_vals.ensureCapacity params.len
+    pi = local USize 0
+    while pi < params.len.
+        pt = params[pi]
+        if nty/isVoidType mod pt.
+            param_vals.append sids/ValueId.invalid
+        else
+            abi_p = tc.abiParamForType mod pt
+            b.addAbiParam abi_p
+            param_vals.append (b.addBlockParam entry_blk abi_p.ty)
+        pi <- pi + 1
+
+    scratch_slot = b.addStackSlot 16 16 sids/StrId.invalid
+    eh_ret_slot = b.addStackSlot 16 8 sids/StrId.invalid
+    trap_blk = b.createBlock ()
+    unwind_blk = b.createBlock ()
+
+    targeted = computeLabelTargets Re body
+    ctx = local (fctx/FnCtx Rm Rmod Rd Ri Rsm Rtc Rs Re){
+        .mod = mod
+        .interner = interner
+        .fid = fid
+        .func = func
+        .body = body
+        .smod = smod
+        .tc = tc
+        .b = b
+        .cc = cc
+        .can_unwind = can_unwind
+        .fn_can_unwind = fn_unw
+        .ret_out_ptr = ret_out_v
+        .scratch_slot = scratch_slot
+        .eh_ret_slot = eh_ret_slot
+        .trap_blk = trap_blk
+        .unwind_blk = unwind_blk
+        .lbl_targeted = targeted
+    }
+    defer ctx.deinit ()
+
+    ;; Allocate contiguous MIR frame for `body.stack_slots`.
+    ss_len = body.stack_slots.len ()
+    ctx.stack_slot_ptrs.ensureCapacity ss_len
+    when body.frame_size_bytes > 0 or ss_len > 0.
+        fa0 = body.frame_align.toByteUnits ()
+        falign = if fa0 > 1. fa0 else U64 1
+        fs0 = U64 body.frame_size_bytes
+        fsize = if fs0 > 1. fs0 else U64 1
+        frame_p = fctx/allocAlignedSlotPtr @ctx fsize falign
+        ssi = local USize 0
+        while ssi < ss_len.
+            slot = body.stack_slots[ssi]
+            ctx.stack_slot_ptrs.append (nci/ptrAddConst @ctx.b frame_p (U64 slot.frame_offset))
+            ssi <- ssi + 1
+
+    ;; Allocate local slots and store incoming params into local slots `0 ..< params.len`.
+    locals = body.locals.slice ()
+    ctx.local_ptrs.ensureCapacity locals.len
+    li = local USize 0
+    while li < locals.len.
+        loc = locals[li]
+        if nty/isVoidType mod loc.ty.
+            ctx.local_ptrs.append sids/ValueId.invalid
+        else
+            lp = fctx/allocAlignedSlotPtr @ctx (nty/abiByteSize mod loc.ty) (nty/alignBytes mod loc.ty)
+            ctx.local_ptrs.append lp
+            if li < params.len.
+                fctx/storeMirValue @ctx param_vals[li] loc.ty lp
+            else when nty/storageClass mod loc.ty == .scalar.
+                ;; Zero-initialize non-param scalar locals so `mem2reg` sees a dominating entry def.
+                sty = nty/scalarSsaType mod loc.ty
+                zv : sids/ValueId = if sty == .f32. ctx.b.fconst32 0.0
+                    else if sty == .f64. ctx.b.fconst64 0.0
+                    else ctx.b.iconst sty 0
+                _ = ctx.b.store lp zv 0 (stgt/typeByteSize sty)
+        li <- li + 1
+
+    ;; Pre-create blocks & payload slots for all MIR labels.
+    labels = body.labels.slice ()
+    ctx.lbl_head.ensureCapacity labels.len
+    ctx.lbl_end.ensureCapacity labels.len
+    ctx.lbl_slot.ensureCapacity labels.len
+    lbi = local USize 0
+    while lbi < labels.len.
+        lbl = labels[lbi]
+        ctx.lbl_head.append (ctx.b.createBlock ())
+        ctx.lbl_end.append (ctx.b.createBlock ())
+        if lbl.kind != .loop_lbl and not nty/isVoidType mod lbl.payload_ty.
+            sz = /instr/castWrap U32 (nty/abiByteSize mod lbl.payload_ty)
+            al = /instr/castWrap U32 (nty/alignBytes mod lbl.payload_ty)
+            ctx.lbl_slot.append (ctx.b.addStackSlot (if sz > 0. sz else U32 1) (if al > 0. al else U32 1) sids/StrId.invalid)
+        else
+            ctx.lbl_slot.append sids/SlotId.invalid
+        lbi <- lbi + 1
+
+    ;; Initialize per-instruction SSA value table (aggregate slots are allocated lazily at each `emitInst` definition site).
+    insts = body.insts.slice ()
+    ctx.inst_val.ensureCapacity insts.len
+    ii = local USize 0
+    while ii < insts.len.
+        ctx.inst_val.append sids/ValueId.invalid
+        ii <- ii + 1
+
+    ;; Ensure module globals are initialized when a public function is invoked directly.
+    when func.visibility == .public and not mod.is_runtime_fragment.
+        inm = local (/mem/ArrayList Rs U8).empty
+        defer inm.deinit ()
+        mod.writeSymPrefix @inm
+        inm.appendSlice "init_globals"
+        isym = smod.declareSymbol (inm.slice ()) .func .export false
+        _ = ctx.b.call .void_ty isym ctx.empty_args
+
+    ;; Emit entry region body.
+    ctx.terminated <- false
+    emitRegion @ctx body.entry null null
+
+    ;; Emit implicit function return if control falls off the end of entry region.
+    unless ctx.terminated.
+        entry_reg = body.regions[body.entry.toUSize ()]
+        if not nty/isVoidType mod ret_ty.
+            match entry_reg.result.
+                val res_id => do
+                    if not nty/isVoidType mod body.insts[res_id.toUSize ()].ty.
+                        emitNormalRet @ctx res_id
+                    else
+                        _ = ctx.b.unreachableInst ()
+                null => _ = ctx.b.unreachableInst ()
+        else
+            emitNormalRet @ctx null
+
+    ;; Emit shared trap block if referenced.
+    when ctx.used_trap.
+        ctx.b.switchTo trap_blk
+        _ = ctx.b.call .void_ty (fctx/rtSym @ctx "tess_trap") ctx.empty_args
+        _ = ctx.b.unreachableInst ()
+
+    ;; Emit shared unwind-exit block if referenced.
+    when ctx.used_unwind.
+        ctx.b.switchTo unwind_blk
+        if not fn_unw.
+            _ = ctx.b.call .void_ty (fctx/rtSym @ctx "tess_trap") ctx.empty_args
+            _ = ctx.b.unreachableInst ()
+        else if ret_sc == .scalar.
+            ep = ctx.b.slotAddr eh_ret_slot 0
+            _ = ctx.b.store ep (ctx.b.iconst .i64 0) 0 8
+            _ = ctx.b.store ep (ctx.b.iconst .i64 0) 8 8
+            _ = ctx.b.store ep (ctx.b.iconst .i8 1) (nty/ehReturnFlagOffset mod ret_ty) 1
+            _ = ctx.b.ret ep
+        else
+            _ = ctx.b.ret (ctx.b.iconst .i32 1)
+
+    ;; Terminate any unreachable pre-created blocks (e.g. dead merge/label/trap blocks) with `unreachable`
+    ;; so the SSA IR verifier sees a valid terminator on every block prior to unreachable pruning.
+    bi_chk = local USize 0
+    while bi_chk < ctx.b.fn_ptr.blockCount ().
+        unless ctx.b.fn_ptr.blocks[bi_chk].last.isValid ().
+            ctx.b.switchTo (sids/BlockId.fromUSize bi_chk)
+            _ = ctx.b.unreachableInst ()
+        bi_chk <- bi_chk + 1

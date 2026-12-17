@@ -1,0 +1,316 @@
+;;; Direct MIR constant initialization into `/ssa` memory pointers via `FuncBuilder`.
+
+mids = ~/mir/ids
+mty = ~/mir/types
+mmod = ~/mir/module
+nty = ~/native/types
+stgt = /ssa/target
+sids = /ssa/ir/ids
+sm = /ssa/ir/module
+sb = /ssa/ir/builder
+
+;;; Writes a pointer offset `base + byte_off` (returning `base` directly when `byte_off == 0`).
+public ptrAddConst = fun
+    b: ptr $Rb (sb/FuncBuilder $Rs)
+    base: sids/ValueId
+    byte_off: U64
+-> sids/ValueId with [/mem/Read Rb, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+    when byte_off == 0. return base
+    off_v = b.iconst .i64 byte_off
+    b.binary .add .ptr base off_v
+
+;;; Inline constant byte-fill for `size <= 64`, falling back to `b.memfill` for larger buffers.
+public emitFillConstToPtr = fun
+    b: ptr $Rb (sb/FuncBuilder $Rs)
+    dst: sids/ValueId
+    fill_byte: U8
+    size: U64
+    align_b: U64
+-> () with [/mem/Read Rb, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+    when size == 0. return
+    when size > 64.
+        fv = b.iconst .i8 (U64 fill_byte)
+        lv = b.iconst .i64 size
+        _ = b.memfill dst fv lv (/instr/castWrap U32 align_b)
+        return
+    b64 = U64 fill_byte
+    fill16 = b64 bor (b64 bshl 8)
+    fill32 = fill16 bor (fill16 bshl 16)
+    fill64 = fill32 bor (fill32 bshl 32)
+    max_step : U64 = if align_b >= 8. 8
+        else if align_b >= 4. 4
+        else if align_b >= 2. 2
+        else 1
+    off = local U64 0
+    while off < size.
+        rem = size - off
+        step : U64 = if max_step >= 8 and rem >= 8. 8
+            else if max_step >= 4 and rem >= 4. 4
+            else if max_step >= 2 and rem >= 2. 2
+            else 1
+        sv : sids/ValueId = if step == 8. b.iconst .i64 fill64
+            else if step == 4. b.iconst .i32 fill32
+            else if step == 2. b.iconst .i16 fill16
+            else b.iconst .i8 b64
+        _ = b.store dst sv (/instr/castWrap I64 off) (/instr/castWrap U32 step)
+        off <- off + step
+
+;;; Stores an `I256` integer constant of MIR type `ty` into memory pointer `dst`.
+public emitIntConstToPtr = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    b: ptr $Rb (sb/FuncBuilder $Rs)
+    ty: mids/MirTypeId
+    iv: I256
+    dst: sids/ValueId
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/ReadWrite Rs
+    /mem/Alloc Rs
+    /ctrl/Err
+].
+    info = nty/intBits mod ty orelse nty/IntInfo{ .signed = false, .bits = 64 }
+    u : U256 = /refl/bitCast U256 iv
+    if info.bits <= 64.
+        lo = /instr/castWrap U64 u
+        sty = nty/scalarSsaType mod ty
+        sv = b.iconst sty lo
+        _ = b.store dst sv 0 (stgt/typeByteSize sty)
+    else if info.bits <= 128.
+        lo = /instr/castWrap U64 u
+        hi = /instr/castWrap U64 (u bshr 64)
+        _ = b.store dst (b.iconst .i64 lo) 0 8
+        _ = b.store dst (b.iconst .i64 hi) 8 8
+    else
+        wi = local USize 0
+        while wi < 4.
+            shift_amt = /instr/castWrap U256 (wi * 64)
+            word = /instr/castWrap U64 (u bshr shift_amt)
+            _ = b.store dst (b.iconst .i64 word) (/instr/castWrap I64 (wi * 8)) 8
+            wi <- wi + 1
+
+;;; Stores a float constant (`F16`/`F32`/`F64`/`F128`) into memory pointer `dst`.
+public emitFloatConstToPtr = fun
+    b: ptr $Rb (sb/FuncBuilder $Rs)
+    ft: mty/FloatType
+    fv: F128
+    dst: sids/ValueId
+-> () with [/mem/Read Rb, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+    match ft.
+        .f16 => do
+            f16_v = /refl/convert F16 fv
+            bits = /refl/bitCast U16 f16_v
+            _ = b.store dst (b.iconst .i16 (U64 bits)) 0 2
+        .f32 => do
+            f32_v = /refl/convert F32 fv
+            bits = /refl/bitCast U32 f32_v
+            _ = b.store dst (b.iconst .i32 (U64 bits)) 0 4
+        .f64 => do
+            f64_v = /refl/convert F64 fv
+            bits = /refl/bitCast U64 f64_v
+            _ = b.store dst (b.iconst .i64 bits) 0 8
+        .f128 => do
+            u128 : U128 = /refl/bitCast U128 fv
+            lo : U64 = /instr/castWrap U64 u128
+            hi : U64 = /instr/castWrap U64 (u128 bshr 64)
+            _ = b.store dst (b.iconst .i64 lo) 0 8
+            _ = b.store dst (b.iconst .i64 hi) 8 8
+
+;;; Resolves (or declares as import) a MIR symbol name inside `smod`.
+public symForFunc = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    smod: ptr $Rsm (sm/Module $Rs)
+    fid: mids/FuncId
+-> sids/SymId with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Rsm
+    /mem/ReadWrite Rs
+    /mem/Alloc Rs
+    /ctrl/Err
+].
+    nm = local (/mem/ArrayList Rs U8).empty
+    defer nm.deinit ()
+    nty/writeFuncSym mod interner fid @nm
+    smod.declareSymbol (nm.slice ()) .func .import false
+
+public symForGlobal = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    smod: ptr $Rsm (sm/Module $Rs)
+    gid: mids/GlobalId
+-> sids/SymId with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Rsm
+    /mem/ReadWrite Rs
+    /mem/Alloc Rs
+    /ctrl/Err
+].
+    nm = local (/mem/ArrayList Rs U8).empty
+    defer nm.deinit ()
+    nty/writeGlobalSym mod interner gid @nm
+    smod.declareSymbol (nm.slice ()) .data .import false
+
+public symForDataSeg = fun
+    smod: ptr $Rsm (sm/Module $Rs)
+    did: mids/DataId
+-> sids/SymId with [/mem/ReadWrite Rsm, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+    nm = local (/mem/ArrayList Rs U8).empty
+    defer nm.deinit ()
+    nm.appendSlice "tess_data_"
+    nty/writeU32 @nm (did.raw ())
+    smod.declareSymbol (nm.slice ()) .data .internal false
+
+;;; Initializes a MIR `ConstId` into destination memory pointer `dst`.
+public emitConstInitToPtr = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    smod: ptr $Rsm (sm/Module $Rs)
+    b: ptr $Rb (sb/FuncBuilder Rs)
+    cid: mids/ConstId
+    ty: mids/MirTypeId
+    dst: sids/ValueId
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rb
+    /mem/ReadWrite Rsm
+    /mem/ReadWrite Rs
+    /mem/Alloc Rs
+    /ctrl/Err
+].
+    when nty/isVoidType mod ty. return
+    cv = mod.getConst cid
+    entry = mod.getType ty
+    total_sz = nty/abiByteSize mod ty
+    align_b = nty/alignBytes mod ty
+
+    match cv.
+        .unit => ()
+        .undef => do
+            fill : U8 = if mod.safety == .safe. U8 170 else U8 0
+            emitFillConstToPtr b dst fill total_sz align_b
+        .bool_val bv => do
+            _ = b.store dst (b.iconst .i8 (if bv. U64 1 else U64 0)) 0 1
+        .int_val idx => do
+            iv = mod.getConstInt idx
+            emitIntConstToPtr mod b ty iv dst
+        .float_val idx => do
+            fv = mod.getConstFloat idx
+            when entry.kind is .float_ty ft.
+                emitFloatConstToPtr b ft fv dst
+        .null_val => do
+            if nty/storageClass mod ty == .aggregate.
+                emitFillConstToPtr b dst (U8 0) total_sz align_b
+            else
+                sty = nty/scalarSsaType mod ty
+                zv = b.iconst sty 0
+                _ = b.store dst zv 0 (stgt/typeByteSize sty)
+        .func_ref fid => do
+            fsym = symForFunc mod interner smod fid
+            fp = b.symAddr fsym
+            _ = b.store dst fp 0 8
+        .data_ptr dp => do
+            dsym = symForDataSeg smod dp.data
+            p0 = b.symAddr dsym
+            p1 = ptrAddConst b p0 (U64 dp.byte_offset)
+            _ = b.store dst p1 0 8
+        .slice_val sl => do
+            when entry.kind is .slice_ty st.
+                dl = mod.target.layout
+                len_off = mty/sliceLenByteOffset st dl
+                unless nty/isDenseSlice mod st total_sz.
+                    emitFillConstToPtr b dst (U8 0) total_sz align_b
+                dsym = symForDataSeg smod sl.data
+                p0 = b.symAddr dsym
+                p1 = ptrAddConst b p0 (U64 sl.byte_offset)
+                _ = b.store dst p1 0 8
+                len_bits = mty/sliceLenBits st dl
+                lty : stgt/Type = if len_bits <= 8. .i8 else if len_bits <= 16. .i16 else if len_bits <= 32. .i32 else .i64
+                lv = b.iconst lty sl.len
+                _ = b.store dst lv (I64 len_off) (stgt/typeByteSize lty)
+        .global_slice gs => do
+            when entry.kind is .slice_ty st.
+                dl = mod.target.layout
+                len_off = mty/sliceLenByteOffset st dl
+                unless nty/isDenseSlice mod st total_sz.
+                    emitFillConstToPtr b dst (U8 0) total_sz align_b
+                gsym = symForGlobal mod interner smod gs.global
+                gp = b.symAddr gsym
+                _ = b.store dst gp 0 8
+                len_bits = mty/sliceLenBits st dl
+                lty : stgt/Type = if len_bits <= 8. .i8 else if len_bits <= 16. .i16 else if len_bits <= 32. .i32 else .i64
+                lv = b.iconst lty gs.len
+                _ = b.store dst lv (I64 len_off) (stgt/typeByteSize lty)
+        .aggregate rng => do
+            elems = mod.getConstAggregate rng
+            is_dense = match entry.kind.
+                .struct_ty st => st.kind == .standard
+                    and elems.len >= (mod.types.getStructFields st.fields).len
+                    and nty/isDenseStandardStruct mod st total_sz
+                .array_ty a => a.sentinel == null and nty/isDenseArray mod a elems.len total_sz
+                .vec_ty v => elems.len >= USize v.len and nty/isDenseVec mod v total_sz
+                _ => false
+            unless is_dense.
+                emitFillConstToPtr b dst (U8 0) total_sz align_b
+            match entry.kind.
+                .struct_ty st => do
+                    flds = mod.types.getStructFields st.fields
+                    if st.kind == .standard.
+                        fi = local USize 0
+                        while fi < flds.len.
+                            fld = flds[fi]
+                            when fi < elems.len and not nty/isVoidType mod fld.ty.
+                                byte_off = fld.bit_offset / 8
+                                fdst = ptrAddConst b dst byte_off
+                                emitConstInitToPtr mod interner smod b elems[fi] fld.ty fdst
+                            fi <- fi + 1
+                    else
+                        sb_sym = smod.declareSymbol "tess_store_bits_u64" .func .import false
+                        fi = local USize 0
+                        while fi < flds.len.
+                            fld = flds[fi]
+                            when fi < elems.len and not nty/isVoidType mod fld.ty.
+                                fv = mod.getConst elems[fi]
+                                fentry = mod.getType fld.ty
+                                bits = /instr/castWrap U16 fentry.layout.size_bits
+                                raw : U64 = match fv.
+                                    .int_val idx => /instr/castWrap U64 (/refl/bitCast U256 (mod.getConstInt idx))
+                                    .bool_val bv => if bv. U64 1 else U64 0
+                                    _ => U64 0
+                                cargs = local [dst, b.iconst .i64 fld.bit_offset, b.iconst .i32 (U64 bits), b.iconst .i64 raw]
+                                _ = b.call .void_ty sb_sym (@cargs)[0 ..< 4]
+                            fi <- fi + 1
+                .array_ty a => do
+                    unless nty/isVoidType mod a.elem.
+                        ei = local USize 0
+                        while ei < elems.len.
+                            off = (U64 ei) * a.stride_bytes
+                            edst = ptrAddConst b dst off
+                            emitConstInitToPtr mod interner smod b elems[ei] a.elem edst
+                            ei <- ei + 1
+                .vec_ty v => do
+                    elem_sz = nty/byteSize mod v.elem
+                    ei = local USize 0
+                    while ei < elems.len and ei < USize v.len.
+                        off = (U64 ei) * elem_sz
+                        edst = ptrAddConst b dst off
+                        emitConstInitToPtr mod interner smod b elems[ei] v.elem edst
+                        ei <- ei + 1
+                .optional_ty o => do
+                    when elems.len >= 1.
+                        unless nty/isVoidType mod o.payload.
+                            emitConstInitToPtr mod interner smod b elems[0] o.payload dst
+                        when o.repr == .tagged.
+                            tag_off = o.tag_byte_offset orelse U64 0
+                            _ = b.store dst (b.iconst .i8 1) (/instr/castWrap I64 tag_off) 1
+                _ => ()

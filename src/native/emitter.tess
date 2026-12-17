@@ -1,0 +1,491 @@
+;;; Top-level MIR -> `/ssa` -> native object (`.o` / `.obj`) module emitter.
+
+arena = ~/core/arena
+mids = ~/mir/ids
+mmod = ~/mir/module
+cgb = ~/codegen/backend
+eha = ~/mir/opt/eh_analysis
+cty = ~/runtime/c_types
+rc = ~/native/runtime_c
+nty = ~/native/types
+nci = ~/native/const_init
+fbody = ~/native/fn_body
+stgt = /ssa/target
+sids = /ssa/ir/ids
+sop = /ssa/ir/op
+sm = /ssa/ir/module
+sb = /ssa/ir/builder
+sfmt = /ssa/ir/format
+sopt = /ssa/opt/pipeline
+scomp = /ssa/compile
+
+public EmitOptions = struct {
+    .emit_main_wrapper: Bool = false
+    .emit_test_runner_main: Bool = false
+    .emit_tess_rt: Bool = true
+    .emit_static_asserts: Bool = true
+    .no_libc: Bool = false
+    .is_pic: Bool = false
+    .emit_ssa_text: Bool = false
+    .emit_disasm: Bool = false
+    .opt_level: sopt/OptLevel = .basic
+}
+
+public EmitOutput = fun Re: Region -> Type.
+    newtype struct {
+        .obj_bytes: /mem/ArrayList Re U8 = (/mem/ArrayList Re U8).empty
+        .ssa_text: /mem/ArrayList Re U8 = (/mem/ArrayList Re U8).empty
+        .disasm: /mem/ArrayList Re U8 = (/mem/ArrayList Re U8).empty
+        .runtime_c: /mem/ArrayList Re U8 = (/mem/ArrayList Re U8).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite Re
+            /mem/Alloc Re
+        ].
+            self.obj_bytes.deinit ()
+            self.ssa_text.deinit ()
+            self.disasm.deinit ()
+            self.runtime_c.deinit ()
+
+private pushScalarStaticBytes = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    g: mmod/MirGlobal
+    sz: U64
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    emitZeros = fun n: U64 -> () with [
+        /mem/ReadWrite Ro
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        k = local U64 0
+        while k < n.
+            out.append 0
+            k <- k + 1
+    emitLe = fun v: U64, n: U64 -> () with [
+        /mem/ReadWrite Ro
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        k = local U64 0
+        while k < n.
+            out.append (/instr/castWrap U8 ((v bshr (k * 8)) band 0xFF))
+            k <- k + 1
+
+    match g.init.
+        .zero => emitZeros sz
+        .const_val cid => match mod.getConst cid.
+            .bool_val bv => do
+                out.append (if bv. U8 1 else U8 0)
+                when sz > 1. emitZeros (sz - 1)
+            .null_val => emitZeros sz
+            .int_val ii => do
+                u : U256 = /refl/bitCast U256 (mod.getConstInt ii)
+                lo = /instr/castWrap U64 u
+                b = nty/byteSize mod g.ty
+                nb = if b <= 1. U64 1 else if b <= 2. U64 2 else if b <= 4. U64 4 else U64 8
+                emitLe lo nb
+                when sz > nb. emitZeros (sz - nb)
+            .float_val fi => do
+                fv = mod.getConstFloat fi
+                match (mod.getType g.ty).kind.
+                    .float_ty ft => match ft.
+                        .f16 => do
+                            emitLe (U64 (/refl/bitCast U16 (/refl/convert F16 fv))) 2
+                            when sz > 2. emitZeros (sz - 2)
+                        .f32 => do
+                            emitLe (U64 (/refl/bitCast U32 (/refl/convert F32 fv))) 4
+                            when sz > 4. emitZeros (sz - 4)
+                        .f64 => do
+                            emitLe (/refl/bitCast U64 (/refl/convert F64 fv)) 8
+                            when sz > 8. emitZeros (sz - 8)
+                        .f128 => emitZeros sz
+                    _ => emitZeros sz
+            _ => emitZeros sz
+        _ => emitZeros sz
+
+private emitDataAndGlobals = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    smod: ptr $Rsm (sm/Module R)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Rsm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    empty_rels = /mem/emptySlice R sm/DataReloc
+
+    ;; Static data segments (`.rodata`)
+    segs = mod.data_segments.slice ()
+    si = local USize 0
+    while si < segs.len.
+        d = segs[si]
+        a0 = d.alignment.toByteUnits ()
+        al = /instr/castWrap U32 (if a0 > 1. a0 else U64 1)
+        bs = mod.data_bytes.getSlice d.bytes
+        nm = local (/mem/ArrayList R U8).empty
+        defer nm.deinit ()
+        nm.appendSlice "tess_data_"
+        nty/writeUSize @nm si
+        if bs.len == 0.
+            z1 = local [U8 0]
+            _ = smod.addDataBytes (nm.slice ()) .internal .rodata al (@z1)[0 ..< 1] empty_rels
+        else
+            _ = smod.addDataBytes (nm.slice ()) .internal .rodata al bs empty_rels
+        si <- si + 1
+
+    ;; Global initialization guard (`<prefix>globals_inited`)
+    gnm = local (/mem/ArrayList R U8).empty
+    defer gnm.deinit ()
+    mod.writeSymPrefix @gnm
+    gnm.appendSlice "globals_inited"
+    _ = smod.addDataZero (gnm.slice ()) .internal false 4 4
+
+    ;; Mutable globals
+    gs = mod.globals.slice ()
+    tmp_bytes = local (/mem/ArrayList R U8).empty
+    defer tmp_bytes.deinit ()
+    gi = local USize 0
+    while gi < gs.len.
+        g = gs[gi]
+        when g.ev_slot == null and not nty/isVoidType mod g.ty.
+            gid = mids/GlobalId.fromUSize gi
+            al = /instr/castWrap U32 (nty/alignBytes mod g.ty)
+            sz0 = nty/abiByteSize mod g.ty
+            sz = if sz0 > 1. sz0 else U64 1
+            link : sop/Linkage = if mmod/isNativeCExport g.export_spec. .export else .internal
+            nm = local (/mem/ArrayList R U8).empty
+            defer nm.deinit ()
+            nty/writeGlobalSym mod interner gid @nm
+            if nty/canStaticInitScalarGlobal mod g.
+                tmp_bytes.clear ()
+                pushScalarStaticBytes mod g sz @tmp_bytes
+                _ = smod.addDataBytes (nm.slice ()) link .data al (tmp_bytes.slice ()) empty_rels
+            else
+                _ = smod.addDataZero (nm.slice ()) link false al sz
+        gi <- gi + 1
+
+    ;; Thread-local evidence heads (`<prefix>ev_heads`) on non-Windows targets
+    when mod.ev_slot_count > 0 and mod.target.os != .windows.
+        enm = local (/mem/ArrayList R U8).empty
+        defer enm.deinit ()
+        mod.writeSymPrefix @enm
+        enm.appendSlice "ev_heads"
+        _ = smod.addDataZero (enm.slice ()) .export true 8 (U64 mod.ev_slot_count * 8)
+
+private emitGlobalInitAndEvHeads = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    smod: ptr $Rsm (sm/Module R)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Rsm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    cc = stgt/defaultCallConv smod.target
+    empty_args = /mem/emptySlice 'Constant sids/ValueId
+
+    ;; `export function <prefix>init_globals()`
+    inm = local (/mem/ArrayList R U8).empty
+    defer inm.deinit ()
+    mod.writeSymPrefix @inm
+    inm.appendSlice "init_globals"
+
+    gnm = local (/mem/ArrayList R U8).empty
+    defer gnm.deinit ()
+    mod.writeSymPrefix @gnm
+    gnm.appendSlice "globals_inited"
+    guard_sym = smod.declareSymbol (gnm.slice ()) .data .internal false
+
+    fid = smod.addFunc (inm.slice ()) .export cc
+    fp = smod.getFuncPtr fid
+    b = local (sb/FuncBuilder R).init fp
+    start_b = b.createBlock ()
+    init_b = b.createBlock ()
+    ret_b = b.createBlock ()
+
+    b.switchTo start_b
+    gp = b.symAddr guard_sym
+    done_v = b.load .i32 gp 0 4
+    is_done = b.icmp .ne done_v (b.iconst .i32 0)
+    _ = b.brIf is_done ret_b empty_args init_b empty_args
+
+    b.switchTo init_b
+    _ = b.store gp (b.iconst .i32 1) 0 4
+
+    gs = mod.globals.slice ()
+    i = local USize 0
+    while i < gs.len.
+        g = gs[i]
+        when
+            g.ev_slot == null
+            not nty/isVoidType mod g.ty
+            not nty/canStaticInitScalarGlobal mod g
+        .
+            gid = mids/GlobalId.fromUSize i
+            sz = nty/abiByteSize mod g.ty
+            al = nty/alignBytes mod g.ty
+            dst_p = b.symAddr (nci/symForGlobal mod interner smod gid)
+            match g.init.
+                .zero => nci/emitFillConstToPtr @b dst_p 0 sz al
+                .undef => nci/emitFillConstToPtr @b dst_p (if mod.safety == .safe. U8 170 else U8 0) sz al
+                .const_val cid => nci/emitConstInitToPtr mod interner smod @b cid g.ty dst_p
+                .data_segment did => do
+                    bs = mod.getDataBytes did
+                    if bs.len > 0.
+                        sp = b.symAddr (nci/symForDataSeg smod did)
+                        _ = b.memcpy dst_p sp (b.iconst .i64 (U64 bs.len)) 1
+                    else
+                        nci/emitFillConstToPtr @b dst_p 0 sz al
+        i <- i + 1
+    _ = b.jmp ret_b empty_args
+
+    b.switchTo ret_b
+    _ = b.ret null
+
+    ;; `export function <prefix>ev_heads_addr() -> ptr`
+    when mod.ev_slot_count > 0 and cty/moduleUsesContinuations mod.
+        evnm = local (/mem/ArrayList R U8).empty
+        defer evnm.deinit ()
+        mod.writeSymPrefix @evnm
+        evnm.appendSlice "ev_heads_addr"
+        efid = smod.addFunc (evnm.slice ()) .export cc
+        efp = smod.getFuncPtr efid
+        eb = local (sb/FuncBuilder R).init efp
+        eb.setAbiRet stgt/AbiParam{ .ty = .ptr }
+        eb_start = eb.createBlock ()
+        eb.switchTo eb_start
+        if mod.target.os == .windows.
+            hsym = smod.declareSymbol "tess_rt_ev_heads_ptr" .func .import false
+            cargs = local [eb.iconst .i64 (U64 mod.ev_slot_count)]
+            _ = eb.ret (eb.call .ptr hsym (@cargs)[0 ..< 1])
+        else
+            thnm = local (/mem/ArrayList R U8).empty
+            defer thnm.deinit ()
+            mod.writeSymPrefix @thnm
+            thnm.appendSlice "ev_heads"
+            tsym = smod.declareSymbol (thnm.slice ()) .data .export true
+            _ = eb.ret (eb.tlsAddr tsym)
+
+private computeExported = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    exported: ptr $Rexp (/mem/ArrayList Re Bool)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Rexp
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    fs = mod.functions.slice ()
+    exported.ensureCapacity fs.len
+    i0 = local USize 0
+    while i0 < fs.len.
+        exported.append false
+        i0 <- i0 + 1
+
+    entry_fid = local mod.entry_func
+    when entry_fid == null.
+        ei = local USize 0
+        while ei < fs.len.
+            when fs[ei].body_kind == .defined and /str/eql (interner.get fs[ei].name) "main".
+                entry_fid <- mids/FuncId.fromUSize ei
+                break
+            ei <- ei + 1
+
+    exp_sl = exported.slice ()
+    fi = local USize 0
+    while fi < fs.len.
+        when fs[fi].body_kind == .defined.
+            fid = mids/FuncId.fromUSize fi
+            is_entry = match entry_fid.
+                val ef => ef == fid
+                null => false
+            when fs[fi].visibility == .public or fs[fi].visibility == .test_vis or is_entry or mmod/isNativeCExport fs[fi].export_spec.
+                exp_sl[fi] <- true
+            when fs[fi].defined_body is val bp.
+                insts = bp.insts.slice ()
+                ii = local USize 0
+                while ii < insts.len.
+                    when insts[ii].op is .cont_new target.
+                        exp_sl[target.toUSize ()] <- true
+                    ii <- ii + 1
+        fi <- fi + 1
+
+;;; Builds an `/ssa/ir/Module` from a verified `MirModule`.
+public buildSsaModule = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    opts: EmitOptions
+-> sm/Module Re with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    s_tgt = nty/toSsaTarget mod.target opts.is_pic
+    smod = local (sm/Module Re).init s_tgt
+    unwind defer smod.deinit ()
+
+    tc = local nty/buildTypeCache Re mod @smod
+    defer tc.deinit ()
+
+    emitDataAndGlobals Re mod interner @smod
+    unless mod.is_runtime_fragment.
+        emitGlobalInitAndEvHeads Re mod interner @smod
+
+    exported = local (/mem/ArrayList Re Bool).empty
+    defer exported.deinit ()
+    computeExported Re mod interner @exported
+    exp_sl = exported.slice ()
+
+    can_unwind = local eha/computeCanUnwindModule Re mod
+    defer can_unwind.deinit ()
+    cu_sl = can_unwind.slice ()
+
+    :'NativeFnScratch do
+        sa = local (arena/SlabArena Re 'NativeFnScratch).empty
+        defer sa.deinit ()
+        fs = mod.functions.slice ()
+        fi = local USize 0
+        while fi < fs.len.
+            when fs[fi].body_kind == .defined.
+                fid = mids/FuncId.fromUSize fi
+                fp = mod.getFuncPtr fid
+                sa.run. fun ().
+                    fbody/emitFunction 'NativeFnScratch mod interner @smod @tc fid fp exp_sl[fi] cu_sl
+                sa.reset ()
+            fi <- fi + 1
+
+    ;; Pull in library auto-init constructor anchor for static/shared libraries.
+    when
+        not mod.is_runtime_fragment
+        not opts.emit_main_wrapper
+        not opts.emit_test_runner_main
+    .
+        uses_cont = cty/moduleUsesContinuations mod
+        when nty/hasRuntimeInitGlobals mod or (uses_cont and mod.ev_slot_count > 0).
+            anm = local (/mem/ArrayList Re U8).empty
+            defer anm.deinit ()
+            mod.writeSymPrefix @anm
+            anm.appendSlice "lib_init_anchor"
+            asym = smod.declareSymbol (anm.slice ()) .func .import false
+            rnm = local (/mem/ArrayList Re U8).empty
+            defer rnm.deinit ()
+            mod.writeSymPrefix @rnm
+            rnm.appendSlice "lib_init_ref"
+            z8 = local [U8 0] ** 8
+            rels = local [sm/DataReloc{ .offset = 0, .target = asym, .addend = 0, .kind = .abs64 }]
+            _ = smod.addDataBytes (rnm.slice ()) .internal .data 8 (@z8)[0 ..< 8] (@rels)[0 ..< 1]
+
+    smod
+
+;;; Compiles a closed, verified `MirModule` directly to a native object file (`.o` / `.obj`)
+;;; via `/ssa` plus its thin C11 runtime companion (`.c`).
+public emitModule = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    opts: EmitOptions
+-> EmitOutput Re with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    smod = local buildSsaModule Re mod interner opts
+    defer smod.deinit ()
+
+    out = local (EmitOutput Re){}
+    unwind defer out.deinit ()
+
+    when opts.emit_ssa_text.
+        sfmt/formatModule @smod @out.ssa_text
+
+    cout = local scomp/compileModule Re @smod scomp/CompileOptions{
+        .opt_level = opts.opt_level
+        .verify_ir = true
+        .emit_disasm = opts.emit_disasm
+    }
+    defer cout.deinit ()
+    unless cout.isOk ().
+        /ctrl/fail 'NativeCodegenError (if cout.verify_res.msg.len > 0. cout.verify_res.msg else "SSA native backend compilation failed")
+
+    out.obj_bytes.appendSlice (cout.obj_bytes.slice ())
+    when opts.emit_disasm.
+        out.disasm.appendSlice (cout.disasm.slice ())
+
+    unless mod.is_runtime_fragment.
+        rc/emit mod interner rc/RuntimeCOptions{
+            .emit_main_wrapper = opts.emit_main_wrapper
+            .emit_test_runner_main = opts.emit_test_runner_main
+            .emit_tess_rt = opts.emit_tess_rt
+            .emit_static_asserts = opts.emit_static_asserts
+            .no_libc = opts.no_libc
+        } @out.runtime_c
+
+    out
+
+;;; Builds and prints the human-readable `/ssa` IR for `mod` into `out` (used by `tess dump ssa`).
+public emitSsaTextInto = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    out: ptr $Ro (/mem/ArrayList Re U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    smod = local buildSsaModule Re mod interner EmitOptions{}
+    defer smod.deinit ()
+    sfmt/formatModule @smod out
+
+;;; First-class `CodegenBackend` handle for the self-hosted `/ssa` native backend.
+public NativeTarget = newtype () with
+    instance cgb/CodegenBackend Self.
+        Options = fun _R: Region -> Type. EmitOptions
+        Artifact = fun R: Region -> Type. EmitOutput R
+        name = fun _self. "Native"
+        timingTag = fun _self. "native-emit"
+        emit = fun _self, R, mod, interner, opts.
+            emitModule R mod interner opts

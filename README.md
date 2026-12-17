@@ -5,7 +5,7 @@
 Instead of aliasing exclusivity, Tess tracks memory safety statically through **capability-based regions** (`/mem/Read`, `/mem/Write`) and non-escaping scoped lifetimes (`:'Scope`), while giving you explicit control over layout with pointers to dynamically sized types (`ptr R slice T`, `ptr R buffer T`) and composable attribute rows (`/attr/*`). The effect system stratifies cleanly by runtime cost: capability effects erase completely, errors lower to status-return unwinding with a cold TLS payload sideband (native), WebAssembly Exception Handling (`try_table`), or caught-only `Private`-state unwinding (SPIR-V), tail-resumptive handlers compile to direct evidence passing, and affine one-shot `/ctrl/Cont` continuations run on **WasmFX stack-switching** (or lightweight x86_64/aarch64 fibers on native).
 
 One toolchain compiles Tess directly to:
-- **Native `x86_64` & `aarch64`** — via vendored **QBE 1.3** (default) or **C11** (`--backend=c`) with direct `external "c"` FFI
+- **Native `x86_64` & `aarch64`** — via the self-hosted **Native SSA** backend (`ssa/` + `isa/`, default) or **C11** (`--backend=c`) with direct `external "c"` FFI
 - **WebAssembly (`wasm32`)** — freestanding multi-memory modules, Wasm EH, WasmFX, `.tess-abi.json`, and multi-language bindgen
 - **SPIR-V 1.6 (`spirv32` / `spirv64`)** — Vulkan & WebGPU vertex, fragment, and compute shaders with `.tess-spv.json` reflection
 
@@ -48,7 +48,7 @@ Notice there are no lifetime annotations cluttering call sites (`$R` is bound in
 
 ### Install via `tessup` (Recommended)
 
-`tessup` manages Tess toolchains (`~/.tess/`) and exposes a single `tess` binary with full native QBE/C11, Wasmtime, SPIR-V, REPL, and LSP (`tess lsp`) support:
+`tessup` manages Tess toolchains (`~/.tess/`) and exposes a single `tess` binary with full native SSA/C11, Wasmtime, SPIR-V, REPL, and LSP (`tess lsp`) support:
 
 ```bash
 # Linux & macOS
@@ -83,7 +83,7 @@ mkdir -p tess-out/bin
 xz -dc ../stage0/tess0.c.xz | ${CC:-cc} -std=c11 -O1 -x c - -lm -o tess-out/bin/tess-stage0
 ./tess-out/bin/tess-stage0 build min
 
-# Build the full production `tess` binary (with embedded Wasmtime + QBE + LSP)
+# Build the full production `tess` binary (with Native SSA + embedded Wasmtime + LSP)
 ./tess-out/bin/tess-min build
 ./tess-out/bin/tess build --list-steps
 ```
@@ -96,7 +96,7 @@ Optional external tools:
 ### Common Commands
 
 ```bash
-# Run or build native binaries (embedded QBE 1.3 default, or `--backend=c` for C11)
+# Run or build native binaries (self-hosted Native SSA default, or `--backend=c` for C11)
 tess run --target=native examples/basics/hello.tess
 tess build --target=native --mode=release-safe examples/basics/fibonacci.tess -o fib
 tess build --target=native --backend=c --emit-c=out.c examples/basics/hello.tess -o hello_c
@@ -117,7 +117,7 @@ tess repl
 tess lsp
 ```
 
-When developing the compiler from source, `tess build` builds the production Wasmtime-enabled binary (`tess-out/bin/tess`, with embedded QBE + Wasmtime + `tess lsp`), `tess build min` builds the fast zero-Rust minimal compiler (`tess-out/bin/tess-min`, embedded QBE + `tess lsp`), and `tess build dist` / `tess build release` packages `bin/tess` + `std/`.
+When developing the compiler from source, `tess build` builds the production Wasmtime-enabled binary (`tess-out/bin/tess`, with Native SSA + Wasmtime + `tess lsp`), `tess build min` builds the fast pure-Tess zero-Rust minimal compiler (`tess-out/bin/tess-min`, Native SSA + `tess lsp`), and `tess build dist` / `tess build release` packages `bin/tess` + `std/`.
 
 ---
 
@@ -146,8 +146,8 @@ Hash-consed Core IR (`src/ir/` — closed de Bruijn terms, polar subtyping, Tarj
   ▼  Core-to-MIR Lowering & Optimizer (`src/mir/`)
 Closed Runtime MIR (multi-memory, Wasm EH/FX, SROA, DCE, inlining, SIMD loop vectorization, ICF)
   │
-  ▼  Codegen (`src/qbe/`, `src/c/`, `src/wasm/`, `src/spv/`)
-Native x86_64/aarch64 (QBE 1.3 | C11) · WebAssembly (wasm32) · SPIR-V 1.6 (spirv32 | spirv64)
+  ▼  Codegen (`src/native/` + `ssa/` + `isa/`, `src/c/`, `src/wasm/`, `src/spv/`)
+Native x86_64/aarch64 (Native SSA | C11) · WebAssembly (wasm32) · SPIR-V 1.6 (spirv32 | spirv64)
 ```
 
 ---
@@ -191,16 +191,18 @@ Editor setup:
 
 ```text
 package.tess            # Project manifest (`.targets.min`, `.targets.tess`, `.targets.lib`, `.targets.stage0`, `.build = "build/main.tess"`)
-build/                  # Self-hosted pure-Tess build system (`main.tess`, `qbe.tess`, `cli_tests.tess`, `bootstrap.tess`, `dist.tess`, `publish.tess`, `unicode_gen.tess`)
-src/                    # Self-hosted compiler (`core/`, `text/`, `ir/`, `sema/`, `mir/`, `runtime/`, `qbe/`, `c/`, `wasm/`, `spv/`, `lsp/`, `driver/`, `embed.tess`, `lib_c.tess`)
+build/                  # Self-hosted pure-Tess build system (`main.tess`, `cli_tests.tess`, `bootstrap.tess`, `dist.tess`, `publish.tess`, `unicode_gen.tess`)
+src/                    # Self-hosted compiler (`core/`, `text/`, `ir/`, `sema/`, `mir/`, `runtime/`, `native/`, `c/`, `wasm/`, `spv/`, `lsp/`, `driver/`, `embed.tess`, `lib_c.tess`)
 std/                    # Standard library (23 modules: `/asset`, `/async`, `/bits`, `/build`, `/c`, `/ctrl`, `/ext`, `/fs`, `/gpu`, `/hash`, `/host`, `/io`, `/json`, `/math`, `/mem`, `/ops`, `/process`, `/refl`, `/str`, `/testing`, `/thread`, `/time`, `/unicode`)
 examples/               # Runnable programs (`basics/`, `effects/`, `shaders/`)
 test/                   # Self-hosted unit tests (`*_test.tess`) and conformance fixtures (`fixtures/`)
-deps/                   # Vendored QBE 1.3 sources (`qbe/`) and optional Wasmtime v51 bridge (`wasmtime/`)
+deps/                   # Optional Wasmtime v51 bridge (`wasmtime/`)
 host/js/                # JavaScript multi-memory Wasm guest host runtime (`tess-runtime.mjs`)
 ```
 
 Related repositories in [`github.com/tess-lang`](https://github.com/tess-lang):
+- [`tess-lang/isa`](https://github.com/tess-lang/isa) — Standalone `x86_64` & `aarch64` single-source-of-truth encode/decode/disassemble libraries (`libx86_64`, `libaarch64`)
+- [`tess-lang/ssa`](https://github.com/tess-lang/ssa) — Standalone freestanding SSA compiler backend & native object emitter (`libssa`, ELF64/Mach-O 64/COFF-PE64)
 - [`tess-lang/tessup`](https://github.com/tess-lang/tessup) — Self-hosted `tessup` toolchain manager and `install.sh` / `install.ps1` installers
 - [`tess-lang/docs`](https://github.com/tess-lang/docs) — Guided walkthrough (`walkthrough.md`), quick reference (`reference.md`), build guide (`build-guide.md`), stdlib API (`std/`), Kit docs & API (`kit/`), and language specification (`spec.md`)
 - [`tess-lang/kit`](https://github.com/tess-lang/kit) — First-party portable Layer 2 App Kit (multi-world ECS, two-tier mod orchestrator, `.tesspack` asset server, hot reload + `/refl` migration, `/kit/gfx`, vendored GLFW 3.4 `/kit/window`, and WebGPU host demo)
@@ -214,7 +216,7 @@ Related repositories in [`github.com/tess-lang`](https://github.com/tess-lang):
 
 ```bash
 ./tess-out/bin/tess build test-unit                        # Self-hosted compiler & backend unit tests
-./tess-out/bin/tess build test-cli                         # End-to-end CLI, QBE/C11/Wasm/SPIR-V/LSP/watch/Wasmtime tests
+./tess-out/bin/tess build test-cli                         # End-to-end CLI, Native SSA/C11/Wasm/SPIR-V/LSP/watch/Wasmtime tests
 ./tess-out/bin/tess build bootstrap -Dfixed-point-only=true  # Prove Stage 2 == Stage 3 `.ssa`, `_rt.c`, and `.text` identity
 ./tess-out/bin/tess build dist -Dverify=true               # Package & verify standalone single-binary dist (bin/tess + std/)
 ./tess-out/bin/tess build release -Dmode=release-safe      # Package verified release archive + SHA-256 checksum

@@ -1,0 +1,347 @@
+;;; MIR -> `/ssa` target, scalar type, and C-ABI aggregate layout classification.
+
+tgt = ~/core/target
+mids = ~/mir/ids
+mty = ~/mir/types
+mmod = ~/mir/module
+cgs = ~/codegen/sym
+stgt = /ssa/target
+sids = /ssa/ir/ids
+sm = /ssa/ir/module
+
+public StorageClass = cgs/StorageClass
+public IntInfo = cgs/IntInfo
+public isVoidType = cgs/isVoidType
+public isRawPointerType = cgs/isRawPointerType
+public intBits = cgs/intBits
+public isByteBackedStruct = cgs/isByteBackedStruct
+public isByteBackedOptional = cgs/isByteBackedOptional
+public storageClass = cgs/storageClass
+public byteSize = cgs/byteSize
+public alignBytes = cgs/alignBytes
+public abiByteSize = cgs/abiByteSize
+public baseType = cgs/baseType
+public writeFuncSym = cgs/writeFuncSym
+public writeGlobalSym = cgs/writeGlobalSym
+public writeU64 = cgs/writeU64
+public writeU32 = cgs/writeU32
+public writeUSize = cgs/writeUSize
+public hasNativeCExportFuncNamed = cgs/hasNativeCExportFuncNamed
+public canStaticInitScalarGlobal = cgs/canStaticInitScalarGlobal
+public hasRuntimeInitGlobals = cgs/hasRuntimeInitGlobals
+
+;;; Maps a Tess `core/target/Target` and PIC flag into an `/ssa/target/Target`.
+public toSsaTarget = fun t: tgt/Target, is_pic: Bool -> stgt/Target.
+    arch : stgt/Arch = if t.arch == .aarch64. .aarch64 else .x86_64
+    os : stgt/Os = match t.os.
+        .macos => .macos
+        .windows => .windows
+        _ => .linux
+    cm : stgt/CodeModel = if is_pic or os == .macos. .pic else .small
+    stgt/Target{ .arch = arch, .os = os, .code_model = cm }
+
+;;; True when a `<= 64`-bit integer (or enum backed by one) has a non-power-of-two byte width (3, 5, 6, or 7 bytes).
+public isPartialByteInt = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> opt IntInfo
+    with [/mem/Read Rm, /mem/Read Rmod].
+        info = intBits mod tid orelse return null
+        when info.bits > 64. return null
+        bsz = (info.bits + 7) / 8
+        if bsz == 3 or bsz == 5 or bsz == 6 or bsz == 7. info else null
+
+;;; Maps a `.scalar` MIR type to its `/ssa/target/Type`.
+public scalarSsaType = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> stgt/Type
+    with [/mem/Read Rm, /mem/Read Rmod].
+        entry = mod.getType tid
+        match entry.kind.
+            .bool_ty => .i8
+            .int_ty i => do
+                if i.bits <= 8. .i8
+                else if i.bits <= 16. .i16
+                else if i.bits <= 32. .i32
+                else .i64
+            .float_ty ft => match ft.
+                .f16 => .i16
+                .f32 => .f32
+                .f64 => .f64
+                .f128 => .ptr
+            .ptr_ty _ | .buffer_ty _ => do
+                b = mty/entryByteSize entry
+                if b <= 1. .i8
+                else if b <= 2. .i16
+                else if b <= 4. .i32
+                else .ptr
+            .fn_ref _ | .cont_ref _ => .ptr
+            .enum_ty e => match e.backing_int.
+                val bi => scalarSsaType mod bi
+                null => .i8
+            .optional_ty o => if o.repr == .null_pointer_niche. scalarSsaType mod o.payload else .ptr
+            _ => .void_ty
+
+;;; Returns the `/ssa/target/Type` used to hold an SSA value of MIR type `tid` (`.ptr` for aggregates).
+public valueSsaType = fun mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> stgt/Type
+    with [/mem/Read Rm, /mem/Read Rmod].
+        match storageClass mod tid.
+            .void_sc => .void_ty
+            .scalar => scalarSsaType mod tid
+            .aggregate => .ptr
+
+;;; True when writing ptr + len covers every byte of `abi_sz` with no padding holes.
+public isDenseSlice = fun mod: ptr $Rmod (mmod/MirModule $Rm), sl: mty/SliceType, abi_sz: U64 -> Bool
+    with [/mem/Read Rm, /mem/Read Rmod].
+        dl = mod.target.layout
+        ptr_sz = tgt/ptrByteSize dl
+        len_off = U64 (mty/sliceLenByteOffset sl dl)
+        len_bits = mty/sliceLenBits sl dl
+        when len_bits != 8 and len_bits != 16 and len_bits != 32 and len_bits != 64. return false
+        len_sz = U64 len_bits / 8
+        ptr_sz == len_off and len_off + len_sz == abi_sz
+
+;;; True when a `.standard` struct's non-void fields tightly cover `0 ..< abi_sz` with no padding gaps.
+public isDenseStandardStruct = fun mod: ptr $Rmod (mmod/MirModule $Rm), st: mty/StructType, abi_sz: U64 -> Bool
+    with [/mem/Read Rm, /mem/Read Rmod].
+        when st.kind != .standard. return false
+        flds = mod.types.getStructFields st.fields
+        cursor = local U64 0
+        fi = local USize 0
+        while fi < flds.len.
+            fld = flds[fi]
+            unless isVoidType mod fld.ty.
+                when fld.bit_offset % 8 != 0. return false
+                off = fld.bit_offset / 8
+                when off != cursor. return false
+                cursor <- cursor + byteSize mod fld.ty
+            fi <- fi + 1
+        cursor == abi_sz
+
+;;; True when an array's element stores (plus optional sentinel) cover `0 ..< abi_sz` with no padding gaps.
+public isDenseArray = fun mod: ptr $Rmod (mmod/MirModule $Rm), a: mty/ArrayType, elems_len: USize, abi_sz: U64 -> Bool
+    with [/mem/Read Rm, /mem/Read Rmod].
+        when isVoidType mod a.elem. return false
+        when U64 elems_len != a.len. return false
+        when byteSize mod a.elem != a.stride_bytes. return false
+        total_elems : U64 = if a.sentinel != null. a.len + 1 else a.len
+        total_elems * a.stride_bytes == abi_sz
+
+;;; True when a vector's lane stores cover `0 ..< abi_sz` with no tail padding.
+public isDenseVec = fun mod: ptr $Rmod (mmod/MirModule $Rm), v: mty/VecType, abi_sz: U64 -> Bool
+    with [/mem/Read Rm, /mem/Read Rmod].
+        when isVoidType mod v.elem. return false
+        (U64 v.len) * byteSize mod v.elem == abi_sz
+
+;;; Returns the byte offset of the `unwound` flag inside `tess_eh_{w,l,s,d}` for scalar `ret_ty`.
+public ehReturnFlagOffset = fun mod: ptr $Rmod (mmod/MirModule $Rm), ret_ty: mids/MirTypeId -> I64
+    with [/mem/Read Rm, /mem/Read Rmod].
+        bt = baseType mod ret_ty
+        if /str/eql bt "w" or /str/eql bt "s". I64 4 else I64 8
+
+;;; Returns the SSA scalar type of the value field inside `tess_eh_{w,l,s,d}` (`i32`, `i64`, `f32`, `f64`).
+public ehReturnValSsaType = fun mod: ptr $Rmod (mmod/MirModule $Rm), ret_ty: mids/MirTypeId -> stgt/Type
+    with [/mem/Read Rm, /mem/Read Rmod].
+        bt = baseType mod ret_ty
+        if /str/eql bt "w". .i32
+        else if /str/eql bt "l". .i64
+        else if /str/eql bt "s". .f32
+        else .f64
+
+;;; Cache of `/ssa` `AggId`s for built-in runtime structs and every MIR aggregate type.
+public TypeCache = fun R: Region -> Type.
+    newtype struct {
+        .agg_i128: sids/AggId = sids/AggId.invalid
+        .agg_i256: sids/AggId = sids/AggId.invalid
+        .agg_f128: sids/AggId = sids/AggId.invalid
+        .agg_exn: sids/AggId = sids/AggId.invalid
+        .agg_eh_w: sids/AggId = sids/AggId.invalid
+        .agg_eh_l: sids/AggId = sids/AggId.invalid
+        .agg_eh_s: sids/AggId = sids/AggId.invalid
+        .agg_eh_d: sids/AggId = sids/AggId.invalid
+        .mir_agg: /mem/ArrayList R sids/AggId = (/mem/ArrayList R sids/AggId).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.mir_agg.deinit ()
+
+        ehAggForScalar = fun self: ptr $R2 Self, mod: ptr $Rmod (mmod/MirModule $Rm), ret_ty: mids/MirTypeId -> sids/AggId
+            with [/mem/Read R2, /mem/Read Rmod, /mem/Read Rm].
+                bt = baseType mod ret_ty
+                if /str/eql bt "w". self.agg_eh_w
+                else if /str/eql bt "l". self.agg_eh_l
+                else if /str/eql bt "s". self.agg_eh_s
+                else self.agg_eh_d
+
+        abiParamForType = fun self: ptr $R2 Self, mod: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> stgt/AbiParam
+            with [/mem/Read R2, /mem/Read R, /mem/Read Rmod, /mem/Read Rm].
+                match storageClass mod tid.
+                    .void_sc => stgt/AbiParam{ .ty = .void_ty, .kind = .scalar }
+                    .scalar => do
+                        sty = scalarSsaType mod tid
+                        kind : stgt/AbiKind = match intBits mod tid.
+                            val ii => if ii.bits <= 16. (if ii.signed. .sext else .zext) else .scalar
+                            null => if sty == .i8 or sty == .i16. .zext else .scalar
+                        stgt/AbiParam{ .ty = sty, .kind = kind }
+                    .aggregate => do
+                        aid = self.mir_agg[tid.toUSize ()]
+                        stgt/AbiParam{ .ty = .ptr, .kind = .by_val, .agg_id = aid.raw () }
+
+        ehRetAbiParam = fun self: ptr $R2 Self, mod: ptr $Rmod (mmod/MirModule $Rm), ret_ty: mids/MirTypeId -> stgt/AbiParam
+            with [/mem/Read R2, /mem/Read Rmod, /mem/Read Rm].
+                if storageClass mod ret_ty == .scalar.
+                    aid = self.ehAggForScalar mod ret_ty
+                    stgt/AbiParam{ .ty = .ptr, .kind = .by_val, .agg_id = aid.raw () }
+                else
+                    stgt/AbiParam{ .ty = .i32, .kind = .scalar }
+
+private flattenMirFields = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+    base_off: U32
+    out: ptr $Ro (/mem/ArrayList $R stgt/AggField)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when isVoidType mod tid. return
+    entry = mod.getType tid
+    match storageClass mod tid.
+        .void_sc => ()
+        .scalar => do
+            out.append stgt/AggField{ .byte_off = base_off, .ty = scalarSsaType mod tid }
+        .aggregate => do
+            sz = /instr/castWrap U32 (abiByteSize mod tid)
+            when sz > 32.
+                ;; Aggregates >32B are always MEMORY/indirect on SysV, Win64, and AAPCS64.
+                out.append stgt/AggField{ .byte_off = base_off, .ty = .i64 }
+                return
+            match entry.kind.
+                .int_ty i => do
+                    n_q : U32 = if i.bits <= 128. 2 else 4
+                    k = local U32 0
+                    while k < n_q.
+                        out.append stgt/AggField{ .byte_off = base_off + k * 8, .ty = .i64 }
+                        k <- k + 1
+                .float_ty _ => do
+                    out.append stgt/AggField{ .byte_off = base_off, .ty = .i64 }
+                    out.append stgt/AggField{ .byte_off = base_off + 8, .ty = .i64 }
+                .slice_ty sl => do
+                    dl = mod.target.layout
+                    len_off = mty/sliceLenByteOffset sl dl
+                    len_bits = mty/sliceLenBits sl dl
+                    l_ty : stgt/Type = if len_bits <= 8. .i8 else if len_bits <= 16. .i16 else if len_bits <= 32. .i32 else .i64
+                    out.append stgt/AggField{ .byte_off = base_off, .ty = .ptr }
+                    out.append stgt/AggField{ .byte_off = base_off + len_off, .ty = l_ty }
+                .closure _ => do
+                    out.append stgt/AggField{ .byte_off = base_off, .ty = .ptr }
+                    out.append stgt/AggField{ .byte_off = base_off + 8, .ty = .ptr }
+                .array_ty a => do
+                    total_elems = a.len + (if a.sentinel != null. U64 1 else U64 0)
+                    unless isVoidType mod a.elem.
+                        ei = local U64 0
+                        while ei < total_elems.
+                            flattenMirFields mod a.elem (base_off + /instr/castWrap U32 (ei * a.stride_bytes)) out
+                            ei <- ei + 1
+                .vec_ty v => do
+                    esz = /instr/castWrap U32 (byteSize mod v.elem)
+                    ei = local U32 0
+                    while ei < v.len.
+                        flattenMirFields mod v.elem (base_off + ei * esz) out
+                        ei <- ei + 1
+                .optional_ty o => do
+                    if isByteBackedOptional mod tid.
+                        out.append stgt/AggField{ .byte_off = base_off, .ty = .i8 }
+                        when sz > 8.
+                            out.append stgt/AggField{ .byte_off = base_off + 8, .ty = .i8 }
+                    else
+                        unless isVoidType mod o.payload.
+                            flattenMirFields mod o.payload base_off out
+                        tag_off = /instr/castWrap U32 (o.tag_byte_offset orelse U64 0)
+                        out.append stgt/AggField{ .byte_off = base_off + tag_off, .ty = .i8 }
+                .struct_ty st => do
+                    if isByteBackedStruct mod tid.
+                        out.append stgt/AggField{ .byte_off = base_off, .ty = .i8 }
+                        when sz > 8.
+                            out.append stgt/AggField{ .byte_off = base_off + 8, .ty = .i8 }
+                    else
+                        flds = mod.types.getStructFields st.fields
+                        fi = local USize 0
+                        while fi < flds.len.
+                            f = flds[fi]
+                            unless isVoidType mod f.ty.
+                                flattenMirFields mod f.ty (base_off + /instr/castWrap U32 (f.bit_offset / 8)) out
+                            fi <- fi + 1
+                .union_ty u => do
+                    if u.tag_ty == null.
+                        vars = mod.types.getUnionVariants u.variants
+                        vi = local USize 0
+                        while vi < vars.len.
+                            unless isVoidType mod vars[vi].ty.
+                                flattenMirFields mod vars[vi].ty base_off out
+                            vi <- vi + 1
+                    else
+                        out.append stgt/AggField{ .byte_off = base_off, .ty = .i8 }
+                        when sz > 8.
+                            out.append stgt/AggField{ .byte_off = base_off + 8, .ty = .i8 }
+                _ => do
+                    out.append stgt/AggField{ .byte_off = base_off, .ty = .i64 }
+
+;;; Registers built-in runtime structs and every MIR aggregate type inside `smod`.
+public buildTypeCache = fun
+    R: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    smod: ptr $Rsm (sm/Module R)
+-> TypeCache R with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rsm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    tc = local (TypeCache R){}
+    unwind defer tc.deinit ()
+
+    f_i128 = local [stgt/AggField{ .byte_off = 0, .ty = .i64 }, stgt/AggField{ .byte_off = 8, .ty = .i64 }]
+    tc.agg_i128 <- smod.addAggLayout 16 16 (@f_i128)[0 ..< 2]
+    f_i256 = local [
+        stgt/AggField{ .byte_off = 0, .ty = .i64 }
+        stgt/AggField{ .byte_off = 8, .ty = .i64 }
+        stgt/AggField{ .byte_off = 16, .ty = .i64 }
+        stgt/AggField{ .byte_off = 24, .ty = .i64 }
+    ]
+    tc.agg_i256 <- smod.addAggLayout 32 16 (@f_i256)[0 ..< 4]
+    tc.agg_f128 <- smod.addAggLayout 16 16 (@f_i128)[0 ..< 2]
+    f_exn = local [stgt/AggField{ .byte_off = 0, .ty = .i64 }]
+    tc.agg_exn <- smod.addAggLayout 272 16 (@f_exn)[0 ..< 1]
+
+    f_eh_w = local [stgt/AggField{ .byte_off = 0, .ty = .i32 }, stgt/AggField{ .byte_off = 4, .ty = .i8 }]
+    tc.agg_eh_w <- smod.addAggLayout 8 4 (@f_eh_w)[0 ..< 2]
+    f_eh_l = local [stgt/AggField{ .byte_off = 0, .ty = .i64 }, stgt/AggField{ .byte_off = 8, .ty = .i8 }]
+    tc.agg_eh_l <- smod.addAggLayout 16 8 (@f_eh_l)[0 ..< 2]
+    f_eh_s = local [stgt/AggField{ .byte_off = 0, .ty = .f32 }, stgt/AggField{ .byte_off = 4, .ty = .i8 }]
+    tc.agg_eh_s <- smod.addAggLayout 8 4 (@f_eh_s)[0 ..< 2]
+    f_eh_d = local [stgt/AggField{ .byte_off = 0, .ty = .f64 }, stgt/AggField{ .byte_off = 8, .ty = .i8 }]
+    tc.agg_eh_d <- smod.addAggLayout 16 8 (@f_eh_d)[0 ..< 2]
+
+    n = mod.types.entries.len ()
+    tc.mir_agg.ensureCapacity n
+    tmp_f = local (/mem/ArrayList R stgt/AggField).empty
+    defer tmp_f.deinit ()
+    i = local USize 0
+    while i < n.
+        tid = mids/MirTypeId.fromUSize i
+        if storageClass mod tid == .aggregate.
+            tmp_f.clear ()
+            sz0 = abiByteSize mod tid
+            sz = /instr/castWrap U32 (if sz0 > 0. sz0 else U64 1)
+            al = /instr/castWrap U32 (alignBytes mod tid)
+            flattenMirFields mod tid 0 @tmp_f
+            tc.mir_agg.append (smod.addAggLayout sz al (tmp_f.slice ()))
+        else
+            tc.mir_agg.append sids/AggId.invalid
+        i <- i + 1
+    tc
