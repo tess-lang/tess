@@ -1,10 +1,11 @@
 ;;; MIR Path-Sensitive Interval Narrowing & Relational Bounds-Check Elimination
 ;;;
-;;; Combines closed `I128` numeric intervals (for 1..=64-bit `bit_int` and `range_int` values)
-;;; with bounded difference-bound relational facts (`lhs <= rhs + delta`) over versioned symbolic
-;;; keys (`InstId`, `MirLocal`, `slice_len(MirLocal)`). Runs a verified two-pass fixpoint over
-;;; structured `MirRegion` trees to eliminate statically provable bounds checks, overflow checks,
-;;; shift-range checks, and checked integer casts across all targets.
+;;; Combines exact closed signed 128-bit numeric intervals (for 1..=64-bit `bit_int` and
+;;; `range_int` values, using inline native 64-bit two-limb arithmetic) with bounded
+;;; difference-bound relational facts (`lhs <= rhs + delta`) over versioned symbolic keys
+;;; (`InstId`, dense integer local slot, dense slice-length local slot). Runs a verified
+;;; two-pass fixpoint over structured `MirRegion` trees to eliminate statically provable
+;;; bounds checks, overflow checks, shift-range checks, and checked integer casts.
 
 ids = ~/core/ids
 mids = ../ids
@@ -15,16 +16,110 @@ optu = ~/mir/opt/util
 
 private max_rels : USize = 64
 
+;;; Exact signed 128-bit integer represented as two native 64-bit limbs (`lo` unsigned, `hi` signed)
+;;; to avoid software `I128` runtime helper calls on hot comparison/addition paths.
+private S128 = struct {
+    .lo: U64 = 0
+    .hi: I64 = 0
+}
+
+private s128_zero : S128 = S128{ .lo = 0, .hi = 0 }
+private s128_one : S128 = S128{ .lo = 1, .hi = 0 }
+private s128_neg_one : S128 = S128{ .lo = 0xFFFF_FFFF_FFFF_FFFF, .hi = -1 }
+
+private s128FromI64 = fun v: I64 -> S128.
+    S128{
+        .lo = /refl/bitCast U64 v
+        .hi = if v < 0. I64 -1 else I64 0
+    }
+
+private s128FromU64 = fun v: U64 -> S128.
+    S128{ .lo = v, .hi = 0 }
+
+private s128FromI128 = fun v: I128 -> S128.
+    S128{
+        .lo = /instr/castWrap U64 v
+        .hi = /instr/castWrap I64 (v bshr 64)
+    }
+
+private s128ToI128 = fun a: S128 -> I128.
+    (I128 a.hi bshl 64) bor I128 a.lo
+
+private s128Pow2 = fun bits: U16 -> S128.
+    if bits == 64. S128{ .lo = 0, .hi = 1 }
+    else S128{ .lo = U64 1 bshl U64 bits, .hi = 0 }
+
+private s128Eq = fun a: S128, b: S128 -> Bool.
+    a.hi == b.hi and a.lo == b.lo
+
+private s128Lt = fun a: S128, b: S128 -> Bool.
+    a.hi < b.hi or (a.hi == b.hi and a.lo < b.lo)
+
+private s128Le = fun a: S128, b: S128 -> Bool.
+    a.hi < b.hi or (a.hi == b.hi and a.lo <= b.lo)
+
+private s128Gt = fun a: S128, b: S128 -> Bool.
+    b.hi < a.hi or (a.hi == b.hi and b.lo < a.lo)
+
+private s128Ge = fun a: S128, b: S128 -> Bool.
+    b.hi < a.hi or (a.hi == b.hi and b.lo <= a.lo)
+
+private s128Add = fun a: S128, b: S128 -> S128.
+    lo = /instr/addWrap U64 a.lo b.lo
+    carry : I64 = if lo < a.lo. 1 else 0
+    hi = /instr/addWrap I64 (/instr/addWrap I64 a.hi b.hi) carry
+    S128{ .lo = lo, .hi = hi }
+
+private s128Sub = fun a: S128, b: S128 -> S128.
+    lo = /instr/subWrap U64 a.lo b.lo
+    borrow : I64 = if a.lo < b.lo. 1 else 0
+    hi = /instr/subWrap I64 (/instr/subWrap I64 a.hi b.hi) borrow
+    S128{ .lo = lo, .hi = hi }
+
+private s128Neg = fun a: S128 -> S128.
+    lo = /instr/subWrap U64 0 a.lo
+    borrow : I64 = if a.lo != 0. 1 else 0
+    hi = /instr/subWrap I64 (/instr/subWrap I64 0 a.hi) borrow
+    S128{ .lo = lo, .hi = hi }
+
+private s128Min = fun a: S128, b: S128 -> S128.
+    if s128Lt a b. a else b
+
+private s128Max = fun a: S128, b: S128 -> S128.
+    if s128Gt a b. a else b
+
+private s128Clamp = fun v: S128, lo: S128, hi: S128 -> S128.
+    if s128Lt v lo. lo else if s128Gt v hi. hi else v
+
+private s128Bor = fun a: S128, b: S128 -> S128.
+    S128{ .lo = a.lo bor b.lo, .hi = a.hi bor b.hi }
+
+private s128Shl = fun a: S128, sh: U32 -> S128.
+    when sh == 0. return a
+    s = U64 sh
+    S128{
+        .lo = a.lo bshl s
+        .hi = /refl/bitCast I64 ((/refl/bitCast U64 a.hi bshl s) bor (a.lo bshr (64 - s)))
+    }
+
+private s128Shr = fun a: S128, sh: U32 -> S128.
+    when sh == 0. return a
+    s = U64 sh
+    S128{
+        .lo = (a.lo bshr s) bor (/refl/bitCast U64 a.hi bshl (64 - s))
+        .hi = a.hi bshr I64 sh
+    }
+
 private IntSpec = struct {
     .bits: U16 = 0
     .signed: Bool = false
-    .min: I128 = 0
-    .max: I128 = 0
+    .min: S128 = s128_zero
+    .max: S128 = s128_zero
 }
 
 private Interval = struct {
-    .lo: I128 = 0
-    .hi: I128 = 0
+    .lo: S128 = s128_zero
+    .hi: S128 = s128_zero
 }
 
 private typeIntSpec = fun m: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> opt IntSpec
@@ -33,34 +128,44 @@ private typeIntSpec = fun m: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId
         ii = match entry.kind. .int_ty i => i; _ => return null
         when ii.bits == 0 or ii.bits > 64. return null
         if ii.signed.
-            half = I128 1 bshl U32 (ii.bits - 1)
-            IntSpec{ .bits = ii.bits, .signed = true, .min = -half, .max = half - I128 1 }
+            half = s128Pow2 (ii.bits - 1)
+            IntSpec{ .bits = ii.bits, .signed = true, .min = s128Neg half, .max = s128Sub half s128_one }
         else
-            lim = I128 1 bshl U32 ii.bits
-            IntSpec{ .bits = ii.bits, .signed = false, .min = I128 0, .max = lim - I128 1 }
+            lim = s128Pow2 ii.bits
+            IntSpec{ .bits = ii.bits, .signed = false, .min = s128_zero, .max = s128Sub lim s128_one }
+
+private sliceLenIntSpec = fun m: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> opt IntSpec
+    with [/mem/Read Rmod, /mem/Read Rm].
+        match (m.getType tid).kind.
+            .slice_ty sl => do
+                bits = mty/sliceLenBits sl m.target.layout
+                when bits == 0 or bits > 64. return null
+                lim = s128Pow2 bits
+                IntSpec{ .bits = bits, .signed = false, .min = s128_zero, .max = s128Sub lim s128_one }
+            _ => null
 
 private specInterval = fun s: IntSpec -> Interval.
     Interval{ .lo = s.min, .hi = s.max }
 
 private ivEmpty = fun iv: Interval -> Bool.
-    iv.lo > iv.hi
+    s128Gt iv.lo iv.hi
 
 private ivIntersect = fun a: Interval, b: Interval -> Interval.
     Interval{
-        .lo = if a.lo > b.lo. a.lo else b.lo
-        .hi = if a.hi < b.hi. a.hi else b.hi
+        .lo = s128Max a.lo b.lo
+        .hi = s128Min a.hi b.hi
     }
 
 private ivHull = fun a: Interval, b: Interval -> Interval.
     when ivEmpty a. return b
     when ivEmpty b. return a
     Interval{
-        .lo = if a.lo < b.lo. a.lo else b.lo
-        .hi = if a.hi > b.hi. a.hi else b.hi
+        .lo = s128Min a.lo b.lo
+        .hi = s128Max a.hi b.hi
     }
 
 private ivFitsSpec = fun iv: Interval, s: IntSpec -> Bool.
-    not ivEmpty iv and iv.lo >= s.min and iv.hi <= s.max
+    not ivEmpty iv and s128Ge iv.lo s.min and s128Le iv.hi s.max
 
 private optIvIntersect = fun a: opt Interval, b: opt Interval -> opt Interval.
     match a.
@@ -76,37 +181,45 @@ private optIvHull = fun a: opt Interval, b: opt Interval -> opt Interval.
             null => null
         null => null
 
-private constToI128 = fun raw: I64, s: IntSpec -> I128.
-    when s.signed. return I128 raw
-    umask : U64 = if s.bits == 64. 0xFFFF_FFFF_FFFF_FFFF else (U64 1 bshl U32 s.bits) - U64 1
-    I128 ((/refl/bitCast U64 raw) band umask)
+private constToS128 = fun raw: I64, s: IntSpec -> S128.
+    when s.signed. return s128FromI64 raw
+    umask : U64 = if s.bits == 64. 0xFFFF_FFFF_FFFF_FFFF else (U64 1 bshl U64 s.bits) - U64 1
+    s128FromU64 ((/refl/bitCast U64 raw) band umask)
 
-private mulSafeI128 = fun a: I128, b: I128 -> opt I128.
-    when a == 0 or b == 0. return I128 0
-    lim : I128 = (I128 1 bshl 62)
-    aa = if a < 0. -a else a
-    bb = if b < 0. -b else b
-    when aa <= lim and bb <= lim. return a * b
-    ;; Exact check for larger 64-bit operands using U128 division ceiling
+private mulSafeS128 = fun a: S128, b: S128 -> opt S128.
+    when (a.hi == 0 and a.lo == 0) or (b.hi == 0 and b.lo == 0). return s128_zero
+    ;; Fast path when both operands fit in signed 32-bit range (`|x| <= 2^31 - 1`): product fits in `I64`.
+    a_i64 = /refl/bitCast I64 a.lo
+    b_i64 = /refl/bitCast I64 b.lo
+    a_small = (a.hi == 0 and a.lo <= 0x7FFF_FFFF) or (a.hi == -1 and a_i64 >= -2147483647)
+    b_small = (b.hi == 0 and b.lo <= 0x7FFF_FFFF) or (b.hi == -1 and b_i64 >= -2147483647)
+    when a_small and b_small.
+        return s128FromI64 (a_i64 * b_i64)
+    ;; Exact 128-bit fallback for larger operands.
+    ai = s128ToI128 a
+    bi = s128ToI128 b
+    lim : I128 = I128 1 bshl 62
+    aa = if ai < 0. -ai else ai
+    bb = if bi < 0. -bi else bi
+    when aa <= lim and bb <= lim. return s128FromI128 (ai * bi)
     max_i128 : U128 = (U128 1 bshl 127) - U128 1
     ua = /instr/castWrap U128 aa
     ub = /instr/castWrap U128 bb
     when ua > max_i128 / ub. return null
-    neg = (a < 0) != (b < 0)
+    neg = (ai < 0) != (bi < 0)
     prod = /instr/castWrap I128 (ua * ub)
-    if neg. -prod else prod
+    s128FromI128 (if neg. -prod else prod)
 
-private nextPow2Minus1 = fun v: I128 -> I128.
-    when v <= 0. return I128 0
-    u = /instr/castWrap U64 v
-    x = local u
+private nextPow2Minus1 = fun v: S128 -> S128.
+    when s128Le v s128_zero. return s128_zero
+    x = local v.lo
     x <- x bor (x bshr 1)
     x <- x bor (x bshr 2)
     x <- x bor (x bshr 4)
     x <- x bor (x bshr 8)
     x <- x bor (x bshr 16)
     x <- x bor (x bshr 32)
-    I128 x
+    s128FromU64 x
 
 private SymKind = enum [/attr/backing U8] {
     .inst = 0
@@ -114,6 +227,7 @@ private SymKind = enum [/attr/backing U8] {
     .slice_len_local = 2
 }
 
+;;; Symbolic value key: `.local_val` uses dense int-local index, `.slice_len_local` uses dense slice-local index.
 private SymKey = struct {
     .kind: SymKind = .inst
     .id: U32 = 0
@@ -125,7 +239,7 @@ private symEql = fun a: SymKey, b: SymKey -> Bool.
 
 private AffineExpr = struct {
     .base: SymKey = SymKey{}
-    .offset: I128 = 0
+    .offset: S128 = s128_zero
 }
 
 private DiffExpr = struct {
@@ -138,7 +252,7 @@ private DiffExpr = struct {
 private RelFact = struct {
     .lhs: SymKey = SymKey{}
     .rhs: SymKey = SymKey{}
-    .delta: I128 = 0
+    .delta: S128 = s128_zero
 }
 
 ;;; Path-sensitive boolean provenance for short-circuiting `and`/`or` refinement.
@@ -150,13 +264,16 @@ private BoolFact = union [/attr/tagged] {
     .or_false: (mids/InstId, mids/InstId)
 }
 
+;;; Compact path environment storing only tracked integer, slice, and boolean locals.
 private Env = fun Re: Region -> Type.
     newtype struct {
         .dead: Bool = false
         .local_iv: /mem/ArrayList Re (opt Interval) = (/mem/ArrayList Re (opt Interval)).empty
-        .local_ver: /mem/ArrayList Re U32 = (/mem/ArrayList Re U32).empty
+        .local_int_ver: /mem/ArrayList Re U32 = (/mem/ArrayList Re U32).empty
         .slice_len_iv: /mem/ArrayList Re (opt Interval) = (/mem/ArrayList Re (opt Interval)).empty
+        .local_sl_ver: /mem/ArrayList Re U32 = (/mem/ArrayList Re U32).empty
         .local_bool_fact: /mem/ArrayList Re BoolFact = (/mem/ArrayList Re BoolFact).empty
+        .local_bool_ver: /mem/ArrayList Re U32 = (/mem/ArrayList Re U32).empty
         .rels: /mem/ArrayList Re RelFact = (/mem/ArrayList Re RelFact).empty
     } with
         deinit = fun self: ptr $R2 Self -> () with [
@@ -165,18 +282,22 @@ private Env = fun Re: Region -> Type.
             /mem/Alloc Re
         ].
             self.local_iv.deinit ()
-            self.local_ver.deinit ()
+            self.local_int_ver.deinit ()
             self.slice_len_iv.deinit ()
+            self.local_sl_ver.deinit ()
             self.local_bool_fact.deinit ()
+            self.local_bool_ver.deinit ()
             self.rels.deinit ()
 
         clone = fun self: ptr $R2 Self -> Self
             with [/mem/Read R2, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
                 out = local Self{ .dead = self.dead }
                 out.local_iv.appendSlice (self.local_iv.slice ())
-                out.local_ver.appendSlice (self.local_ver.slice ())
+                out.local_int_ver.appendSlice (self.local_int_ver.slice ())
                 out.slice_len_iv.appendSlice (self.slice_len_iv.slice ())
+                out.local_sl_ver.appendSlice (self.local_sl_ver.slice ())
                 out.local_bool_fact.appendSlice (self.local_bool_fact.slice ())
+                out.local_bool_ver.appendSlice (self.local_bool_ver.slice ())
                 out.rels.appendSlice (self.rels.slice ())
                 out
 
@@ -185,122 +306,189 @@ private Env = fun Re: Region -> Type.
                 self.dead <- src.dead
                 self.local_iv.clear ()
                 self.local_iv.appendSlice (src.local_iv.slice ())
-                self.local_ver.clear ()
-                self.local_ver.appendSlice (src.local_ver.slice ())
+                self.local_int_ver.clear ()
+                self.local_int_ver.appendSlice (src.local_int_ver.slice ())
                 self.slice_len_iv.clear ()
                 self.slice_len_iv.appendSlice (src.slice_len_iv.slice ())
+                self.local_sl_ver.clear ()
+                self.local_sl_ver.appendSlice (src.local_sl_ver.slice ())
                 self.local_bool_fact.clear ()
                 self.local_bool_fact.appendSlice (src.local_bool_fact.slice ())
+                self.local_bool_ver.clear ()
+                self.local_bool_ver.appendSlice (src.local_bool_ver.slice ())
                 self.rels.clear ()
                 self.rels.appendSlice (src.rels.slice ())
 
-private addRel = fun env: ptr $Re2 (Env $Re), lhs: SymKey, rhs: SymKey, delta: I128 -> ()
+private symIsLiveInEnv = fun env: ptr $Re2 (Env $Re), sym: SymKey -> Bool with [
+    /mem/Read Re2
+    /mem/Read Re
+].
+    match sym.kind.
+        .inst => true
+        .local_val => do
+            idx = USize sym.id
+            idx < env.local_int_ver.len () and env.local_int_ver[idx] == sym.ver
+        .slice_len_local => do
+            idx = USize sym.id
+            idx < env.local_sl_ver.len () and env.local_sl_ver[idx] == sym.ver
+
+private pruneStaleRels = fun env: ptr $Re2 (Env $Re) -> () with [
+    /mem/ReadWrite Re2
+    /mem/ReadWrite Re
+].
+    rs = env.rels.slice ()
+    w = local USize 0
+    i = local USize 0
+    while i < rs.len.
+        f = rs[i]
+        when symIsLiveInEnv env f.lhs and symIsLiveInEnv env f.rhs.
+            when w != i. rs[w] <- f
+            w <- w + 1
+        i <- i + 1
+    env.rels.truncate w
+
+private addRel = fun env: ptr $Re2 (Env $Re), lhs: SymKey, rhs: SymKey, delta: S128 -> ()
     with [/mem/ReadWrite Re2, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
         when env.dead. return
         when symEql lhs rhs.
-            when delta < 0. env.dead <- true
+            when s128Lt delta s128_zero. env.dead <- true
             return
         rs = env.rels.slice ()
         i = local USize 0
         while i < rs.len.
             when symEql rs[i].lhs lhs and symEql rs[i].rhs rhs.
-                when delta < rs[i].delta. rs[i].delta <- delta
+                when s128Lt delta rs[i].delta. rs[i].delta <- delta
                 return
             i <- i + 1
-        when rs.len < max_rels.
+        when rs.len >= max_rels.
+            pruneStaleRels env
+        when env.rels.len () < max_rels.
             env.rels.append RelFact{ .lhs = lhs, .rhs = rhs, .delta = delta }
 
-private addEqRel = fun env: ptr $Re2 (Env $Re), a: SymKey, b: SymKey, offset: I128 -> ()
+private addEqRel = fun env: ptr $Re2 (Env $Re), a: SymKey, b: SymKey, offset: S128 -> ()
     with [/mem/ReadWrite Re2, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
         ;; `a == b + offset` <-> `a <= b + offset` and `b <= a - offset`
         addRel env a b offset
-        addRel env b a (-offset)
+        addRel env b a (s128Neg offset)
 
-private minOptI128 = fun cur: opt I128, cand: I128 -> opt I128.
-    match cur.
-        val b => if cand < b. cand else b
-        null => cand
+private upsertHop = fun
+    syms: ptr $Rs slice SymKey
+    ds: ptr $Rd slice S128
+    cnt: ptr $Rc USize
+    key: SymKey
+    cand: S128
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Rd, /mem/ReadWrite Rc].
+    n = cnt.*
+    i = local USize 0
+    while i < n.
+        when symEql syms[i] key.
+            when s128Lt cand ds[i]. ds[i] <- cand
+            return
+        i <- i + 1
+    when n < syms.len.
+        syms[n] <- key
+        ds[n] <- cand
+        cnt.* <- n + 1
 
-;;; Queries an upper bound `d` such that `lhs <= rhs + d` holds in `env` (direct, 1-hop, and 2-hop transitivity).
-private queryMaxDiff = fun env: ptr $Re2 (Env $Re), lhs: SymKey, rhs: SymKey -> opt I128
+private findHop = fun
+    syms: ptr $Rs slice SymKey
+    ds: ptr $Rd slice S128
+    n: USize
+    key: SymKey
+-> opt S128 with [/mem/Read Rs, /mem/Read Rd].
+    i = local USize 0
+    while i < n.
+        when symEql syms[i] key. return ds[i]
+        i <- i + 1
+    null
+
+;;; Queries an upper bound `d` such that `lhs <= rhs + d` holds in `env` (direct, 1-hop, and 2-hop transitivity)
+;;; in O(|R|) time via 3-pass bounded frontier relaxation instead of O(|R|^3) nested loops.
+private queryMaxDiff = fun env: ptr $Re2 (Env $Re), lhs: SymKey, rhs: SymKey -> opt S128
     with [/mem/Read Re2, /mem/Read Re].
-        when symEql lhs rhs. return I128 0
+        when symEql lhs rhs. return s128_zero
         rs = env.rels.slice ()
-        best : opt I128 = local null
+        when rs.len == 0. return null
+
+        ;; Fast zero-allocation pre-scan: find direct edge and check whether multi-hop paths are even possible.
+        has_best = local false
+        best = local s128_zero
+        has_other_out = local false
+        has_other_in = local false
+        i0 = local USize 0
+        while i0 < rs.len.
+            f = rs[i0]
+            eq_l = symEql f.lhs lhs
+            eq_r = symEql f.rhs rhs
+            if eq_l and eq_r.
+                when not has_best or s128Lt f.delta best.
+                    best <- f.delta
+                    has_best <- true
+            else
+                when eq_l. has_other_out <- true
+                when eq_r. has_other_in <- true
+            i0 <- i0 + 1
+
+        unless has_other_out and has_other_in.
+            return if has_best. best else null
+
+        h1_sym = local [SymKey{}] ** 16
+        h1_d = local [s128_zero] ** 16
+        h1_n = local USize 0
+
+        ;; Pass 1: 1-hop frontier `lhs -> v`.
         i = local USize 0
         while i < rs.len.
             f = rs[i]
-            when symEql f.lhs lhs.
-                if symEql f.rhs rhs.
-                    best <- minOptI128 best f.delta
-                else
-                    j = local USize 0
-                    while j < rs.len.
-                        g = rs[j]
-                        when symEql g.lhs f.rhs.
-                            if symEql g.rhs rhs.
-                                best <- minOptI128 best (f.delta + g.delta)
-                            else
-                                k = local USize 0
-                                while k < rs.len.
-                                    h = rs[k]
-                                    when symEql h.lhs g.rhs and symEql h.rhs rhs.
-                                        best <- minOptI128 best (f.delta + g.delta + h.delta)
-                                    k <- k + 1
-                        j <- j + 1
+            when symEql f.lhs lhs and not symEql f.rhs rhs.
+                upsertHop (@h1_sym)[0 ..< 16] (@h1_d)[0 ..< 16] @h1_n f.rhs f.delta
             i <- i + 1
-        best
+
+        when h1_n == 0.
+            return if has_best. best else null
+
+        h2_sym = local [SymKey{}] ** 16
+        h2_d = local [s128_zero] ** 16
+        h2_n = local USize 0
+
+        ;; Pass 2: 2-hop edges `v -> rhs` and 2-hop frontier `v -> w`.
+        j = local USize 0
+        while j < rs.len.
+            g = rs[j]
+            when findHop (@h1_sym)[0 ..< 16] (@h1_d)[0 ..< 16] h1_n g.lhs is val d1.
+                d12 = s128Add d1 g.delta
+                if symEql g.rhs rhs.
+                    when not has_best or s128Lt d12 best.
+                        best <- d12
+                        has_best <- true
+                else
+                    upsertHop (@h2_sym)[0 ..< 16] (@h2_d)[0 ..< 16] @h2_n g.rhs d12
+            j <- j + 1
+
+        when h2_n == 0.
+            return if has_best. best else null
+
+        ;; Pass 3: 3-hop edges `w -> rhs`.
+        k = local USize 0
+        while k < rs.len.
+            h = rs[k]
+            when symEql h.rhs rhs.
+                when findHop (@h2_sym)[0 ..< 16] (@h2_d)[0 ..< 16] h2_n h.lhs is val d2.
+                    d123 = s128Add d2 h.delta
+                    when not has_best or s128Lt d123 best.
+                        best <- d123
+                        has_best <- true
+            k <- k + 1
+
+        if has_best. best else null
 
 private queryAffineMaxDiff = fun
     env: ptr $Re2 (Env $Re)
     lhs: AffineExpr
     rhs: AffineExpr
--> opt I128 with [/mem/Read Re2, /mem/Read Re].
-    ;; `(lhs.base + lhs.offset) - (rhs.base + rhs.offset) <= d + lhs.offset - rhs.offset`
+-> opt S128 with [/mem/Read Re2, /mem/Read Re].
     d = queryMaxDiff env lhs.base rhs.base orelse return null
-    d + lhs.offset - rhs.offset
-
-private symUpperCap = fun
-    m: ptr $Rmod (mmod/MirModule $Rm)
-    body: ptr $Rb (mmod/MirDefinedBody Rm)
-    sym: SymKey
--> opt IntSpec with [/mem/Read Rmod, /mem/Read Rb, /mem/Read Rm].
-    match sym.kind.
-        .inst => typeIntSpec m body.insts[USize sym.id].ty
-        .local_val => typeIntSpec m body.locals[USize sym.id].ty
-        .slice_len_local => do
-            lty = body.locals[USize sym.id].ty
-            match (m.getType lty).kind.
-                .slice_ty sl => do
-                    bits = mty/sliceLenBits sl m.target.layout
-                    when bits == 0 or bits > 64. return null
-                    lim = I128 1 bshl U32 bits
-                    IntSpec{ .bits = bits, .signed = false, .min = I128 0, .max = lim - I128 1 }
-                _ => null
-
-private symLocalBounds = fun
-    m: ptr $Rmod (mmod/MirModule $Rm)
-    body: ptr $Rb (mmod/MirDefinedBody Rm)
-    lid: USize
--> opt Interval with [/mem/Read Rmod, /mem/Read Rb, /mem/Read Rm].
-    loc = body.locals[lid]
-    s = typeIntSpec m loc.ty orelse return null
-    base = specInterval s
-    match loc.range_bounds.
-        val rb => ivIntersect base Interval{ .lo = rb.lo, .hi = rb.hi }
-        null => base
-
-private sliceLenTypeInterval = fun
-    m: ptr $Rmod (mmod/MirModule $Rm)
-    tid: mids/MirTypeId
--> opt Interval with [/mem/Read Rmod, /mem/Read Rm].
-    match (m.getType tid).kind.
-        .slice_ty sl => do
-            bits = mty/sliceLenBits sl m.target.layout
-            when bits == 0 or bits > 64. return null
-            lim = I128 1 bshl U32 bits
-            Interval{ .lo = I128 0, .hi = lim - I128 1 }
-        _ => null
+    s128Sub (s128Add d lhs.offset) rhs.offset
 
 private envGetSymIv = fun
     env: ptr $Re2 (Env $Re)
@@ -311,13 +499,13 @@ private envGetSymIv = fun
         .inst => inst_iv[USize sym.id]
         .local_val => do
             idx = USize sym.id
-            if idx < env.local_ver.len () and env.local_ver[idx] == sym.ver.
+            if idx < env.local_int_ver.len () and env.local_int_ver[idx] == sym.ver.
                 env.local_iv[idx]
             else
                 null
         .slice_len_local => do
             idx = USize sym.id
-            if idx < env.local_ver.len () and env.local_ver[idx] == sym.ver.
+            if idx < env.local_sl_ver.len () and env.local_sl_ver[idx] == sym.ver.
                 env.slice_len_iv[idx]
             else
                 null
@@ -334,7 +522,7 @@ private envNarrowSymIv = fun
     match sym.kind.
         .local_val => do
             idx = USize sym.id
-            when idx < env.local_ver.len () and env.local_ver[idx] == sym.ver.
+            when idx < env.local_int_ver.len () and env.local_int_ver[idx] == sym.ver.
                 cur = env.local_iv[idx]
                 next_iv = match cur. val c => ivIntersect c narrowed; null => narrowed
                 if ivEmpty next_iv.
@@ -343,7 +531,7 @@ private envNarrowSymIv = fun
                     env.local_iv[idx] <- next_iv
         .slice_len_local => do
             idx = USize sym.id
-            when idx < env.local_ver.len () and env.local_ver[idx] == sym.ver.
+            when idx < env.local_sl_ver.len () and env.local_sl_ver[idx] == sym.ver.
                 cur = env.slice_len_iv[idx]
                 next_iv = match cur. val c => ivIntersect c narrowed; null => narrowed
                 if ivEmpty next_iv.
@@ -352,89 +540,164 @@ private envNarrowSymIv = fun
                     env.slice_len_iv[idx] <- next_iv
         .inst => ()
 
-private joinEnv = fun
-    Re: Region
-    a: ptr $Ra (Env Re)
-    b: ptr $Rb (Env Re)
+;;; Joins `other` into `dst` in-place (zero heap allocations on the common path).
+private joinEnvInto = fun
+    dst: ptr $Ra (Env $Re)
+    other: ptr $Rb (Env Re)
     ver_ctr: ptr $Rv U32
--> Env Re with [
-    /mem/Read Ra
+-> () with [
+    /mem/ReadWrite Ra
     /mem/Read Rb
     /mem/ReadWrite Rv
     /mem/ReadWrite Re
     /mem/Alloc Re
     /ctrl/Err
 ].
-    when a.dead. return b.clone ()
-    when b.dead. return a.clone ()
+    when other.dead. return
+    when dst.dead.
+        dst.assignFrom other
+        return
 
-    nl = a.local_iv.len ()
-    out = local (Env Re){ .dead = false }
-    out.local_iv.ensureCapacity nl
-    out.local_ver.ensureCapacity nl
-    out.slice_len_iv.ensureCapacity nl
-    out.local_bool_fact.ensureCapacity nl
+    ;; Snapshot pre-join local versions only if relational facts exist on both sides.
+    has_rels = dst.rels.len () > 0 and other.rels.len () > 0
+    kept = local [RelFact{}] ** 64
+    kept_n = local USize 0
 
-    i = local USize 0
-    while i < nl.
-        out.local_iv.append (optIvHull a.local_iv[i] b.local_iv[i])
-        out.slice_len_iv.append (optIvHull a.slice_len_iv[i] b.slice_len_iv[i])
-        if a.local_ver[i] == b.local_ver[i].
-            out.local_ver.append a.local_ver[i]
-            out.local_bool_fact.append a.local_bool_fact[i]
-        else
+    ;; First compute new versions and hull intervals into `dst`, keeping old versions if needed for rel remapping.
+    n_int = dst.local_iv.len ()
+    n_sl = dst.slice_len_iv.len ()
+    n_bool = dst.local_bool_fact.len ()
+
+    if has_rels.
+        ;; Compute surviving relations BEFORE mutating `dst.local_int_ver` / `dst.local_sl_ver`.
+        d_iv = dst.local_iv.slice ()
+        o_iv = other.local_iv.slice ()
+        d_iver = dst.local_int_ver.slice ()
+        o_iver = other.local_int_ver.slice ()
+        new_iver = local (/mem/ArrayList Re U32).empty
+        defer new_iver.deinit ()
+        new_iver.ensureCapacity n_int
+        i = local USize 0
+        while i < n_int.
+            d_iv[i] <- optIvHull d_iv[i] o_iv[i]
+            if d_iver[i] == o_iver[i].
+                new_iver.append d_iver[i]
+            else
+                ver_ctr.* <- ver_ctr.* + 1
+                new_iver.append ver_ctr.*
+            i <- i + 1
+
+        d_siv = dst.slice_len_iv.slice ()
+        o_siv = other.slice_len_iv.slice ()
+        d_sver = dst.local_sl_ver.slice ()
+        o_sver = other.local_sl_ver.slice ()
+        new_sver = local (/mem/ArrayList Re U32).empty
+        defer new_sver.deinit ()
+        new_sver.ensureCapacity n_sl
+        si = local USize 0
+        while si < n_sl.
+            d_siv[si] <- optIvHull d_siv[si] o_siv[si]
+            if d_sver[si] == o_sver[si].
+                new_sver.append d_sver[si]
+            else
+                ver_ctr.* <- ver_ctr.* + 1
+                new_sver.append ver_ctr.*
+            si <- si + 1
+
+        ni_sl = new_iver.slice ()
+        ns_sl = new_sver.slice ()
+        ra = dst.rels.slice ()
+        ri = local USize 0
+        while ri < ra.len.
+            f = ra[ri]
+            ;; Drop stale facts whose versions are no longer current in `dst`.
+            lhs_ok = match f.lhs.kind.
+                .local_val => USize f.lhs.id < n_int and d_iver[USize f.lhs.id] == f.lhs.ver
+                .slice_len_local => USize f.lhs.id < n_sl and d_sver[USize f.lhs.id] == f.lhs.ver
+                .inst => true
+            rhs_ok = match f.rhs.kind.
+                .local_val => USize f.rhs.id < n_int and d_iver[USize f.rhs.id] == f.rhs.ver
+                .slice_len_local => USize f.rhs.id < n_sl and d_sver[USize f.rhs.id] == f.rhs.ver
+                .inst => true
+            when lhs_ok and rhs_ok.
+                lhs_b = match f.lhs.kind.
+                    .local_val => SymKey{ .kind = .local_val, .id = f.lhs.id, .ver = o_iver[USize f.lhs.id] }
+                    .slice_len_local => SymKey{ .kind = .slice_len_local, .id = f.lhs.id, .ver = o_sver[USize f.lhs.id] }
+                    .inst => f.lhs
+                rhs_b = match f.rhs.kind.
+                    .local_val => SymKey{ .kind = .local_val, .id = f.rhs.id, .ver = o_iver[USize f.rhs.id] }
+                    .slice_len_local => SymKey{ .kind = .slice_len_local, .id = f.rhs.id, .ver = o_sver[USize f.rhs.id] }
+                    .inst => f.rhs
+                when queryMaxDiff other lhs_b rhs_b is val db.
+                    lhs_o = match f.lhs.kind.
+                        .local_val => SymKey{ .kind = .local_val, .id = f.lhs.id, .ver = ni_sl[USize f.lhs.id] }
+                        .slice_len_local => SymKey{ .kind = .slice_len_local, .id = f.lhs.id, .ver = ns_sl[USize f.lhs.id] }
+                        .inst => f.lhs
+                    rhs_o = match f.rhs.kind.
+                        .local_val => SymKey{ .kind = .local_val, .id = f.rhs.id, .ver = ni_sl[USize f.rhs.id] }
+                        .slice_len_local => SymKey{ .kind = .slice_len_local, .id = f.rhs.id, .ver = ns_sl[USize f.rhs.id] }
+                        .inst => f.rhs
+                    d_join = s128Max f.delta db
+                    when not symEql lhs_o rhs_o and kept_n < 64.
+                        kept[kept_n] <- RelFact{ .lhs = lhs_o, .rhs = rhs_o, .delta = d_join }
+                        kept_n <- kept_n + 1
+            ri <- ri + 1
+
+        ;; Commit updated versions & deduplicated kept relations into `dst`.
+        ci = local USize 0
+        while ci < n_int.
+            d_iver[ci] <- ni_sl[ci]
+            ci <- ci + 1
+        csi = local USize 0
+        while csi < n_sl.
+            d_sver[csi] <- ns_sl[csi]
+            csi <- csi + 1
+        dst.rels.clear ()
+        ki = local USize 0
+        while ki < kept_n.
+            kf = kept[ki]
+            addRel dst kf.lhs kf.rhs kf.delta
+            ki <- ki + 1
+    else
+        d_iv = dst.local_iv.slice ()
+        o_iv = other.local_iv.slice ()
+        d_iver = dst.local_int_ver.slice ()
+        o_iver = other.local_int_ver.slice ()
+        i = local USize 0
+        while i < n_int.
+            d_iv[i] <- optIvHull d_iv[i] o_iv[i]
+            when d_iver[i] != o_iver[i].
+                ver_ctr.* <- ver_ctr.* + 1
+                d_iver[i] <- ver_ctr.*
+            i <- i + 1
+
+        d_siv = dst.slice_len_iv.slice ()
+        o_siv = other.slice_len_iv.slice ()
+        d_sver = dst.local_sl_ver.slice ()
+        o_sver = other.local_sl_ver.slice ()
+        si = local USize 0
+        while si < n_sl.
+            d_siv[si] <- optIvHull d_siv[si] o_siv[si]
+            when d_sver[si] != o_sver[si].
+                ver_ctr.* <- ver_ctr.* + 1
+                d_sver[si] <- ver_ctr.*
+            si <- si + 1
+
+        dst.rels.clear ()
+
+    d_bf = dst.local_bool_fact.slice ()
+    d_bv = dst.local_bool_ver.slice ()
+    o_bv = other.local_bool_ver.slice ()
+    bi = local USize 0
+    while bi < n_bool.
+        when d_bv[bi] != o_bv[bi].
             ver_ctr.* <- ver_ctr.* + 1
-            out.local_ver.append ver_ctr.*
-            out.local_bool_fact.append .none
-        i <- i + 1
-
-    ;; Retain relational facts valid on both paths (remapping joined local versions).
-    ra = a.rels.slice ()
-    ri = local USize 0
-    while ri < ra.len.
-        f = ra[ri]
-        lhs_b = match f.lhs.kind.
-            .local_val | .slice_len_local => do
-                idx = USize f.lhs.id
-                if idx < nl and a.local_ver[idx] == f.lhs.ver.
-                    SymKey{ .kind = f.lhs.kind, .id = f.lhs.id, .ver = b.local_ver[idx] }
-                else
-                    f.lhs
-            .inst => f.lhs
-        rhs_b = match f.rhs.kind.
-            .local_val | .slice_len_local => do
-                idx = USize f.rhs.id
-                if idx < nl and a.local_ver[idx] == f.rhs.ver.
-                    SymKey{ .kind = f.rhs.kind, .id = f.rhs.id, .ver = b.local_ver[idx] }
-                else
-                    f.rhs
-            .inst => f.rhs
-        when queryMaxDiff b lhs_b rhs_b is val db.
-            lhs_o = match f.lhs.kind.
-                .local_val | .slice_len_local => do
-                    idx = USize f.lhs.id
-                    if idx < nl and a.local_ver[idx] == f.lhs.ver.
-                        SymKey{ .kind = f.lhs.kind, .id = f.lhs.id, .ver = out.local_ver[idx] }
-                    else
-                        f.lhs
-                .inst => f.lhs
-            rhs_o = match f.rhs.kind.
-                .local_val | .slice_len_local => do
-                    idx = USize f.rhs.id
-                    if idx < nl and a.local_ver[idx] == f.rhs.ver.
-                        SymKey{ .kind = f.rhs.kind, .id = f.rhs.id, .ver = out.local_ver[idx] }
-                    else
-                        f.rhs
-                .inst => f.rhs
-            d_join = if f.delta > db. f.delta else db
-            addRel @out lhs_o rhs_o d_join
-        ri <- ri + 1
-
-    out
+            d_bv[bi] <- ver_ctr.*
+            d_bf[bi] <- .none
+        bi <- bi + 1
 
 private joinIntoAcc = fun
-    Re: Region
-    acc: ptr $Ra (Env Re)
+    acc: ptr $Ra (Env $Re)
     has_acc: ptr $Rh Bool
     incoming: ptr $Ri (Env Re)
     ver_ctr: ptr $Rv U32
@@ -452,9 +715,7 @@ private joinIntoAcc = fun
         acc.assignFrom incoming
         has_acc.* <- true
     else
-        joined = local joinEnv Re acc incoming ver_ctr
-        defer joined.deinit ()
-        acc.assignFrom @joined
+        joinEnvInto acc incoming ver_ctr
 
 private LabelAcc = fun Re: Region -> Type.
     newtype struct {
@@ -483,6 +744,14 @@ private Ctx = fun Rm: Region, Re: Region, Rmod: Region, Rb: Region -> Type.
         .num_params: USize = 0
         .ver_ctr: U32 = 1
         .changed: Bool = false
+        ;; Dense mappings from raw `MirLocal` index -> tracked int / slice / bool slot (`0xFFFFFFFF` if untracked).
+        .local_to_int: /mem/ArrayList Re U32 = (/mem/ArrayList Re U32).empty
+        .local_to_sl: /mem/ArrayList Re U32 = (/mem/ArrayList Re U32).empty
+        .local_to_bool: /mem/ArrayList Re U32 = (/mem/ArrayList Re U32).empty
+        .int_specs: /mem/ArrayList Re IntSpec = (/mem/ArrayList Re IntSpec).empty
+        .int_decl_iv: /mem/ArrayList Re Interval = (/mem/ArrayList Re Interval).empty
+        .sl_specs: /mem/ArrayList Re IntSpec = (/mem/ArrayList Re IntSpec).empty
+        .sl_decl_iv: /mem/ArrayList Re Interval = (/mem/ArrayList Re Interval).empty
         .inst_iv: /mem/ArrayList Re (opt Interval) = (/mem/ArrayList Re (opt Interval)).empty
         .inst_sym: /mem/ArrayList Re (opt SymKey) = (/mem/ArrayList Re (opt SymKey)).empty
         .inst_aff: /mem/ArrayList Re (opt AffineExpr) = (/mem/ArrayList Re (opt AffineExpr)).empty
@@ -495,6 +764,13 @@ private Ctx = fun Rm: Region, Re: Region, Rmod: Region, Rb: Region -> Type.
             /mem/ReadWrite Re
             /mem/Alloc Re
         ].
+            self.local_to_int.deinit ()
+            self.local_to_sl.deinit ()
+            self.local_to_bool.deinit ()
+            self.int_specs.deinit ()
+            self.int_decl_iv.deinit ()
+            self.sl_specs.deinit ()
+            self.sl_decl_iv.deinit ()
             self.inst_iv.deinit ()
             self.inst_sym.deinit ()
             self.inst_aff.deinit ()
@@ -511,6 +787,15 @@ private nextVer = fun ctx: ptr $Rc (Ctx $Rm $Re $Rmod $Rb) -> U32 with [/mem/Rea
     ctx.ver_ctr <- ctx.ver_ctr + 1
     ctx.ver_ctr
 
+private symUpperCap = fun
+    ctx: ptr $Rc (Ctx $Rm $Re $Rmod $Rb)
+    sym: SymKey
+-> opt IntSpec with [/mem/Read Rc, /mem/Read Rmod, /mem/Read Rb, /mem/Read Rm, /mem/Read Re].
+    match sym.kind.
+        .inst => typeIntSpec ctx.m ctx.body.insts[USize sym.id].ty
+        .local_val => ctx.int_specs[USize sym.id]
+        .slice_len_local => ctx.sl_specs[USize sym.id]
+
 private lookupInstIv = fun
     ctx: ptr $Rc (Ctx $Rm $Re $Rmod $Rb)
     env: ptr $Re2 (Env Re)
@@ -523,7 +808,7 @@ private lookupInstIv = fun
             return optIvIntersect base siv
     when ctx.inst_aff[idx] is val aff.
         when envGetSymIv env (ctx.inst_iv.slice ()) aff.base is val biv.
-            shifted = Interval{ .lo = biv.lo + aff.offset, .hi = biv.hi + aff.offset }
+            shifted = Interval{ .lo = s128Add biv.lo aff.offset, .hi = s128Add biv.hi aff.offset }
             return optIvIntersect base shifted
     base
 
@@ -533,7 +818,7 @@ private lookupInstAffine = fun
 -> opt AffineExpr with [/mem/Read Rc, /mem/Read Re].
     idx = iid.toUSize ()
     when ctx.inst_aff[idx] is val aff. return aff
-    when ctx.inst_sym[idx] is val sym. return AffineExpr{ .base = sym, .offset = I128 0 }
+    when ctx.inst_sym[idx] is val sym. return AffineExpr{ .base = sym, .offset = s128_zero }
     null
 
 private invertCmp = fun k: minst/BinaryOp -> minst/BinaryOp.
@@ -557,15 +842,15 @@ private proveCmp = fun
     when lookupInstIv ctx env lhs is val la, lookupInstIv ctx env rhs is val rb.
         unless ivEmpty la or ivEmpty rb.
             num_res : opt Bool = match kind.
-                .lt => if la.hi < rb.lo. true else if la.lo >= rb.hi. false else null
-                .le => if la.hi <= rb.lo. true else if la.lo > rb.hi. false else null
-                .gt => if la.lo > rb.hi. true else if la.hi <= rb.lo. false else null
-                .ge => if la.lo >= rb.hi. true else if la.hi < rb.lo. false else null
-                .eq => if la.lo == la.hi and rb.lo == rb.hi and la.lo == rb.lo. true
-                    else if la.hi < rb.lo or rb.hi < la.lo. false
+                .lt => if s128Lt la.hi rb.lo. true else if s128Ge la.lo rb.hi. false else null
+                .le => if s128Le la.hi rb.lo. true else if s128Gt la.lo rb.hi. false else null
+                .gt => if s128Gt la.lo rb.hi. true else if s128Le la.hi rb.lo. false else null
+                .ge => if s128Ge la.lo rb.hi. true else if s128Lt la.hi rb.lo. false else null
+                .eq => if s128Eq la.lo la.hi and s128Eq rb.lo rb.hi and s128Eq la.lo rb.lo. true
+                    else if s128Lt la.hi rb.lo or s128Lt rb.hi la.lo. false
                     else null
-                .ne => if la.lo == la.hi and rb.lo == rb.hi and la.lo == rb.lo. false
-                    else if la.hi < rb.lo or rb.hi < la.lo. true
+                .ne => if s128Eq la.lo la.hi and s128Eq rb.lo rb.hi and s128Eq la.lo rb.lo. false
+                    else if s128Lt la.hi rb.lo or s128Lt rb.hi la.lo. true
                     else null
                 _ => null
             when num_res != null. return num_res
@@ -576,25 +861,37 @@ private proveCmp = fun
         d_rl = queryAffineMaxDiff env ar al
         match kind.
             .lt => do
-                when d_lr is val d, d <= I128 -1. return true
-                when d_rl is val d, d <= I128 0. return false
+                when d_lr is val d, s128Le d s128_neg_one. return true
+                when d_rl is val d, s128Le d s128_zero. return false
             .le => do
-                when d_lr is val d, d <= I128 0. return true
-                when d_rl is val d, d <= I128 -1. return false
+                when d_lr is val d, s128Le d s128_zero. return true
+                when d_rl is val d, s128Le d s128_neg_one. return false
             .gt => do
-                when d_rl is val d, d <= I128 -1. return true
-                when d_lr is val d, d <= I128 0. return false
+                when d_rl is val d, s128Le d s128_neg_one. return true
+                when d_lr is val d, s128Le d s128_zero. return false
             .ge => do
-                when d_rl is val d, d <= I128 0. return true
-                when d_lr is val d, d <= I128 -1. return false
+                when d_rl is val d, s128Le d s128_zero. return true
+                when d_lr is val d, s128Le d s128_neg_one. return false
             .eq => do
-                when d_lr is val dl, d_rl is val dr, dl <= I128 0 and dr <= I128 0. return true
-                when d_lr is val dl, dl <= I128 -1. return false
-                when d_rl is val dr, dr <= I128 -1. return false
+                when
+                    d_lr is val dl
+                    d_rl is val dr
+                    s128Le dl s128_zero
+                    s128Le dr s128_zero
+                .
+                    return true
+                when d_lr is val dl, s128Le dl s128_neg_one. return false
+                when d_rl is val dr, s128Le dr s128_neg_one. return false
             .ne => do
-                when d_lr is val dl, dl <= I128 -1. return true
-                when d_rl is val dr, dr <= I128 -1. return true
-                when d_lr is val dl, d_rl is val dr, dl <= I128 0 and dr <= I128 0. return false
+                when d_lr is val dl, s128Le dl s128_neg_one. return true
+                when d_rl is val dr, s128Le dr s128_neg_one. return true
+                when
+                    d_lr is val dl
+                    d_rl is val dr
+                    s128Le dl s128_zero
+                    s128Le dr s128_zero
+                .
+                    return false
             _ => ()
     null
 
@@ -608,7 +905,7 @@ private refineSymWithIv = fun
     when ctx.inst_sym[idx] is val sym.
         envNarrowSymIv env sym bound
     when ctx.inst_aff[idx] is val aff.
-        envNarrowSymIv env aff.base Interval{ .lo = bound.lo - aff.offset, .hi = bound.hi - aff.offset }
+        envNarrowSymIv env aff.base Interval{ .lo = s128Sub bound.lo aff.offset, .hi = s128Sub bound.hi aff.offset }
 
 private refineCmp = fun
     ctx: ptr $Rc (Ctx $Rm $Re $Rmod $Rb)
@@ -622,14 +919,14 @@ private refineCmp = fun
     when lookupInstIv ctx env lhs is val la, lookupInstIv ctx env rhs is val rb.
         match kind.
             .lt => do
-                refineSymWithIv ctx env lhs Interval{ .lo = la.lo, .hi = rb.hi - I128 1 }
-                refineSymWithIv ctx env rhs Interval{ .lo = la.lo + I128 1, .hi = rb.hi }
+                refineSymWithIv ctx env lhs Interval{ .lo = la.lo, .hi = s128Sub rb.hi s128_one }
+                refineSymWithIv ctx env rhs Interval{ .lo = s128Add la.lo s128_one, .hi = rb.hi }
             .le => do
                 refineSymWithIv ctx env lhs Interval{ .lo = la.lo, .hi = rb.hi }
                 refineSymWithIv ctx env rhs Interval{ .lo = la.lo, .hi = rb.hi }
             .gt => do
-                refineSymWithIv ctx env lhs Interval{ .lo = rb.lo + I128 1, .hi = la.hi }
-                refineSymWithIv ctx env rhs Interval{ .lo = rb.lo, .hi = la.hi - I128 1 }
+                refineSymWithIv ctx env lhs Interval{ .lo = s128Add rb.lo s128_one, .hi = la.hi }
+                refineSymWithIv ctx env rhs Interval{ .lo = rb.lo, .hi = s128Sub la.hi s128_one }
             .ge => do
                 refineSymWithIv ctx env lhs Interval{ .lo = rb.lo, .hi = la.hi }
                 refineSymWithIv ctx env rhs Interval{ .lo = rb.lo, .hi = la.hi }
@@ -638,22 +935,22 @@ private refineCmp = fun
                 refineSymWithIv ctx env lhs both
                 refineSymWithIv ctx env rhs both
             .ne => do
-                when rb.lo == rb.hi.
-                    if la.lo == rb.lo. refineSymWithIv ctx env lhs Interval{ .lo = la.lo + I128 1, .hi = la.hi }
-                    else when la.hi == rb.lo. refineSymWithIv ctx env lhs Interval{ .lo = la.lo, .hi = la.hi - I128 1 }
-                when la.lo == la.hi.
-                    if rb.lo == la.lo. refineSymWithIv ctx env rhs Interval{ .lo = rb.lo + I128 1, .hi = rb.hi }
-                    else when rb.hi == la.lo. refineSymWithIv ctx env rhs Interval{ .lo = rb.lo, .hi = rb.hi - I128 1 }
+                when s128Eq rb.lo rb.hi.
+                    if s128Eq la.lo rb.lo. refineSymWithIv ctx env lhs Interval{ .lo = s128Add la.lo s128_one, .hi = la.hi }
+                    else when s128Eq la.hi rb.lo. refineSymWithIv ctx env lhs Interval{ .lo = la.lo, .hi = s128Sub la.hi s128_one }
+                when s128Eq la.lo la.hi.
+                    if s128Eq rb.lo la.lo. refineSymWithIv ctx env rhs Interval{ .lo = s128Add rb.lo s128_one, .hi = rb.hi }
+                    else when s128Eq rb.hi la.lo. refineSymWithIv ctx env rhs Interval{ .lo = rb.lo, .hi = s128Sub rb.hi s128_one }
             _ => ()
 
     ;; Refine relational facts between symbolic/affine expressions
     when lookupInstAffine ctx lhs is val al, lookupInstAffine ctx rhs is val ar.
-        off = ar.offset - al.offset
+        off = s128Sub ar.offset al.offset
         match kind.
-            .lt => addRel env al.base ar.base (off - I128 1)
+            .lt => addRel env al.base ar.base (s128Sub off s128_one)
             .le => addRel env al.base ar.base off
-            .gt => addRel env ar.base al.base (-off - I128 1)
-            .ge => addRel env ar.base al.base (-off)
+            .gt => addRel env ar.base al.base (s128Sub (s128Neg off) s128_one)
+            .ge => addRel env ar.base al.base (s128Neg off)
             .eq => addEqRel env al.base ar.base off
             _ => ()
 
@@ -661,20 +958,20 @@ private refineCmp = fun
     when ctx.inst_diff[lhs.toUSize ()] is val df, df.non_wrapping.
         when lookupInstIv ctx env rhs is val rb.
             match kind.
-                .ge => addRel env df.rhs df.lhs (-rb.lo)
-                .gt => addRel env df.rhs df.lhs (-(rb.lo + I128 1))
+                .ge => addRel env df.rhs df.lhs (s128Neg rb.lo)
+                .gt => addRel env df.rhs df.lhs (s128Neg (s128Add rb.lo s128_one))
                 .le => addRel env df.lhs df.rhs rb.hi
-                .lt => addRel env df.lhs df.rhs (rb.hi - I128 1)
-                .eq => when rb.lo == rb.hi. addEqRel env df.lhs df.rhs rb.lo
+                .lt => addRel env df.lhs df.rhs (s128Sub rb.hi s128_one)
+                .eq => when s128Eq rb.lo rb.hi. addEqRel env df.lhs df.rhs rb.lo
                 _ => ()
     when ctx.inst_diff[rhs.toUSize ()] is val df, df.non_wrapping.
         when lookupInstIv ctx env lhs is val la.
             match kind.
-                .le => addRel env df.rhs df.lhs (-la.lo)
-                .lt => addRel env df.rhs df.lhs (-(la.lo + I128 1))
+                .le => addRel env df.rhs df.lhs (s128Neg la.lo)
+                .lt => addRel env df.rhs df.lhs (s128Neg (s128Add la.lo s128_one))
                 .ge => addRel env df.lhs df.rhs la.hi
-                .gt => addRel env df.lhs df.rhs (la.hi - I128 1)
-                .eq => when la.lo == la.hi. addEqRel env df.lhs df.rhs la.lo
+                .gt => addRel env df.lhs df.rhs (s128Sub la.hi s128_one)
+                .eq => when s128Eq la.lo la.hi. addEqRel env df.lhs df.rhs la.lo
                 _ => ()
 
 private refineEnvByCond = fun
@@ -724,96 +1021,124 @@ private refineEnvByCond = fun
                     refineEnvByCond ctx env b.rhs false (depth + 1)
         _ => ()
 
-private collectModifiedLocals = fun
-    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+private markModifiedRawLocal = fun
+    ctx: ptr $Rc (Ctx $Rm $Re $Rmod $Rb)
+    raw_lid: USize
+    int_mod: ptr $Rim slice Bool
+    sl_mod: ptr $Rsm slice Bool
+    bool_mod: ptr $Rbm slice Bool
+-> () with [/mem/Read Rc, /mem/Read Re, /mem/ReadWrite Rim, /mem/ReadWrite Rsm, /mem/ReadWrite Rbm].
+    ii = ctx.local_to_int[raw_lid]
+    when ii != 0xFFFFFFFF. int_mod[USize ii] <- true
+    si = ctx.local_to_sl[raw_lid]
+    when si != 0xFFFFFFFF. sl_mod[USize si] <- true
+    bi = ctx.local_to_bool[raw_lid]
+    when bi != 0xFFFFFFFF. bool_mod[USize bi] <- true
+
+private collectModifiedTrackedLocals = fun
+    ctx: ptr $Rc (Ctx $Rm $Re $Rmod $Rb)
     rid: mids/RegionId
-    modified: ptr $Rmod slice Bool
--> () with [/mem/Read Rb, /mem/Read Rm, /mem/ReadWrite Rmod].
+    int_mod: ptr $Rim slice Bool
+    sl_mod: ptr $Rsm slice Bool
+    bool_mod: ptr $Rbm slice Bool
+-> () with [
+    /mem/Read Rc
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/Read Re
+    /mem/ReadWrite Rim
+    /mem/ReadWrite Rsm
+    /mem/ReadWrite Rbm
+].
+    body = ctx.body
     insts = body.insts.slice ()
     rxs = body.getRegionInsts body.regions[rid.toUSize ()]
     i = local USize 0
     while i < rxs.len.
         match insts[rxs[i].toUSize ()].op.
-            .local_set ls => modified[ls.local_id.toUSize ()] <- true
-            .block b => collectModifiedLocals body b.body modified
-            .loop_expr l => collectModifiedLocals body l.body modified
+            .local_set ls => markModifiedRawLocal ctx (ls.local_id.toUSize ()) int_mod sl_mod bool_mod
+            .block b => collectModifiedTrackedLocals ctx b.body int_mod sl_mod bool_mod
+            .loop_expr l => collectModifiedTrackedLocals ctx l.body int_mod sl_mod bool_mod
             .if_expr ie => do
-                collectModifiedLocals body ie.then_region modified
-                when ie.else_region is val er. collectModifiedLocals body er modified
+                collectModifiedTrackedLocals ctx ie.then_region int_mod sl_mod bool_mod
+                when ie.else_region is val er. collectModifiedTrackedLocals ctx er int_mod sl_mod bool_mod
             .switch_int sw => do
                 cs = body.getSwitchCases sw.cases
                 ci = local USize 0
                 while ci < cs.len.
-                    collectModifiedLocals body cs[ci].body modified
+                    collectModifiedTrackedLocals ctx cs[ci].body int_mod sl_mod bool_mod
                     ci <- ci + 1
-                collectModifiedLocals body sw.default_region modified
+                collectModifiedTrackedLocals ctx sw.default_region int_mod sl_mod bool_mod
             .try_table tt => do
-                collectModifiedLocals body tt.body modified
+                collectModifiedTrackedLocals ctx tt.body int_mod sl_mod bool_mod
                 ccs = body.getCatchClauses tt.catches
                 ci = local USize 0
                 while ci < ccs.len.
                     lbl = body.labels[(minst/catchTargetLabel ccs[ci]).toUSize ()]
-                    when lbl.catch_payload_local is val l. modified[l.toUSize ()] <- true
-                    when lbl.catch_exn_local is val l. modified[l.toUSize ()] <- true
-                    when lbl.resume_cont_local is val l. modified[l.toUSize ()] <- true
+                    when lbl.catch_payload_local is val l. markModifiedRawLocal ctx (l.toUSize ()) int_mod sl_mod bool_mod
+                    when lbl.catch_exn_local is val l. markModifiedRawLocal ctx (l.toUSize ()) int_mod sl_mod bool_mod
+                    when lbl.resume_cont_local is val l. markModifiedRawLocal ctx (l.toUSize ()) int_mod sl_mod bool_mod
                     ci <- ci + 1
             _ => ()
         i <- i + 1
 
 private classifyLoopSteps = fun
-    m: ptr $Rmod (mmod/MirModule $Rm)
-    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    ctx: ptr $Rc (Ctx $Rm $Re $Rmod $Rb)
     rid: mids/RegionId
     steps: ptr $Rs slice StepKind
--> () with [/mem/Read Rmod, /mem/Read Rb, /mem/Read Rm, /mem/ReadWrite Rs].
+-> () with [/mem/Read Rc, /mem/Read Rb, /mem/Read Rm, /mem/Read Re, /mem/ReadWrite Rs].
+    body = ctx.body
     insts = body.insts.slice ()
     rxs = body.getRegionInsts body.regions[rid.toUSize ()]
     i = local USize 0
     while i < rxs.len.
         match insts[rxs[i].toUSize ()].op.
             .local_set ls => do
-                lid = ls.local_id.toUSize ()
-                cur_step = steps[lid]
-                when cur_step != .other.
-                    upd_step = local StepKind .other
-                    when typeIntSpec m body.locals[lid].ty is val sp.
+                ii = ctx.local_to_int[ls.local_id.toUSize ()]
+                when ii != 0xFFFFFFFF.
+                    idx = USize ii
+                    cur_step = steps[idx]
+                    when cur_step != .other.
+                        upd_step = local StepKind .other
+                        sp = ctx.int_specs[idx]
                         when insts[ls.val.toUSize ()].op is .binary b.
-                            ;; Only trapping/checked adds/subs guarantee monotonic non-wrap on every iteration
+                            ;; Only trapping/checked adds/subs guarantee monotonic non-wrap on every iteration.
                             is_add_mono = b.kind == .add_trap or b.kind == .add_checked
                             is_sub_mono = b.kind == .sub_trap or b.kind == .sub_checked
                             when is_add_mono or is_sub_mono.
                                 when insts[b.lhs.toUSize ()].op is .local_get lg, lg == ls.local_id.
                                     when insts[b.rhs.toUSize ()].op is .const_i64 rv.
-                                        cv = constToI128 rv sp
-                                        if cv > 0.
+                                        cv = constToS128 rv sp
+                                        if s128Gt cv s128_zero.
                                             upd_step <- if is_add_mono. .inc else .dec
-                                        else when cv < 0.
+                                        else when s128Lt cv s128_zero.
                                             upd_step <- if is_add_mono. .dec else .inc
-                    if cur_step == .none.
-                        steps[lid] <- upd_step
-                    else when cur_step != upd_step.
-                        steps[lid] <- .other
-            .block b => classifyLoopSteps m body b.body steps
-            .loop_expr l => classifyLoopSteps m body l.body steps
+                        if cur_step == .none.
+                            steps[idx] <- upd_step
+                        else when cur_step != upd_step.
+                            steps[idx] <- .other
+            .block b => classifyLoopSteps ctx b.body steps
+            .loop_expr l => classifyLoopSteps ctx l.body steps
             .if_expr ie => do
-                classifyLoopSteps m body ie.then_region steps
-                when ie.else_region is val er. classifyLoopSteps m body er steps
+                classifyLoopSteps ctx ie.then_region steps
+                when ie.else_region is val er. classifyLoopSteps ctx er steps
             .switch_int sw => do
                 cs = body.getSwitchCases sw.cases
                 ci = local USize 0
                 while ci < cs.len.
-                    classifyLoopSteps m body cs[ci].body steps
+                    classifyLoopSteps ctx cs[ci].body steps
                     ci <- ci + 1
-                classifyLoopSteps m body sw.default_region steps
-            .try_table tt => classifyLoopSteps m body tt.body steps
+                classifyLoopSteps ctx sw.default_region steps
+            .try_table tt => classifyLoopSteps ctx tt.body steps
             _ => ()
         i <- i + 1
 
-private collectLoopSliceLocals = fun
-    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+private collectLoopSliceSlots = fun
+    ctx: ptr $Rc (Ctx $Rm $Re $Rmod $Rb)
     rid: mids/RegionId
-    out: ptr $Ro (/mem/ArrayList $Re USize)
+    out: ptr $Ro (/mem/ArrayList Re USize)
 -> () with [
+    /mem/Read Rc
     /mem/Read Rb
     /mem/Read Rm
     /mem/ReadWrite Ro
@@ -821,34 +1146,37 @@ private collectLoopSliceLocals = fun
     /mem/Alloc Re
     /ctrl/Err
 ].
+    body = ctx.body
     insts = body.insts.slice ()
     rxs = body.getRegionInsts body.regions[rid.toUSize ()]
     i = local USize 0
     while i < rxs.len.
         match insts[rxs[i].toUSize ()].op.
             .slice_len s => when insts[s.toUSize ()].op is .local_get lid.
-                uid = lid.toUSize ()
-                seen = local false
-                k = local USize 0
-                while k < out.len ().
-                    when out[k] == uid.
-                        seen <- true
-                        break
-                    k <- k + 1
-                when not seen and out.len () < 8. out.append uid
-            .block b => collectLoopSliceLocals body b.body out
-            .loop_expr l => collectLoopSliceLocals body l.body out
+                si_u32 = ctx.local_to_sl[lid.toUSize ()]
+                when si_u32 != 0xFFFFFFFF.
+                    uid = USize si_u32
+                    seen = local false
+                    k = local USize 0
+                    while k < out.len ().
+                        when out[k] == uid.
+                            seen <- true
+                            break
+                        k <- k + 1
+                    when not seen and out.len () < 8. out.append uid
+            .block b => collectLoopSliceSlots ctx b.body out
+            .loop_expr l => collectLoopSliceSlots ctx l.body out
             .if_expr ie => do
-                collectLoopSliceLocals body ie.then_region out
-                when ie.else_region is val er. collectLoopSliceLocals body er out
+                collectLoopSliceSlots ctx ie.then_region out
+                when ie.else_region is val er. collectLoopSliceSlots ctx er out
             .switch_int sw => do
                 cs = body.getSwitchCases sw.cases
                 ci = local USize 0
                 while ci < cs.len.
-                    collectLoopSliceLocals body cs[ci].body out
+                    collectLoopSliceSlots ctx cs[ci].body out
                     ci <- ci + 1
-                collectLoopSliceLocals body sw.default_region out
-            .try_table tt => collectLoopSliceLocals body tt.body out
+                collectLoopSliceSlots ctx sw.default_region out
+            .try_table tt => collectLoopSliceSlots ctx tt.body out
             _ => ()
         i <- i + 1
 
@@ -880,30 +1208,40 @@ private canAddNoOverflow = fun
     /mem/Read Re
 ].
     when la is val a, rb is val b.
-        sum_iv = Interval{ .lo = a.lo + b.lo, .hi = a.hi + b.hi }
+        sum_iv = Interval{ .lo = s128Add a.lo b.lo, .hi = s128Add a.hi b.hi }
         when ivFitsSpec sum_iv sp. return true
 
     ;; Relational unsigned non-overflow: if `lhs <= other - k` where `other` fits in `sp.max` and `0 <= rhs <= k`,
     ;; then `lhs + rhs <= other <= sp.max` cannot overflow.
     when not sp.signed.
-        when rb is val b, b.lo >= 0, b.hi > 0, lookupInstAffine ctx lhs is val al.
+        when
+            rb is val b
+            s128Ge b.lo s128_zero
+            s128Gt b.hi s128_zero
+            lookupInstAffine ctx lhs is val al
+        .
             rs = env.rels.slice ()
             i = local USize 0
             while i < rs.len.
                 f = rs[i]
                 when symEql f.lhs al.base.
-                    when symUpperCap ctx.m ctx.body f.rhs is val rcap, rcap.max <= sp.max.
-                        when al.offset + f.delta + b.hi <= 0.
+                    when symUpperCap ctx f.rhs is val rcap, s128Le rcap.max sp.max.
+                        when s128Le (s128Add (s128Add al.offset f.delta) b.hi) s128_zero.
                             return true
                 i <- i + 1
-        when la is val a, a.lo >= 0, a.hi > 0, lookupInstAffine ctx rhs is val ar.
+        when
+            la is val a
+            s128Ge a.lo s128_zero
+            s128Gt a.hi s128_zero
+            lookupInstAffine ctx rhs is val ar
+        .
             rs = env.rels.slice ()
             i = local USize 0
             while i < rs.len.
                 f = rs[i]
                 when symEql f.lhs ar.base.
-                    when symUpperCap ctx.m ctx.body f.rhs is val rcap, rcap.max <= sp.max.
-                        when ar.offset + f.delta + a.hi <= 0.
+                    when symUpperCap ctx f.rhs is val rcap, s128Le rcap.max sp.max.
+                        when s128Le (s128Add (s128Add ar.offset f.delta) a.hi) s128_zero.
                             return true
                 i <- i + 1
     false
@@ -918,17 +1256,18 @@ private canSubNoOverflow = fun
     rb: opt Interval
 -> Bool with [/mem/Read Rc, /mem/Read Re2, /mem/Read Re].
     when la is val a, rb is val b.
-        diff_iv = Interval{ .lo = a.lo - b.hi, .hi = a.hi - b.lo }
+        diff_iv = Interval{ .lo = s128Sub a.lo b.hi, .hi = s128Sub a.hi b.lo }
         when ivFitsSpec diff_iv sp. return true
 
     ;; Relational difference-bound proof: if `-d_rl <= lhs - rhs <= d_lr` fits in `sp`, subtraction cannot overflow.
     when lookupInstAffine ctx lhs is val al, lookupInstAffine ctx rhs is val ar.
         when queryAffineMaxDiff env ar al is val d_rl, queryAffineMaxDiff env al ar is val d_lr.
-            when -d_rl <= d_lr and ivFitsSpec Interval{ .lo = -d_rl, .hi = d_lr } sp.
+            neg_rl = s128Neg d_rl
+            when s128Le neg_rl d_lr and ivFitsSpec Interval{ .lo = neg_rl, .hi = d_lr } sp.
                 return true
         ;; Relational unsigned non-underflow: if `rhs <= lhs`, then `0 <= lhs - rhs <= lhs <= sp.max`.
         when not sp.signed.
-            when queryAffineMaxDiff env ar al is val d, d <= 0.
+            when queryAffineMaxDiff env ar al is val d, s128Le d s128_zero.
                 return true
     false
 
@@ -961,58 +1300,83 @@ private evalAndRewriteInst = fun
     match inst.op.
         .const_i64 v => do
             when typeIntSpec ctx.m inst.ty is val sp.
-                cv = constToI128 v sp
+                cv = constToS128 v sp
                 ctx.inst_iv[idx] <- Interval{ .lo = cv, .hi = cv }
 
         .local_get lid => do
             li = lid.toUSize ()
-            ctx.inst_iv[idx] <- env.local_iv[li]
-            ctx.inst_sym[idx] <- SymKey{ .kind = .local_val, .id = lid.raw (), .ver = env.local_ver[li] }
-            ctx.inst_bool_fact[idx] <- env.local_bool_fact[li]
+            ii = ctx.local_to_int[li]
+            when ii != 0xFFFFFFFF.
+                iidx = USize ii
+                ctx.inst_iv[idx] <- env.local_iv[iidx]
+                ctx.inst_sym[idx] <- SymKey{ .kind = .local_val, .id = ii, .ver = env.local_int_ver[iidx] }
+            bi = ctx.local_to_bool[li]
+            when bi != 0xFFFFFFFF.
+                ctx.inst_bool_fact[idx] <- env.local_bool_fact[USize bi]
 
         .local_set ls => do
             li = ls.local_id.toUSize ()
-            rhs_iv = lookupInstIv ctx env ls.val
-            rhs_aff = lookupInstAffine ctx ls.val
-            rhs_sl_iv : opt Interval = match ctx.body.insts[ls.val.toUSize ()].op.
-                .local_get src_lid => env.slice_len_iv[src_lid.toUSize ()]
-                .make_slice ms => lookupInstIv ctx env ms.len
-                _ => sliceLenTypeInterval ctx.m ctx.body.locals[li].ty
-            rhs_sl_sym : opt SymKey = match ctx.body.insts[ls.val.toUSize ()].op.
-                .local_get src_lid => SymKey{ .kind = .slice_len_local, .id = src_lid.raw (), .ver = env.local_ver[src_lid.toUSize ()] }
-                .make_slice ms => match lookupInstAffine ctx ms.len.
-                    val a => if a.offset == 0. a.base else null
-                    null => null
-                _ => null
+            ii = ctx.local_to_int[li]
+            when ii != 0xFFFFFFFF.
+                iidx = USize ii
+                rhs_iv = lookupInstIv ctx env ls.val
+                rhs_aff = lookupInstAffine ctx ls.val
+                nv = nextVer ctx
+                env.local_int_ver[iidx] <- nv
+                decl_iv = ctx.int_decl_iv[iidx]
+                env.local_iv[iidx] <- optIvIntersect decl_iv rhs_iv
+                new_sym = SymKey{ .kind = .local_val, .id = ii, .ver = nv }
+                when rhs_aff is val ra.
+                    addEqRel env new_sym ra.base ra.offset
 
-            nv = nextVer ctx
-            env.local_ver[li] <- nv
-            decl_iv = symLocalBounds ctx.m ctx.body li
-            env.local_iv[li] <- optIvIntersect decl_iv rhs_iv
-            env.slice_len_iv[li] <- rhs_sl_iv
-            env.local_bool_fact[li] <- if (ctx.m.getType ctx.body.locals[li].ty).kind is .bool_ty.
-                match ctx.body.insts[ls.val.toUSize ()].op.
+            si = ctx.local_to_sl[li]
+            when si != 0xFFFFFFFF.
+                sidx = USize si
+                rhs_sl_iv : opt Interval = match ctx.body.insts[ls.val.toUSize ()].op.
+                    .local_get src_lid => do
+                        src_si = ctx.local_to_sl[src_lid.toUSize ()]
+                        if src_si != 0xFFFFFFFF. env.slice_len_iv[USize src_si] else ctx.sl_decl_iv[sidx]
+                    .make_slice ms => lookupInstIv ctx env ms.len
+                    _ => ctx.sl_decl_iv[sidx]
+                rhs_sl_sym : opt SymKey = match ctx.body.insts[ls.val.toUSize ()].op.
+                    .local_get src_lid => do
+                        src_si = ctx.local_to_sl[src_lid.toUSize ()]
+                        if src_si != 0xFFFFFFFF.
+                            SymKey{ .kind = .slice_len_local, .id = src_si, .ver = env.local_sl_ver[USize src_si] }
+                        else null
+                    .make_slice ms => match lookupInstAffine ctx ms.len.
+                        val a => if s128Eq a.offset s128_zero. a.base else null
+                        null => null
+                    _ => null
+                nv = nextVer ctx
+                env.local_sl_ver[sidx] <- nv
+                env.slice_len_iv[sidx] <- rhs_sl_iv
+                when rhs_sl_sym is val rsl.
+                    new_sl_sym = SymKey{ .kind = .slice_len_local, .id = si, .ver = nv }
+                    addEqRel env new_sl_sym rsl s128_zero
+
+            bi = ctx.local_to_bool[li]
+            when bi != 0xFFFFFFFF.
+                bidx = USize bi
+                env.local_bool_ver[bidx] <- nextVer ctx
+                env.local_bool_fact[bidx] <- match ctx.body.insts[ls.val.toUSize ()].op.
                     .const_bool b => .const_val b
                     _ => .inst ls.val
-            else
-                .none
-
-            new_sym = SymKey{ .kind = .local_val, .id = ls.local_id.raw (), .ver = nv }
-            when rhs_aff is val ra.
-                addEqRel env new_sym ra.base ra.offset
-            when rhs_sl_sym is val rsl.
-                new_sl_sym = SymKey{ .kind = .slice_len_local, .id = ls.local_id.raw (), .ver = nv }
-                addEqRel env new_sl_sym rsl (I128 0)
 
         .slice_len s => do
             sp_opt = typeIntSpec ctx.m inst.ty
             base_iv : opt Interval = match sp_opt. val sp => specInterval sp; null => null
             match ctx.body.insts[s.toUSize ()].op.
                 .local_get lid => do
-                    li = lid.toUSize ()
-                    sym = SymKey{ .kind = .slice_len_local, .id = lid.raw (), .ver = env.local_ver[li] }
-                    ctx.inst_sym[idx] <- sym
-                    ctx.inst_iv[idx] <- optIvIntersect base_iv env.slice_len_iv[li]
+                    si = ctx.local_to_sl[lid.toUSize ()]
+                    if si != 0xFFFFFFFF.
+                        sidx = USize si
+                        sym = SymKey{ .kind = .slice_len_local, .id = si, .ver = env.local_sl_ver[sidx] }
+                        ctx.inst_sym[idx] <- sym
+                        ctx.inst_iv[idx] <- optIvIntersect base_iv env.slice_len_iv[sidx]
+                    else
+                        ctx.inst_iv[idx] <- base_iv
+                        ctx.inst_sym[idx] <- SymKey{ .kind = .inst, .id = iid.raw (), .ver = 0 }
                 .make_slice ms => do
                     ctx.inst_iv[idx] <- optIvIntersect base_iv (lookupInstIv ctx env ms.len)
                     ctx.inst_aff[idx] <- lookupInstAffine ctx ms.len
@@ -1028,7 +1392,7 @@ private evalAndRewriteInst = fun
                 match u.kind.
                     .neg_trap | .neg_checked => do
                         when op_iv is val a.
-                            neg_iv = Interval{ .lo = -a.hi, .hi = -a.lo }
+                            neg_iv = Interval{ .lo = s128Neg a.hi, .hi = s128Neg a.lo }
                             if ivFitsSpec neg_iv sp.
                                 when apply_rewrites.
                                     ins = ctx.body.insts.slice ()
@@ -1040,10 +1404,10 @@ private evalAndRewriteInst = fun
                         when ctx.inst_iv[idx] == null. ctx.inst_iv[idx] <- t_iv
                     .neg_wrap => do
                         when op_iv is val a.
-                            neg_iv = Interval{ .lo = -a.hi, .hi = -a.lo }
+                            neg_iv = Interval{ .lo = s128Neg a.hi, .hi = s128Neg a.lo }
                             ctx.inst_iv[idx] <- if ivFitsSpec neg_iv sp. neg_iv else t_iv
                         when ctx.inst_iv[idx] == null. ctx.inst_iv[idx] <- t_iv
-                    .clz | .ctz | .popcnt => ctx.inst_iv[idx] <- Interval{ .lo = I128 0, .hi = I128 sp.bits }
+                    .clz | .ctz | .popcnt => ctx.inst_iv[idx] <- Interval{ .lo = s128_zero, .hi = s128FromU64 (U64 sp.bits) }
                     _ => ctx.inst_iv[idx] <- t_iv
                 ctx.inst_sym[idx] <- SymKey{ .kind = .inst, .id = iid.raw (), .ver = 0 }
 
@@ -1069,25 +1433,26 @@ private evalAndRewriteInst = fun
                             ins[idx].op <- .binary minst/BinaryData{ .kind = .add_wrap, .lhs = b.lhs, .rhs = b.rhs }
                             ctx.changed <- true
                         when la is val a, rb is val c.
-                            res_iv <- ivIntersect Interval{ .lo = a.lo + c.lo, .hi = a.hi + c.hi } t_iv
-                        ;; Propagate affine offset `x + const` (trapping/checked add never wraps)
-                        if rb is val c, c.lo == c.hi, lookupInstAffine ctx b.lhs is val al.
-                            ctx.inst_aff[idx] <- AffineExpr{ .base = al.base, .offset = al.offset + c.lo }
-                        else when la is val a, a.lo == a.hi, lookupInstAffine ctx b.rhs is val ar.
-                            ctx.inst_aff[idx] <- AffineExpr{ .base = ar.base, .offset = ar.offset + a.lo }
+                            res_iv <- ivIntersect Interval{ .lo = s128Add a.lo c.lo, .hi = s128Add a.hi c.hi } t_iv
+                        ;; Propagate affine offset `x + const` (trapping/checked add never wraps).
+                        if rb is val c, s128Eq c.lo c.hi, lookupInstAffine ctx b.lhs is val al.
+                            ctx.inst_aff[idx] <- AffineExpr{ .base = al.base, .offset = s128Add al.offset c.lo }
+                        else when la is val a, s128Eq a.lo a.hi, lookupInstAffine ctx b.rhs is val ar.
+                            ctx.inst_aff[idx] <- AffineExpr{ .base = ar.base, .offset = s128Add ar.offset a.lo }
                     .add_wrap => do
                         no_wrap = canAddNoOverflow ctx env sp b.lhs b.rhs la rb
                         when no_wrap.
                             when la is val a, rb is val c.
-                                res_iv <- ivIntersect Interval{ .lo = a.lo + c.lo, .hi = a.hi + c.hi } t_iv
-                            if rb is val c, c.lo == c.hi, lookupInstAffine ctx b.lhs is val al.
-                                ctx.inst_aff[idx] <- AffineExpr{ .base = al.base, .offset = al.offset + c.lo }
-                            else when la is val a, a.lo == a.hi, lookupInstAffine ctx b.rhs is val ar.
-                                ctx.inst_aff[idx] <- AffineExpr{ .base = ar.base, .offset = ar.offset + a.lo }
+                                res_iv <- ivIntersect Interval{ .lo = s128Add a.lo c.lo, .hi = s128Add a.hi c.hi } t_iv
+                            if rb is val c, s128Eq c.lo c.hi, lookupInstAffine ctx b.lhs is val al.
+                                ctx.inst_aff[idx] <- AffineExpr{ .base = al.base, .offset = s128Add al.offset c.lo }
+                            else when la is val a, s128Eq a.lo a.hi, lookupInstAffine ctx b.rhs is val ar.
+                                ctx.inst_aff[idx] <- AffineExpr{ .base = ar.base, .offset = s128Add ar.offset a.lo }
                     .add_sat => when la is val a, rb is val c.
-                        lo_c = if a.lo + c.lo < sp.min. sp.min else if a.lo + c.lo > sp.max. sp.max else a.lo + c.lo
-                        hi_c = if a.hi + c.hi < sp.min. sp.min else if a.hi + c.hi > sp.max. sp.max else a.hi + c.hi
-                        res_iv <- Interval{ .lo = lo_c, .hi = hi_c }
+                        res_iv <- Interval{
+                            .lo = s128Clamp (s128Add a.lo c.lo) sp.min sp.max
+                            .hi = s128Clamp (s128Add a.hi c.hi) sp.min sp.max
+                        }
                     .sub_trap | .sub_checked => do
                         safe = canSubNoOverflow ctx env sp b.lhs b.rhs la rb
                         when safe and apply_rewrites.
@@ -1095,54 +1460,55 @@ private evalAndRewriteInst = fun
                             ins[idx].op <- .binary minst/BinaryData{ .kind = .sub_wrap, .lhs = b.lhs, .rhs = b.rhs }
                             ctx.changed <- true
                         when la is val a, rb is val c.
-                            res_iv <- ivIntersect Interval{ .lo = a.lo - c.hi, .hi = a.hi - c.lo } t_iv
-                        when rb is val c, c.lo == c.hi, lookupInstAffine ctx b.lhs is val al.
-                            ctx.inst_aff[idx] <- AffineExpr{ .base = al.base, .offset = al.offset - c.lo }
+                            res_iv <- ivIntersect Interval{ .lo = s128Sub a.lo c.hi, .hi = s128Sub a.hi c.lo } t_iv
+                        when rb is val c, s128Eq c.lo c.hi, lookupInstAffine ctx b.lhs is val al.
+                            ctx.inst_aff[idx] <- AffineExpr{ .base = al.base, .offset = s128Sub al.offset c.lo }
                         when
                             lookupInstAffine ctx b.lhs is val al
                             lookupInstAffine ctx b.rhs is val ar
                         .
-                            lo_r = match queryAffineMaxDiff env ar al. val d => -d; null => sp.min
+                            lo_r = match queryAffineMaxDiff env ar al. val d => s128Neg d; null => sp.min
                             hi_r = match queryAffineMaxDiff env al ar. val d => d; null => sp.max
-                            when lo_r <= hi_r.
+                            when s128Le lo_r hi_r.
                                 res_iv <- optIvIntersect res_iv (ivIntersect Interval{ .lo = lo_r, .hi = hi_r } t_iv)
-                            when al.offset == 0 and ar.offset == 0.
+                            when s128Eq al.offset s128_zero and s128Eq ar.offset s128_zero.
                                 ctx.inst_diff[idx] <- DiffExpr{ .lhs = al.base, .rhs = ar.base, .non_wrapping = true }
                     .sub_wrap => do
                         no_wrap = canSubNoOverflow ctx env sp b.lhs b.rhs la rb
                         when no_wrap.
                             when la is val a, rb is val c.
-                                res_iv <- ivIntersect Interval{ .lo = a.lo - c.hi, .hi = a.hi - c.lo } t_iv
-                            when rb is val c, c.lo == c.hi, lookupInstAffine ctx b.lhs is val al.
-                                ctx.inst_aff[idx] <- AffineExpr{ .base = al.base, .offset = al.offset - c.lo }
+                                res_iv <- ivIntersect Interval{ .lo = s128Sub a.lo c.hi, .hi = s128Sub a.hi c.lo } t_iv
+                            when
+                                rb is val c
+                                s128Eq c.lo c.hi
+                                lookupInstAffine ctx b.lhs is val al
+                            .
+                                ctx.inst_aff[idx] <- AffineExpr{ .base = al.base, .offset = s128Sub al.offset c.lo }
                             when
                                 lookupInstAffine ctx b.lhs is val al
                                 lookupInstAffine ctx b.rhs is val ar
                             .
-                                lo_r = match queryAffineMaxDiff env ar al. val d => -d; null => sp.min
+                                lo_r = match queryAffineMaxDiff env ar al. val d => s128Neg d; null => sp.min
                                 hi_r = match queryAffineMaxDiff env al ar. val d => d; null => sp.max
-                                when lo_r <= hi_r.
+                                when s128Le lo_r hi_r.
                                     res_iv <- optIvIntersect res_iv (ivIntersect Interval{ .lo = lo_r, .hi = hi_r } t_iv)
-                                when al.offset == 0 and ar.offset == 0.
+                                when s128Eq al.offset s128_zero and s128Eq ar.offset s128_zero.
                                     ctx.inst_diff[idx] <- DiffExpr{ .lhs = al.base, .rhs = ar.base, .non_wrapping = true }
                     .sub_sat => when la is val a, rb is val c.
-                        lo_c = if a.lo - c.hi < sp.min. sp.min else if a.lo - c.hi > sp.max. sp.max else a.lo - c.hi
-                        hi_c = if a.hi - c.lo < sp.min. sp.min else if a.hi - c.lo > sp.max. sp.max else a.hi - c.lo
-                        res_iv <- Interval{ .lo = lo_c, .hi = hi_c }
+                        res_iv <- Interval{
+                            .lo = s128Clamp (s128Sub a.lo c.hi) sp.min sp.max
+                            .hi = s128Clamp (s128Sub a.hi c.lo) sp.min sp.max
+                        }
                     .mul_trap | .mul_checked | .mul_wrap => when la is val a, rb is val c.
                         when
-                            mulSafeI128 a.lo c.lo is val p1
-                            mulSafeI128 a.lo c.hi is val p2
-                            mulSafeI128 a.hi c.lo is val p3
-                            mulSafeI128 a.hi c.hi is val p4
+                            mulSafeS128 a.lo c.lo is val p1
+                            mulSafeS128 a.lo c.hi is val p2
+                            mulSafeS128 a.hi c.lo is val p3
+                            mulSafeS128 a.hi c.hi is val p4
                         .
-                            lo12 = if p1 < p2. p1 else p2
-                            lo34 = if p3 < p4. p3 else p4
-                            hi12 = if p1 > p2. p1 else p2
-                            hi34 = if p3 > p4. p3 else p4
                             prod_iv = Interval{
-                                .lo = if lo12 < lo34. lo12 else lo34
-                                .hi = if hi12 > hi34. hi12 else hi34
+                                .lo = s128Min (s128Min p1 p2) (s128Min p3 p4)
+                                .hi = s128Max (s128Max p1 p2) (s128Max p3 p4)
                             }
                             if ivFitsSpec prod_iv sp.
                                 res_iv <- prod_iv
@@ -1156,71 +1522,67 @@ private evalAndRewriteInst = fun
                             else when b.kind != .mul_wrap.
                                 res_iv <- ivIntersect prod_iv t_iv
                     .div_trap | .div_checked => when la is val a, rb is val c.
-                        when c.lo > 0.
-                            q1 = a.lo / c.hi
-                            q2 = a.lo / c.lo
-                            q3 = a.hi / c.hi
-                            q4 = a.hi / c.lo
-                            lo12 = if q1 < q2. q1 else q2
-                            lo34 = if q3 < q4. q3 else q4
-                            hi12 = if q1 > q2. q1 else q2
-                            hi34 = if q3 > q4. q3 else q4
+                        when s128Gt c.lo s128_zero.
+                            alo = s128ToI128 a.lo
+                            ahi = s128ToI128 a.hi
+                            clo = s128ToI128 c.lo
+                            chi = s128ToI128 c.hi
+                            q1 = s128FromI128 (alo / chi)
+                            q2 = s128FromI128 (alo / clo)
+                            q3 = s128FromI128 (ahi / chi)
+                            q4 = s128FromI128 (ahi / clo)
                             res_iv <- ivIntersect Interval{
-                                .lo = if lo12 < lo34. lo12 else lo34
-                                .hi = if hi12 > hi34. hi12 else hi34
+                                .lo = s128Min (s128Min q1 q2) (s128Min q3 q4)
+                                .hi = s128Max (s128Max q1 q2) (s128Max q3 q4)
                             } t_iv
                     .rem_trap | .rem_checked => when la is val a, rb is val c.
-                        when a.lo >= 0 and c.lo > 0.
-                            hi_r = if a.hi < c.hi - I128 1. a.hi else c.hi - I128 1
-                            res_iv <- Interval{ .lo = I128 0, .hi = if hi_r >= 0. hi_r else I128 0 }
-                            ;; `a % b < b` for non-negative `a` and positive `b`
-                            when lookupInstAffine ctx b.rhs is val ar, ar.offset == 0.
+                        when s128Ge a.lo s128_zero and s128Gt c.lo s128_zero.
+                            c_m1 = s128Sub c.hi s128_one
+                            hi_r = s128Min a.hi c_m1
+                            res_iv <- Interval{ .lo = s128_zero, .hi = s128Max hi_r s128_zero }
+                            ;; `a % b < b` for non-negative `a` and positive `b`.
+                            when lookupInstAffine ctx b.rhs is val ar, s128Eq ar.offset s128_zero.
                                 my_sym = SymKey{ .kind = .inst, .id = iid.raw (), .ver = 0 }
-                                addRel env my_sym ar.base (I128 -1)
+                                addRel env my_sym ar.base s128_neg_one
                     .bit_and => when la is val a, rb is val c.
-                        if a.lo >= 0 and c.lo >= 0.
-                            hi_b = if a.hi < c.hi. a.hi else c.hi
-                            res_iv <- Interval{ .lo = I128 0, .hi = hi_b }
-                        else if c.lo >= 0.
-                            res_iv <- Interval{ .lo = I128 0, .hi = c.hi }
-                        else when a.lo >= 0.
-                            res_iv <- Interval{ .lo = I128 0, .hi = a.hi }
+                        if s128Ge a.lo s128_zero and s128Ge c.lo s128_zero.
+                            res_iv <- Interval{ .lo = s128_zero, .hi = s128Min a.hi c.hi }
+                        else if s128Ge c.lo s128_zero.
+                            res_iv <- Interval{ .lo = s128_zero, .hi = c.hi }
+                        else when s128Ge a.lo s128_zero.
+                            res_iv <- Interval{ .lo = s128_zero, .hi = a.hi }
                     .bit_or => when la is val a, rb is val c.
-                        when a.lo >= 0 and c.lo >= 0.
-                            lo_b = if a.lo > c.lo. a.lo else c.lo
-                            hi_b = nextPow2Minus1 (a.hi bor c.hi)
+                        when s128Ge a.lo s128_zero and s128Ge c.lo s128_zero.
+                            lo_b = s128Max a.lo c.lo
+                            hi_b = nextPow2Minus1 (s128Bor a.hi c.hi)
                             res_iv <- ivIntersect Interval{ .lo = lo_b, .hi = hi_b } t_iv
                     .min => when la is val a, rb is val c.
-                        res_iv <- Interval{
-                            .lo = if a.lo < c.lo. a.lo else c.lo
-                            .hi = if a.hi < c.hi. a.hi else c.hi
-                        }
+                        res_iv <- Interval{ .lo = s128Min a.lo c.lo, .hi = s128Min a.hi c.hi }
                     .max => when la is val a, rb is val c.
-                        res_iv <- Interval{
-                            .lo = if a.lo > c.lo. a.lo else c.lo
-                            .hi = if a.hi > c.hi. a.hi else c.hi
-                        }
+                        res_iv <- Interval{ .lo = s128Max a.lo c.lo, .hi = s128Max a.hi c.hi }
                     .shr_trap | .shr_checked | .shr_wrap => do
-                        when rb is val c, c.lo >= 0 and c.hi < I128 sp.bits.
+                        bits_s = s128FromU64 (U64 sp.bits)
+                        when rb is val c, s128Ge c.lo s128_zero and s128Lt c.hi bits_s.
                             when (b.kind == .shr_trap or b.kind == .shr_checked) and apply_rewrites.
                                 ins = ctx.body.insts.slice ()
                                 ins[idx].op <- .binary minst/BinaryData{ .kind = .shr_wrap, .lhs = b.lhs, .rhs = b.rhs }
                                 ctx.changed <- true
-                            when la is val a, a.lo >= 0.
-                                sh_lo = /instr/castWrap U32 c.lo
-                                sh_hi = /instr/castWrap U32 c.hi
-                                res_iv <- Interval{ .lo = a.lo bshr sh_hi, .hi = a.hi bshr sh_lo }
+                            when la is val a, s128Ge a.lo s128_zero.
+                                sh_lo = /instr/castWrap U32 c.lo.lo
+                                sh_hi = /instr/castWrap U32 c.hi.lo
+                                res_iv <- Interval{ .lo = s128Shr a.lo sh_hi, .hi = s128Shr a.hi sh_lo }
                     .shl_trap | .shl_checked | .shl_wrap => do
-                        when rb is val c, c.lo >= 0 and c.hi < I128 sp.bits.
+                        bits_s = s128FromU64 (U64 sp.bits)
+                        when rb is val c, s128Ge c.lo s128_zero and s128Lt c.hi bits_s.
                             when (b.kind == .shl_trap or b.kind == .shl_checked) and apply_rewrites.
                                 ins = ctx.body.insts.slice ()
                                 ins[idx].op <- .binary minst/BinaryData{ .kind = .shl_wrap, .lhs = b.lhs, .rhs = b.rhs }
                                 ctx.changed <- true
-                            when la is val a, a.lo >= 0.
-                                sh_lo = /instr/castWrap U32 c.lo
-                                sh_hi = /instr/castWrap U32 c.hi
-                                when a.hi <= sp.max bshr sh_hi.
-                                    res_iv <- Interval{ .lo = a.lo bshl sh_lo, .hi = a.hi bshl sh_hi }
+                            when la is val a, s128Ge a.lo s128_zero.
+                                sh_lo = /instr/castWrap U32 c.lo.lo
+                                sh_hi = /instr/castWrap U32 c.hi.lo
+                                when s128Le a.hi (s128Shr sp.max sh_hi).
+                                    res_iv <- Interval{ .lo = s128Shl a.lo sh_lo, .hi = s128Shl a.hi sh_hi }
                     _ => ()
 
                 ctx.inst_iv[idx] <- res_iv orelse t_iv
@@ -1256,9 +1618,10 @@ private evalAndRewriteInst = fun
                             ctx.inst_iv[idx] <- optIvIntersect dst_iv src_iv
                     .int_cast_sat => do
                         if src_iv is val siv.
-                            lo_c = if siv.lo < dst_sp.min. dst_sp.min else if siv.lo > dst_sp.max. dst_sp.max else siv.lo
-                            hi_c = if siv.hi < dst_sp.min. dst_sp.min else if siv.hi > dst_sp.max. dst_sp.max else siv.hi
-                            ctx.inst_iv[idx] <- Interval{ .lo = lo_c, .hi = hi_c }
+                            ctx.inst_iv[idx] <- Interval{
+                                .lo = s128Clamp siv.lo dst_sp.min dst_sp.max
+                                .hi = s128Clamp siv.hi dst_sp.min dst_sp.max
+                            }
                         else
                             ctx.inst_iv[idx] <- dst_iv
                     _ => ctx.inst_iv[idx] <- dst_iv
@@ -1275,46 +1638,48 @@ private evalAndRewriteInst = fun
                 base = specInterval sp
                 f = ctx.m.getFuncPtr cd.func
                 ctx.inst_iv[idx] <- match f.ret_range_bounds.
-                    val rb => ivIntersect base Interval{ .lo = rb.lo, .hi = rb.hi }
+                    val rb => ivIntersect base Interval{ .lo = s128FromI128 rb.lo, .hi = s128FromI128 rb.hi }
                     null => base
                 ctx.inst_sym[idx] <- SymKey{ .kind = .inst, .id = iid.raw (), .ver = 0 }
 
         .if_expr ie => do
-            then_env = local env.clone ()
-            defer then_env.deinit ()
             else_env = local env.clone ()
             defer else_env.deinit ()
-            refineEnvByCond ctx @then_env ie.cond true 0
+            refineEnvByCond ctx env ie.cond true 0
             refineEnvByCond ctx @else_env ie.cond false 0
 
-            analyzeRegion Re ctx @then_env ie.then_region apply_rewrites
+            analyzeRegion Re ctx env ie.then_region apply_rewrites
             when ie.else_region is val er.
                 analyzeRegion Re ctx @else_env er apply_rewrites
 
-            joined = local joinEnv Re @then_env @else_env @ctx.ver_ctr
-            defer joined.deinit ()
+            ;; Snapshot then-branch bool facts before in-place join when both paths survive.
+            n_bool = env.local_bool_fact.len ()
+            saved_then_bf = local (/mem/ArrayList Re BoolFact).empty
+            defer saved_then_bf.deinit ()
+            both_alive = not env.dead and not else_env.dead
+            when both_alive and n_bool > 0.
+                saved_then_bf.appendSlice (env.local_bool_fact.slice ())
+
+            joinEnvInto env @else_env @ctx.ver_ctr
 
             ;; Recover short-circuit boolean provenance (`a or b`, `a and b`) across `if` joins.
-            when not then_env.dead and not else_env.dead.
-                nl_b = ctx.body.locals.len ()
+            when both_alive and n_bool > 0.
+                tbf = saved_then_bf.slice ()
+                ebf = else_env.local_bool_fact.slice ()
+                dbf = env.local_bool_fact.slice ()
                 bi = local USize 0
-                while bi < nl_b.
-                    when (ctx.m.getType ctx.body.locals[bi].ty).kind is .bool_ty.
-                        tb = then_env.local_bool_fact[bi]
-                        eb = else_env.local_bool_fact[bi]
-                        match tb.
-                            .const_val tv => when tv.
-                                match eb.
-                                    .inst e_id => joined.local_bool_fact[bi] <- .or_false (ie.cond, e_id)
-                                    .const_val ev => when not ev. joined.local_bool_fact[bi] <- .inst ie.cond
-                                    _ => ()
-                            .inst t_id => match eb.
-                                .const_val ev => when not ev. joined.local_bool_fact[bi] <- .and_true (ie.cond, t_id)
+                while bi < n_bool.
+                    match tbf[bi].
+                        .const_val tv => when tv.
+                            match ebf[bi].
+                                .inst e_id => dbf[bi] <- .or_false (ie.cond, e_id)
+                                .const_val ev => when not ev. dbf[bi] <- .inst ie.cond
                                 _ => ()
+                        .inst t_id => match ebf[bi].
+                            .const_val ev => when not ev. dbf[bi] <- .and_true (ie.cond, t_id)
                             _ => ()
+                        _ => ()
                     bi <- bi + 1
-
-            env.assignFrom @joined
 
             when typeIntSpec ctx.m inst.ty is val sp.
                 ctx.inst_iv[idx] <- specInterval sp
@@ -1329,23 +1694,24 @@ private evalAndRewriteInst = fun
 
             def_env = local env.clone ()
             defer def_env.deinit ()
+            c_env = local (Env Re){}
+            defer c_env.deinit ()
 
             ci = local USize 0
             while ci < cs.len.
-                c_env = local env.clone ()
-                defer c_env.deinit ()
+                c_env.assignFrom env
                 when scr_sp is val sp.
-                    cv = constToI128 cs[ci].value sp
+                    cv = constToS128 cs[ci].value sp
                     refineSymWithIv ctx @c_env sw.scrutinee Interval{ .lo = cv, .hi = cv }
                     when lookupInstIv ctx @def_env sw.scrutinee is val div.
-                        if div.lo == cv. refineSymWithIv ctx @def_env sw.scrutinee Interval{ .lo = div.lo + I128 1, .hi = div.hi }
-                        else when div.hi == cv. refineSymWithIv ctx @def_env sw.scrutinee Interval{ .lo = div.lo, .hi = div.hi - I128 1 }
+                        if s128Eq div.lo cv. refineSymWithIv ctx @def_env sw.scrutinee Interval{ .lo = s128Add div.lo s128_one, .hi = div.hi }
+                        else when s128Eq div.hi cv. refineSymWithIv ctx @def_env sw.scrutinee Interval{ .lo = div.lo, .hi = s128Sub div.hi s128_one }
                 analyzeRegion Re ctx @c_env cs[ci].body apply_rewrites
-                joinIntoAcc Re @acc_env @has_acc @c_env @ctx.ver_ctr
+                joinIntoAcc @acc_env @has_acc @c_env @ctx.ver_ctr
                 ci <- ci + 1
 
             analyzeRegion Re ctx @def_env sw.default_region apply_rewrites
-            joinIntoAcc Re @acc_env @has_acc @def_env @ctx.ver_ctr
+            joinIntoAcc @acc_env @has_acc @def_env @ctx.ver_ctr
             if has_acc.
                 env.assignFrom @acc_env
             else
@@ -1358,20 +1724,11 @@ private evalAndRewriteInst = fun
         .block blk => do
             ctx.label_accs.append (LabelAcc Re){ .label = blk.label }
             acc_idx = ctx.label_accs.len () - 1
-            body_env = local env.clone ()
-            defer body_env.deinit ()
-            analyzeRegion Re ctx @body_env blk.body apply_rewrites
+            analyzeRegion Re ctx env blk.body apply_rewrites
 
             acc = ctx.label_accs.getPtr acc_idx catch unreachable
-            if acc.has_env.
-                if body_env.dead.
-                    env.assignFrom @acc.env
-                else
-                    joined = local joinEnv Re @body_env @acc.env @ctx.ver_ctr
-                    defer joined.deinit ()
-                    env.assignFrom @joined
-            else
-                env.assignFrom @body_env
+            when acc.has_env.
+                joinEnvInto env @acc.env @ctx.ver_ctr
 
             acc.deinit ()
             ctx.label_accs.truncate acc_idx
@@ -1389,7 +1746,7 @@ private evalAndRewriteInst = fun
         .br br => do
             when findLabelAccIdx ctx br.target is val ai.
                 acc = ctx.label_accs.getPtr ai catch unreachable
-                joinIntoAcc Re @acc.env @acc.has_env env @ctx.ver_ctr
+                joinIntoAcc @acc.env @acc.has_env env @ctx.ver_ctr
             env.dead <- true
 
         .br_if bi => do
@@ -1398,48 +1755,83 @@ private evalAndRewriteInst = fun
             refineEnvByCond ctx @taken_env bi.cond true 0
             when findLabelAccIdx ctx bi.target is val ai.
                 acc = ctx.label_accs.getPtr ai catch unreachable
-                joinIntoAcc Re @acc.env @acc.has_env @taken_env @ctx.ver_ctr
+                joinIntoAcc @acc.env @acc.has_env @taken_env @ctx.ver_ctr
             refineEnvByCond ctx env bi.cond false 0
 
         .ret _ | .trap | .unreachable_hint | .throw _ | .throw_ref _ => do
             env.dead <- true
 
         .try_table tt => do
-            nl = ctx.body.locals.len ()
-            mod_buf = local (/mem/ArrayList Re Bool).empty
-            defer mod_buf.deinit ()
+            n_int = ctx.int_decl_iv.len ()
+            n_sl = ctx.sl_decl_iv.len ()
+            n_bool = env.local_bool_fact.len ()
+            int_mod = local (/mem/ArrayList Re Bool).empty
+            defer int_mod.deinit ()
+            sl_mod = local (/mem/ArrayList Re Bool).empty
+            defer sl_mod.deinit ()
+            bool_mod = local (/mem/ArrayList Re Bool).empty
+            defer bool_mod.deinit ()
+            int_mod.ensureCapacity n_int
+            sl_mod.ensureCapacity n_sl
+            bool_mod.ensureCapacity n_bool
             mi = local USize 0
-            while mi < nl.
-                mod_buf.append false
+            while mi < n_int.
+                int_mod.append false
                 mi <- mi + 1
-            collectModifiedLocals ctx.body tt.body (mod_buf.slice ())
+            msi = local USize 0
+            while msi < n_sl.
+                sl_mod.append false
+                msi <- msi + 1
+            mbi = local USize 0
+            while mbi < n_bool.
+                bool_mod.append false
+                mbi <- mbi + 1
+            collectModifiedTrackedLocals ctx tt.body (int_mod.slice ()) (sl_mod.slice ()) (bool_mod.slice ())
 
-            ;; Conservatively propagate catch-entry state to every catch label before analyzing body
+            ;; Conservatively propagate catch-entry state to every catch label before analyzing body.
             ccs = ctx.body.getCatchClauses tt.catches
+            catch_env = local (Env Re){}
+            defer catch_env.deinit ()
             ci = local USize 0
             while ci < ccs.len.
                 tgt_lbl = minst/catchTargetLabel ccs[ci]
                 when findLabelAccIdx ctx tgt_lbl is val ai.
-                    catch_env = local env.clone ()
-                    defer catch_env.deinit ()
+                    catch_env.assignFrom env
                     li = local USize 0
-                    while li < nl.
-                        when mod_buf[li].
-                            catch_env.local_ver[li] <- nextVer ctx
-                            catch_env.local_iv[li] <- symLocalBounds ctx.m ctx.body li
-                            catch_env.slice_len_iv[li] <- sliceLenTypeInterval ctx.m ctx.body.locals[li].ty
-                            catch_env.local_bool_fact[li] <- .none
+                    while li < n_int.
+                        when int_mod[li].
+                            catch_env.local_int_ver[li] <- nextVer ctx
+                            catch_env.local_iv[li] <- ctx.int_decl_iv[li]
                         li <- li + 1
+                    lsi = local USize 0
+                    while lsi < n_sl.
+                        when sl_mod[lsi].
+                            catch_env.local_sl_ver[lsi] <- nextVer ctx
+                            catch_env.slice_len_iv[lsi] <- ctx.sl_decl_iv[lsi]
+                        lsi <- lsi + 1
+                    lbi = local USize 0
+                    while lbi < n_bool.
+                        when bool_mod[lbi].
+                            catch_env.local_bool_ver[lbi] <- nextVer ctx
+                            catch_env.local_bool_fact[lbi] <- .none
+                        lbi <- lbi + 1
                     lbl_info = ctx.body.labels[tgt_lbl.toUSize ()]
                     when lbl_info.catch_payload_local is val cl.
-                        catch_env.local_ver[cl.toUSize ()] <- nextVer ctx
-                        catch_env.local_iv[cl.toUSize ()] <- symLocalBounds ctx.m ctx.body (cl.toUSize ())
-                    when lbl_info.catch_exn_local is val cl.
-                        catch_env.local_ver[cl.toUSize ()] <- nextVer ctx
-                    when lbl_info.resume_cont_local is val cl.
-                        catch_env.local_ver[cl.toUSize ()] <- nextVer ctx
+                        raw_cl = cl.toUSize ()
+                        ii_cl = ctx.local_to_int[raw_cl]
+                        when ii_cl != 0xFFFFFFFF.
+                            catch_env.local_int_ver[USize ii_cl] <- nextVer ctx
+                            catch_env.local_iv[USize ii_cl] <- ctx.int_decl_iv[USize ii_cl]
+                        si_cl = ctx.local_to_sl[raw_cl]
+                        when si_cl != 0xFFFFFFFF.
+                            catch_env.local_sl_ver[USize si_cl] <- nextVer ctx
+                            catch_env.slice_len_iv[USize si_cl] <- ctx.sl_decl_iv[USize si_cl]
+                        bi_cl = ctx.local_to_bool[raw_cl]
+                        when bi_cl != 0xFFFFFFFF.
+                            catch_env.local_bool_ver[USize bi_cl] <- nextVer ctx
+                            catch_env.local_bool_fact[USize bi_cl] <- .none
                     acc = ctx.label_accs.getPtr ai catch unreachable
-                    joinIntoAcc Re @acc.env @acc.has_env @catch_env @ctx.ver_ctr
+                    joinIntoAcc @acc.env @acc.has_env @catch_env @ctx.ver_ctr
                 ci <- ci + 1
 
             analyzeRegion Re ctx env tt.body apply_rewrites
@@ -1490,52 +1882,70 @@ private analyzeLoop = fun
     /mem/Alloc Re
     /ctrl/Err
 ].
-    nl = ctx.body.locals.len ()
-    mod_buf = local (/mem/ArrayList Re Bool).empty
-    defer mod_buf.deinit ()
+    n_int = ctx.int_decl_iv.len ()
+    n_sl = ctx.sl_decl_iv.len ()
+    n_bool = env.local_bool_fact.len ()
+
+    int_mod_buf = local (/mem/ArrayList Re Bool).empty
+    defer int_mod_buf.deinit ()
+    sl_mod_buf = local (/mem/ArrayList Re Bool).empty
+    defer sl_mod_buf.deinit ()
+    bool_mod_buf = local (/mem/ArrayList Re Bool).empty
+    defer bool_mod_buf.deinit ()
     step_buf = local (/mem/ArrayList Re StepKind).empty
     defer step_buf.deinit ()
+
+    int_mod_buf.ensureCapacity n_int
+    step_buf.ensureCapacity n_int
     i0 = local USize 0
-    while i0 < nl.
-        mod_buf.append false
+    while i0 < n_int.
+        int_mod_buf.append false
         step_buf.append .none
         i0 <- i0 + 1
-    modified = mod_buf.slice ()
+    sl_mod_buf.ensureCapacity n_sl
+    si0 = local USize 0
+    while si0 < n_sl.
+        sl_mod_buf.append false
+        si0 <- si0 + 1
+    bool_mod_buf.ensureCapacity n_bool
+    bi0 = local USize 0
+    while bi0 < n_bool.
+        bool_mod_buf.append false
+        bi0 <- bi0 + 1
+
+    int_mod = int_mod_buf.slice ()
+    sl_mod = sl_mod_buf.slice ()
+    bool_mod = bool_mod_buf.slice ()
     steps = step_buf.slice ()
-    collectModifiedLocals ctx.body lp.body modified
-    classifyLoopSteps ctx.m ctx.body lp.body steps
+    collectModifiedTrackedLocals ctx lp.body int_mod sl_mod bool_mod
+    classifyLoopSteps ctx lp.body steps
 
-    slice_locs = local (/mem/ArrayList Re USize).empty
-    defer slice_locs.deinit ()
-    collectLoopSliceLocals ctx.body lp.body @slice_locs
+    slice_slots = local (/mem/ArrayList Re USize).empty
+    defer slice_slots.deinit ()
+    collectLoopSliceSlots ctx lp.body @slice_slots
 
-    ;; Build initial candidate loop-entry environment from pre-loop state + monotonic step analysis
+    ;; Build initial candidate loop-entry environment from pre-loop state + monotonic step analysis.
     entry_env = local env.clone ()
     defer entry_env.deinit ()
     cand_rels = local (/mem/ArrayList Re RelFact).empty
     defer cand_rels.deinit ()
 
     li = local USize 0
-    while li < nl.
-        when modified[li].
+    while li < n_int.
+        when int_mod[li].
             pre_iv = env.local_iv[li]
-            pre_ver = env.local_ver[li]
-            decl_iv = symLocalBounds ctx.m ctx.body li
+            pre_ver = env.local_int_ver[li]
+            dv = ctx.int_decl_iv[li]
             nv = nextVer ctx
-            entry_env.local_ver[li] <- nv
-            entry_env.slice_len_iv[li] <- sliceLenTypeInterval ctx.m ctx.body.locals[li].ty
-            entry_env.local_bool_fact[li] <- .none
+            entry_env.local_int_ver[li] <- nv
+            entry_env.local_iv[li] <- match pre_iv.
+                val pv => match steps[li].
+                    .inc => ivIntersect dv Interval{ .lo = pv.lo, .hi = dv.hi }
+                    .dec => ivIntersect dv Interval{ .lo = dv.lo, .hi = pv.hi }
+                    _ => dv
+                null => dv
 
-            entry_env.local_iv[li] <- match decl_iv.
-                val dv => match pre_iv.
-                    val pv => match steps[li].
-                        .inc => ivIntersect dv Interval{ .lo = pv.lo, .hi = dv.hi }
-                        .dec => ivIntersect dv Interval{ .lo = dv.lo, .hi = pv.hi }
-                        _ => dv
-                    null => dv
-                null => null
-
-            ;; Seed candidate inductive relational invariants `l <= inv_rhs + d` for monotonic locals
+            ;; Seed candidate inductive relational invariants `l <= inv_rhs + d` for monotonic locals.
             when steps[li] == .inc or steps[li] == .dec.
                 new_sym = SymKey{ .kind = .local_val, .id = /instr/castWrap U32 li, .ver = nv }
                 pre_sym = SymKey{ .kind = .local_val, .id = /instr/castWrap U32 li, .ver = pre_ver }
@@ -1545,26 +1955,41 @@ private analyzeLoop = fun
                     f = rs[ri]
                     when symEql f.lhs pre_sym.
                         rhs_inv = match f.rhs.kind.
-                            .local_val | .slice_len_local => not modified[USize f.rhs.id]
+                            .local_val => not int_mod[USize f.rhs.id]
+                            .slice_len_local => not sl_mod[USize f.rhs.id]
                             .inst => true
                         when rhs_inv.
                             cand_rels.append RelFact{ .lhs = new_sym, .rhs = f.rhs, .delta = f.delta }
                     ri <- ri + 1
-                ;; Zero-initialized unsigned counter is `<= slice_len(sl)` on loop entry for every loop-invariant slice `sl`
-                when pre_iv is val pv, pv.lo == 0 and pv.hi == 0.
-                    when typeIntSpec ctx.m ctx.body.locals[li].ty is val lsp, not lsp.signed.
+                ;; Zero-initialized unsigned counter is `<= slice_len(sl)` on loop entry for every loop-invariant slice `sl`.
+                when pre_iv is val pv, s128Eq pv.lo s128_zero and s128Eq pv.hi s128_zero.
+                    when not ctx.int_specs[li].signed.
                         si = local USize 0
-                        while si < slice_locs.len ().
-                            sl_id = slice_locs[si]
-                            when not modified[sl_id].
+                        while si < slice_slots.len ().
+                            sl_id = slice_slots[si]
+                            when not sl_mod[sl_id].
                                 sl_sym = SymKey{
                                     .kind = .slice_len_local
                                     .id = /instr/castWrap U32 sl_id
-                                    .ver = env.local_ver[sl_id]
+                                    .ver = env.local_sl_ver[sl_id]
                                 }
-                                cand_rels.append RelFact{ .lhs = new_sym, .rhs = sl_sym, .delta = I128 0 }
+                                cand_rels.append RelFact{ .lhs = new_sym, .rhs = sl_sym, .delta = s128_zero }
                             si <- si + 1
         li <- li + 1
+
+    lsi = local USize 0
+    while lsi < n_sl.
+        when sl_mod[lsi].
+            entry_env.local_sl_ver[lsi] <- nextVer ctx
+            entry_env.slice_len_iv[lsi] <- ctx.sl_decl_iv[lsi]
+        lsi <- lsi + 1
+
+    lbi = local USize 0
+    while lbi < n_bool.
+        when bool_mod[lbi].
+            entry_env.local_bool_ver[lbi] <- nextVer ctx
+            entry_env.local_bool_fact[lbi] <- .none
+        lbi <- lbi + 1
 
     ci0 = local USize 0
     while ci0 < cand_rels.len ().
@@ -1577,7 +2002,6 @@ private analyzeLoop = fun
     round = local USize 0
     while round < 2.
         round <- round + 1
-        ;; Snapshot outer label accumulators so dry-run never pollutes enclosing `block` exits
         saved_label_len = ctx.label_accs.len ()
         saved_outer_has = local (/mem/ArrayList Re Bool).empty
         defer saved_outer_has.deinit ()
@@ -1609,7 +2033,6 @@ private analyzeLoop = fun
         lp_acc.deinit ()
         ctx.label_accs.truncate saved_label_len
 
-        ;; Restore outer block accumulators after dry-run
         ri_o = local USize 0
         while ri_o < saved_label_len.
             oa = ctx.label_accs.getPtr ri_o catch unreachable
@@ -1619,46 +2042,59 @@ private analyzeLoop = fun
 
         unless back_has. break
 
-        ;; Verify inductive preservation on backedge for all modified locals & candidate relations
+        ;; Verify inductive preservation on backedge for all modified int locals & candidate relations.
         all_ok = local true
         li_v = local USize 0
-        while li_v < nl.
-            when modified[li_v].
+        while li_v < n_int.
+            when int_mod[li_v].
                 when entry_env.local_iv[li_v] is val eiv.
-                    decl_iv = symLocalBounds ctx.m ctx.body li_v
+                    dv = ctx.int_decl_iv[li_v]
                     ok_iv = match back_env.local_iv[li_v].
-                        val biv => biv.lo >= eiv.lo and biv.hi <= eiv.hi
+                        val biv => s128Ge biv.lo eiv.lo and s128Le biv.hi eiv.hi
                         null => false
                     unless ok_iv.
                         all_ok <- false
-                        if decl_iv is val dv.
-                            new_lo = match back_env.local_iv[li_v].
-                                val biv => if biv.lo >= eiv.lo. eiv.lo else dv.lo
-                                null => dv.lo
-                            new_hi = match back_env.local_iv[li_v].
-                                val biv => if biv.hi <= eiv.hi. eiv.hi else dv.hi
-                                null => dv.hi
-                            entry_env.local_iv[li_v] <- Interval{ .lo = new_lo, .hi = new_hi }
-                        else
-                            entry_env.local_iv[li_v] <- null
+                        new_lo = match back_env.local_iv[li_v].
+                            val biv => if s128Ge biv.lo eiv.lo. eiv.lo else dv.lo
+                            null => dv.lo
+                        new_hi = match back_env.local_iv[li_v].
+                            val biv => if s128Le biv.hi eiv.hi. eiv.hi else dv.hi
+                            null => dv.hi
+                        entry_env.local_iv[li_v] <- Interval{ .lo = new_lo, .hi = new_hi }
             li_v <- li_v + 1
 
-        ;; Drop any candidate relational fact not preserved on the backedge
+        ;; Drop any candidate relational fact not preserved on the backedge.
         kept_rels = local (/mem/ArrayList Re RelFact).empty
         defer kept_rels.deinit ()
         r_slice = entry_env.rels.slice ()
         ri_v = local USize 0
         while ri_v < r_slice.len.
             f = r_slice[ri_v]
-            lhs_mod = (f.lhs.kind == .local_val or f.lhs.kind == .slice_len_local) and modified[USize f.lhs.id]
-            rhs_mod = (f.rhs.kind == .local_val or f.rhs.kind == .slice_len_local) and modified[USize f.rhs.id]
+            lhs_mod = match f.lhs.kind.
+                .local_val => int_mod[USize f.lhs.id]
+                .slice_len_local => sl_mod[USize f.lhs.id]
+                .inst => false
+            rhs_mod = match f.rhs.kind.
+                .local_val => int_mod[USize f.rhs.id]
+                .slice_len_local => sl_mod[USize f.rhs.id]
+                .inst => false
             if not lhs_mod and not rhs_mod.
                 kept_rels.append f
             else
-                b_lhs = if lhs_mod. SymKey{ .kind = f.lhs.kind, .id = f.lhs.id, .ver = back_env.local_ver[USize f.lhs.id] } else f.lhs
-                b_rhs = if rhs_mod. SymKey{ .kind = f.rhs.kind, .id = f.rhs.id, .ver = back_env.local_ver[USize f.rhs.id] } else f.rhs
+                b_lhs = if lhs_mod.
+                    match f.lhs.kind.
+                        .local_val => SymKey{ .kind = .local_val, .id = f.lhs.id, .ver = back_env.local_int_ver[USize f.lhs.id] }
+                        .slice_len_local => SymKey{ .kind = .slice_len_local, .id = f.lhs.id, .ver = back_env.local_sl_ver[USize f.lhs.id] }
+                        .inst => f.lhs
+                else f.lhs
+                b_rhs = if rhs_mod.
+                    match f.rhs.kind.
+                        .local_val => SymKey{ .kind = .local_val, .id = f.rhs.id, .ver = back_env.local_int_ver[USize f.rhs.id] }
+                        .slice_len_local => SymKey{ .kind = .slice_len_local, .id = f.rhs.id, .ver = back_env.local_sl_ver[USize f.rhs.id] }
+                        .inst => f.rhs
+                else f.rhs
                 preserved = match queryMaxDiff @back_env b_lhs b_rhs.
-                    val bd => bd <= f.delta
+                    val bd => s128Le bd f.delta
                     null => false
                 if preserved.
                     kept_rels.append f
@@ -1671,11 +2107,10 @@ private analyzeLoop = fun
         entry_env.rels.clear ()
         entry_env.rels.appendSlice (kept_rels.slice ())
         when round == 2.
-            ;; Final fallback if 2nd round still didn't stabilize: widen all modified locals to type bounds
             li_w = local USize 0
-            while li_w < nl.
-                when modified[li_w].
-                    entry_env.local_iv[li_w] <- symLocalBounds ctx.m ctx.body li_w
+            while li_w < n_int.
+                when int_mod[li_w].
+                    entry_env.local_iv[li_w] <- ctx.int_decl_iv[li_w]
                 li_w <- li_w + 1
             pure_rels = local (/mem/ArrayList Re RelFact).empty
             defer pure_rels.deinit ()
@@ -1683,24 +2118,50 @@ private analyzeLoop = fun
             ri2 = local USize 0
             while ri2 < r_sl2.len.
                 f = r_sl2[ri2]
-                lhs_m = (f.lhs.kind == .local_val or f.lhs.kind == .slice_len_local) and modified[USize f.lhs.id]
-                rhs_m = (f.rhs.kind == .local_val or f.rhs.kind == .slice_len_local) and modified[USize f.rhs.id]
+                lhs_m = match f.lhs.kind.
+                    .local_val => int_mod[USize f.lhs.id]
+                    .slice_len_local => sl_mod[USize f.lhs.id]
+                    .inst => false
+                rhs_m = match f.rhs.kind.
+                    .local_val => int_mod[USize f.rhs.id]
+                    .slice_len_local => sl_mod[USize f.rhs.id]
+                    .inst => false
                 unless lhs_m or rhs_m. pure_rels.append f
                 ri2 <- ri2 + 1
             entry_env.rels.clear ()
             entry_env.rels.appendSlice (pure_rels.slice ())
 
-    ;; Final verified pass over loop body (populates outer `block` exit accumulators & commits rewrites)
+    ;; Final verified pass over loop body (populates outer `block` exit accumulators & commits rewrites).
     ctx.label_accs.append (LabelAcc Re){ .label = lp.label }
     final_lp_idx = ctx.label_accs.len () - 1
-    body_env = local entry_env.clone ()
-    defer body_env.deinit ()
-    analyzeRegion Re ctx @body_env lp.body apply_rewrites
+    env.assignFrom @entry_env
+    analyzeRegion Re ctx env lp.body apply_rewrites
     final_acc = ctx.label_accs.getPtr final_lp_idx catch unreachable
     final_acc.deinit ()
     ctx.label_accs.truncate final_lp_idx
 
-    env.assignFrom @body_env
+private hasRewriteCandidate = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+-> Bool with [/mem/Read Rmod, /mem/Read Rb, /mem/Read Rm].
+    insts = body.insts.slice ()
+    i = local USize 0
+    while i < insts.len.
+        match insts[i].op.
+            .unary u => when u.kind == .neg_trap or u.kind == .neg_checked.
+                when typeIntSpec m insts[i].ty != null. return true
+            .binary b => do
+                if minst/binaryIsComparison b.kind.
+                    when typeIntSpec m insts[b.lhs.toUSize ()].ty != null. return true
+                else match b.kind.
+                    .add_trap | .add_checked | .sub_trap | .sub_checked | .mul_trap | .mul_checked | .shr_trap | .shr_checked | .shl_trap | .shl_checked =>
+                        when typeIntSpec m insts[i].ty != null. return true
+                    _ => ()
+            .cast c => when c.kind == .int_cast_trap or c.kind == .int_cast_checked.
+                when typeIntSpec m insts[i].ty != null. return true
+            _ => ()
+        i <- i + 1
+    false
 
 public runFn = fun
     Re: Region
@@ -1718,6 +2179,7 @@ public runFn = fun
 ].
     n_insts = body.insts.len ()
     when n_insts == 0. return false
+    unless hasRewriteCandidate m body. return false
     n_locals = body.locals.len ()
 
     ctx = local (Ctx Rm Re Rmod Rb){
@@ -1726,6 +2188,50 @@ public runFn = fun
         .num_params = num_params
     }
     defer ctx.deinit ()
+
+    ;; Build dense index maps for tracked integer, slice, and boolean locals once per function.
+    ctx.local_to_int.ensureCapacity n_locals
+    ctx.local_to_sl.ensureCapacity n_locals
+    ctx.local_to_bool.ensureCapacity n_locals
+    entry_env = local (Env Re){ .dead = false }
+    defer entry_env.deinit ()
+
+    li = local USize 0
+    while li < n_locals.
+        loc = body.locals[li]
+        if typeIntSpec m loc.ty is val isp.
+            id_u = /instr/castWrap U32 (ctx.int_specs.len ())
+            ctx.local_to_int.append id_u
+            ctx.int_specs.append isp
+            base_iv = specInterval isp
+            decl_iv = match loc.range_bounds.
+                val rb => ivIntersect base_iv Interval{ .lo = s128FromI128 rb.lo, .hi = s128FromI128 rb.hi }
+                null => base_iv
+            ctx.int_decl_iv.append decl_iv
+            entry_env.local_iv.append decl_iv
+            entry_env.local_int_ver.append (nextVer @ctx)
+        else
+            ctx.local_to_int.append 0xFFFFFFFF
+
+        if sliceLenIntSpec m loc.ty is val ssp.
+            sid_u = /instr/castWrap U32 (ctx.sl_specs.len ())
+            ctx.local_to_sl.append sid_u
+            ctx.sl_specs.append ssp
+            s_iv = specInterval ssp
+            ctx.sl_decl_iv.append s_iv
+            entry_env.slice_len_iv.append s_iv
+            entry_env.local_sl_ver.append (nextVer @ctx)
+        else
+            ctx.local_to_sl.append 0xFFFFFFFF
+
+        if (m.getType loc.ty).kind is .bool_ty.
+            bid_u = /instr/castWrap U32 (entry_env.local_bool_fact.len ())
+            ctx.local_to_bool.append bid_u
+            entry_env.local_bool_fact.append .none
+            entry_env.local_bool_ver.append (nextVer @ctx)
+        else
+            ctx.local_to_bool.append 0xFFFFFFFF
+        li <- li + 1
 
     ctx.inst_iv.ensureCapacity n_insts
     ctx.inst_sym.ensureCapacity n_insts
@@ -1740,20 +2246,6 @@ public runFn = fun
         ctx.inst_diff.append null
         ctx.inst_bool_fact.append .none
         ii <- ii + 1
-
-    entry_env = local (Env Re){ .dead = false }
-    defer entry_env.deinit ()
-    entry_env.local_iv.ensureCapacity n_locals
-    entry_env.local_ver.ensureCapacity n_locals
-    entry_env.slice_len_iv.ensureCapacity n_locals
-    entry_env.local_bool_fact.ensureCapacity n_locals
-    li = local USize 0
-    while li < n_locals.
-        entry_env.local_bool_fact.append .none
-        entry_env.local_iv.append (symLocalBounds m body li)
-        entry_env.local_ver.append (nextVer @ctx)
-        entry_env.slice_len_iv.append (sliceLenTypeInterval m body.locals[li].ty)
-        li <- li + 1
 
     analyzeRegion Re @ctx @entry_env body.entry true
     ctx.changed
