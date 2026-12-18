@@ -1,0 +1,462 @@
+;;; Multi-threaded native driver wrappers for `mir-opt` and `native-emit` (`/ssa`).
+;;;
+;;; Uses `/thread/scope` with lock-free atomic chunked work-stealing and per-worker `SlabArena`
+;;; scratch allocators while merging outputs in deterministic `0..nf-1` order so `--jobs=1`
+;;; and `--jobs=N` emit bit-for-bit identical MIR and native object files.
+
+arena = ~/core/arena
+tgt = ~/core/target
+mmod = ~/mir/module
+mver = ~/mir/verify
+mopt = ~/mir/opt/pipeline
+dce = ~/mir/opt/dce
+eha = ~/mir/opt/eh_analysis
+eh_opt = ~/mir/opt/eh_opt
+inl = ~/mir/opt/inline
+loop_vec = ~/mir/opt/loop_vec
+merge_funcs = ~/mir/opt/merge_funcs
+nem = ~/native/emitter
+sids = /ssa/ir/ids
+sm = /ssa/ir/module
+sfmt = /ssa/ir/format
+scomp = /ssa/compile
+
+private min_par_funcs : USize = 32
+private default_max_jobs : USize = 8
+private max_allowed_jobs : USize = 64
+
+private parsePositiveUSize = fun s: ptr $R slice U8 -> opt USize with [/mem/Read R].
+    when s.len == 0. return null
+    acc = local USize 0
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        when c < U8 '0' or c > U8 '9'. return null
+        d = USize (c - U8 '0')
+        when acc > 1_000_000. return null
+        acc <- acc * 10 + d
+        i <- i + 1
+    if acc == 0. null else acc
+
+;;; Resolve the effective compiler worker thread count from CLI `--jobs`, `TESS_JOBS`, or hardware CPUs.
+public resolveCompileJobs = fun cli_jobs: U32 -> USize with [/host/Interop].
+    raw = local USize 0
+    if cli_jobs > 0.
+        raw <- USize cli_jobs
+    else
+        env_s = (/host/envGet "TESS_JOBS") catch ""
+        if parsePositiveUSize env_s is val ej.
+            raw <- ej
+        else
+            avail = /thread/availableParallelism ()
+            raw <- if avail > default_max_jobs. default_max_jobs else avail
+    if raw < 1. USize 1
+    else if raw > max_allowed_jobs. max_allowed_jobs
+    else raw
+
+private MirParKind = enum [/attr/backing U8] {
+    .cleanup_core = 0
+    .cleanup_interval = 1
+    .cleanup_subset = 2
+    .eh_fold = 3
+    .devirt = 4
+}
+
+private MirParShared = fun Rm: Region -> Type.
+    struct {
+        .next_idx: /thread/Atomic USize = (/thread/Atomic USize).init 0
+        .total: USize = 0
+        .chunk_size: USize = 16
+        .kind: MirParKind = .cleanup_core
+        .m: ptr Rm (mmod/MirModule Rm)
+        .subset: ptr Rm slice USize = /mem/emptySlice Rm USize
+        .cu_sl: ptr Rm slice Bool = /mem/emptySlice Rm Bool
+        .changed_flags: ptr Rm slice Bool = /mem/emptySlice Rm Bool
+    }
+
+private mirOptWorker = fun
+    Rm: Region
+    ctx: ptr Rm (MirParShared Rm)
+-> () with [
+    /mem/ReadWrite Rm
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    :'OptScratch do
+        sa = local (arena/SlabArena 'C 'OptScratch).empty
+        defer sa.deinit ()
+        (/c/cAllocator Rm).run. fun ().
+            m = ctx.m
+            chunk = ctx.chunk_size
+            total = ctx.total
+            while true.
+                start = ctx.next_idx.fetchAdd chunk .relaxed
+                when start >= total. break
+                end = if start + chunk < total. start + chunk else total
+                i = local start
+                while i < end.
+                    match ctx.kind.
+                        .cleanup_core => when m.functions[i].defined_body is val bp.
+                            num_params = USize m.functions[i].sig.params.len
+                            sa.run. fun ().
+                                inl/cleanupFnCore 'OptScratch m bp num_params
+                            sa.reset ()
+                        .cleanup_interval => when m.functions[i].defined_body is val bp.
+                            num_params = USize m.functions[i].sig.params.len
+                            sa.run. fun ().
+                                inl/cleanupFnInterval 'OptScratch m bp num_params
+                            sa.reset ()
+                        .cleanup_subset => do
+                            fi = ctx.subset[i]
+                            when m.functions[fi].defined_body is val bp.
+                                num_params = USize m.functions[fi].sig.params.len
+                                sa.run. fun ().
+                                    inl/cleanupFnCore 'OptScratch m bp num_params
+                                sa.reset ()
+                        .eh_fold => when m.functions[i].defined_body is val bp.
+                            num_params = USize m.functions[i].sig.params.len
+                            changed = sa.run. fun ().
+                                eh_opt/foldNonThrowingTryTablesFn 'OptScratch m bp ctx.cu_sl num_params
+                            sa.reset ()
+                            when changed.
+                                ctx.changed_flags[i] <- true
+                        .devirt => when m.functions[i].defined_body is val bp.
+                            num_params = USize m.functions[i].sig.params.len
+                            changed = sa.run. fun ().
+                                inl/devirtualizeFn 'OptScratch bp num_params
+                            sa.reset ()
+                            when changed.
+                                ctx.changed_flags[i] <- true
+                    i <- i + 1
+
+private runMirParFor = fun
+    Rm: Region
+    m_box: ptr Rm (mmod/MirModule Rm)
+    kind: MirParKind
+    total: USize
+    chunk_size: USize
+    jobs: USize
+    subset: ptr Rm slice USize
+    cu_sl: ptr Rm slice Bool
+    changed_flags: ptr Rm slice Bool
+-> () with [
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    when total == 0. return
+    ctx = /mem/create Rm (MirParShared Rm)
+    defer /mem/destroy ctx
+    ctx.* <- (MirParShared Rm){
+        .next_idx = (/thread/Atomic USize).init 0
+        .total = total
+        .chunk_size = chunk_size
+        .kind = kind
+        .m = m_box
+        .subset = subset
+        .cu_sl = cu_sl
+        .changed_flags = changed_flags
+    }
+
+    chunks = (total + chunk_size - 1) / chunk_size
+    nw = if jobs < chunks. jobs else chunks
+    when nw <= 1 or total < min_par_funcs.
+        mirOptWorker Rm ctx
+        return
+
+    /thread/scope 'C Rm. fun sc.
+        wi = local USize 1
+        while wi < nw.
+            sc.spawn ctx (fun sh: ptr Rm (MirParShared Rm) -> () with [
+                /mem/ReadWrite Rm
+                .../thread/ThreadEffects
+            ].
+                mirOptWorker Rm sh)
+            wi <- wi + 1
+        mirOptWorker Rm ctx
+
+private verifyMirOrFail = fun Re: Region, m: ptr $Rmod (mmod/MirModule $Rm) -> ()
+    with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
+        rep = mver/verifyModule Re m
+        unless mver/isOk rep.
+            /ctrl/fail 'MirOptVerifyFailed "MIR verification failed after optimization pass"
+
+private runEhFoldParallel = fun
+    Rm: Region
+    m_box: ptr Rm (mmod/MirModule Rm)
+    changed_fns: ptr $Rch (/mem/ArrayList Rm USize)
+    jobs: USize
+-> Bool with [
+    /mem/ReadWrite Rch
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    can_unwind = local eha/computeCanUnwindModule Rm m_box
+    defer can_unwind.deinit ()
+    nf = m_box.functions.len ()
+    flags = local (/mem/ArrayList Rm Bool).empty
+    defer flags.deinit ()
+    flags.resizeFill nf false
+    runMirParFor Rm m_box .eh_fold nf 16 jobs (/mem/emptySlice Rm USize) (can_unwind.slice ()) (flags.slice ())
+    fsl = flags.slice ()
+    any = local false
+    fi = local USize 0
+    while fi < nf.
+        when fsl[fi].
+            changed_fns.append fi
+            any <- true
+        fi <- fi + 1
+    any
+
+;;; Multi-threaded drop-in replacement for `mopt/optimizeModule` preserving exact sequential output.
+public optimizeModuleParallel = fun
+    Rm: Region
+    m: ptr $Rmod (mmod/MirModule Rm)
+    opts: mopt/OptOptions
+    jobs: USize
+-> () with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    when opts.level == .none. return
+    when jobs <= 1 or m.functions.len () < min_par_funcs.
+        mopt/optimizeModule Rm m opts
+        return
+
+    (/c/cAllocator 'C).run. fun ().
+        ;; Box header into `Rm` so scoped worker threads borrow `Rm` safely without `unsafe`.
+        m_box = /mem/create Rm (mmod/MirModule Rm)
+        m_box.* <- m.*
+        defer do
+            m.* <- m_box.*
+            /mem/destroy m_box
+
+        empty_us = /mem/emptySlice Rm USize
+        empty_b = /mem/emptySlice Rm Bool
+
+        merge_funcs/pruneThrowsModule Rm m_box
+
+        runMirParFor Rm m_box .cleanup_core (m_box.functions.len ()) 16 jobs empty_us empty_b empty_b
+        eh_changed0 = local (/mem/ArrayList Rm USize).empty
+        defer eh_changed0.deinit ()
+        when runEhFoldParallel Rm m_box @eh_changed0 jobs.
+            runMirParFor Rm m_box .cleanup_subset (eh_changed0.len ()) 16 jobs (eh_changed0.slice ()) empty_b empty_b
+        when opts.verify_each_pass. verifyMirOrFail Rm m_box
+
+        when merge_funcs/runModule Rm m_box.
+            dce/runModule Rm m_box
+            when opts.verify_each_pass. verifyMirOrFail Rm m_box
+
+        when opts.level == .full.
+            nf_in = m_box.functions.len ()
+            devirt_flags = local (/mem/ArrayList Rm Bool).empty
+            defer devirt_flags.deinit ()
+            devirt_flags.resizeFill nf_in false
+            runMirParFor Rm m_box .devirt nf_in 16 jobs empty_us empty_b (devirt_flags.slice ())
+            when inl/runModuleWithPreDevirt Rm m_box (devirt_flags.slice ()).
+                eh_changed1 = local (/mem/ArrayList Rm USize).empty
+                defer eh_changed1.deinit ()
+                when runEhFoldParallel Rm m_box @eh_changed1 jobs.
+                    runMirParFor Rm m_box .cleanup_subset (eh_changed1.len ()) 16 jobs (eh_changed1.slice ()) empty_b empty_b
+                when opts.verify_each_pass. verifyMirOrFail Rm m_box
+
+        runMirParFor Rm m_box .cleanup_interval (m_box.functions.len ()) 8 jobs empty_us empty_b empty_b
+        when opts.verify_each_pass. verifyMirOrFail Rm m_box
+
+        when opts.level == .full.
+            vec_any = local false
+            :'VecScratch do
+                sa_vec = local (arena/SlabArena Rm 'VecScratch).empty
+                defer sa_vec.deinit ()
+                nf = m_box.functions.len ()
+                fi = local USize 0
+                while fi < nf.
+                    when m_box.functions[fi].defined_body is val bp.
+                        changed = sa_vec.run. fun ().
+                            loop_vec/runFn 'VecScratch m_box bp
+                        sa_vec.reset ()
+                        when changed.
+                            vec_any <- true
+                    fi <- fi + 1
+            when vec_any.
+                when opts.verify_each_pass. verifyMirOrFail Rm m_box
+                runMirParFor Rm m_box .cleanup_core (m_box.functions.len ()) 16 jobs empty_us empty_b empty_b
+                when opts.verify_each_pass. verifyMirOrFail Rm m_box
+
+            when merge_funcs/runModule Rm m_box.
+                when opts.verify_each_pass. verifyMirOrFail Rm m_box
+
+        dce/runModule Rm m_box
+        when opts.verify_each_pass. verifyMirOrFail Rm m_box
+
+private SsaParShared = fun R: Region -> Type.
+    struct {
+        .next_idx: /thread/Atomic USize = (/thread/Atomic USize).init 0
+        .total: USize = 0
+        .chunk_size: USize = 8
+        .mod: ptr R (sm/Module R)
+        .prep: ptr R (scomp/PreparedObj R)
+        .compiled: ptr R slice (scomp/CompiledFunc R)
+        .opts: scomp/CompileOptions = scomp/CompileOptions{}
+    }
+
+private ssaCompileWorker = fun
+    R: Region
+    ctx: ptr R (SsaParShared R)
+-> () with [
+    /mem/ReadWrite R
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    :'SsaScratch do
+        sa = local (arena/SlabArena 'C 'SsaScratch).empty
+        defer sa.deinit ()
+        (/c/cAllocator R).run. fun ().
+            chunk = ctx.chunk_size
+            total = ctx.total
+            while true.
+                start = ctx.next_idx.fetchAdd chunk .relaxed
+                when start >= total. break
+                end = if start + chunk < total. start + chunk else total
+                fi = local start
+                while fi < end.
+                    fid = sids/FuncId.fromUSize fi
+                    cf = sa.run. fun ().
+                        scomp/compileFuncAt R 'SsaScratch ctx.mod ctx.prep fid ctx.opts
+                    sa.reset ()
+                    ctx.compiled[fi] <- cf
+                    fi <- fi + 1
+
+;;; Multi-threaded drop-in replacement for `nem/emitModule` preserving exact sequential output.
+public emitNativeParallel = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    opts: nem/EmitOptions
+    jobs: USize
+-> nem/EmitOutput Re with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    when jobs <= 1 or mod.functions.len () < min_par_funcs.
+        return nem/emitModule Re mod interner opts
+
+    (/c/cAllocator 'C).run. fun ().
+        smod = local nem/buildSsaModule Re mod interner opts
+        defer smod.deinit ()
+
+        out = local (nem/EmitOutput Re){}
+        unwind defer out.deinit ()
+
+        when opts.emit_ssa_text.
+            sfmt/formatModule @smod @out.ssa_text
+
+        ssa_opts = scomp/CompileOptions{
+            .opt_level = opts.opt_level
+            .verify_ir = true
+            .emit_disasm = opts.emit_disasm
+        }
+
+        nf = smod.funcs.len ()
+        when nf < min_par_funcs.
+            cout = local scomp/compileModule Re @smod ssa_opts
+            defer cout.deinit ()
+            unless cout.isOk ().
+                /ctrl/fail 'NativeCodegenError (if cout.verify_res.msg.len > 0. cout.verify_res.msg else "SSA native backend compilation failed")
+            out.obj_bytes.appendSlice (cout.obj_bytes.slice ())
+            when opts.emit_disasm.
+                out.disasm.appendSlice (cout.disasm.slice ())
+            nem/emitRuntimeCompanion mod interner opts @out.runtime_c
+            return out
+
+        pres = local scomp/prepareModule Re @smod ssa_opts
+        defer pres.deinit ()
+        unless pres.isOk ().
+            /ctrl/fail 'NativeCodegenError (if pres.verify_res.msg.len > 0. pres.verify_res.msg else "SSA native backend verification failed")
+
+        compiled = local (/mem/ArrayList Re (scomp/CompiledFunc Re)).empty
+        defer do
+            csl = compiled.slice ()
+            ci = local USize 0
+            while ci < csl.len.
+                csl[ci].deinit ()
+                ci <- ci + 1
+            compiled.deinit ()
+        compiled.ensureCapacity nf
+        i0 = local USize 0
+        while i0 < nf.
+            compiled.append (scomp/CompiledFunc Re).empty
+            i0 <- i0 + 1
+
+        ;; Box `smod` and `pres.prep` into `Re` so scoped workers borrow `Re` safely.
+        mod_box = /mem/create Re (sm/Module Re)
+        mod_box.* <- smod
+        defer do
+            smod <- mod_box.*
+            /mem/destroy mod_box
+
+        prep_box = /mem/create Re (scomp/PreparedObj Re)
+        prep_box.* <- pres.prep
+        defer do
+            pres.prep <- prep_box.*
+            /mem/destroy prep_box
+
+        ctx = /mem/create Re (SsaParShared Re)
+        defer /mem/destroy ctx
+        chunk_sz : USize = 8
+        ctx.* <- (SsaParShared Re){
+            .next_idx = (/thread/Atomic USize).init 0
+            .total = nf
+            .chunk_size = chunk_sz
+            .mod = mod_box
+            .prep = prep_box
+            .compiled = compiled.slice ()
+            .opts = ssa_opts
+        }
+
+        chunks = (nf + chunk_sz - 1) / chunk_sz
+        nw = if jobs < chunks. jobs else chunks
+        /thread/scope 'C Re. fun sc.
+            wi = local USize 1
+            while wi < nw.
+                sc.spawn ctx (fun sh: ptr Re (SsaParShared Re) -> () with [
+                    /mem/ReadWrite Re
+                    .../thread/ThreadEffects
+                ].
+                    ssaCompileWorker Re sh)
+                wi <- wi + 1
+            ssaCompileWorker Re ctx
+
+        cout = local scomp/finishModule Re mod_box prep_box (compiled.slice ()) ssa_opts
+        defer cout.deinit ()
+        unless cout.isOk ().
+            /ctrl/fail 'NativeCodegenError (if cout.verify_res.msg.len > 0. cout.verify_res.msg else "SSA native backend compilation failed")
+
+        out.obj_bytes.appendSlice (cout.obj_bytes.slice ())
+        when opts.emit_disasm.
+            out.disasm.appendSlice (cout.disasm.slice ())
+
+        nem/emitRuntimeCompanion mod interner opts @out.runtime_c
+        out

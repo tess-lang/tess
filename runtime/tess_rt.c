@@ -4599,7 +4599,18 @@ TESS_RT_API int32_t tess_rt_thread_spawn(void (*entry)(uint8_t*), void* arg, voi
         if (out_handle) memcpy(out_handle, &zero, sizeof(zero));
         return 1;
     }
-    if (pthread_create(&h->thr, NULL, tess_rt_thread_trampoline, st) != 0) {
+    pthread_attr_t attr;
+    int has_attr = (pthread_attr_init(&attr) == 0);
+    if (has_attr) {
+        size_t cur_sz = 0u;
+        const size_t min_stack = 8u * 1024u * 1024u;
+        if (pthread_attr_getstacksize(&attr, &cur_sz) != 0 || cur_sz < min_stack) {
+            (void)pthread_attr_setstacksize(&attr, min_stack);
+        }
+    }
+    int create_rc = pthread_create(&h->thr, has_attr ? &attr : NULL, tess_rt_thread_trampoline, st);
+    if (has_attr) pthread_attr_destroy(&attr);
+    if (create_rc != 0) {
         free(h);
         free(st);
         if (out_handle) memcpy(out_handle, &zero, sizeof(zero));
@@ -4609,7 +4620,8 @@ TESS_RT_API int32_t tess_rt_thread_spawn(void (*entry)(uint8_t*), void* arg, voi
     if (out_handle) memcpy(out_handle, &handle, sizeof(handle));
     return 0;
 #else
-    uintptr_t h = _beginthreadex(NULL, 0u, tess_rt_thread_trampoline, st, 0u, NULL);
+    /* Reserve at least 8 MiB stack for worker threads without eagerly committing physical pages. */
+    uintptr_t h = _beginthreadex(NULL, 8u * 1024u * 1024u, tess_rt_thread_trampoline, st, 0x00010000u, NULL);
     if (h == 0u) {
         free(st);
         if (out_handle) memcpy(out_handle, &zero, sizeof(zero));
