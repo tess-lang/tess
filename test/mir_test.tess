@@ -526,11 +526,19 @@ test mir_opt_merge_funcs_and_types = fun () -> () with [
     /ctrl/Err
 ].
     ;; Mutually recursive region-polymorphic functions instantiated on `'Shared` and `'Frame#*`
-    ;;    collapse via ICF + bottom-up inlining of `bump` from 2x duplicates (7 funcs) down to 3 funcs (main, ping, pong)
+    ;;    are erased to 1 copy before `mir-opt` (4 funcs: main, ping, pong, bump), then bottom-up
+    ;;    inlining of `bump` brings it down to 3 funcs (main, ping, pong).
     src_scc = "Box = newtype struct { .v: I32, .step: I32 } with\n    bump = fun self: ptr (R: Region) Self -> I32 with [/mem/Read R]. self.v + self.step\nping = fun $R: Region, b: ptr R Box, n: I32 -> I32 with [/mem/Read R].\n    if n <= 0. b.bump () else pong b (n - 1) + 1\npong = fun $R: Region, b: ptr R Box, n: I32 -> I32 with [/mem/Read R].\n    if n <= 0. b.v else ping b (n - 1) + 2\ng_box : Box = shared (Box { .v = 10, .step = 1 })\npublic main = fun () -> I32 with [/mem/Read 'Shared].\n    l_box = local (Box { .v = 20, .step = 2 })\n    ping @g_box 6 + ping @l_box 6\n"
     c1 = countOptFuncs src_scc .full
-    /testing/expect. c1.before == 7
+    /testing/expect. c1.before == 4
     /testing/expect. c1.after == 3
+
+    ;; Mutually recursive SCCs with distinct non-erased comptime args that lower identically
+    ;;    still exercise ICF bisimulation from 2x duplicates (5 funcs: main, 2x ping, 2x pong) -> 3 funcs.
+    src_scc_icf = "ping = fun Tag: Symbol, n: I32 -> I32.\n    if n <= 0. 1 else pong Tag (n - 1) + 1\npong = fun Tag: Symbol, n: I32 -> I32.\n    if n <= 0. 2 else ping Tag (n - 1) + 2\npublic main = fun () -> I32.\n    ping 'A 6 + ping 'B 6\n"
+    c1_icf = countOptFuncs src_scc_icf .full
+    /testing/expect. c1_icf.before == 5
+    /testing/expect. c1_icf.after == 3
 
     ;; Negative case: distinct constants must NOT merge, and distinct public exports that become
     ;;    identical after const_fold must both survive as separate public functions
@@ -2257,3 +2265,87 @@ test mir_opt_const_fold_array_extract_and_cmp_neg = fun () -> () with [
                                 ii <- ii + 1
                             /testing/expect. not saw_extract
                     fi <- fi + 1
+
+test mir_region_and_capability_row_erasure = fun () -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /ctrl/Err
+        /host/Interop
+    ].
+        src =
+            \\private MyRegEff = effect R: Region.
+            \\    get : fun () -> I32
+            \\
+            \\private readFirst = fun s: ptr $R slice U8 -> U8 with [/mem/Read R].
+            \\    if s.len > 0. s[0] else U8 0
+            \\
+            \\private runCapCb = fun cb: fun () -> I32 with [...$E] -> I32 with [...E].
+            \\    cb ()
+            \\
+            \\private inspectReg = fun R: Region -> I32.
+            \\    match R.
+            \\        'Alpha => 1
+            \\        _ => 2
+            \\
+            \\private effReg = fun R: Region -> I32 with [MyRegEff R].
+            \\    (MyRegEff R).get ()
+            \\
+            \\public entry = fun a: ptr 'A slice U8, b: ptr 'B slice U8, c: ptr 'C slice U8 -> I32
+            \\    with [/mem/Read 'A, /mem/Read 'B, /mem/ReadWrite 'C].
+            \\        r1 = I32 (readFirst a) + I32 (readFirst b) + I32 (readFirst c)
+            \\        r2 = runCapCb (fun () -> I32 with [/mem/Read 'A]. /instr/castWrap I32 a.len)
+            \\        r3 = runCapCb (fun () -> I32 with [/mem/Read 'B, /mem/Write 'C]. /instr/castWrap I32 b.len)
+            \\        r4 = inspectReg 'Alpha + inspectReg 'Beta
+            \\        r5 = do
+            \\            effReg 'E1
+            \\        where
+            \\            (MyRegEff 'E1).get () => 10
+            \\        r6 = do
+            \\            effReg 'E2
+            \\        where
+            \\            (MyRegEff 'E2).get () => 20
+            \\        r1 + r2 + r3 + r4 + r5 + r6
+            \\
+        cdb = local (db/CompilerDb 'C).init (tgt/hostNative ())
+        defer cdb.deinit ()
+        diags = local (dg/DiagList 'C).empty
+        defer diags.deinit ()
+        sid = cdb.addSource "<reg_erase>" src
+        runNullLoader 'C. fun ().
+            dg/collectDiags 'C (@diags). fun ().
+                ir = local elab/elaborateSource 'C @cdb sid (cdb.intern "reg_erase") (cdb.intern "test") true
+                defer ir.deinit ()
+                /testing/expect. not diags.hasErrors ()
+                mm = local (mlow/lowerModule 'C 'C @cdb @ir lctx/LowerOptions{
+                    .target = tgt/hostNative ()
+                    .safety = .safe
+                    .source_id = sid
+                })
+                defer mm.deinit ()
+                rep = mver/verifyModule 'C @mm
+                /testing/expect. mver/isOk rep
+
+                n_read_first = local USize 0
+                n_run_cap = local USize 0
+                n_inspect = local USize 0
+                n_eff = local USize 0
+                fi = local USize 0
+                while fi < mm.functions.len ().
+                    nm = cdb.interner.get mm.functions[fi].name
+                    if /str/startsWith nm "readFirst". n_read_first <- n_read_first + 1
+                    else if /str/startsWith nm "runCapCb". n_run_cap <- n_run_cap + 1
+                    else if /str/startsWith nm "inspectReg". n_inspect <- n_inspect + 1
+                    else when /str/startsWith nm "effReg". n_eff <- n_eff + 1
+                    fi <- fi + 1
+
+                ;; Non-effect regions and capability-only rows collapse BEFORE `merge_funcs` runs.
+                /testing/expectEqual (USize 1) n_read_first
+                /testing/expectEqual (USize 1) n_run_cap
+                ;; Comptime region inspection and effect-bearing regions remain distinct.
+                /testing/expectEqual (USize 2) n_inspect
+                /testing/expectEqual (USize 2) n_eff

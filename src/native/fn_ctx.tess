@@ -12,6 +12,32 @@ sop = /ssa/ir/op
 sm = /ssa/ir/module
 sb = /ssa/ir/builder
 
+public PtrBaseKey = union [/attr/tagged] {
+    .imm_local: mids/LocalId
+    .inst: mids/InstId
+}
+
+public ptrBaseKeyEql = fun a: PtrBaseKey, b: PtrBaseKey -> Bool.
+    match a.
+        .imm_local x => match b. .imm_local y => x == y; _ => false
+        .inst x => match b. .inst y => x == y; _ => false
+
+public CheckedPtrEntry = struct {
+    .key: PtrBaseKey = .inst mids/InstId.invalid
+    .align: U64 = 0
+}
+
+public CheckedPtrUndo = struct {
+    .idx: USize = 0
+    .old_align: U64 = 0
+}
+
+public CheckScopeMark = struct {
+    .ptrs_len: USize = 0
+    .undos_len: USize = 0
+    .niche_len: USize = 0
+}
+
 public FnCtx = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rsm: Region, Rtc: Region, Rs: Region, Re: Region -> Type.
     newtype struct {
         .mod: ptr Rmod (mmod/MirModule Rm)
@@ -42,6 +68,11 @@ public FnCtx = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rsm: Region
         .lbl_targeted: /mem/ArrayList Re Bool = (/mem/ArrayList Re Bool).empty
         .inst_val: /mem/ArrayList Re sids/ValueId = (/mem/ArrayList Re sids/ValueId).empty
         .unwind_stack: /mem/ArrayList Re sids/BlockId = (/mem/ArrayList Re sids/BlockId).empty
+        .local_written: /mem/ArrayList Re Bool = (/mem/ArrayList Re Bool).empty
+        .local_valid_bool: /mem/ArrayList Re Bool = (/mem/ArrayList Re Bool).empty
+        .checked_ptrs: /mem/ArrayList Re CheckedPtrEntry = (/mem/ArrayList Re CheckedPtrEntry).empty
+        .checked_ptr_undos: /mem/ArrayList Re CheckedPtrUndo = (/mem/ArrayList Re CheckedPtrUndo).empty
+        .checked_niche_opts: /mem/ArrayList Re mids/InstId = (/mem/ArrayList Re mids/InstId).empty
         .empty_args: ptr 'Constant slice sids/ValueId = /mem/emptySlice 'Constant sids/ValueId
     } with
         deinit = fun self: ptr $R2 Self -> () with [
@@ -57,6 +88,11 @@ public FnCtx = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rsm: Region
             self.lbl_targeted.deinit ()
             self.inst_val.deinit ()
             self.unwind_stack.deinit ()
+            self.local_written.deinit ()
+            self.local_valid_bool.deinit ()
+            self.checked_ptrs.deinit ()
+            self.checked_ptr_undos.deinit ()
+            self.checked_niche_opts.deinit ()
 
 public FnEffects = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rsm: Region, Rtc: Region, Rs: Region, Re: Region, Rc: Region -> Row.
     [
@@ -327,6 +363,50 @@ public emitTrapIf = fun
     _ = ctx.b.brIf cond_i8 ctx.trap_blk ctx.empty_args ok_blk ctx.empty_args
     ctx.b.switchTo ok_blk
 
+;;; Saves the dominating safety-check scope before entering a structured MIR region.
+public saveCheckScope = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+-> CheckScopeMark with [/mem/Read Rc, /mem/Read Re].
+    CheckScopeMark{
+        .ptrs_len = ctx.checked_ptrs.len ()
+        .undos_len = ctx.checked_ptr_undos.len ()
+        .niche_len = ctx.checked_niche_opts.len ()
+    }
+
+;;; Restores dominating safety-check state upon exiting a structured MIR region.
+public restoreCheckScope = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    mark: CheckScopeMark
+-> () with [/mem/ReadWrite Rc, /mem/ReadWrite Re].
+    undos = ctx.checked_ptr_undos.slice ()
+    ptrs = ctx.checked_ptrs.slice ()
+    ui = local undos.len
+    while ui > mark.undos_len.
+        ui <- ui - 1
+        u = undos[ui]
+        when u.idx < mark.ptrs_len.
+            ptrs[u.idx].align <- u.old_align
+    ctx.checked_ptr_undos.truncate mark.undos_len
+    ctx.checked_ptrs.truncate mark.ptrs_len
+    ctx.checked_niche_opts.truncate mark.niche_len
+
+;;; Checks whether a MIR `Bool` instruction is guaranteed to produce `0` or `1` without poison bits.
+public isKnownValidBoolRec = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    local_valid_bool: ptr $Rl slice Bool
+    iid: mids/InstId
+    depth: USize
+-> Bool with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rb, /mem/Read Rl].
+    when depth > 8. return false
+    match body.insts[iid.toUSize ()].op.
+        .const_bool _ | .opt_is_some _ => true
+        .unary u => u.kind == .bool_not
+        .binary b => minst/binaryIsComparison b.kind or ((mod.getType body.insts[b.lhs.toUSize ()].ty).kind is .bool_ty and (b.kind == .bit_and or b.kind == .bit_or or b.kind == .bit_xor))
+        .local_get lid => lid.toUSize () < local_valid_bool.len and local_valid_bool[lid.toUSize ()]
+        .ternary t => t.kind == .select and isKnownValidBoolRec mod body local_valid_bool t.b (depth + 1) and isKnownValidBoolRec mod body local_valid_bool t.c (depth + 1)
+        _ => false
+
 ;;; Traps in `.safe` mode if a `Bool` byte is neither `0` nor `1`.
 public emitBoolRangeTrapVal = fun
     ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
@@ -336,7 +416,18 @@ public emitBoolRangeTrapVal = fun
     bad = ctx.b.icmp .ugt b_val (ctx.b.iconst .i8 1)
     emitTrapIf ctx bad
 
-;;; Checks whether a pointer is provably non-null and aligned from a stack slot or global address.
+;;; Traps in `.safe` mode unless `bool_iid` is statically guaranteed to produce `0` or `1`.
+public emitBoolRangeTrapInst = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    bool_iid: mids/InstId
+    b_val: sids/ValueId
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    when ctx.mod.safety != .safe. return
+    when isKnownValidBoolRec ctx.mod ctx.body (ctx.local_valid_bool.slice ()) bool_iid 0. return
+    bad = ctx.b.icmp .ugt b_val (ctx.b.iconst .i8 1)
+    emitTrapIf ctx bad
+
+;;; Checks whether a pointer is provably non-null and aligned from a stack slot, global, or static data segment.
 public isProvablyValidAlignedPtr = fun
     mod: ptr $Rmod (mmod/MirModule $Rm)
     body: ptr $Rb (mmod/MirDefinedBody Rm)
@@ -354,6 +445,23 @@ public isProvablyValidAlignedPtr = fun
             .global_addr gid => do
                 g_align = (mod.getType (mod.getGlobal gid).ty).layout.align.toByteUnits ()
                 return req_align <= 1 or (g_align >= req_align and acc_off % req_align == 0)
+            .const_ref cid => match mod.getConst cid.
+                .data_ptr dp => do
+                    d_align = (mod.getData dp.data).alignment.toByteUnits ()
+                    return req_align <= 1 or (d_align >= req_align and (acc_off + U64 dp.byte_offset) % req_align == 0)
+                _ => return false
+            .slice_ptr sp => match body.insts[sp.toUSize ()].op.
+                .make_slice ms => cur <- ms.ptr_val
+                .const_ref cid => match mod.getConst cid.
+                    .slice_val sl => do
+                        d_align = (mod.getData sl.data).alignment.toByteUnits ()
+                        return req_align <= 1 or (d_align >= req_align and (acc_off + U64 sl.byte_offset) % req_align == 0)
+                    .global_slice gs => do
+                        g_align = (mod.getType (mod.getGlobal gs.global).ty).layout.align.toByteUnits ()
+                        return req_align <= 1 or (g_align >= req_align and acc_off % req_align == 0)
+                    _ => return false
+                _ => return false
+            .cast c => if c.kind == .bitcast. cur <- c.val else return false
             .ptr_offset po => do
                 acc_off <- acc_off + U64 po.byte_offset
                 cur <- po.base
@@ -364,7 +472,8 @@ public isProvablyValidAlignedPtr = fun
         depth <- depth + 1
     false
 
-;;; Emits a null and alignment trap check for pointer `ptr_v` in `.safe` mode.
+;;; Emits a null and alignment trap check for pointer `ptr_v` in `.safe` mode, eliding checks
+;;; already proven by a dominating check in the current structured MIR region scope.
 public emitPtrCheck = fun
     ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
     ptr_id: mids/InstId
@@ -374,17 +483,67 @@ public emitPtrCheck = fun
     when ctx.mod.safety != .safe. return
     eff_align : U64 = if req_align > 1. req_align else U64 1
     when isProvablyValidAlignedPtr ctx.mod ctx.body ptr_id eff_align. return
-    pi = toI64 ctx ptr_v (ctx.body.insts[ptr_id.toUSize ()].ty) false
-    is_null = ctx.b.icmp .eq pi (ctx.b.iconst .i64 0)
-    if eff_align <= 1.
-        emitTrapIf ctx is_null
-    else
+
+    ;; Strip constant `.ptr_offset` and `.bitcast` chains to find a reusable dominating base pointer.
+    base_id = local ptr_id
+    acc_off = local U64 0
+    depth = local USize 0
+    while depth < 16.
+        match ctx.body.insts[base_id.toUSize ()].op.
+            .ptr_offset po => do
+                acc_off <- acc_off + U64 po.byte_offset
+                base_id <- po.base
+            .cast c => if c.kind == .bitcast. base_id <- c.val else break
+            _ => break
+        depth <- depth + 1
+
+    ;; Only check/cache the stripped base when `acc_off` preserves `eff_align` (otherwise check `ptr_id` itself).
+    use_base = acc_off % eff_align == 0
+    chk_id = if use_base. base_id else ptr_id
+    chk_v = if use_base and base_id != ptr_id. instVal ctx base_id else ptr_v
+    key : PtrBaseKey = match ctx.body.insts[chk_id.toUSize ()].op.
+        .local_get lid => if
+            lid.toUSize () < ctx.local_written.len ()
+            not ctx.local_written[lid.toUSize ()]
+        .
+            .imm_local lid else .inst chk_id
+        _ => .inst chk_id
+
+    ;; Check if a dominating access already verified `key` at `>= eff_align`.
+    existing_idx = local (opt USize) null
+    prev_align = local U64 0
+    cps = ctx.checked_ptrs.slice ()
+    ci = local USize 0
+    while ci < cps.len.
+        when ptrBaseKeyEql cps[ci].key key.
+            existing_idx <- ci
+            prev_align <- cps[ci].align
+            break
+        ci <- ci + 1
+    when prev_align >= eff_align. return
+
+    pi = toI64 ctx chk_v (ctx.body.insts[chk_id.toUSize ()].ty) false
+    if prev_align > 0.
+        ;; Already proven non-null in a dominating region; only verify stronger alignment.
         masked = ctx.b.binary .and_op .i64 pi (ctx.b.iconst .i64 (eff_align - 1))
         misaligned = ctx.b.icmp .ne masked (ctx.b.iconst .i64 0)
-        bad = ctx.b.binary .or_op .i8 is_null misaligned
-        emitTrapIf ctx bad
+        emitTrapIf ctx misaligned
+        when existing_idx is val eidx.
+            ctx.checked_ptr_undos.append CheckedPtrUndo{ .idx = eidx, .old_align = prev_align }
+            (ctx.checked_ptrs.slice ())[eidx].align <- eff_align
+    else
+        is_null = ctx.b.icmp .eq pi (ctx.b.iconst .i64 0)
+        if eff_align <= 1.
+            emitTrapIf ctx is_null
+        else
+            masked = ctx.b.binary .and_op .i64 pi (ctx.b.iconst .i64 (eff_align - 1))
+            misaligned = ctx.b.icmp .ne masked (ctx.b.iconst .i64 0)
+            bad = ctx.b.binary .or_op .i8 is_null misaligned
+            emitTrapIf ctx bad
+        ctx.checked_ptrs.append CheckedPtrEntry{ .key = key, .align = eff_align }
 
-;;; Traps in `.safe` mode if a niche optional holds the `0xAA...AA` uninitialized poison pattern.
+;;; Traps in `.safe` mode if a niche optional holds the `0xAA...AA` uninitialized poison pattern,
+;;; skipping redundant checks when `val_id` was already checked in a dominating region.
 public emitNicheOptCheck = fun
     ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
     val_id: mids/InstId
@@ -397,6 +556,11 @@ public emitNicheOptCheck = fun
     match ctx.body.insts[val_id.toUSize ()].op.
         .opt_some _ | .opt_none => return
         _ => ()
+    cns = ctx.checked_niche_opts.slice ()
+    ni = local USize 0
+    while ni < cns.len.
+        when cns[ni] == val_id. return
+        ni <- ni + 1
     vty = ctx.b.fn_ptr.valueType opt_v
     if vty == .ptr or vty == .i64.
         vi = toI64 ctx opt_v opt_ty false
@@ -405,6 +569,7 @@ public emitNicheOptCheck = fun
     else when vty == .i32.
         bad = ctx.b.icmp .eq opt_v (ctx.b.iconst .i32 0xAAAAAAAA)
         emitTrapIf ctx bad
+    ctx.checked_niche_opts.append val_id
 
 ;;; Unconditionally branches to the active `try_table` unwind dispatch block (or function unwind exit).
 public emitUnwindJump = fun
