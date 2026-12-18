@@ -105,42 +105,76 @@ private parseHexDigit = fun ch: U8 -> opt U8.
 
 private parseIntegerI256 = fun raw: ptr $Rs slice U8 -> opt I256 with [/mem/Read Rs].
     when raw.len == 0. return null
-    base = local I256 10
+    base : U64 = local 10
     start = local USize 0
     when raw.len >= 2 and raw[0] == '0'.
         ch1 = raw[1]
         if ch1 == 'x' or ch1 == 'X'.
-            base <- I256 16
+            base <- 16
             start <- 2
         else if ch1 == 'b' or ch1 == 'B'.
-            base <- I256 2
+            base <- 2
             start <- 2
         else when ch1 == 'o' or ch1 == 'O'.
-            base <- I256 8
+            base <- 8
             start <- 2
     when start >= raw.len. return null
-    acc = local I256 0
+    ;; Fast native U64 path for the 99.99% case (avoids 256-bit soft-int overhead per digit)
+    acc64 = local U64 0
     has_digit = local false
+    overflow64 = local false
     i = local start
     while i < raw.len.
         ch = raw[i]
         when ch == '_'.
             i <- i + 1
             continue
-        d_opt : opt U8 = if base == I256 16.
+        d_opt : opt U8 = if base == 16.
             parseHexDigit ch
-        else if base == I256 10.
+        else if base == 10.
             if ch >= '0' and ch <= '9'. U8 (ch - '0') else null
-        else if base == I256 8.
+        else if base == 8.
             if ch >= '0' and ch <= '7'. U8 (ch - '0') else null
         else
             if ch == '0' or ch == '1'. U8 (ch - '0') else null
         d = d_opt orelse return null
         has_digit <- true
-        mul_v = /instr/mulChecked I256 acc base catch return null
+        mul_opt = (/instr/mulChecked U64 acc64 base) catch null
+        match mul_opt.
+            val mv => do
+                add_opt = (/instr/addChecked U64 mv (U64 d)) catch null
+                match add_opt.
+                    val av => acc64 <- av
+                    null => do
+                        overflow64 <- true
+                        break
+            null => do
+                overflow64 <- true
+                break
+        i <- i + 1
+    unless overflow64.
+        unless has_digit. return null
+        return I256 acc64
+    ;; Slow I256 fallback for literals > U64.max
+    base256 = I256 base
+    acc = local I256 acc64
+    while i < raw.len.
+        ch = raw[i]
+        when ch == '_'.
+            i <- i + 1
+            continue
+        d_opt : opt U8 = if base == 16.
+            parseHexDigit ch
+        else if base == 10.
+            if ch >= '0' and ch <= '9'. U8 (ch - '0') else null
+        else if base == 8.
+            if ch >= '0' and ch <= '7'. U8 (ch - '0') else null
+        else
+            if ch == '0' or ch == '1'. U8 (ch - '0') else null
+        d = d_opt orelse return null
+        mul_v = /instr/mulChecked I256 acc base256 catch return null
         acc <- /instr/addChecked I256 mul_v (I256 d) catch return null
         i <- i + 1
-    unless has_digit. return null
     acc
 
 private utf8DecodeSingle = fun bytes: ptr $Rs slice U8 -> opt U32 with [/mem/Read Rs].
@@ -1496,11 +1530,13 @@ private finishPiCall = fun
             i <- i + 1
 
     ;; finalize any uniquely determined metas
-    fas_mut = full_args_list.slice ()
-    fi = local USize 0
-    while fi < fas_mut.len.
-        fas_mut[fi] <- tc/finalizeMetas c.tc fas_mut[fi] c.depth
-        fi <- fi + 1
+    when c.tc.slots.len () != 0.
+        fas_mut = full_args_list.slice ()
+        fi = local USize 0
+        while fi < fas_mut.len.
+            when p.hasMetaFlag fas_mut[fi].
+                fas_mut[fi] <- tc/finalizeMetas c.tc fas_mut[fi] c.depth
+            fi <- fi + 1
 
     ;; separate constraint qualifiers from effect qualifiers
     resolved_insts = local (/mem/ArrayList Re ids/TermId).empty
@@ -1537,7 +1573,11 @@ private finishPiCall = fun
                 ti <- ti + 1
 
     acc_effects = p.rowUnion acc_eff_in rem_eff
-    res_ty = tc/finalizeMetas c.tc raw_res_ty c.depth
+    res_ty = if
+        c.tc.slots.len () != 0
+        p.hasMetaFlag raw_res_ty
+    .
+        tc/finalizeMetas c.tc raw_res_ty c.depth else raw_res_ty
     app_term = p.makeApp callee_term (full_args_list.slice ())
 
     final_term = if resolved_insts.len () > 0. do
@@ -1832,10 +1872,16 @@ public applyPi = fun
         imp = if vd.has_config. vd.implicity else .explicit
         stg = if vd.has_config. vd.stage else .runtime
 
-        partial_env = c.tc.sem_pool.pushFrame pi_env (eval_args.slice ())
-        exp_in_ty = local tc/quote c.tc partial_env c.depth (tc/eval c.tc partial_env c.depth in_tys[i])
-        when finalizeIfaceArgMetas c exp_in_ty.
-            exp_in_ty <- tc/quote c.tc partial_env c.depth (tc/eval c.tc partial_env c.depth in_tys[i])
+        raw_in_ty = in_tys[i]
+        raw_in_fl = p.getFlags raw_in_ty
+        exp_in_ty = local if raw_in_fl.index == 0 and raw_in_fl.meta == 0.
+            tc/whnf c.tc pi_env c.depth raw_in_ty
+        else do
+            partial_env = c.tc.sem_pool.pushFrame pi_env (eval_args.slice ())
+            et0 = tc/quote c.tc partial_env c.depth (tc/eval c.tc partial_env c.depth raw_in_ty)
+            if finalizeIfaceArgMetas c et0.
+                tc/quote c.tc partial_env c.depth (tc/eval c.tc partial_env c.depth raw_in_ty)
+            else et0
 
         if imp == .implicit.
             mv = c.tc.freshMeta c.depth exp_in_ty
@@ -3747,20 +3793,22 @@ public elabMemberSelect = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids
             when ctx/elabEffectOpMemberSelect c aid pr.lhs op_nm is val esel.
                 return esel
 
-        ;; Fast newtype scope member lookup: avoids full NbE quoting of method bodies via `tc/whnf (.select_member ...)`
-        nt_fast_member : opt ids/TermId = match p.getNode norm_target.
-            .newtype_val nt_idx => tc/lookupNewtypeMember c.tc c.sem_env c.depth norm_target nt_idx key
-            .fix _ => tc/lookupFixNewtypeMember c.tc c.sem_env c.depth norm_target key
+        ;; Fast newtype scope member lookup: emits symbolic `select_member(nt_ty, key)` for methods,
+        ;; instantiating only their `Pi` type without substituting/quoting method bodies.
+        nt_fast_member : opt tc/NewtypeMemberTypeResult = match p.getNode norm_target.
+            .newtype_val nt_idx => tc/lookupNewtypeMemberType c.tc c.sem_env c.depth norm_target nt_idx key
+            .fix _ => tc/lookupFixNewtypeMemberType c.tc c.sem_env c.depth norm_target key
             _ => null
-        when nt_fast_member is val found.
+        when nt_fast_member is val res.
             when p.asIdent key is val kname.
                 when sidx/newtypeIdOf p norm_target is val nt_id.
                     ctx/checkNewtypeMemberVisibility c key_nd.span nt_id kname
                     when c.sidx is val si.
                         when si.lookupNewtypeMember nt_id kname is val did.
                             si.addRef (ctx/originOf c key_nd.span) did false
-            ty = tc/typeof c.tc c.sem_env c.depth found
-            return ctx/ElabResult{ .term = found, .ty = ty, .effects = target.effects }
+            m_term = if res.is_symbolic_fn. oapp2 c .select_member norm_target key else res.term
+            ty = if res.ty.isValid (). res.ty else tc/typeof c.tc c.sem_env c.depth m_term
+            return ctx/ElabResult{ .term = m_term, .ty = ty, .effects = target.effects }
 
         app = oapp2 c .select_member target.term key
         reduced = tc/whnf c.tc c.sem_env c.depth app
