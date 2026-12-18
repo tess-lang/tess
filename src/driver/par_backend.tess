@@ -60,6 +60,7 @@ private MirParKind = enum [/attr/backing U8] {
     .cleanup_subset = 2
     .eh_fold = 3
     .devirt = 4
+    .loop_vec_scan = 5
 }
 
 private MirParShared = fun Rm: Region -> Type.
@@ -129,6 +130,12 @@ private mirOptWorker = fun
                             sa.reset ()
                             when changed.
                                 ctx.changed_flags[i] <- true
+                        .loop_vec_scan => when m.functions[i].defined_body is val bp.
+                            cand = sa.run. fun ().
+                                loop_vec/hasCandidateLoop 'OptScratch m bp
+                            sa.reset ()
+                            when cand.
+                                ctx.changed_flags[i] <- true
                     i <- i + 1
 
 private runMirParFor = fun
@@ -179,6 +186,109 @@ private runMirParFor = fun
                 mirOptWorker Rm sh)
             wi <- wi + 1
         mirOptWorker Rm ctx
+
+private VerParShared = fun Rm: Region -> Type.
+    struct {
+        .next_idx: /thread/Atomic USize = (/thread/Atomic USize).init 0
+        .total: USize = 0
+        .chunk_size: USize = 16
+        .m: ptr Rm (mmod/MirModule Rm)
+        .reports: ptr Rm slice mver/VerifyReport
+    }
+
+private mirVerifyWorker = fun
+    Rm: Region
+    ctx: ptr Rm (VerParShared Rm)
+-> () with [
+    /mem/ReadWrite Rm
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    :'VerScratch do
+        sa = local (arena/SlabArena 'C 'VerScratch).empty
+        defer sa.deinit ()
+        m = ctx.m
+        chunk = ctx.chunk_size
+        total = ctx.total
+        while true.
+            start = ctx.next_idx.fetchAdd chunk .relaxed
+            when start >= total. break
+            end = if start + chunk < total. start + chunk else total
+            fi = local start
+            while fi < end.
+                rep = sa.run. fun ().
+                    mver/verifyFuncAt 'VerScratch m fi
+                sa.reset ()
+                unless mver/isOk rep.
+                    ctx.reports[fi] <- rep
+                fi <- fi + 1
+
+;;; Multi-threaded drop-in replacement for `mver/verifyModule` preserving exact first-failing-index report.
+public verifyModuleParallel = fun
+    Rm: Region
+    m: ptr $Rmod (mmod/MirModule Rm)
+    jobs: USize
+-> mver/VerifyReport with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    nf = m.functions.len ()
+    when jobs <= 1 or nf < min_par_funcs.
+        return mver/verifyModule Rm m
+
+    hdr_rep = mver/verifyModuleHeader Rm m
+    unless mver/isOk hdr_rep.
+        return hdr_rep
+
+    reps = local (/mem/ArrayList Rm mver/VerifyReport).empty
+    defer reps.deinit ()
+    reps.resizeFill nf mver/VerifyReport{}
+
+    (/c/cAllocator 'C).run. fun ().
+        m_box = /mem/create Rm (mmod/MirModule Rm)
+        m_box.* <- m.*
+        defer do
+            m.* <- m_box.*
+            /mem/destroy m_box
+
+        ctx = /mem/create Rm (VerParShared Rm)
+        defer /mem/destroy ctx
+        chunk_sz : USize = 16
+        ctx.* <- (VerParShared Rm){
+            .next_idx = (/thread/Atomic USize).init 0
+            .total = nf
+            .chunk_size = chunk_sz
+            .m = m_box
+            .reports = reps.slice ()
+        }
+
+        chunks = (nf + chunk_sz - 1) / chunk_sz
+        nw = if jobs < chunks. jobs else chunks
+        /thread/scope 'C Rm. fun sc.
+            wi = local USize 1
+            while wi < nw.
+                sc.spawn ctx (fun sh: ptr Rm (VerParShared Rm) -> () with [
+                    /mem/ReadWrite Rm
+                    .../thread/ThreadEffects
+                ].
+                    mirVerifyWorker Rm sh)
+                wi <- wi + 1
+            mirVerifyWorker Rm ctx
+
+    rsl = reps.slice ()
+    fi = local USize 0
+    while fi < nf.
+        unless mver/isOk rsl[fi].
+            return rsl[fi]
+        fi <- fi + 1
+
+    mver/verifyModuleDuplicateExports Rm m
 
 private verifyMirOrFail = fun Re: Region, m: ptr $Rmod (mmod/MirModule $Rm) -> ()
     with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Re, /mem/Alloc Re, /ctrl/Err].
@@ -277,24 +387,31 @@ public optimizeModuleParallel = fun
         when opts.verify_each_pass. verifyMirOrFail Rm m_box
 
         when opts.level == .full.
-            vec_any = local false
-            :'VecScratch do
-                sa_vec = local (arena/SlabArena Rm 'VecScratch).empty
-                defer sa_vec.deinit ()
+            when m_box.target.arch == .wasm32.
                 nf = m_box.functions.len ()
-                fi = local USize 0
-                while fi < nf.
-                    when m_box.functions[fi].defined_body is val bp.
-                        changed = sa_vec.run. fun ().
-                            loop_vec/runFn 'VecScratch m_box bp
-                        sa_vec.reset ()
-                        when changed.
-                            vec_any <- true
-                    fi <- fi + 1
-            when vec_any.
-                when opts.verify_each_pass. verifyMirOrFail Rm m_box
-                runMirParFor Rm m_box .cleanup_core (m_box.functions.len ()) 16 jobs empty_us empty_b empty_b
-                when opts.verify_each_pass. verifyMirOrFail Rm m_box
+                vec_flags = local (/mem/ArrayList Rm Bool).empty
+                defer vec_flags.deinit ()
+                vec_flags.resizeFill nf false
+                runMirParFor Rm m_box .loop_vec_scan nf 16 jobs empty_us empty_b (vec_flags.slice ())
+
+                vec_any = local false
+                :'VecScratch do
+                    sa_vec = local (arena/SlabArena Rm 'VecScratch).empty
+                    defer sa_vec.deinit ()
+                    vfl = vec_flags.slice ()
+                    fi = local USize 0
+                    while fi < nf.
+                        when vfl[fi], m_box.functions[fi].defined_body is val bp.
+                            changed = sa_vec.run. fun ().
+                                loop_vec/runFn 'VecScratch m_box bp
+                            sa_vec.reset ()
+                            when changed.
+                                vec_any <- true
+                        fi <- fi + 1
+                when vec_any.
+                    when opts.verify_each_pass. verifyMirOrFail Rm m_box
+                    runMirParFor Rm m_box .cleanup_core (m_box.functions.len ()) 16 jobs empty_us empty_b empty_b
+                    when opts.verify_each_pass. verifyMirOrFail Rm m_box
 
             when merge_funcs/runModule Rm m_box.
                 when opts.verify_each_pass. verifyMirOrFail Rm m_box

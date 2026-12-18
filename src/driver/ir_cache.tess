@@ -1,0 +1,341 @@
+;;; Content-addressed `.tess-cache/ir/` cache for elaborated Core IR modules.
+;;;
+;;; Uses a two-level Merkle SHA-256 scheme:
+;;; - `entry_hex` hashes compiler version + binary fingerprint, target layout/arch/os,
+;;;   stdlib/package/dep roots, `use_prelude`, canonical module path, package name, and
+;;;   module source SHA-256 -> indexes `v1-<entry_hex>.deps` (direct imports & embedded files).
+;;; - `full_hex` extends `entry_hex` with sorted `(dep_path, dep_full_hex, dep_node_count)`
+;;;   and `(embed_path, embed_file_sha256)` -> indexes `v1-<full_hex>.ir` (`TSIR` v1 binary).
+
+ids = ~/core/ids
+tgt = ~/core/target
+proj = ~/core/project
+db = ~/core/db
+mser = ~/ir/mod_ser
+sha = ~/driver/sha256
+cache = ~/driver/cache
+
+public CachedDeps = fun R: Region -> Type.
+    newtype struct {
+        .imports: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .embeds: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            imps = self.imports.slice ()
+            i = local USize 0
+            while i < imps.len.
+                imps[i].deinit ()
+                i <- i + 1
+            self.imports.deinit ()
+            es = self.embeds.slice ()
+            j = local USize 0
+            while j < es.len.
+                es[j].deinit ()
+                j <- j + 1
+            self.embeds.deinit ()
+
+public IrCacheCtx = fun R: Region -> Type.
+    newtype struct {
+        .ir_dir: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .env_hash: sha/HexDigest = [0] ** 64
+        .enabled: Bool = false
+        .wrote_any: Bool = false
+    } with
+        disabled = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.ir_dir.deinit ()
+
+        init = fun
+            cache_dir: ptr $Rc slice U8
+            compiler_version: ptr 'Constant slice U8
+            compiler_fp: opt ptr $Rfp slice U8
+            cdb: ptr $Rdb (db/CompilerDb $Rd)
+            use_prelude: Bool
+        -> Self with [
+            /mem/Read Rc
+            /mem/Read Rfp
+            /mem/Read Rdb
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            ir_dir = local proj/resolveJoin R cache_dir "ir"
+            unwind defer ir_dir.deinit ()
+
+            h = local sha/Hasher.init ()
+            h.update "tess-ir-v1"
+            h.updateByte 0
+            h.updateField compiler_version
+            h.updateOptField compiler_fp
+            h.updateField (tgt/archName cdb.target.arch)
+            h.updateField (tgt/osName cdb.target.os)
+            h.updateU32Le (U32 cdb.target.layout.ptr_bits)
+            h.updateU32Le cdb.target.layout.ptr_align
+            h.updateU32Le cdb.target.layout.max_scalar_align
+            h.updateU32Le cdb.target.layout.max_vector_align
+            h.updateByte (if cdb.target.multi_memory. U8 1 else U8 0)
+            h.updateByte (if cdb.target.has_eh. U8 1 else U8 0)
+            h.updateByte (if use_prelude. U8 1 else U8 0)
+            if cdb.has_stdlib_root.
+                h.updateByte 1
+                h.updateField (cdb.stdlibRootSlice ())
+            else
+                h.updateByte 0
+            if cdb.has_package_root.
+                h.updateByte 1
+                h.updateField (cdb.packageRootSlice ())
+            else
+                h.updateByte 0
+            deps = cdb.dep_packages.slice ()
+            h.updateU32Le (/instr/castWrap U32 deps.len)
+            di = local USize 0
+            while di < deps.len.
+                h.updateField (cdb.nameSlice deps[di].name)
+                h.updateField (deps[di].root_dir.slice ())
+                h.updateField (deps[di].src_dir.slice ())
+                h.updateField (cdb.nameSlice deps[di].package_name)
+                di <- di + 1
+
+            Self{
+                .ir_dir = ir_dir
+                .env_hash = h.finalHex ()
+                .enabled = true
+                .wrote_any = false
+            }
+
+;;; Computes SHA-256 hex digest of raw bytes.
+public hashBytesHex = fun data: ptr $Rd slice U8 -> sha/HexDigest with [/mem/Read Rd].
+    h = local sha/Hasher.init ()
+    h.update data
+    h.finalHex ()
+
+;;; Computes level-1 per-module entry hash from `env_hash`, module identity, and source digest.
+public computeModuleEntryHash = fun
+    env_hash: ptr $Re sha/HexDigest
+    mod_path: ptr $Rm slice U8
+    pkg_name: ptr $Rp slice U8
+    source_hex: ptr $Rs sha/HexDigest
+-> sha/HexDigest with [/mem/Read Re, /mem/Read Rm, /mem/Read Rp, /mem/Read Rs].
+    h = local sha/Hasher.init ()
+    h.update "tess-ir-entry-v1"
+    h.updateByte 0
+    h.update env_hash[0 ..< 64]
+    h.updateField mod_path
+    h.updateField pkg_name
+    h.update source_hex[0 ..< 64]
+    h.finalHex ()
+
+private buildIrFilePath = fun
+    R: Region
+    ir_dir: ptr $Rd slice U8
+    hex: ptr $Rh sha/HexDigest
+    ext: ptr 'Constant slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rd, /mem/Read Rh, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    fname = local (/mem/ArrayList R U8).empty
+    defer fname.deinit ()
+    fname.appendSlice "v1-"
+    fname.appendSlice hex[0 ..< 64]
+    fname.appendSlice ext
+    proj/resolveJoin R ir_dir (fname.slice ())
+
+;;; Reads cached `v1-<entry_hex>.deps` (lines prefixed `I:` for direct imports, `E:` for embedded files).
+public readCachedDeps = fun
+    R: Region
+    ctx: ptr $Rc (IrCacheCtx $Rctx)
+    entry_hex: ptr $Rh sha/HexDigest
+-> opt (CachedDeps R) with [
+    /mem/Read Rc
+    /mem/Read Rctx
+    /mem/Read Rh
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    unless ctx.enabled. return null
+    p = local buildIrFilePath R (ctx.ir_dir.slice ()) entry_hex ".deps"
+    defer p.deinit ()
+    raw_opt : opt ptr R slice U8 = (/fs/readFile R (p.slice ())) catch null
+    raw = raw_opt orelse return null
+    defer when raw.len > 0. /mem/free raw
+    when raw.len > 1048576. return null
+
+    out = local (CachedDeps R).empty
+    ok = local false
+    defer when not ok. out.deinit ()
+
+    pos = local USize 0
+    while pos < raw.len.
+        start : USize = pos
+        while pos < raw.len and raw[pos] != U8 '\n'.
+            pos <- pos + 1
+        line = raw[start ..< pos]
+        when pos < raw.len and raw[pos] == U8 '\n'. pos <- pos + 1
+        when line.len >= 3 and line[1] == U8 ':'.
+            kind = line[0]
+            body = line[2 ..< line.len]
+            if kind == U8 'I'.
+                s = local (/mem/ArrayList R U8).empty
+                unwind defer s.deinit ()
+                s.appendSlice body
+                out.imports.append s
+            else when kind == U8 'E'.
+                s = local (/mem/ArrayList R U8).empty
+                unwind defer s.deinit ()
+                s.appendSlice body
+                out.embeds.append s
+    ok <- true
+    out
+
+public DepHashEntry = fun R: Region -> Type.
+    struct {
+        .path: ptr R slice U8
+        .full_hash: sha/HexDigest = [0] ** 64
+        .node_count: U32 = 0
+    }
+
+;;; Computes level-2 Merkle full hash from `entry_hex`, sorted direct dependency digests + node counts,
+;;; and sorted embedded file paths + current on-disk contents. Returns `null` if any embedded file cannot be read.
+public computeModuleFullHash = fun
+    R: Region
+    entry_hex: ptr $Reh sha/HexDigest
+    dep_entries_in: ptr $Rd slice (DepHashEntry $Rdp)
+    embed_paths_in: ptr $Re slice (ptr $Rep slice U8)
+-> opt sha/HexDigest with [
+    /mem/Read Reh
+    /mem/Read Rd
+    /mem/Read Rdp
+    /mem/Read Re
+    /mem/Read Rep
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    deps = local (/mem/ArrayList R (DepHashEntry Rdp)).empty
+    defer deps.deinit ()
+    when dep_entries_in.len > 0.
+        deps.appendSlice dep_entries_in
+        /mem/sort (deps.slice ()). fun a: DepHashEntry Rdp, b: DepHashEntry Rdp -> Bool with [/mem/Read Rdp].
+            /str/cmp a.path b.path < 0
+
+    embs = local (/mem/ArrayList R (ptr Rep slice U8)).empty
+    defer embs.deinit ()
+    when embed_paths_in.len > 0.
+        embs.appendSlice embed_paths_in
+        /mem/sort (embs.slice ()). fun a: ptr Rep slice U8, b: ptr Rep slice U8 -> Bool with [/mem/Read Rep].
+            /str/cmp a b < 0
+
+    h = local sha/Hasher.init ()
+    h.update "tess-ir-full-v1"
+    h.updateByte 0
+    h.update entry_hex[0 ..< 64]
+
+    dsl = deps.slice ()
+    h.updateU32Le (/instr/castWrap U32 dsl.len)
+    di = local USize 0
+    while di < dsl.len.
+        h.updateField dsl[di].path
+        dh = local dsl[di].full_hash
+        h.update dh[0 ..< 64]
+        h.updateU32Le dsl[di].node_count
+        di <- di + 1
+
+    esl = embs.slice ()
+    h.updateU32Le (/instr/castWrap U32 esl.len)
+    ei = local USize 0
+    while ei < esl.len.
+        ep = esl[ei]
+        h.updateField ep
+        fb_opt : opt ptr R slice U8 = (/fs/readFile R ep) catch null
+        fb = fb_opt orelse return null
+        defer when fb.len > 0. /mem/free fb
+        when fb.len > 33554432. return null
+        eh = local hashBytesHex fb
+        h.update eh[0 ..< 64]
+        ei <- ei + 1
+
+    h.finalHex ()
+
+;;; Loads and decodes `v1-<full_hex>.ir` if present and valid.
+public lookupModuleIr = fun
+    R: Region
+    ctx: ptr $Rc (IrCacheCtx $Rctx)
+    full_hex: ptr $Rh sha/HexDigest
+-> opt (mser/ExtractedModule R) with [
+    /mem/Read Rc
+    /mem/Read Rctx
+    /mem/Read Rh
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    unless ctx.enabled. return null
+    p = local buildIrFilePath R (ctx.ir_dir.slice ()) full_hex ".ir"
+    defer p.deinit ()
+    raw_opt : opt ptr R slice U8 = (/fs/readFile R (p.slice ())) catch null
+    raw = raw_opt orelse return null
+    defer when raw.len > 0. /mem/free raw
+    when raw.len > 67108864. return null
+    mser/decodeModuleBytes R raw
+
+;;; Atomically stores `ir_bytes` under `v1-<full_hex>.ir` and writes `v1-<entry_hex>.deps`.
+;;; Swallows I/O errors so cache write failures never fail compilation.
+public storeModuleIr = fun
+    R: Region
+    ctx: ptr $Rc (IrCacheCtx $Rctx)
+    entry_hex: ptr $Reh sha/HexDigest
+    full_hex: ptr $Rfh sha/HexDigest
+    import_paths: ptr $Ri slice (ptr $Rip slice U8)
+    embed_paths: ptr $Re slice (ptr $Rep slice U8)
+    ir_bytes: ptr $Rb slice U8
+-> () with [
+    /mem/ReadWrite Rc
+    /mem/Read Rctx
+    /mem/Read Reh
+    /mem/Read Rfh
+    /mem/Read Ri
+    /mem/Read Rip
+    /mem/Read Re
+    /mem/Read Rep
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsWrite R
+    /ctrl/Err
+].
+    unless ctx.enabled. return
+    (/fs/mkdir R (ctx.ir_dir.slice ())) catch return
+
+    ir_path = local buildIrFilePath R (ctx.ir_dir.slice ()) full_hex ".ir"
+    defer ir_path.deinit ()
+    cache/writeAtomicCacheBytes R (ir_path.slice ()) ir_bytes catch return
+
+    deps_buf = local (/mem/ArrayList R U8).empty
+    defer deps_buf.deinit ()
+    i = local USize 0
+    while i < import_paths.len.
+        deps_buf.appendSlice "I:"
+        deps_buf.appendSlice import_paths[i]
+        deps_buf.append (U8 '\n')
+        i <- i + 1
+    j = local USize 0
+    while j < embed_paths.len.
+        deps_buf.appendSlice "E:"
+        deps_buf.appendSlice embed_paths[j]
+        deps_buf.append (U8 '\n')
+        j <- j + 1
+
+    deps_path = local buildIrFilePath R (ctx.ir_dir.slice ()) entry_hex ".deps"
+    defer deps_path.deinit ()
+    cache/writeAtomicCacheBytes R (deps_path.slice ()) (deps_buf.slice ()) catch return
+    ctx.wrote_any <- true

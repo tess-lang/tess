@@ -45,12 +45,16 @@ public DepPackage = fun R: Region -> Type.
             self.root_dir.deinit ()
             self.src_dir.deinit ()
 
-;;; per-module LSP cache metadata (`SemanticIndex` + direct imports) parallel to `CompilerDb.modules`
+;;; per-module cache metadata (`SemanticIndex`, direct imports, embedded files, and IR serialization tables)
 public CachedModuleMeta = fun R: Region -> Type.
     newtype struct {
         .path_id: ids/NameId = tm/invalid_name
         .sidx: opt ptr R (sidx/SemanticIndex R) = null
         .direct_imports: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
+        .direct_embedded_files: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
+        .local_to_global: /mem/ArrayList R ids/TermId = (/mem/ArrayList R ids/TermId).empty
+        .full_hash: array 64 U8 = [0] ** 64
+        .has_full_hash: Bool = false
         .alive: Bool = false
     } with
         deinit = fun self: ptr $R2 Self -> () with [
@@ -63,7 +67,25 @@ public CachedModuleMeta = fun R: Region -> Type.
                 /mem/destroy sp_ptr
                 self.sidx <- null
             self.direct_imports.deinit ()
+            self.direct_embedded_files.deinit ()
+            self.local_to_global.deinit ()
+            self.has_full_hash <- false
             self.alive <- false
+
+private cloneStringInterner = fun R: Region, src: ptr $Rs (/mem/StringInterner R) -> /mem/StringInterner R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (/mem/StringInterner R).empty
+        unwind defer out.deinit ()
+        when src.bytes.len () > 0.
+            out.bytes.appendSlice (src.bytes.slice ())
+        when src.spans.len () > 0.
+            out.spans.appendSlice (src.spans.slice ())
+        when src.bucket_cap > 0, src.buckets is val sbs.
+            nbs = /mem/alloc R U32 src.bucket_cap
+            /mem/copy nbs sbs
+            out.buckets <- nbs
+            out.bucket_cap <- src.bucket_cap
+        out
 
 ;;; result of `CompilerDb.loadSourceResult` distinguishing I/O, UTF-8, tab, and OOM failures
 public SourceLoadResult = union [/attr/tagged] {
@@ -86,7 +108,14 @@ public CompilerDb = fun R: Region -> Type.
         .pool_inited: Bool = false
         .prelude: pre/Prelude R = (pre/Prelude R){}
         .has_prelude: Bool = false
+        .owns_prelude: Bool = true
         .next_frame_region_id: U32 = 0
+        .term_owners: /mem/ArrayList R tm/TermOwner = (/mem/ArrayList R tm/TermOwner).empty
+
+        ;; optional immutable base database for parallel wave overlay workers
+        .overlay_base: opt ptr R Self = null
+        .overlay_needs_dep: opt ids/NameId = null
+        .base_interner_len: USize = 0
 
         ;; memoized parsed+reduced ASTs (pointer-stable heap allocations indexed by SourceId -> index in `asts`)
         .asts: /mem/ArrayList R (opt ptr R (ast/AstTree R)) = (/mem/ArrayList R (opt ptr R (ast/AstTree R))).empty
@@ -116,6 +145,70 @@ public CompilerDb = fun R: Region -> Type.
                 .pool = pool
                 .pool_inited = true
             }
+
+        ;;; Initializes a thread-local overlay `CompilerDb` sharing `base_db`'s immutable Core IR pool,
+        ;;; prelude, loaded modules, and sources while isolating newly interned terms, strings, and ASTs.
+        initOverlay = fun base_db: ptr R Self -> Self with [
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            pool = local (tir/TermPool R).initOverlay @base_db.pool
+            unwind defer pool.deinit ()
+            intn = local cloneStringInterner R @base_db.interner
+            unwind defer intn.deinit ()
+            out = local Self{
+                .target = base_db.target
+                .safety = base_db.safety
+                .opt_level = base_db.opt_level
+                .interner = intn
+                .pool = pool
+                .pool_inited = true
+                .prelude = base_db.prelude
+                .has_prelude = base_db.has_prelude
+                .owns_prelude = false
+                .overlay_base = base_db
+                .base_interner_len = base_db.interner.len ()
+                .package_name = base_db.package_name
+                .has_package_root = base_db.has_package_root
+                .has_stdlib_root = base_db.has_stdlib_root
+            }
+            when base_db.has_package_root.
+                out.package_root_dir.appendSlice (base_db.package_root_dir.slice ())
+            when base_db.has_stdlib_root.
+                out.stdlib_root.appendSlice (base_db.stdlib_root.slice ())
+            out
+
+        ;;; Resets overlay-local term delta, ASTs, sources, and embedded-file tracking for the next module in a wave.
+        resetOverlay = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.pool.resetOverlay ()
+            self.overlay_needs_dep <- null
+            self.loading_modules.clear ()
+            self.embedded_files.clear ()
+            self.embedded_file_set.clear ()
+            srcs = self.sources.slice ()
+            si = local USize 0
+            while si < srcs.len.
+                sp_p : ptr R (sp/SourceFile R) = srcs[si]
+                sp_p.deinit ()
+                /mem/destroy sp_p
+                si <- si + 1
+            self.sources.clear ()
+            self.source_by_path.clear ()
+            asts = self.asts.slice ()
+            ai = local USize 0
+            while ai < asts.len.
+                when asts[ai] is val ap.
+                    ap.deinit ()
+                    /mem/destroy ap
+                ai <- ai + 1
+            self.asts.clear ()
+            self.ast_by_source.clear ()
 
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
@@ -170,8 +263,9 @@ public CompilerDb = fun R: Region -> Type.
             self.embedded_files.deinit ()
             self.embedded_file_set.deinit ()
 
-            when self.has_prelude. self.prelude.deinit ()
+            when self.has_prelude and self.owns_prelude. self.prelude.deinit ()
             when self.pool_inited. self.pool.deinit ()
+            self.term_owners.deinit ()
             self.interner.deinit ()
             self.package_root_dir.deinit ()
             self.stdlib_root.deinit ()
@@ -255,6 +349,15 @@ public CompilerDb = fun R: Region -> Type.
                     when deps[i].name == name.
                         return self.dep_packages.getPtr i catch unreachable
                     i <- i + 1
+                when self.overlay_base is val base_db.
+                    bdeps = base_db.dep_packages.slice ()
+                    nm_s = self.interner.get name
+                    when base_db.interner.lookup nm_s is val bname.
+                        bi = local USize 0
+                        while bi < bdeps.len.
+                            when bdeps[bi].name == bname.
+                                return base_db.dep_packages.getPtr bi catch unreachable
+                            bi <- bi + 1
                 null
 
         addSource = fun self: ptr $R2 Self, name: ptr $Rn slice U8, content: ptr $Rc slice U8 -> ids/SourceId
@@ -277,7 +380,10 @@ public CompilerDb = fun R: Region -> Type.
                 unwind defer when ptr_owned.
                     sf_ptr.deinit ()
                     /mem/destroy sf_ptr
-                idx = self.sources.len ()
+                base_n = match self.overlay_base.
+                    val bdb => bdb.sources.len ()
+                    null => USize 0
+                idx = base_n + self.sources.len ()
                 sid = ids/SourceId.fromUSize idx
                 self.sources.append sf_ptr
                 ptr_owned <- false
@@ -342,7 +448,10 @@ public CompilerDb = fun R: Region -> Type.
                     sf_ptr.deinit ()
                     /mem/destroy sf_ptr
 
-                idx = self.sources.len ()
+                base_n = match self.overlay_base.
+                    val bdb => bdb.sources.len ()
+                    null => USize 0
+                idx = base_n + self.sources.len ()
                 sid = ids/SourceId.fromUSize idx
                 self.sources.append sf_ptr catch return .err dg/SourceLoadError{ .kind = .out_of_memory }
                 ptr_owned <- false
@@ -354,6 +463,10 @@ public CompilerDb = fun R: Region -> Type.
                 path_id = self.interner.intern path catch return .err dg/SourceLoadError{ .kind = .out_of_memory }
                 when self.source_by_path.get path_id is val existing.
                     return .ok existing
+                when self.overlay_base is val bdb.
+                    when bdb.interner.lookup path is val bpid.
+                        when bdb.source_by_path.get bpid is val bexisting.
+                            return .ok bexisting
                 path_in_r = self.interner.get path_id
                 bytes = (SourceLoader R).readFile path_in_r orelse
                     return .err dg/SourceLoadError{ .kind = .io_read }
@@ -380,13 +493,27 @@ public CompilerDb = fun R: Region -> Type.
 
         sourcePtr = fun self: ptr $R2 Self, sid: ids/SourceId -> ptr R (sp/SourceFile R)
             with [/mem/Read R2, /mem/Read R].
+                when self.overlay_base is val base_db.
+                    b_n = base_db.sources.len ()
+                    idx = sid.toUSize ()
+                    when idx < b_n. return base_db.sources[idx]
+                    return self.sources[idx - b_n]
                 self.sources[sid.toUSize ()]
+
+        sourceCount = fun self: ptr $R2 Self -> USize with [/mem/Read R2, /mem/Read R].
+            when self.overlay_base is val base_db.
+                return base_db.sources.len () + self.sources.len ()
+            self.sources.len ()
 
         getOrParseAst = fun self: ptr $R2 Self, sid: ids/SourceId -> ptr R (ast/AstTree R)
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, dg/DiagSink R, /ctrl/Err].
                 when self.ast_by_source.get (sid.raw ()) is val aidx.
                     when self.asts[USize aidx] is val existing_ast.
                         return existing_ast
+                when self.overlay_base is val base_db.
+                    when base_db.ast_by_source.get (sid.raw ()) is val baidx.
+                        when base_db.asts[USize baidx] is val existing_bast.
+                            return existing_bast
                 sf = self.sourcePtr sid
                 stream = local lex/scanSource R sid sf catch /ctrl/fail 'ParseError "lexer error"
                 defer stream.deinit ()
@@ -410,8 +537,12 @@ public CompilerDb = fun R: Region -> Type.
 
         sourceByPath = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> opt ids/SourceId
             with [/mem/Read Rp, /mem/Read R2, /mem/Read R].
-                path_id = self.interner.lookup path orelse return null
-                self.source_by_path.get path_id
+                when self.interner.lookup path is val path_id.
+                    when self.source_by_path.get path_id is val sid. return sid
+                when self.overlay_base is val base_db.
+                    when base_db.interner.lookup path is val bpid.
+                        return base_db.source_by_path.get bpid
+                null
 
         ;;; Adds a fresh immutable `SourceFile` snapshot for `name`/`content`, reusing the existing
         ;;; `SourceId` when contents are byte-identical and evicting any prior cached AST otherwise.
@@ -464,7 +595,93 @@ public CompilerDb = fun R: Region -> Type.
             with [/mem/Read R2, /mem/Read R].
                 when self.module_by_path.get path_id is val midx.
                     return self.modules[USize midx]
+                when self.overlay_base is val base_db.
+                    if U32 path_id < /instr/castWrap U32 self.base_interner_len.
+                        when base_db.module_by_path.get path_id is val bmidx.
+                            return base_db.modules[USize bmidx]
+                    else
+                        when base_db.interner.lookup (self.interner.get path_id) is val bpid.
+                            when base_db.module_by_path.get bpid is val bmidx.
+                                return base_db.modules[USize bmidx]
                 null
+
+        getModuleMetaByPath = fun self: ptr $R2 Self, path_id: ids/NameId -> opt ptr R (CachedModuleMeta R)
+            with [/mem/Read R2, /mem/Read R].
+                when self.module_by_path.get path_id is val midx.
+                    when USize midx < self.module_meta.len ().
+                        mp = self.module_meta.getPtr (USize midx) catch return null
+                        when mp.alive. return mp
+                when self.overlay_base is val base_db.
+                    if U32 path_id < /instr/castWrap U32 self.base_interner_len.
+                        when base_db.module_by_path.get path_id is val bmidx.
+                            when USize bmidx < base_db.module_meta.len ().
+                                mp = base_db.module_meta.getPtr (USize bmidx) catch return null
+                                when mp.alive. return mp
+                    else
+                        when base_db.interner.lookup (self.interner.get path_id) is val bpid.
+                            when base_db.module_by_path.get bpid is val bmidx.
+                                when USize bmidx < base_db.module_meta.len ().
+                                    mp = base_db.module_meta.getPtr (USize bmidx) catch return null
+                                    when mp.alive. return mp
+                null
+
+        getTermOwner = fun self: ptr $R2 Self, tid: ids/TermId -> tm/TermOwner
+            with [/mem/Read R2, /mem/Read R].
+                idx = tid.toUSize ()
+                when self.overlay_base is val base_db.
+                    when idx < base_db.term_owners.len ().
+                        return base_db.term_owners[idx]
+                    return tm/TermOwner{}
+                when idx < self.term_owners.len ().
+                    return self.term_owners[idx]
+                tm/TermOwner{}
+
+        registerModuleIrMeta = fun
+            self: ptr $R2 Self
+            path_id: ids/NameId
+            full_hash: array 64 U8
+            has_hash: Bool
+            direct_imports: ptr $Ri slice ids/NameId
+            direct_embeds: ptr $Re slice ids/NameId
+            local_to_global: ptr $Rl slice ids/TermId
+        -> () with [
+            /mem/Read Ri
+            /mem/Read Re
+            /mem/Read Rl
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            midx = self.module_by_path.get path_id orelse return
+            when USize midx >= self.module_meta.len (). return
+            mp = self.module_meta.getPtr (USize midx) catch return
+            mp.direct_imports.clear ()
+            when direct_imports.len > 0.
+                mp.direct_imports.appendSlice direct_imports
+            mp.direct_embedded_files.clear ()
+            when direct_embeds.len > 0.
+                mp.direct_embedded_files.appendSlice direct_embeds
+            mp.local_to_global.clear ()
+            when local_to_global.len > 0.
+                mp.local_to_global.appendSlice local_to_global
+            mp.full_hash <- full_hash
+            mp.has_full_hash <- has_hash
+            ;; Populate `term_owners` for any unowned global `TermId` introduced by this module.
+            need_len = self.pool.len ()
+            when self.term_owners.len () < need_len.
+                self.term_owners.resizeFill need_len tm/TermOwner{}
+            owner_mod_idx = midx + 1
+            owners = self.term_owners.slice ()
+            li = local USize 0
+            while li < local_to_global.len.
+                gidx = local_to_global[li].toUSize ()
+                when gidx < owners.len and owners[gidx].mod_idx == 0.
+                    owners[gidx] <- tm/TermOwner{
+                        .mod_idx = owner_mod_idx
+                        .local_idx = /instr/castWrap U32 li
+                    }
+                li <- li + 1
 
         getCachedModuleSidx = fun self: ptr $R2 Self, path_id: ids/NameId -> opt ptr R (sidx/SemanticIndex R)
             with [/mem/Read R2, /mem/Read R].

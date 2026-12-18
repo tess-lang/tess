@@ -1,0 +1,440 @@
+;;; Freestanding AST import DAG pre-scanner and canonical module path resolver.
+;;;
+;;; Scans a parsed module AST in a single linear pass to discover direct module imports
+;;; (`/std`, `/<dep>/...`, `~/...`, `../...`) without elaborating the module, enabling
+;;; topological wave scheduling and `.tess-cache/ir/` lookup before elaboration.
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+db = ~/core/db
+ast = ~/text/ast
+tm = ~/ir/term
+
+public CandidatePathKind = enum {
+    .file_path
+    .missing_package_root
+    .missing_stdlib_root
+    .none
+}
+
+public CandidatePathResult = fun Rd: Region -> Type.
+    struct {
+        .kind: CandidatePathKind = .none
+        .dep_root: opt ptr Rd slice U8 = null
+    }
+
+private firstSlashIndex = fun s: ptr $Rs slice U8 -> opt USize with [/mem/Read Rs].
+    i = local USize 0
+    while i < s.len.
+        when s[i] == U8 '/'. return i
+        i <- i + 1
+    null
+
+private lastSlashIndex = fun s: ptr $Rs slice U8 -> opt USize with [/mem/Read Rs].
+    i = local s.len
+    while i > 0.
+        i <- i - 1
+        when s[i] == U8 '/'. return i
+    null
+
+private trimTrailingSlash = fun p: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read Rs].
+    n = local p.len
+    while n > 1 and (p[n - 1] == U8 '/' or p[n - 1] == U8 '\\').
+        n <- n - 1
+    p[0 ..< n]
+
+;;; Resolves the package name owning a canonical module path (`~/...`, `/<dep>/...`, `/std...`).
+public packageNameForCanonicalPath = fun
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    cp: ptr $Rp slice U8
+    cur_mod_path: ids/NameId
+    fallback_pkg: ids/NameId
+-> ids/NameId with [/mem/Read Rp, /mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd, /ctrl/Err].
+    when /str/startsWith cp "~/".
+        when cur_mod_path != tm/invalid_name.
+            cur_s = cdb.nameSlice cur_mod_path
+            when /str/startsWith cur_s "/".
+                return packageNameForCanonicalPath cdb cur_s tm/invalid_name fallback_pkg
+        return fallback_pkg
+    when /str/startsWith cp "/".
+        rest = cp[1 ..< cp.len]
+        fslash = firstSlashIndex rest
+        first_seg = match fslash.
+            val idx => rest[0 ..< idx]
+            null => rest
+        when first_seg.len > 0.
+            when cdb.interner.lookup first_seg is val fs_id.
+                when cdb.findDepPackage fs_id is val dep.
+                    return dep.package_name
+        when fslash is val idx.
+            when idx > 0.
+                seg_copy = local (/mem/ArrayList Rd U8).empty
+                defer seg_copy.deinit ()
+                seg_copy.appendSlice rest[0 ..< idx]
+                return cdb.intern (seg_copy.slice ())
+        return cdb.intern "std"
+    fallback_pkg
+
+;;; Resolves a canonical module path (`/...`, `/<dep>/...`, `~/...`) to its on-disk `.tess` path.
+public resolveCandidateFilePath = fun
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    cp: ptr $Rp slice U8
+    out: ptr $Ro (/mem/ArrayList $Rbuf U8)
+-> CandidatePathResult Rd with [
+    /mem/Read Rp
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rbuf
+    /mem/Alloc Rbuf
+    /ctrl/Err
+].
+    out.clear ()
+    when /str/startsWith cp "/".
+        rest = cp[1 ..< cp.len]
+        fslash = firstSlashIndex rest
+        first_seg = match fslash.
+            val idx => rest[0 ..< idx]
+            null => rest
+        when first_seg.len > 0.
+            when cdb.interner.lookup first_seg is val fs_id.
+                when cdb.findDepPackage fs_id is val dep.
+                    dep_src = dep.src_dir.slice ()
+                    dep_root = if dep_src.len > 0. dep_src else dep.root_dir.slice ()
+                    trimmed = trimTrailingSlash dep_root
+                    match fslash.
+                        val idx => do
+                            sub_rel = rest[(idx + 1) ..< rest.len]
+                            when sub_rel.len > 0.
+                                out.appendSlice trimmed
+                                out.append (U8 '/')
+                                out.appendSlice sub_rel
+                                out.appendSlice ".tess"
+                                return (CandidatePathResult Rd){ .kind = .file_path, .dep_root = dep_root }
+                            return (CandidatePathResult Rd){ .kind = .none, .dep_root = dep_root }
+                        null => do
+                            out.appendSlice trimmed
+                            out.appendSlice "/lib.tess"
+                            return (CandidatePathResult Rd){ .kind = .file_path, .dep_root = dep_root }
+        when rest.len == 0.
+            return (CandidatePathResult Rd){ .kind = .none }
+        unless cdb.has_stdlib_root.
+            return (CandidatePathResult Rd){ .kind = .missing_stdlib_root }
+        out.appendSlice (trimTrailingSlash (cdb.stdlibRootSlice ()))
+        out.append (U8 '/')
+        out.appendSlice rest
+        out.appendSlice ".tess"
+        return (CandidatePathResult Rd){ .kind = .file_path }
+
+    when /str/startsWith cp "~/".
+        rel = cp[2 ..< cp.len]
+        when rel.len == 0.
+            return (CandidatePathResult Rd){ .kind = .none }
+        unless cdb.has_package_root.
+            return (CandidatePathResult Rd){ .kind = .missing_package_root }
+        out.appendSlice (trimTrailingSlash (cdb.packageRootSlice ()))
+        out.append (U8 '/')
+        out.appendSlice rel
+        out.appendSlice ".tess"
+        return (CandidatePathResult Rd){ .kind = .file_path }
+
+    (CandidatePathResult Rd){ .kind = .none }
+
+private depPrefixForModule = fun
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    cur_mod_path: ids/NameId
+-> opt (ptr Rd slice U8) with [/mem/ReadWrite Rdb, /mem/ReadWrite Rd, /mem/Alloc Rd, /ctrl/Err].
+    when cur_mod_path == tm/invalid_name. return null
+    cur = cdb.nameSlice cur_mod_path
+    unless /str/startsWith cur "/". return null
+    rest = cur[1 ..< cur.len]
+    first_seg = match firstSlashIndex rest.
+        val idx => rest[0 ..< idx]
+        null => rest
+    when first_seg.len == 0. return null
+    when cdb.interner.lookup first_seg is val fs_id.
+        when cdb.findDepPackage fs_id is val _.
+            return cur[0 ..< (1 + first_seg.len)]
+    null
+
+private cleanAstIdent = fun
+    src_bytes: ptr $Rs slice U8
+    nd: ast/AstNode
+-> opt (ptr Rs slice U8) with [/mem/Read Rs].
+    unless nd.kind is .name. return null
+    raw = sp/sliceSpan src_bytes nd.span
+    if raw.len > 0 and raw[0] == U8 '\\'. raw[1 ..< raw.len] else raw
+
+private joinSegsBuf = fun
+    src_bytes: ptr $Rs slice U8
+    tree: ptr $Rt (ast/AstTree $Rd)
+    prefix: ptr $Rp slice U8
+    segs: ptr $Rsg slice ids/AstId
+    out: ptr $Ro (/mem/ArrayList $Rbuf U8)
+-> Bool with [
+    /mem/Read Rs
+    /mem/Read Rt
+    /mem/Read Rd
+    /mem/Read Rp
+    /mem/Read Rsg
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rbuf
+    /mem/Alloc Rbuf
+    /ctrl/Err
+].
+    out.clear ()
+    if /str/eql prefix "/".
+        i = local USize 0
+        while i < segs.len.
+            seg_s = cleanAstIdent src_bytes (tree.nodeAt segs[i]) orelse return false
+            out.append (U8 '/')
+            out.appendSlice seg_s
+            i <- i + 1
+        when out.len () == 0. out.append (U8 '/')
+    else
+        out.appendSlice prefix
+        i = local USize 0
+        while i < segs.len.
+            seg_s = cleanAstIdent src_bytes (tree.nodeAt segs[i]) orelse return false
+            out.append (U8 '/')
+            out.appendSlice seg_s
+            i <- i + 1
+    true
+
+private candidateExists = fun
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    cand_slice: ptr $Rc slice U8
+    pbuf: ptr $Rpb (/mem/ArrayList Rd U8)
+-> Bool with [
+    /mem/Read Rc
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Rpb
+    db/SourceLoader Rd
+    /ctrl/Err
+].
+    when cdb.interner.lookup cand_slice is val existing_id.
+        when cdb.getLoadedModule existing_id != null. return true
+        when cdb.virtual_modules.get existing_id != null. return true
+    cand = resolveCandidateFilePath cdb cand_slice pbuf
+    unless cand.kind == .file_path. return false
+    fp = pbuf.slice ()
+    when cdb.sourceByPath fp != null. return true
+    (db/SourceLoader Rd).fileExists fp
+
+private probeLoadedPath = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    src_bytes: ptr $Rs slice U8
+    tree: ptr $Rt (ast/AstTree Rd)
+    prefix: ptr $Rp slice U8
+    segs: ptr $Rsg slice ids/AstId
+    seen: ptr $Rseen (/mem/HashMap R ids/NameId Bool)
+    out_paths: ptr $Rout (/mem/ArrayList R ids/NameId)
+    cand_buf: ptr $Rcb (/mem/ArrayList R U8)
+    pbuf: ptr $Rpb (/mem/ArrayList Rd U8)
+-> () with [
+    /mem/Read Rs
+    /mem/Read Rt
+    /mem/Read Rp
+    /mem/Read Rsg
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Rseen
+    /mem/ReadWrite Rout
+    /mem/ReadWrite Rcb
+    /mem/ReadWrite Rpb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    db/SourceLoader Rd
+    /ctrl/Err
+].
+    split = local segs.len
+    while split > 0.
+        when joinSegsBuf src_bytes tree prefix segs[0 ..< split] cand_buf.
+            cs = cand_buf.slice ()
+            when candidateExists cdb cs pbuf.
+                cid = cdb.intern cs
+                when seen.get cid == null.
+                    seen.put cid true
+                    out_paths.append cid
+                return
+        split <- split - 1
+
+;;; Scans a source file's AST in one linear pass and appends all deduplicated canonical module
+;;; paths imported directly by `sid` (excluding Prelude intrinsic paths) to `out_paths`.
+public scanAstImports = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    cur_mod_path: ids/NameId
+    out_paths: ptr $Rout (/mem/ArrayList R ids/NameId)
+-> () with [
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    db/SourceLoader Rd
+    dg/DiagSink Rd
+    /ctrl/Err
+].
+    prl = cdb.ensurePrelude ()
+    tree = cdb.getOrParseAst sid
+    sf = cdb.sourcePtr sid
+    src_bytes = sf.contentSlice ()
+
+    nodes = tree.nodes.slice ()
+    n = nodes.len
+    when n == 0. return
+
+    ;; Mark AST nodes that appear as `lhs` of an enclosing `.path_select` so each chain is scanned once at its outermost node.
+    lhs_sl = /mem/alloc R Bool n
+    defer /mem/free lhs_sl
+    /mem/fill lhs_sl false
+    i = local USize 0
+    while i < n.
+        when nodes[i].kind is .path_select pp.
+            li = pp.lhs.toUSize ()
+            when li < n. lhs_sl[li] <- true
+        i <- i + 1
+
+    seen = local (/mem/HashMap R ids/NameId Bool).empty
+    defer seen.deinit ()
+    segs = local (/mem/ArrayList R ids/AstId).empty
+    defer segs.deinit ()
+    prefix_buf = local (/mem/ArrayList R U8).empty
+    defer prefix_buf.deinit ()
+    cand_buf = local (/mem/ArrayList R U8).empty
+    defer cand_buf.deinit ()
+    pbuf = local (/mem/ArrayList Rd U8).empty
+    defer pbuf.deinit ()
+
+    idx = local USize 0
+    while idx < n.
+        ;; Prelude `/ops/Eq.derive` and `/ops/Ord.derive` dynamically load `/ops` (`std/ops.tess`).
+        when nodes[idx].kind is .member_select mp.
+            when cleanAstIdent src_bytes (tree.nodeAt mp.rhs) is val mnm, /str/eql mnm "derive".
+                is_self_ops = cur_mod_path != tm/invalid_name and /str/eql (cdb.nameSlice cur_mod_path) "/ops"
+                when not is_self_ops, candidateExists cdb "/ops" @pbuf.
+                    ops_id = cdb.intern "/ops"
+                    when seen.get ops_id == null.
+                        seen.put ops_id true
+                        out_paths.append ops_id
+        when not lhs_sl[idx], nodes[idx].kind is .path_select _.
+            segs.clear ()
+            curr = local ids/AstId.fromUSize idx
+            loop do
+                cnd = tree.nodeAt curr
+                match cnd.kind.
+                    .path_select pp => do
+                        segs.append pp.rhs
+                        curr <- pp.lhs
+                    _ => break
+
+            ;; Reverse collected segments to left-to-right order.
+            seg_mut = segs.slice ()
+            lo = local USize 0
+            hi = local seg_mut.len
+            while lo + 1 < hi.
+                hi <- hi - 1
+                tmp = seg_mut[lo]
+                seg_mut[lo] <- seg_mut[hi]
+                seg_mut[hi] <- tmp
+                lo <- lo + 1
+
+            seg_sl = segs.slice ()
+            base_nd = tree.nodeAt curr
+            match base_nd.kind.
+                .root_scope => do
+                    ;; Skip paths that resolve inside Prelude namespaces/intrinsics (matches `module.tess:resolveRootPath`).
+                    handled_by_prelude = local false
+                    when seg_sl.len > 0.
+                        cur_ns = local prl.root_ns_idx
+                        pi = local USize 0
+                        while pi < seg_sl.len.
+                            seg_s = cleanAstIdent src_bytes (tree.nodeAt seg_sl[pi]) orelse break
+                            seg_id = match cdb.interner.lookup seg_s.
+                                val id => id
+                                null => break
+                            is_last = (pi + 1 == seg_sl.len)
+                            if not is_last.
+                                when prl.lookupSubspace cur_ns seg_id is val sub.
+                                    cur_ns <- sub
+                                    pi <- pi + 1
+                                    continue
+                                when prl.lookupNsEntry cur_ns seg_id != null.
+                                    handled_by_prelude <- true
+                                break
+                            else
+                                if prl.lookupNsEntry cur_ns seg_id != null.
+                                    handled_by_prelude <- true
+                                else when prl.lookupSubspace cur_ns seg_id != null.
+                                    handled_by_prelude <- true
+                                break
+                    unless handled_by_prelude.
+                        when seg_sl.len > 0.
+                            probeLoadedPath R cdb src_bytes tree "/" seg_sl @seen out_paths @cand_buf @pbuf
+
+                .package_scope => do
+                    prefix_buf.clear ()
+                    if depPrefixForModule cdb cur_mod_path is val dep_pfx.
+                        prefix_buf.appendSlice dep_pfx
+                    else
+                        prefix_buf.appendSlice "~"
+                    when seg_sl.len > 0.
+                        probeLoadedPath R cdb src_bytes tree (prefix_buf.slice ()) seg_sl @seen out_paths @cand_buf @pbuf
+
+                .parent_scope => do
+                    parent_steps = local USize 1
+                    seg_start = local USize 0
+                    while seg_start < seg_sl.len.
+                        if (tree.nodeAt seg_sl[seg_start]).kind is .parent_scope.
+                            parent_steps <- parent_steps + 1
+                            seg_start <- seg_start + 1
+                        else
+                            break
+                    rem = seg_sl[seg_start ..< seg_sl.len]
+                    when rem.len > 0, cur_mod_path != tm/invalid_name.
+                        cur_mod = cdb.nameSlice cur_mod_path
+                        when cur_mod.len > 0.
+                            in_dep = depPrefixForModule cdb cur_mod_path != null
+                            is_root_pkg = /str/startsWith cur_mod "/"
+                            stripped = if /str/startsWith cur_mod "~/". cur_mod[2 ..< cur_mod.len]
+                                else if is_root_pkg. cur_mod[1 ..< cur_mod.len]
+                                else cur_mod
+                            when lastSlashIndex stripped is val first_slash.
+                                cur_end_init : opt USize = first_slash
+                                cur_end = local cur_end_init
+                                valid_parent = local true
+                                step = local USize 0
+                                while step < parent_steps.
+                                    match cur_end.
+                                        val e => cur_end <- lastSlashIndex stripped[0 ..< e]
+                                        null => do
+                                            valid_parent <- false
+                                            break
+                                    step <- step + 1
+                                when valid_parent.
+                                    prefix_buf.clear ()
+                                    ok_pfx = local true
+                                    match cur_end.
+                                        val e => do
+                                            if is_root_pkg. prefix_buf.appendSlice "/" else prefix_buf.appendSlice "~/"
+                                            prefix_buf.appendSlice stripped[0 ..< e]
+                                        null => do
+                                            if in_dep.
+                                                ok_pfx <- false
+                                            else if is_root_pkg.
+                                                prefix_buf.appendSlice "/"
+                                            else
+                                                prefix_buf.appendSlice "~"
+                                    when ok_pfx.
+                                        probeLoadedPath R cdb src_bytes tree (prefix_buf.slice ()) rem @seen out_paths @cand_buf @pbuf
+                _ => ()
+        idx <- idx + 1

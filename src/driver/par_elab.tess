@@ -1,0 +1,799 @@
+;;; Multi-threaded wave-parallel module elaboration and `.tess-cache/ir/` orchestration.
+;;;
+;;; Discovers the module import DAG via `.deps` cache fast-path or freestanding `dep_scan`,
+;;; groups modules into topological waves sorted canonically by module path, resolves hits
+;;; from `.tess-cache/ir/`, elaborates wave misses in parallel on isolated `OverlayDb`
+;;; instances via `/thread/scope`, and merges extracted Core IR subgraphs into the root
+;;; `CompilerDb` in canonical wave-sorted order for bit-for-bit deterministic output.
+
+ids = ~/core/ids
+dg = ~/core/diag
+db = ~/core/db
+tm = ~/ir/term
+irmod = ~/ir/module
+mser = ~/ir/mod_ser
+elab = ~/sema/elab/elab
+dscan = ~/sema/elab/dep_scan
+sha = ~/driver/sha256
+irc = ~/driver/ir_cache
+
+public ElabStats = struct {
+    .total_modules: U32 = 0
+    .cache_hits: U32 = 0
+    .cache_misses: U32 = 0
+    .par_waves: U32 = 0
+    .par_modules: U32 = 0
+    .seq_fallbacks: U32 = 0
+}
+
+private DagNode = fun R: Region -> Type.
+    newtype struct {
+        .mod_path: ids/NameId = tm/invalid_name
+        .pkg_name: ids/NameId = tm/invalid_name
+        .sid: ids/SourceId = ids/SourceId.invalid
+        .source_len: USize = 0
+        .dep_root: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .has_dep_root: Bool = false
+        .is_root: Bool = false
+        .used_cached_deps: Bool = false
+        .entry_hex: sha/HexDigest = [0] ** 64
+        .has_entry_hex: Bool = false
+        .imports: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
+        .embeds: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.dep_root.deinit ()
+            self.imports.deinit ()
+            self.embeds.deinit ()
+
+private WaveWorkItem = struct {
+    .node_idx: USize = 0
+    .mod_path: ids/NameId = tm/invalid_name
+    .pkg_name: ids/NameId = tm/invalid_name
+    .sid: ids/SourceId = ids/SourceId.invalid
+    .source_len: USize = 0
+    .dep_root_id: ids/NameId = tm/invalid_name
+    .has_dep_root: Bool = false
+    .entry_hex: sha/HexDigest = [0] ** 64
+}
+
+private WaveWorkResult = fun Rd: Region -> Type.
+    newtype struct {
+        .ok: Bool = false
+        .fallback_seq: Bool = false
+        .extracted: opt (mser/ExtractedModule Rd) = null
+        .ir_bytes: /mem/ArrayList Rd U8 = (/mem/ArrayList Rd U8).empty
+        .direct_imports: /mem/ArrayList Rd ids/NameId = (/mem/ArrayList Rd ids/NameId).empty
+        .direct_embeds: /mem/ArrayList Rd ids/NameId = (/mem/ArrayList Rd ids/NameId).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite Rd
+            /mem/Alloc Rd
+        ].
+            when self.extracted is val em0.
+                eml = local em0
+                eml.deinit ()
+                self.extracted <- null
+            self.ir_bytes.deinit ()
+            self.direct_imports.deinit ()
+            self.direct_embeds.deinit ()
+
+private WaveShared = fun Rd: Region -> Type.
+    struct {
+        .next_idx: /thread/Atomic USize = (/thread/Atomic USize).init 0
+        .base_db: ptr Rd (db/CompilerDb Rd)
+        .items: ptr Rd slice WaveWorkItem
+        .lpt_order: ptr Rd slice USize
+        .results: ptr Rd slice (WaveWorkResult Rd)
+        .use_prelude: Bool = true
+        .encode_ir_bytes: Bool = false
+    }
+
+private computeFullHashFromDb = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    entry_hex: ptr $Reh sha/HexDigest
+    import_ids: ptr $Ri slice ids/NameId
+    embed_ids: ptr $Re slice ids/NameId
+-> opt sha/HexDigest with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Reh
+    /mem/Read Ri
+    /mem/Read Re
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    dep_entries = local (/mem/ArrayList R (irc/DepHashEntry Rd)).empty
+    defer dep_entries.deinit ()
+    dep_entries.ensureCapacity import_ids.len
+    i = local USize 0
+    while i < import_ids.len.
+        imp_id = import_ids[i]
+        meta = cdb.getModuleMetaByPath imp_id orelse return null
+        unless meta.has_full_hash. return null
+        dep_entries.append (irc/DepHashEntry Rd){
+            .path = cdb.nameSlice imp_id
+            .full_hash = meta.full_hash
+            .node_count = /instr/castWrap U32 (meta.local_to_global.len ())
+        }
+        i <- i + 1
+
+    embed_slices = local (/mem/ArrayList R (ptr Rd slice U8)).empty
+    defer embed_slices.deinit ()
+    embed_slices.ensureCapacity embed_ids.len
+    j = local USize 0
+    while j < embed_ids.len.
+        embed_slices.append (cdb.nameSlice embed_ids[j])
+        j <- j + 1
+
+    irc/computeModuleFullHash R entry_hex (dep_entries.slice ()) (embed_slices.slice ())
+
+private storeCachedIrForModule = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    ir_cache: ptr $Ric (irc/IrCacheCtx $Rctx)
+    entry_hex: ptr $Reh sha/HexDigest
+    full_hex: ptr $Rfh sha/HexDigest
+    import_ids: ptr $Ri slice ids/NameId
+    embed_ids: ptr $Re slice ids/NameId
+    ir_bytes: ptr $Rb slice U8
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/ReadWrite Ric
+    /mem/Read Rctx
+    /mem/Read Reh
+    /mem/Read Rfh
+    /mem/Read Ri
+    /mem/Read Re
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsWrite R
+    /ctrl/Err
+].
+    unless ir_cache.enabled. return
+    imp_s = local (/mem/ArrayList R (ptr Rd slice U8)).empty
+    defer imp_s.deinit ()
+    imp_s.ensureCapacity import_ids.len
+    i = local USize 0
+    while i < import_ids.len.
+        imp_s.append (cdb.nameSlice import_ids[i])
+        i <- i + 1
+
+    emb_s = local (/mem/ArrayList R (ptr Rd slice U8)).empty
+    defer emb_s.deinit ()
+    emb_s.ensureCapacity embed_ids.len
+    j = local USize 0
+    while j < embed_ids.len.
+        emb_s.append (cdb.nameSlice embed_ids[j])
+        j <- j + 1
+
+    irc/storeModuleIr R ir_cache entry_hex full_hex (imp_s.slice ()) (emb_s.slice ()) ir_bytes
+
+private mapOverlayNamesToBase = fun
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    src_strs: ptr $Rm (mser/ExtractedModule $Rs)
+    str_idxs: ptr $Ri slice U32
+    out: ptr $Ro (/mem/ArrayList $Rbuf ids/NameId)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rs
+    /mem/Read Ri
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rbuf
+    /mem/Alloc Rbuf
+    /ctrl/Err
+].
+    out.clear ()
+    i = local USize 0
+    while i < str_idxs.len.
+        s = src_strs.strSlice str_idxs[i]
+        when s.len > 0.
+            out.append (cdb.intern s)
+        i <- i + 1
+
+private waveElabWorker = fun
+    Rd: Region
+    sh: ptr Rd (WaveShared Rd)
+-> () with [
+    /mem/ReadWrite Rd
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    (/c/cAllocator Rd).run. fun ().
+        (/fs/hostFsRead Rd).run. fun ().
+            ov = local (db/CompilerDb Rd).initOverlay sh.base_db
+            defer ov.deinit ()
+            total = sh.lpt_order.len
+            while true.
+                ord_i = sh.next_idx.fetchAdd 1 .relaxed
+                when ord_i >= total. break
+                slot_i = sh.lpt_order[ord_i]
+                item = sh.items[slot_i]
+
+                ov.resetOverlay ()
+                if item.has_dep_root.
+                    ov.setPackageRoot (sh.base_db.nameSlice item.dep_root_id)
+                else if sh.base_db.has_package_root.
+                    ov.setPackageRoot (sh.base_db.packageRootSlice ())
+                else
+                    ov.has_package_root <- false
+
+                local_dlist = local (dg/DiagList Rd).empty
+                defer local_dlist.deinit ()
+                deps_out = local (/mem/ArrayList Rd ids/NameId).empty
+                defer deps_out.deinit ()
+                embeds_out = local (/mem/ArrayList Rd ids/NameId).empty
+                defer embeds_out.deinit ()
+
+                mod_opt = local (opt (irmod/IrModule Rd)) null
+                (db/runDiskLoader Rd. fun ().
+                    dg/collectDiags Rd @local_dlist. fun ().
+                        m = elab/elaborateSourceTracked Rd @ov item.sid item.mod_path item.pkg_name sh.use_prelude null false @deps_out @embeds_out
+                        mod_opt <- m) catch do
+                            mod_opt <- null
+
+                res_p = @sh.results[slot_i]
+                if mod_opt is val m0, local_dlist.len () == 0, ov.overlay_needs_dep == null.
+                    ml = local m0
+                    defer ml.deinit ()
+                    ex_opt = mser/extractModule Rd @ov @ml (deps_out.slice ()) (embeds_out.slice ())
+                    match ex_opt.
+                        val ex0 => do
+                            exl = local ex0
+                            exl.local_to_global.deinit ()
+                            when sh.encode_ir_bytes.
+                                mser/encodeModuleBytes @exl.extracted @res_p.ir_bytes
+                            res_p.extracted <- exl.extracted
+                            res_p.ok <- true
+                        null => do
+                            res_p.fallback_seq <- true
+                else
+                    when mod_opt is val m_drop.
+                        md = local m_drop
+                        md.deinit ()
+                    res_p.fallback_seq <- true
+
+private runSequentialModuleAndStore = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    dlist: ptr $Rdl (dg/DiagList Rd)
+    ir_cache: ptr $Ric (irc/IrCacheCtx $Rctx)
+    node: ptr $Rn (DagNode R)
+    use_prelude: Bool
+-> () with [
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Rdb
+    /mem/Read Rdl
+    /mem/ReadWrite Ric
+    /mem/Read Rctx
+    /mem/Read Rn
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    db/SourceLoader Rd
+    dg/DiagSink Rd
+    /ctrl/Err
+].
+    when cdb.getLoadedModule node.mod_path != null. return
+    diag_before = dlist.len ()
+
+    saved_pkg_root = local (/mem/ArrayList R U8).empty
+    defer saved_pkg_root.deinit ()
+    saved_has_pkg_root = cdb.has_package_root
+    when node.has_dep_root.
+        when saved_has_pkg_root. saved_pkg_root.appendSlice (cdb.packageRootSlice ())
+        cdb.setPackageRoot (node.dep_root.slice ())
+    defer when node.has_dep_root.
+        if saved_has_pkg_root.
+            cdb.setPackageRoot (saved_pkg_root.slice ()) catch ()
+        else
+            cdb.has_package_root <- false
+
+    deps_out = local (/mem/ArrayList R ids/NameId).empty
+    defer deps_out.deinit ()
+    embeds_out = local (/mem/ArrayList R ids/NameId).empty
+    defer embeds_out.deinit ()
+
+    mod_val = local elab/elaborateSourceTracked R cdb node.sid node.mod_path node.pkg_name use_prelude null false @deps_out @embeds_out
+    mod_stored = local false
+    defer when not mod_stored. mod_val.deinit ()
+
+    ;; Only extract and register IR metadata when elaboration succeeded cleanly without diagnostics.
+    when dlist.len () == diag_before.
+        ex_opt = mser/extractModule R cdb @mod_val (deps_out.slice ()) (embeds_out.slice ())
+        when ex_opt is val ex0.
+            exl = local ex0
+            defer exl.deinit ()
+            _ = cdb.storeLoadedModule node.mod_path mod_val
+            mod_stored <- true
+
+            fh_zero : sha/HexDigest = [0] ** 64
+            full_hash = local fh_zero
+            has_full = local false
+            when node.has_entry_hex.
+                eh = local node.entry_hex
+                when computeFullHashFromDb R cdb @eh (deps_out.slice ()) (embeds_out.slice ()) is val fh.
+                    full_hash <- fh
+                    has_full <- true
+
+            cdb.registerModuleIrMeta node.mod_path full_hash has_full (deps_out.slice ()) (embeds_out.slice ()) (exl.local_to_global.slice ())
+
+            when ir_cache.enabled and has_full and node.has_entry_hex.
+                eh2 = local node.entry_hex
+                ir_bytes = local (/mem/ArrayList R U8).empty
+                defer ir_bytes.deinit ()
+                mser/encodeModuleBytes @exl.extracted @ir_bytes
+                storeCachedIrForModule R cdb ir_cache @eh2 @full_hash (deps_out.slice ()) (embeds_out.slice ()) (ir_bytes.slice ())
+            return
+
+    _ = cdb.storeLoadedModule node.mod_path mod_val
+    mod_stored <- true
+
+private runSpeculativeAstScan = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    cur_mod_path: ids/NameId
+    out_paths: ptr $Rout (/mem/ArrayList R ids/NameId)
+-> () with [
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rout
+    /mem/ReadWrite R
+    /mem/Alloc R
+    db/SourceLoader Rd
+    /ctrl/Err
+].
+    scratch_dlist = local (dg/DiagList Rd).empty
+    defer scratch_dlist.deinit ()
+    ok = local true
+    (dg/collectDiags Rd @scratch_dlist. fun ().
+        dscan/scanAstImports R cdb sid cur_mod_path out_paths) catch do
+            ok <- false
+    ;; Evict any AST that produced parse diagnostics so real elaboration emits exact diagnostics later.
+    when not ok or scratch_dlist.len () > 0.
+        cdb.evictSourceAst sid
+
+;;; Orchestrates `.tess-cache/ir/` lookup, topological wave-parallel elaboration, and deterministic
+;;; merging for a compilation unit rooted at `root_sid`.
+public elaborateWithCacheAndParallel = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    dlist: ptr $Rdl (dg/DiagList Rd)
+    root_sid: ids/SourceId
+    root_mod_path: ids/NameId
+    root_pkg_name: ids/NameId
+    use_prelude: Bool
+    ir_cache: ptr $Ric (irc/IrCacheCtx $Rctx)
+    jobs: USize
+    stats_out: opt ptr $Rst ElabStats
+-> irmod/IrModule Rd with [
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rdl
+    /mem/ReadWrite Ric
+    /mem/Read Rctx
+    /mem/ReadWrite Rst
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/ReadWrite 'C
+    /fs/FsRead R
+    /fs/FsWrite R
+    /host/Interop
+    db/SourceLoader Rd
+    dg/DiagSink Rd
+    /ctrl/Err
+].
+    ;; Virtual modules can shadow disk paths; fall back directly to standard elaboration.
+    when cdb.virtual_modules.len () > 0.
+        return elab/elaborateSource R cdb root_sid root_mod_path root_pkg_name use_prelude
+
+    _ = cdb.ensurePrelude ()
+    stats = local ElabStats{}
+    defer when stats_out is val sp_out.
+        sp_out.* <- stats
+
+    nodes = local (/mem/ArrayList R (DagNode R)).empty
+    defer do
+        nsl = nodes.slice ()
+        ni = local USize 0
+        while ni < nsl.len.
+            nsl[ni].deinit ()
+            ni <- ni + 1
+        nodes.deinit ()
+
+    node_by_path = local (/mem/HashMap R ids/NameId USize).empty
+    defer node_by_path.deinit ()
+
+    ;; Seed node 0 = root module.
+    root_sf = cdb.sourcePtr root_sid
+    root_bytes = root_sf.contentSlice ()
+    root_node = local (DagNode R){
+        .mod_path = root_mod_path
+        .pkg_name = root_pkg_name
+        .sid = root_sid
+        .source_len = root_bytes.len
+        .is_root = true
+    }
+    when root_mod_path != tm/invalid_name.
+        r_sh = local irc/hashBytesHex root_bytes
+        root_node.entry_hex <- irc/computeModuleEntryHash @ir_cache.env_hash (cdb.nameSlice root_mod_path) (cdb.nameSlice root_pkg_name) @r_sh
+        root_node.has_entry_hex <- true
+    nodes.append root_node
+    when root_mod_path != tm/invalid_name.
+        node_by_path.put root_mod_path 0
+
+    ;; BFS discovery over the module import graph using `.deps` cache hits before falling back to AST scanning.
+    pbuf = local (/mem/ArrayList R U8).empty
+    defer pbuf.deinit ()
+    q_idx = local USize 0
+    while q_idx < nodes.len ().
+        np = @(nodes.slice ())[q_idx]
+        used_cd = local false
+        when ir_cache.enabled and np.has_entry_hex.
+            eh = local np.entry_hex
+            when irc/readCachedDeps R ir_cache @eh is val cd0.
+                cd = local cd0
+                defer cd.deinit ()
+                ims = cd.imports.slice ()
+                ii = local USize 0
+                while ii < ims.len.
+                    np.imports.append (cdb.intern (ims[ii].slice ()))
+                    ii <- ii + 1
+                ems = cd.embeds.slice ()
+                ei = local USize 0
+                while ei < ems.len.
+                    np.embeds.append (cdb.intern (ems[ei].slice ()))
+                    ei <- ei + 1
+                np.used_cached_deps <- true
+                used_cd <- true
+        unless used_cd.
+            runSpeculativeAstScan R cdb np.sid np.mod_path @np.imports
+
+        ;; Sort discovered direct imports canonically so BFS discovery order matches between cold AST scan and warm `.deps`.
+        when np.imports.len () > 1.
+            /mem/sort (np.imports.slice ()). fun a: ids/NameId, b: ids/NameId -> Bool with [
+                /mem/Read Rdb
+                /mem/Read Rd
+            ].
+                /str/cmp (cdb.nameSlice a) (cdb.nameSlice b) < 0
+
+        ;; Enqueue newly discovered dependencies.
+        imp_cnt = np.imports.len ()
+        ii2 = local USize 0
+        while ii2 < imp_cnt.
+            ;; Re-fetch `np` on each iteration because `nodes.append` may reallocate `nodes`.
+            imp_id = (nodes.slice ())[q_idx].imports[ii2]
+            when
+                imp_id != tm/invalid_name
+                node_by_path.get imp_id == null
+                cdb.getLoadedModule imp_id == null
+            .
+                cand = dscan/resolveCandidateFilePath cdb (cdb.nameSlice imp_id) @pbuf
+                when cand.kind == .file_path.
+                    dep_root_copy = local (/mem/ArrayList R U8).empty
+                    defer dep_root_copy.deinit ()
+                    has_dro = local false
+                    when cand.dep_root is val dro.
+                        dep_root_copy.appendSlice dro
+                        has_dro <- true
+                    when cdb.loadSourceResult (pbuf.slice ()) is .ok csid.
+                        csf = cdb.sourcePtr csid
+                        cbytes = csf.contentSlice ()
+                        cpkg = dscan/packageNameForCanonicalPath cdb (cdb.nameSlice imp_id) (nodes.slice ())[q_idx].mod_path root_pkg_name
+                        c_sh = local irc/hashBytesHex cbytes
+                        c_eh = irc/computeModuleEntryHash @ir_cache.env_hash (cdb.nameSlice imp_id) (cdb.nameSlice cpkg) @c_sh
+                        cn = local (DagNode R){
+                            .mod_path = imp_id
+                            .pkg_name = cpkg
+                            .sid = csid
+                            .source_len = cbytes.len
+                            .is_root = false
+                            .entry_hex = c_eh
+                            .has_entry_hex = true
+                        }
+                        when has_dro.
+                            cn.dep_root.appendSlice (dep_root_copy.slice ())
+                            cn.has_dep_root <- true
+                        new_idx = nodes.len ()
+                        nodes.append cn
+                        node_by_path.put imp_id new_idx
+            ii2 <- ii2 + 1
+        q_idx <- q_idx + 1
+
+    total_n = nodes.len ()
+    stats.total_modules <- /instr/castWrap U32 total_n
+
+    ;; Build Kahn topological waves over non-root nodes (`1 .. total_n - 1`).
+    ;; Cyclic nodes (if any) remain unscheduled and are elaborated by the root sequential fallback
+    ;; so the exact cyclic-import error diagnostic is preserved.
+    non_root_n = if total_n > 1. total_n - 1 else USize 0
+    when non_root_n > 0.
+        in_deg = local (/mem/ArrayList R U32).empty
+        defer in_deg.deinit ()
+        in_deg.resizeFill total_n 0
+
+        dependents = local (/mem/ArrayList R (/mem/ArrayList R USize)).empty
+        defer do
+            dsl = dependents.slice ()
+            di = local USize 0
+            while di < dsl.len.
+                dsl[di].deinit ()
+                di <- di + 1
+            dependents.deinit ()
+        di0 = local USize 0
+        while di0 < total_n.
+            dependents.append (/mem/ArrayList R USize).empty
+            di0 <- di0 + 1
+
+        ;; Wire edges `dep -> mod` among non-root nodes.
+        seen_edge = local (/mem/HashMap R USize Bool).empty
+        defer seen_edge.deinit ()
+        ni = local USize 1
+        while ni < total_n.
+            seen_edge.clear ()
+            imps = (nodes.slice ())[ni].imports.slice ()
+            ii = local USize 0
+            while ii < imps.len.
+                when node_by_path.get imps[ii] is val dep_idx.
+                    when dep_idx >= 1 and dep_idx != ni and seen_edge.get dep_idx == null.
+                        seen_edge.put dep_idx true
+                        (dependents.slice ())[dep_idx].append ni
+                        in_deg[ni] <- in_deg[ni] + 1
+                ii <- ii + 1
+            ni <- ni + 1
+
+        cur_wave = local (/mem/ArrayList R USize).empty
+        defer cur_wave.deinit ()
+        next_wave = local (/mem/ArrayList R USize).empty
+        defer next_wave.deinit ()
+
+        ni <- 1
+        while ni < total_n.
+            when in_deg[ni] == 0. cur_wave.append ni
+            ni <- ni + 1
+
+        while cur_wave.len () > 0.
+            ;; Sort wave canonically by module path string so `cdb.pool` and `cdb.modules` ordering is deterministic.
+            nsl_sort = nodes.slice ()
+            /mem/sort (cur_wave.slice ()). fun a: USize, b: USize -> Bool with [
+                /mem/Read R
+                /mem/Read Rdb
+                /mem/Read Rd
+            ].
+                /str/cmp (cdb.nameSlice nsl_sort[a].mod_path) (cdb.nameSlice nsl_sort[b].mod_path) < 0
+
+            ;; First pass: resolve `.tess-cache/ir/` hits and collect wave misses.
+            miss_list = local (/mem/ArrayList R USize).empty
+            defer miss_list.deinit ()
+            cw = cur_wave.slice ()
+            wi = local USize 0
+            while wi < cw.len.
+                idx = cw[wi]
+                np = @(nodes.slice ())[idx]
+                hit_ok = local false
+                when ir_cache.enabled and np.used_cached_deps and np.has_entry_hex.
+                    eh = local np.entry_hex
+                    when computeFullHashFromDb R cdb @eh (np.imports.slice ()) (np.embeds.slice ()) is val fh.
+                        fh_loc = local fh
+                        when irc/lookupModuleIr R ir_cache @fh_loc is val em0.
+                            eml = local em0
+                            defer eml.deinit ()
+                            when mser/installModuleIntoDb cdb @eml fh_loc true.
+                                hit_ok <- true
+                                stats.cache_hits <- stats.cache_hits + 1
+                unless hit_ok.
+                    miss_list.append idx
+                    stats.cache_misses <- stats.cache_misses + 1
+                wi <- wi + 1
+
+            ;; Second pass: elaborate wave misses using OverlayDb (parallel when `miss_list.len >= 2` and `jobs > 1`,
+            ;; or single-threaded OverlayDb when `jobs == 1` to keep `cdb.pool` identical across `-j 1` and `-j N`).
+            ml_sl = miss_list.slice ()
+            when ml_sl.len > 0.
+                n_miss = ml_sl.len
+                use_threads = (jobs > 1 and n_miss >= 2)
+                when use_threads.
+                    stats.par_waves <- stats.par_waves + 1
+                    stats.par_modules <- stats.par_modules + /instr/castWrap U32 n_miss
+
+                items = local (/mem/ArrayList Rd WaveWorkItem).empty
+                defer items.deinit ()
+                items.ensureCapacity n_miss
+                mi = local USize 0
+                while mi < n_miss.
+                    nidx = ml_sl[mi]
+                    np = @(nodes.slice ())[nidx]
+                    dr_id = if np.has_dep_root. cdb.intern (np.dep_root.slice ()) else tm/invalid_name
+                    items.append WaveWorkItem{
+                        .node_idx = nidx
+                        .mod_path = np.mod_path
+                        .pkg_name = np.pkg_name
+                        .sid = np.sid
+                        .source_len = np.source_len
+                        .dep_root_id = dr_id
+                        .has_dep_root = np.has_dep_root
+                        .entry_hex = np.entry_hex
+                    }
+                    mi <- mi + 1
+
+                ;; LPT schedule (largest files first) to minimize thread tail latency inside each wave.
+                lpt = local (/mem/ArrayList Rd USize).empty
+                defer lpt.deinit ()
+                lpt.ensureCapacity n_miss
+                mi <- 0
+                while mi < n_miss.
+                    lpt.append mi
+                    mi <- mi + 1
+                isl_sort = items.slice ()
+                /mem/sort (lpt.slice ()). fun a: USize, b: USize -> Bool with [/mem/Read Rd].
+                    isl_sort[a].source_len > isl_sort[b].source_len
+
+                results = local (/mem/ArrayList Rd (WaveWorkResult Rd)).empty
+                defer do
+                    rsl = results.slice ()
+                    ri = local USize 0
+                    while ri < rsl.len.
+                        rsl[ri].deinit ()
+                        ri <- ri + 1
+                    results.deinit ()
+                results.ensureCapacity n_miss
+                mi <- 0
+                while mi < n_miss.
+                    results.append (WaveWorkResult Rd){}
+                    mi <- mi + 1
+
+                ;; Box `cdb` into `Rd` so scoped worker threads borrow `base_db` cleanly without `unsafe`.
+                (/c/cAllocator 'C).run. fun ().
+                    cdb_box = /mem/create Rd (db/CompilerDb Rd)
+                    cdb_box.* <- cdb.*
+                    defer do
+                        cdb.* <- cdb_box.*
+                        /mem/destroy cdb_box
+
+                    sh = /mem/create Rd (WaveShared Rd)
+                    defer /mem/destroy sh
+                    sh.* <- (WaveShared Rd){
+                        .next_idx = (/thread/Atomic USize).init 0
+                        .base_db = cdb_box
+                        .items = items.slice ()
+                        .lpt_order = lpt.slice ()
+                        .results = results.slice ()
+                        .use_prelude = use_prelude
+                        .encode_ir_bytes = ir_cache.enabled
+                    }
+
+                    nw = if use_threads.
+                        if jobs < n_miss. jobs else n_miss
+                    else USize 1
+
+                    if nw <= 1.
+                        waveElabWorker Rd sh
+                    else
+                        /thread/scope 'C Rd. fun sc.
+                            tw = local USize 1
+                            while tw < nw.
+                                sc.spawn sh (fun s: ptr Rd (WaveShared Rd) -> () with [
+                                    /mem/ReadWrite Rd
+                                    .../thread/ThreadEffects
+                                ].
+                                    waveElabWorker Rd s)
+                                tw <- tw + 1
+                            waveElabWorker Rd sh
+
+                ;; Canonical merge in sorted `mod_path` order (`0 .. n_miss - 1`).
+                tmp_imps = local (/mem/ArrayList R ids/NameId).empty
+                defer tmp_imps.deinit ()
+                tmp_embs = local (/mem/ArrayList R ids/NameId).empty
+                defer tmp_embs.deinit ()
+
+                mi <- 0
+                while mi < n_miss.
+                    nidx = ml_sl[mi]
+                    np = @(nodes.slice ())[nidx]
+                    res_p = @(results.slice ())[mi]
+                    merged = local false
+                    when res_p.ok and not res_p.fallback_seq, res_p.extracted is val em0.
+                        eml = local em0
+                        res_p.extracted <- null
+                        defer eml.deinit ()
+                        mapOverlayNamesToBase cdb @eml (eml.direct_import_strs.slice ()) @tmp_imps
+                        mapOverlayNamesToBase cdb @eml (eml.direct_embed_strs.slice ()) @tmp_embs
+
+                        fh_zero : sha/HexDigest = [0] ** 64
+                        full_hash = local fh_zero
+                        has_full = local false
+                        when np.has_entry_hex.
+                            eh = local np.entry_hex
+                            when computeFullHashFromDb R cdb @eh (tmp_imps.slice ()) (tmp_embs.slice ()) is val fh.
+                                full_hash <- fh
+                                has_full <- true
+
+                        when mser/installModuleIntoDb cdb @eml full_hash has_full.
+                            merged <- true
+                            when
+                                ir_cache.enabled
+                                has_full
+                                np.has_entry_hex
+                                res_p.ir_bytes.len () > 0
+                            .
+                                eh2 = local np.entry_hex
+                                storeCachedIrForModule R cdb ir_cache @eh2 @full_hash (tmp_imps.slice ()) (tmp_embs.slice ()) (res_p.ir_bytes.slice ())
+
+                    unless merged.
+                        stats.seq_fallbacks <- stats.seq_fallbacks + 1
+                        runSequentialModuleAndStore R cdb dlist ir_cache np use_prelude
+                    mi <- mi + 1
+
+            ;; Advance Kahn frontier to next topological wave.
+            next_wave.clear ()
+            wi <- 0
+            while wi < cw.len.
+                u = cw[wi]
+                deps_u = (dependents.slice ())[u].slice ()
+                di = local USize 0
+                while di < deps_u.len.
+                    v = deps_u[di]
+                    when in_deg[v] > 0.
+                        in_deg[v] <- in_deg[v] - 1
+                        when in_deg[v] == 0. next_wave.append v
+                    di <- di + 1
+                wi <- wi + 1
+
+            cur_wave.clear ()
+            when next_wave.len () > 0.
+                cur_wave.appendSlice (next_wave.slice ())
+
+    ;; Wave W: root module (check `.tess-cache/ir/` when canonical and cached deps hit, else elaborate directly in `cdb`).
+    root_np = @(nodes.slice ())[0]
+    when ir_cache.enabled and root_np.used_cached_deps and root_np.has_entry_hex.
+        eh = local root_np.entry_hex
+        when computeFullHashFromDb R cdb @eh (root_np.imports.slice ()) (root_np.embeds.slice ()) is val fh.
+            fh_loc = local fh
+            when irc/lookupModuleIr R ir_cache @fh_loc is val em0.
+                eml = local em0
+                defer eml.deinit ()
+                when mser/installExtractedModule cdb @eml fh_loc true false is val ir_m.
+                    stats.cache_hits <- stats.cache_hits + 1
+                    return ir_m
+
+    stats.cache_misses <- stats.cache_misses + 1
+    diag_before = dlist.len ()
+    root_imps = local (/mem/ArrayList R ids/NameId).empty
+    defer root_imps.deinit ()
+    root_embs = local (/mem/ArrayList R ids/NameId).empty
+    defer root_embs.deinit ()
+
+    root_ir = local elab/elaborateSourceTracked R cdb root_sid root_mod_path root_pkg_name use_prelude null false @root_imps @root_embs
+    root_ok = local false
+    defer when not root_ok. root_ir.deinit ()
+
+    when ir_cache.enabled and root_np.has_entry_hex and dlist.len () == diag_before.
+        eh = local root_np.entry_hex
+        when computeFullHashFromDb R cdb @eh (root_imps.slice ()) (root_embs.slice ()) is val fh.
+            fh_loc = local fh
+            when mser/extractModule R cdb @root_ir (root_imps.slice ()) (root_embs.slice ()) is val ex0.
+                exl = local ex0
+                defer exl.deinit ()
+                ir_bytes = local (/mem/ArrayList R U8).empty
+                defer ir_bytes.deinit ()
+                mser/encodeModuleBytes @exl.extracted @ir_bytes
+                storeCachedIrForModule R cdb ir_cache @eh @fh_loc (root_imps.slice ()) (root_embs.slice ()) (ir_bytes.slice ())
+
+    root_ok <- true
+    root_ir
