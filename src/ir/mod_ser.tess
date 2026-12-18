@@ -280,6 +280,11 @@ private GenHandle = struct {
     .idx: U32 = 0
 }
 
+private AllowedDep = struct {
+    .owner_mod_idx: U32 = 0
+    .mod_path: ids/NameId = tm/invalid_name
+}
+
 private Extractor = fun R: Region, Ro: Region, Rd: Region, Rdb: Region, Re: Region -> Type.
     struct {
         .src_db: ptr Rdb (db/CompilerDb Rd)
@@ -288,6 +293,8 @@ private Extractor = fun R: Region, Ro: Region, Rd: Region, Rdb: Region, Re: Regi
         .mod_path: ids/NameId = tm/invalid_name
         .prelude_node_end: U32 = 0
         .allowed_deps: /mem/HashMap Re U32 ids/NameId = (/mem/HashMap Re U32 ids/NameId).empty
+        .allowed_dep_list: /mem/ArrayList Re AllowedDep = (/mem/ArrayList Re AllowedDep).empty
+        .local_owners: /mem/ArrayList Re tm/TermOwner = (/mem/ArrayList Re tm/TermOwner).empty
         .dep_to_ref_idx: /mem/HashMap Re U32 U32 = (/mem/HashMap Re U32 U32).empty
         .name_to_str: /mem/HashMap Re /mem/InternId U32 = (/mem/HashMap Re /mem/InternId U32).empty
         .src_to_idx: /mem/HashMap Re U32 U32 = (/mem/HashMap Re U32 U32).empty
@@ -303,6 +310,8 @@ private Extractor = fun R: Region, Ro: Region, Rd: Region, Rdb: Region, Re: Regi
 private deinitExtractor = fun ex: ptr $Rx (Extractor $R $Ro $Rd $Rdb $Re) -> ()
     with [/mem/ReadWrite Rx, /mem/ReadWrite Re, /mem/Alloc Re].
         ex.allowed_deps.deinit ()
+        ex.allowed_dep_list.deinit ()
+        ex.local_owners.deinit ()
         ex.dep_to_ref_idx.deinit ()
         ex.name_to_str.deinit ()
         ex.src_to_idx.deinit ()
@@ -549,6 +558,7 @@ private collectTransitiveDepsFromDb = fun
     owner_mod_idx = midx + 1
     when ex.allowed_deps.contains owner_mod_idx. return
     ex.allowed_deps.put owner_mod_idx b_path
+    ex.allowed_dep_list.append AllowedDep{ .owner_mod_idx = owner_mod_idx, .mod_path = b_path }
     when USize midx < target_db.module_meta.len ().
         mp = target_db.module_meta.getPtr (USize midx) catch return
         when mp.alive.
@@ -574,6 +584,56 @@ private collectTransitiveDeps = fun
             collectTransitiveDepsFromDb ex bdb b_path
     else
         collectTransitiveDepsFromDb ex ex.src_db dep_path
+
+private buildCanonicalDepOwnersFromDb = fun
+    ex: ptr $Rx (Extractor $R $Ro $Rd $Rdb $Re)
+    target_db: ptr $Rtdb (db/CompilerDb Rd)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rdb
+    /mem/Read Rtdb
+    /mem/ReadWrite Rx
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n_deps = ex.allowed_dep_list.len ()
+    when n_deps == 0. return
+    when n_deps > 1.
+        /mem/sort (ex.allowed_dep_list.slice ()). fun a: AllowedDep, b: AllowedDep -> Bool with [
+            /mem/Read Rtdb
+            /mem/Read Rd
+        ].
+            /str/cmp (target_db.nameSlice a.mod_path) (target_db.nameSlice b.mod_path) < 0
+
+    ;; Build a module-scoped ownership table strictly over `allowed_dep_list` in canonical
+    ;; `mod_path` order so unrelated modules loaded earlier in `CompilerDb` never alter
+    ;; which terms become `DEP_TERM_REF` vs local nodes or change `node_count` / `full_hash`.
+    need_len = target_db.pool.len ()
+    when need_len == 0. return
+    ex.local_owners.resizeFill need_len tm/TermOwner{}
+    owners = ex.local_owners.slice ()
+    dlist = ex.allowed_dep_list.slice ()
+    di = local USize 0
+    while di < dlist.len.
+        ad = dlist[di]
+        midx = USize (ad.owner_mod_idx - 1)
+        when midx < target_db.module_meta.len ().
+            mp = target_db.module_meta.getPtr midx catch do
+                di <- di + 1
+                continue
+            when mp.alive.
+                ltg = mp.local_to_global.slice ()
+                li = local USize 0
+                while li < ltg.len.
+                    gidx = ltg[li].toUSize ()
+                    when gidx < owners.len and owners[gidx].mod_idx == 0.
+                        owners[gidx] <- tm/TermOwner{
+                            .mod_idx = ad.owner_mod_idx
+                            .local_idx = /instr/castWrap U32 li
+                        }
+                    li <- li + 1
+        di <- di + 1
 
 private appendRefSlice = fun
     ex: ptr $Rx (Extractor $R $Ro $Rd $Rdb $Re)
@@ -621,14 +681,16 @@ private extractTerm = fun
         return SerTermRef{ .tag = 1, .a = tid.raw (), .b = 0 }
     when ex.term_map.get tid is val hit. return hit
 
-    ;; Stop immediately at any term owned by a transitive dependency module.
-    own = ex.src_db.getTermOwner tid
-    when own.mod_idx != 0.
-        when ex.allowed_deps.get own.mod_idx is val dep_mod_path.
-            didx = getOrAddDepRef ex own.mod_idx dep_mod_path
-            dref = SerTermRef{ .tag = 2, .a = didx, .b = own.local_idx }
-            ex.term_map.put tid dref
-            return dref
+    ;; Stop immediately at any term owned by a canonically-ordered transitive dependency module.
+    gidx = tid.toUSize ()
+    when gidx < ex.local_owners.len ().
+        own = ex.local_owners[gidx]
+        when own.mod_idx != 0.
+            when ex.allowed_deps.get own.mod_idx is val dep_mod_path.
+                didx = getOrAddDepRef ex own.mod_idx dep_mod_path
+                dref = SerTermRef{ .tag = 2, .a = didx, .b = own.local_idx }
+                ex.term_map.put tid dref
+                return dref
 
     p = @ex.src_db.pool
     snode : SerTermNode = match p.getNode tid.
@@ -859,6 +921,10 @@ public extractModule = fun
     while di < direct_imports.len.
         collectTransitiveDeps @ex direct_imports[di]
         di <- di + 1
+    if ex.base_db is val bdb.
+        buildCanonicalDepOwnersFromDb @ex bdb
+    else
+        buildCanonicalDepOwnersFromDb @ex ex.src_db
 
     out_mod.mod_path_str <- internStr @ex ir_mod.name
     out_mod.pkg_name_str <- internStr @ex ir_mod.package_name
