@@ -15,6 +15,7 @@ tir = ~/ir/intern
 irmod = ~/ir/module
 pre = ~/sema/prelude
 sidx = ~/sema/semantic_index
+sidx_synth = ~/sema/sidx_synth
 
 ;;; ambient source file loading effect (disk, VFS overlays, in-memory tests)
 ;;; `readFile` returns an owned byte slice allocated in region `R` (caller frees with `/mem/free`), or `null` on failure
@@ -50,11 +51,14 @@ public CachedModuleMeta = fun R: Region -> Type.
     newtype struct {
         .path_id: ids/NameId = tm/invalid_name
         .sidx: opt ptr R (sidx/SemanticIndex R) = null
+        .sidx_hydrate_tried: Bool = false
         .direct_imports: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
         .direct_embedded_files: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
         .local_to_global: /mem/ArrayList R ids/TermId = (/mem/ArrayList R ids/TermId).empty
         .full_hash: array 64 U8 = [0] ** 64
         .has_full_hash: Bool = false
+        .surface_hash: U64 = 0
+        .has_surface_hash: Bool = false
         .alive: Bool = false
     } with
         deinit = fun self: ptr $R2 Self -> () with [
@@ -66,10 +70,13 @@ public CachedModuleMeta = fun R: Region -> Type.
                 sp_ptr.deinit ()
                 /mem/destroy sp_ptr
                 self.sidx <- null
+            self.sidx_hydrate_tried <- false
             self.direct_imports.deinit ()
             self.direct_embedded_files.deinit ()
             self.local_to_global.deinit ()
             self.has_full_hash <- false
+            self.surface_hash <- 0
+            self.has_surface_hash <- false
             self.alive <- false
 
 private cloneStringInterner = fun R: Region, src: ptr $Rs (/mem/StringInterner R) -> /mem/StringInterner R
@@ -125,6 +132,8 @@ public CompilerDb = fun R: Region -> Type.
         .modules: /mem/ArrayList R (opt ptr R (irmod/IrModule R)) = (/mem/ArrayList R (opt ptr R (irmod/IrModule R))).empty
         .module_meta: /mem/ArrayList R (CachedModuleMeta R) = (/mem/ArrayList R (CachedModuleMeta R)).empty
         .module_by_path: /mem/HashMap R /mem/InternId U32 = (/mem/HashMap R /mem/InternId U32).empty
+        .source_to_mod: /mem/HashMap R U32 U32 = (/mem/HashMap R U32 U32).empty
+        .table_owner_mod: /mem/HashMap R U32 U32 = (/mem/HashMap R U32 U32).empty
         .loading_modules: /mem/HashMap R /mem/InternId Bool = (/mem/HashMap R /mem/InternId Bool).empty
         .virtual_modules: /mem/HashMap R /mem/InternId ids/SourceId = (/mem/HashMap R /mem/InternId ids/SourceId).empty
 
@@ -251,6 +260,8 @@ public CompilerDb = fun R: Region -> Type.
                 mmi <- mmi + 1
             self.module_meta.deinit ()
             self.module_by_path.deinit ()
+            self.source_to_mod.deinit ()
+            self.table_owner_mod.deinit ()
             self.loading_modules.deinit ()
             self.virtual_modules.deinit ()
 
@@ -689,7 +700,215 @@ public CompilerDb = fun R: Region -> Type.
                     when USize midx < self.module_meta.len ().
                         mp = self.module_meta.getPtr (USize midx) catch return null
                         when mp.alive. return mp.sidx
+                when self.overlay_base is val base_db.
+                    if U32 path_id < /instr/castWrap U32 self.base_interner_len.
+                        when base_db.module_by_path.get path_id is val bmidx.
+                            when USize bmidx < base_db.module_meta.len ().
+                                mp = base_db.module_meta.getPtr (USize bmidx) catch return null
+                                when mp.alive. return mp.sidx
+                    else
+                        when base_db.interner.lookup (self.interner.get path_id) is val bpid.
+                            when base_db.module_by_path.get bpid is val bmidx.
+                                when USize bmidx < base_db.module_meta.len ().
+                                    mp = base_db.module_meta.getPtr (USize bmidx) catch return null
+                                    when mp.alive. return mp.sidx
                 null
+
+        ;;; Indexes `own_table_terms` for a module's cached `SemanticIndex` into `table_owner_mod`.
+        indexModuleSidxTables = fun
+            self: ptr $R2 Self
+            midx: U32
+            sidx_opt: opt ptr R (sidx/SemanticIndex R)
+        -> () with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            when sidx_opt is val si.
+                ts = si.own_table_terms.slice ()
+                ti = local USize 0
+                while ti < ts.len.
+                    self.table_owner_mod.put ts[ti] midx
+                    ti <- ti + 1
+
+        ;;; Attaches or replaces the cached own-module `SemanticIndex` for an already-loaded module.
+        setModuleSidx = fun
+            self: ptr $R2 Self
+            path_id: ids/NameId
+            si_ptr: ptr R (sidx/SemanticIndex R)
+        -> Bool with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            midx = self.module_by_path.get path_id orelse return false
+            when USize midx >= self.module_meta.len (). return false
+            mp = self.module_meta.getPtr (USize midx) catch return false
+            unless mp.alive. return false
+            when mp.sidx is val old_si.
+                old_si.deinit ()
+                /mem/destroy old_si
+            mp.sidx <- si_ptr
+            mp.sidx_hydrate_tried <- true
+            self.indexModuleSidxTables midx si_ptr
+            true
+
+        ;;; Ensures an already-loaded module has an own-module `SemanticIndex`, lazily synthesizing it
+        ;;; from its `IrModule`, `TermPool`, and `AstTree` if loaded from a CLI `.tess-cache/ir/` hit without `.sidx`.
+        ensureModuleSidx = fun
+            self: ptr $R2 Self
+            path_id: ids/NameId
+        -> opt ptr R (sidx/SemanticIndex R) with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            when path_id == tm/invalid_name. return null
+            when self.overlay_base != null.
+                return self.getCachedModuleSidx path_id
+            midx = self.module_by_path.get path_id orelse return null
+            when USize midx >= self.module_meta.len (). return null
+            mp = self.module_meta.getPtr (USize midx) catch return null
+            unless mp.alive. return null
+            when mp.sidx is val existing. return existing
+            when mp.sidx_hydrate_tried. return null
+            mp.sidx_hydrate_tried <- true
+            mod_p = self.modules[USize midx] orelse return null
+            unless mod_p.source_id.isValid () and mod_p.source_id.toUSize () < self.sources.len ().
+                return null
+            sf = self.sourcePtr mod_p.source_id
+            ast_opt : opt ptr R (ast/AstTree R) = dg/suppressDiags R. fun ().
+                (self.getOrParseAst mod_p.source_id) catch null
+            ast_p = ast_opt orelse return null
+            si_ptr = sidx_synth/synthesizeOwnSidxFromIrAndAst R @self.pool @self.interner mod_p sf ast_p
+            unless self.setModuleSidx path_id si_ptr.
+                si_ptr.deinit ()
+                /mem/destroy si_ptr
+                return null
+            si_ptr
+
+        ;;; Lazily hydrates and looks up a newtype member `Def` in its owning module's `SemanticIndex`.
+        ensureAndLookupCachedNewtypeMember = fun
+            self: ptr $R2 Self
+            nt_id: ids/NewtypeId
+            member_name: ids/NameId
+        -> opt sidx/Def with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            orig = self.pool.getNewtypeOrigin nt_id orelse return null
+            when orig.mod_path == tm/invalid_name. return null
+            owner_si = self.ensureModuleSidx orig.mod_path orelse return null
+            did = owner_si.lookupNewtypeMember nt_id member_name orelse return null
+            owner_si.getDef did
+
+        ;;; Lazily hydrates and looks up an interface/effect member `Def` in its owning module's `SemanticIndex`.
+        ensureAndLookupCachedIfaceMember = fun
+            self: ptr $R2 Self
+            iface_id: ids/IfaceId
+            member_name: ids/NameId
+        -> opt sidx/Def with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            orig = self.pool.getIfaceOrigin iface_id orelse return null
+            when orig.mod_path == tm/invalid_name. return null
+            owner_si = self.ensureModuleSidx orig.mod_path orelse return null
+            did = owner_si.lookupIfaceMember iface_id member_name orelse return null
+            owner_si.getDef did
+
+        ;;; Lazily hydrates and looks up a struct/enum/union table field/variant `Def` in its owning module's `SemanticIndex`.
+        ensureAndLookupCachedTableField = fun
+            self: ptr $R2 Self
+            tbl_term: ids/TermId
+            field_name: ids/NameId
+        -> opt sidx/Def with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            when self.lookupCachedTableField tbl_term field_name is val hit.
+                return hit
+            when self.overlay_base != null. return null
+            owner_path = self.getModulePathByTableTerm tbl_term orelse return null
+            owner_si = self.ensureModuleSidx owner_path orelse return null
+            did = owner_si.lookupTableField tbl_term field_name orelse return null
+            owner_si.getDef did
+
+        ;;; Looks up the cached own-module `SemanticIndex` owning `sid` in O(1).
+        getCachedSidxBySource = fun self: ptr $R2 Self, sid: ids/SourceId -> opt ptr R (sidx/SemanticIndex R)
+            with [/mem/Read R2, /mem/Read R].
+                when self.source_to_mod.get (sid.raw ()) is val midx.
+                    when USize midx < self.module_meta.len ().
+                        mp = self.module_meta.getPtr (USize midx) catch return null
+                        when mp.alive. return mp.sidx
+                when self.overlay_base is val base_db.
+                    when base_db.source_to_mod.get (sid.raw ()) is val bmidx.
+                        when USize bmidx < base_db.module_meta.len ().
+                            mp = base_db.module_meta.getPtr (USize bmidx) catch return null
+                            when mp.alive. return mp.sidx
+                null
+
+        ;;; Resolves the canonical module path owning `sid`, if loaded and alive.
+        getModulePathBySource = fun self: ptr $R2 Self, sid: ids/SourceId -> opt ids/NameId
+            with [/mem/Read R2, /mem/Read R].
+                when self.source_to_mod.get (sid.raw ()) is val midx.
+                    when USize midx < self.module_meta.len ().
+                        mp = self.module_meta.getPtr (USize midx) catch return null
+                        when mp.alive. return mp.path_id
+                null
+
+        ;;; Resolves the canonical module path owning `tbl_term` (via `table_owner_mod` or `term_owners`).
+        getModulePathByTableTerm = fun self: ptr $R2 Self, tbl_term: ids/TermId -> opt ids/NameId
+            with [/mem/Read R2, /mem/Read R].
+                unless tbl_term.isValid (). return null
+                when self.table_owner_mod.get (tbl_term.raw ()) is val midx.
+                    when USize midx < self.module_meta.len ().
+                        mp = self.module_meta.getPtr (USize midx) catch return null
+                        when mp.alive. return mp.path_id
+                owner = self.getTermOwner tbl_term
+                when owner.mod_idx > 0.
+                    omidx = USize (owner.mod_idx - 1)
+                    when omidx < self.module_meta.len ().
+                        mp = self.module_meta.getPtr omidx catch return null
+                        when mp.alive. return mp.path_id
+                null
+
+        ;;; Looks up a newtype member `Def` in the cached own-module `SemanticIndex` that owns `nt_id` (O(1)).
+        lookupCachedNewtypeMember = fun
+            self: ptr $R2 Self
+            nt_id: ids/NewtypeId
+            member_name: ids/NameId
+        -> opt sidx/Def with [/mem/Read R2, /mem/Read R].
+            orig = self.pool.getNewtypeOrigin nt_id orelse return null
+            when orig.mod_path == tm/invalid_name. return null
+            owner_si = self.getCachedModuleSidx orig.mod_path orelse return null
+            did = owner_si.lookupNewtypeMember nt_id member_name orelse return null
+            owner_si.getDef did
+
+        ;;; Looks up an interface/effect member `Def` in the cached own-module `SemanticIndex` that owns `iface_id` (O(1)).
+        lookupCachedIfaceMember = fun
+            self: ptr $R2 Self
+            iface_id: ids/IfaceId
+            member_name: ids/NameId
+        -> opt sidx/Def with [/mem/Read R2, /mem/Read R].
+            orig = self.pool.getIfaceOrigin iface_id orelse return null
+            when orig.mod_path == tm/invalid_name. return null
+            owner_si = self.getCachedModuleSidx orig.mod_path orelse return null
+            did = owner_si.lookupIfaceMember iface_id member_name orelse return null
+            owner_si.getDef did
+
+        ;;; Looks up a struct/enum/union table field/variant `Def` in its owning module's cached `SemanticIndex` (O(1)).
+        lookupCachedTableField = fun
+            self: ptr $R2 Self
+            tbl_term: ids/TermId
+            field_name: ids/NameId
+        -> opt sidx/Def with [/mem/Read R2, /mem/Read R].
+            unless tbl_term.isValid (). return null
+            when self.table_owner_mod.get (tbl_term.raw ()) is val midx.
+                when USize midx < self.module_meta.len ().
+                    mp = self.module_meta.getPtr (USize midx) catch return null
+                    when mp.alive, mp.sidx is val si.
+                        when si.lookupTableField tbl_term field_name is val did.
+                            return si.getDef did
+            owner = self.getTermOwner tbl_term
+            when owner.mod_idx > 0.
+                omidx = USize (owner.mod_idx - 1)
+                if self.overlay_base is val base_db.
+                    when omidx < base_db.module_meta.len ().
+                        mp = base_db.module_meta.getPtr omidx catch return null
+                        when mp.alive, mp.sidx is val si.
+                            when si.lookupTableField tbl_term field_name is val did.
+                                return si.getDef did
+                else when omidx < self.module_meta.len ().
+                    mp = self.module_meta.getPtr omidx catch return null
+                    when mp.alive, mp.sidx is val si.
+                        when si.lookupTableField tbl_term field_name is val did.
+                            return si.getDef did
+            null
 
         storeLoadedModuleWithMeta = fun
             self: ptr $R2 Self
@@ -710,6 +929,7 @@ public CompilerDb = fun R: Region -> Type.
                         mp = self.module_meta.getPtr (USize old_midx) catch unreachable
                         mp.deinit ()
 
+                mod_sid = mod.source_id
                 mod_ptr = /mem/create R (irmod/IrModule R)
                 mod_ptr.* <- mod
                 midx = /instr/castWrap U32 (self.modules.len ())
@@ -723,6 +943,9 @@ public CompilerDb = fun R: Region -> Type.
                     meta.direct_imports.appendSlice direct_imports
                 self.module_meta.append meta
                 self.module_by_path.put path_id midx
+                when mod_sid.isValid ().
+                    self.source_to_mod.put (mod_sid.raw ()) midx
+                self.indexModuleSidxTables midx sidx_opt
                 mod_ptr
 
         storeLoadedModule = fun self: ptr $R2 Self, path_id: ids/NameId, mod: irmod/IrModule R -> ptr R (irmod/IrModule R)
@@ -776,11 +999,49 @@ public CompilerDb = fun R: Region -> Type.
             /mem/Alloc Roa
             /ctrl/Err
         ].
+            self.evictModulesImpl seed_paths true evicted_out
+
+        ;;; Transitively evicts cached modules that directly or transitively import `seed_paths`,
+        ;;; keeping `seed_paths` themselves loaded in `self`.
+        evictDependentModulesOnly = fun
+            self: ptr $R2 Self
+            seed_paths: ptr $Rs slice ids/NameId
+            evicted_out: ptr $Ro (/mem/ArrayList $Roa ids/NameId)
+        -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite Ro
+            /mem/ReadWrite Roa
+            /mem/Alloc Roa
+            /ctrl/Err
+        ].
+            self.evictModulesImpl seed_paths false evicted_out
+
+        evictModulesImpl = fun
+            self: ptr $R2 Self
+            seed_paths: ptr $Rs slice ids/NameId
+            evict_seeds: Bool
+            evicted_out: ptr $Ro (/mem/ArrayList $Roa ids/NameId)
+        -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite Ro
+            /mem/ReadWrite Roa
+            /mem/Alloc Roa
+            /ctrl/Err
+        ].
+            seed_set = local (/mem/HashMap R /mem/InternId Bool).empty
+            defer seed_set.deinit ()
             ev_set = local (/mem/HashMap R /mem/InternId Bool).empty
             defer ev_set.deinit ()
 
             si = local USize 0
             while si < seed_paths.len.
+                seed_set.put seed_paths[si] true
                 ev_set.put seed_paths[si] true
                 si <- si + 1
 
@@ -808,15 +1069,16 @@ public CompilerDb = fun R: Region -> Type.
             while mi2 < n_meta2.
                 mp = self.module_meta.getPtr mi2 catch unreachable
                 when mp.alive, ev_set.contains mp.path_id.
-                    pid = mp.path_id
-                    self.module_by_path.remove pid
-                    mslot = self.modules.getPtr mi2 catch unreachable
-                    when mslot.* is val mod_p.
-                        mod_p.deinit ()
-                        /mem/destroy mod_p
-                        mslot.* <- null
-                    mp.deinit ()
-                    evicted_out.append pid
+                    when evict_seeds or not seed_set.contains mp.path_id.
+                        pid = mp.path_id
+                        self.module_by_path.remove pid
+                        mslot = self.modules.getPtr mi2 catch unreachable
+                        when mslot.* is val mod_p.
+                            mod_p.deinit ()
+                            /mem/destroy mod_p
+                            mslot.* <- null
+                        mp.deinit ()
+                        evicted_out.append pid
                 mi2 <- mi2 + 1
 
         ;;; Rough heap footprint estimate (bytes) used by LSP `ProjectSession` for 256 MiB reset capping.

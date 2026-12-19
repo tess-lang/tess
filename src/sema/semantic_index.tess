@@ -177,8 +177,12 @@ public SemanticIndex = fun R: Region -> Type.
         .iface_member_defs: /mem/HashMap R U64 DefId = (/mem/HashMap R U64 DefId).empty
         ;;; Maps `(table_term_id, field_name)` -> `DefId` for plain struct/enum/union fields and variants
         .table_field_defs: /mem/HashMap R U64 DefId = (/mem/HashMap R U64 DefId).empty
+        ;;; Tracks distinct table `TermId` raw values present in `table_field_defs` for O(tables) owner indexing
+        .own_table_terms: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
         ;;; Tracks dependency `SemanticIndex` pointer addresses already imported into `self`
         .imported_indices: /mem/HashMap R USize Bool = (/mem/HashMap R USize Bool).empty
+        ;;; When true (dependency elaboration), skips refs, expression types, and foreign ref imports.
+        .defs_only: Bool = false
     } with
         empty = Self{}
 
@@ -195,6 +199,7 @@ public SemanticIndex = fun R: Region -> Type.
                 self.newtype_member_defs.deinit ()
                 self.iface_member_defs.deinit ()
                 self.table_field_defs.deinit ()
+                self.own_table_terms.deinit ()
                 self.imported_indices.deinit ()
 
         addDef = fun self: ptr $R2 Self, def_in: Def -> DefId
@@ -251,6 +256,24 @@ public SemanticIndex = fun R: Region -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 unless tbl_term.isValid (). return
                 self.table_field_defs.put (packPairKey (tbl_term.raw ()) (U32 field_name)) def_id
+                raw_tid = tbl_term.raw ()
+                ts = self.own_table_terms.slice ()
+                ti = local USize 0
+                found = local false
+                while ti < ts.len.
+                    when ts[ti] == raw_tid.
+                        found <- true
+                        break
+                    ti <- ti + 1
+                unless found.
+                    self.own_table_terms.append raw_tid
+
+        ;;; Imports a single external `Def` (marked finalized) into `self` and returns its local `DefId`.
+        importSingleDef = fun self: ptr $R2 Self, def_in: Def -> DefId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                copy = local def_in
+                copy.finalized <- true
+                self.addDef copy
 
         lookupTableField = fun self: ptr $R2 Self, tbl_term: ids/TermId, field_name: ids/NameId -> opt DefId
             with [/mem/Read R2, /mem/Read R].
@@ -403,6 +426,7 @@ public SemanticIndex = fun R: Region -> Type.
             /mem/Read Rd
             /ctrl/Err
         ].
+            when self.defs_only. return
             unless isValidOrigin ref_origin. return
             def_id = match self.builtin_defs.get qualified_name.
                 val existing => existing
@@ -433,12 +457,14 @@ public SemanticIndex = fun R: Region -> Type.
             /mem/Read Rd
             /ctrl/Err
         ].
+            when self.defs_only. return
             unless isValidOrigin ref_origin. return
             def_id = self.registerModuleItem pool source_id item
             self.addRef ref_origin def_id false
 
         addRef = fun self: ptr $R2 Self, origin: sp/SourceSpan, def_id: DefId, is_write: Bool -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.defs_only. return
                 okey = makeOriginKey origin orelse return
                 rkey = RefKey{
                     .source = okey.source
@@ -462,6 +488,7 @@ public SemanticIndex = fun R: Region -> Type.
 
         recordExpr = fun self: ptr $R2 Self, origin: sp/SourceSpan, ty: ids/TermId, effects: ids/TermId -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when self.defs_only. return
                 unless isValidOrigin origin. return
                 self.exprs.append ExprType{
                     .origin = origin
@@ -478,6 +505,215 @@ public SemanticIndex = fun R: Region -> Type.
                 self.origin_refs.deinit ()
                 self.exprs.deinit ()
                 self.builtin_defs.deinit ()
+
+        ;;; Compacts `self` into a strictly own-module definition cache for `own_sid`/`own_mod_path`:
+        ;;; drops refs, exprs, builtins, and any foreign definitions imported during elaboration,
+        ;;; retaining only defs declared in `own_sid` plus member mappings owned by `own_mod_path`.
+        stripNonOwnDefs = fun
+            self: ptr $R2 Self
+            pool: ptr $Rp (intern/TermPool $Rd)
+            own_sid: ids/SourceId
+            own_mod_path: ids/NameId
+        -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/Read Rp
+            /mem/Read Rd
+            /ctrl/Err
+        ].
+            self.stripRefsAndExprs ()
+            self.imported_indices.deinit ()
+
+            old_defs = self.defs.slice ()
+            when old_defs.len == 0.
+                self.item_defs.deinit ()
+                self.origin_defs.deinit ()
+                self.newtype_member_defs.deinit ()
+                self.iface_member_defs.deinit ()
+                self.table_field_defs.deinit ()
+                self.own_table_terms.deinit ()
+                return
+
+            ;; Mark every def declared in `own_sid` plus any def referenced by an own newtype/iface member mapping.
+            keep = local (/mem/ArrayList R Bool).empty
+            defer keep.deinit ()
+            keep.resizeFill old_defs.len false
+            ksl = keep.slice ()
+            di = local USize 0
+            while di < old_defs.len.
+                d = old_defs[di]
+                src = if d.selection_origin.source.isValid (). d.selection_origin.source else d.origin.source
+                when not d.is_builtin and src == own_sid.
+                    ksl[di] <- true
+                di <- di + 1
+
+            nt_keys = local (/mem/ArrayList R U64).empty
+            defer nt_keys.deinit ()
+            nt_vals = local (/mem/ArrayList R DefId).empty
+            defer nt_vals.deinit ()
+            when self.newtype_member_defs.entries is val es_buf.
+                es = /unsafe/eraseAction es_buf[0 ..< self.newtype_member_defs.capacity]
+                i = local USize 0
+                while i < es.len.
+                    when es[i].state == 1.
+                        nt_id = ids/NewtypeId (/instr/castWrap U32 (es[i].key bshr 32))
+                        v = USize es[i].value
+                        is_own_nt = if own_mod_path != tm/invalid_name.
+                            match pool.getNewtypeOrigin nt_id.
+                                val orig => orig.mod_path == own_mod_path
+                                null => v < ksl.len and ksl[v]
+                        else
+                            v < ksl.len and ksl[v]
+                        when is_own_nt and v < ksl.len.
+                            ksl[v] <- true
+                            nt_keys.append es[i].key
+                            nt_vals.append es[i].value
+                    i <- i + 1
+
+            if_keys = local (/mem/ArrayList R U64).empty
+            defer if_keys.deinit ()
+            if_vals = local (/mem/ArrayList R DefId).empty
+            defer if_vals.deinit ()
+            when self.iface_member_defs.entries is val es_buf.
+                es = /unsafe/eraseAction es_buf[0 ..< self.iface_member_defs.capacity]
+                i = local USize 0
+                while i < es.len.
+                    when es[i].state == 1.
+                        iface_id = ids/IfaceId (/instr/castWrap U32 (es[i].key bshr 32))
+                        v = USize es[i].value
+                        is_own_if = if own_mod_path != tm/invalid_name.
+                            match pool.getIfaceOrigin iface_id.
+                                val orig => orig.mod_path == own_mod_path
+                                null => v < ksl.len and ksl[v]
+                        else
+                            v < ksl.len and ksl[v]
+                        when is_own_if and v < ksl.len.
+                            ksl[v] <- true
+                            if_keys.append es[i].key
+                            if_vals.append es[i].value
+                    i <- i + 1
+
+            tf_keys = local (/mem/ArrayList R U64).empty
+            defer tf_keys.deinit ()
+            tf_vals = local (/mem/ArrayList R DefId).empty
+            defer tf_vals.deinit ()
+            when self.table_field_defs.entries is val es_buf.
+                es = /unsafe/eraseAction es_buf[0 ..< self.table_field_defs.capacity]
+                i = local USize 0
+                while i < es.len.
+                    when es[i].state == 1.
+                        v = USize es[i].value
+                        when v < ksl.len and ksl[v].
+                            tf_keys.append es[i].key
+                            tf_vals.append es[i].value
+                    i <- i + 1
+
+            it_keys = local (/mem/ArrayList R U64).empty
+            defer it_keys.deinit ()
+            it_vals = local (/mem/ArrayList R DefId).empty
+            defer it_vals.deinit ()
+            when self.item_defs.entries is val es_buf.
+                es = /unsafe/eraseAction es_buf[0 ..< self.item_defs.capacity]
+                i = local USize 0
+                while i < es.len.
+                    when es[i].state == 1.
+                        v = USize es[i].value
+                        when v < ksl.len and ksl[v].
+                            it_keys.append es[i].key
+                            it_vals.append es[i].value
+                    i <- i + 1
+
+            ;; Compact defs and rebuild compact lookup tables.
+            remap = local (/mem/ArrayList R DefId).empty
+            defer remap.deinit ()
+            remap.resizeFill old_defs.len 0xFFFFFFFF
+            rsl = remap.slice ()
+
+            new_defs = local (/mem/ArrayList R Def).empty
+            unwind defer new_defs.deinit ()
+            new_origin_defs = local (/mem/HashMap R OriginKey DefId).empty
+            unwind defer new_origin_defs.deinit ()
+
+            di <- 0
+            while di < old_defs.len.
+                when ksl[di].
+                    nid = /instr/castWrap DefId (new_defs.len ())
+                    d = local old_defs[di]
+                    d.id <- nid
+                    d.finalized <- true
+                    new_defs.append d
+                    rsl[di] <- nid
+                    when makeOriginKey d.selection_origin is val okey.
+                        new_origin_defs.put okey nid
+                di <- di + 1
+
+            new_items = local (/mem/HashMap R U64 DefId).empty
+            unwind defer new_items.deinit ()
+            ik = it_keys.slice ()
+            iv = it_vals.slice ()
+            ii = local USize 0
+            while ii < ik.len.
+                nid = rsl[USize iv[ii]]
+                when nid != 0xFFFFFFFF.
+                    new_items.put ik[ii] nid
+                ii <- ii + 1
+
+            new_nt = local (/mem/HashMap R U64 DefId).empty
+            unwind defer new_nt.deinit ()
+            nk = nt_keys.slice ()
+            nv = nt_vals.slice ()
+            ni = local USize 0
+            while ni < nk.len.
+                nid = rsl[USize nv[ni]]
+                when nid != 0xFFFFFFFF.
+                    new_nt.put nk[ni] nid
+                ni <- ni + 1
+
+            new_if = local (/mem/HashMap R U64 DefId).empty
+            unwind defer new_if.deinit ()
+            fk = if_keys.slice ()
+            fv = if_vals.slice ()
+            fi = local USize 0
+            while fi < fk.len.
+                nid = rsl[USize fv[fi]]
+                when nid != 0xFFFFFFFF.
+                    new_if.put fk[fi] nid
+                fi <- fi + 1
+
+            new_tf = local (/mem/HashMap R U64 DefId).empty
+            unwind defer new_tf.deinit ()
+            new_tt = local (/mem/ArrayList R U32).empty
+            unwind defer new_tt.deinit ()
+            seen_tt = local (/mem/HashMap R U32 Bool).empty
+            defer seen_tt.deinit ()
+            tk = tf_keys.slice ()
+            tv = tf_vals.slice ()
+            ti = local USize 0
+            while ti < tk.len.
+                nid = rsl[USize tv[ti]]
+                when nid != 0xFFFFFFFF.
+                    new_tf.put tk[ti] nid
+                    raw_tid = /instr/castWrap U32 (tk[ti] bshr 32)
+                    unless seen_tt.contains raw_tid.
+                        seen_tt.put raw_tid true
+                        new_tt.append raw_tid
+                ti <- ti + 1
+
+            self.defs.deinit ()
+            self.defs <- new_defs
+            self.origin_defs.deinit ()
+            self.origin_defs <- new_origin_defs
+            self.item_defs.deinit ()
+            self.item_defs <- new_items
+            self.newtype_member_defs.deinit ()
+            self.newtype_member_defs <- new_nt
+            self.iface_member_defs.deinit ()
+            self.iface_member_defs <- new_if
+            self.table_field_defs.deinit ()
+            self.table_field_defs <- new_tf
+            self.own_table_terms.deinit ()
+            self.own_table_terms <- new_tt
 
         ;;; Deep-zonks all recorded types/terms via caller-supplied `zonkFn` so hover and navigation see concrete solved types.
         finalizeWith = fun
