@@ -94,7 +94,7 @@ static uint32_t tess_rt_bt_mode = 0u;
 #if defined(_WIN32) && defined(TESS_RT_NO_LIBC)
 #define tess_cur_cont (*(tess_cont_t**)&tess_rt_tls_get()->cur_cont)
 #else
-static TESS_RT_TLS tess_cont_t* tess_cur_cont = NULL;
+static _Thread_local tess_cont_t* tess_cur_cont = NULL;
 #endif
 #endif
 
@@ -265,7 +265,34 @@ static int tess_trace_lookup(
     return 1;
 }
 
+#if defined(_WIN32)
+#ifdef TESS_RT_NO_LIBC
+extern __declspec(dllimport) uint16_t __stdcall RtlCaptureStackBackTrace(
+    uint32_t frames_to_skip, uint32_t frames_to_capture, void** backtrace, uint32_t* hash);
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static uint32_t tess_rt_capture_bt_win(uint32_t skip, uintptr_t* out_pcs, uint32_t max_frames) {
+    if (max_frames == 0u) return 0u;
+    if (max_frames > 60u) max_frames = 60u;
+    void* raw[60];
+    uint16_t got = RtlCaptureStackBackTrace(skip + 1u, max_frames, raw, NULL);
+    uint32_t n = 0u;
+    for (uint16_t i = 0u; i < got && n < max_frames; ++i) {
+        uintptr_t pc = (uintptr_t)raw[i];
+        if (pc != 0u) out_pcs[n++] = (pc > 0u) ? (pc - 1u) : pc;
+    }
+    return n;
+}
+#endif
+
 static uint32_t tess_rt_capture_bt(void* start_fp, uintptr_t start_pc, uintptr_t* out_pcs, uint32_t max_frames) {
+#if defined(_WIN32)
+    (void)start_fp;
+    (void)start_pc;
+    return tess_rt_capture_bt_win(1u, out_pcs, max_frames);
+#else
     uint32_t n = 0u;
     if (start_pc != 0u && n < max_frames) {
         out_pcs[n++] = start_pc;
@@ -275,6 +302,11 @@ static uint32_t tess_rt_capture_bt(void* start_fp, uintptr_t start_pc, uintptr_t
     tess_cont_t* cur_cont = tess_cur_cont;
 #endif
     uint32_t guard = 0u;
+    uintptr_t sp_anchor = (uintptr_t)&guard;
+    int on_main_stack = 1;
+#ifdef TESS_RT_ENABLE_FIBERS
+    if (cur_cont && cur_cont->stack_base) on_main_stack = 0;
+#endif
     while (n < max_frames && guard < 128u) {
         ++guard;
         int fp_ok = (fp != 0u && (fp & 7u) == 0u && fp >= 4096u);
@@ -283,8 +315,15 @@ static uint32_t tess_rt_capture_bt(void* start_fp, uintptr_t start_pc, uintptr_t
             uintptr_t sb = (uintptr_t)cur_cont->stack_base;
             uintptr_t se = sb + (uintptr_t)TESS_FIBER_STACK_SIZE;
             if (fp < sb || fp + 16u > se) fp_ok = 0;
-        }
+        } else
 #endif
+        if (fp_ok && on_main_stack) {
+            if (guard == 1u) {
+                if (fp < sp_anchor || fp - sp_anchor >= (uintptr_t)(8u * 1024u * 1024u)) fp_ok = 0;
+            } else {
+                if (fp < sp_anchor || fp - sp_anchor >= (uintptr_t)(32u * 1024u * 1024u)) fp_ok = 0;
+            }
+        }
         if (fp_ok) {
             const uintptr_t* frame = (const uintptr_t*)fp;
             uintptr_t next_fp = frame[0];
@@ -315,6 +354,7 @@ static uint32_t tess_rt_capture_bt(void* start_fp, uintptr_t start_pc, uintptr_t
             fp = 0u;
 #endif
             cur_cont = cur_cont->parent_cont;
+            on_main_stack = 0;
             if (c_pc != 0u && n < max_frames) {
                 out_pcs[n++] = c_pc > 0u ? (c_pc - 1u) : c_pc;
             }
@@ -324,6 +364,7 @@ static uint32_t tess_rt_capture_bt(void* start_fp, uintptr_t start_pc, uintptr_t
         break;
     }
     return n;
+#endif
 }
 
 static void tess_rt_print_bt_pcs(const uintptr_t* pcs, uint32_t count) {
@@ -412,19 +453,23 @@ static TESS_NORETURN TESS_UNUSED void tess_trap_raw(void) {
 }
 
 TESS_RT_NORETURN void tess_rt_trap_reason(uint32_t reason) {
-    void* fp = NULL;
-    uintptr_t ret_pc = 0u;
-#if defined(__GNUC__) || defined(__clang__)
-    fp = __builtin_frame_address(0);
-    ret_pc = (uintptr_t)__builtin_return_address(0);
-    if (ret_pc > 0u) ret_pc -= 1u;
-#endif
     tess_rt_stderr_cstr("panic: ");
     tess_rt_stderr_cstr(tess_trap_reason_str(reason));
     tess_rt_stderr_cstr("\n");
-    if (fp && (tess_rt_trace_hdr != NULL || tess_rt_bt_mode != 0u)) {
-        const uintptr_t* cur = (const uintptr_t*)fp;
-        tess_rt_print_backtrace((void*)cur[0], ret_pc);
+    if (tess_rt_trace_hdr != NULL || tess_rt_bt_mode != 0u) {
+#if defined(_WIN32)
+        uintptr_t pcs[48];
+        uint32_t n = tess_rt_capture_bt_win(1u, pcs, 48u);
+        tess_rt_print_bt_pcs(pcs, n);
+#elif defined(__GNUC__) || defined(__clang__)
+        void* fp = __builtin_frame_address(0);
+        uintptr_t ret_pc = (uintptr_t)__builtin_return_address(0);
+        if (ret_pc > 0u) ret_pc -= 1u;
+        if (fp && (((uintptr_t)fp) & 7u) == 0u) {
+            const uintptr_t* cur = (const uintptr_t*)fp;
+            tess_rt_print_backtrace((void*)cur[0], ret_pc);
+        }
+#endif
     }
     tess_trap_raw();
 }
@@ -434,13 +479,6 @@ TESS_RT_NORETURN void tess_trap(void) {
 }
 
 TESS_RT_NORETURN void tess_rt_unhandled_unwind(void) {
-    void* fp = NULL;
-    uintptr_t ret_pc = 0u;
-#if defined(__GNUC__) || defined(__clang__)
-    fp = __builtin_frame_address(0);
-    ret_pc = (uintptr_t)__builtin_return_address(0);
-    if (ret_pc > 0u) ret_pc -= 1u;
-#endif
     if (tess_eh_cur.tag == tess_rt_error_tag && tess_eh_cur.payload_size == 16u) {
         const uint8_t* msg_ptr = NULL;
         uint64_t msg_len = 0u;
@@ -458,9 +496,20 @@ TESS_RT_NORETURN void tess_rt_unhandled_unwind(void) {
     }
     if (tess_eh_bt_len > 0u) {
         tess_rt_print_bt_pcs(tess_eh_bt, tess_eh_bt_len);
-    } else if (fp && tess_rt_trace_hdr != NULL) {
-        const uintptr_t* cur = (const uintptr_t*)fp;
-        tess_rt_print_backtrace((void*)cur[0], ret_pc);
+    } else if (tess_rt_trace_hdr != NULL) {
+#if defined(_WIN32)
+        uintptr_t pcs[48];
+        uint32_t n = tess_rt_capture_bt_win(1u, pcs, 48u);
+        tess_rt_print_bt_pcs(pcs, n);
+#elif defined(__GNUC__) || defined(__clang__)
+        void* fp = __builtin_frame_address(0);
+        uintptr_t ret_pc = (uintptr_t)__builtin_return_address(0);
+        if (ret_pc > 0u) ret_pc -= 1u;
+        if (fp && (((uintptr_t)fp) & 7u) == 0u) {
+            const uintptr_t* cur = (const uintptr_t*)fp;
+            tess_rt_print_backtrace((void*)cur[0], ret_pc);
+        }
+#endif
     }
     tess_rt_exit(1);
 }
@@ -499,11 +548,13 @@ TESS_RT_API void tess_eh_set(uint32_t tag, const void* payload, uint64_t size) {
     }
     tess_eh_bt_len = 0u;
     if (TESS_UNLIKELY(tag == tess_rt_error_tag && tess_rt_bt_mode != 0u)) {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_WIN32)
+        tess_eh_bt_len = tess_rt_capture_bt_win(1u, tess_eh_bt, 48u);
+#elif defined(__GNUC__) || defined(__clang__)
         void* fp = __builtin_frame_address(0);
         uintptr_t rpc = (uintptr_t)__builtin_return_address(0);
         if (rpc > 0u) rpc -= 1u;
-        if (fp) {
+        if (fp && (((uintptr_t)fp) & 7u) == 0u) {
             const uintptr_t* cur = (const uintptr_t*)fp;
             tess_eh_bt_len = tess_rt_capture_bt((void*)cur[0], rpc, tess_eh_bt, 48u);
         }
