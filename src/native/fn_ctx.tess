@@ -1,9 +1,12 @@
 ;;; Per-function MIR -> `/ssa` lowering context, memory/slot helpers, safety checks, and EH helpers.
 
+ids = ~/core/ids
+sp = ~/core/span
 mids = ~/mir/ids
 mty = ~/mir/types
 minst = ~/mir/inst
 mmod = ~/mir/module
+tm = ~/ir/term
 nty = ~/native/types
 nci = ~/native/const_init
 stgt = /ssa/target
@@ -11,6 +14,24 @@ sids = /ssa/ir/ids
 sop = /ssa/ir/op
 sm = /ssa/ir/module
 sb = /ssa/ir/builder
+
+public trap_reason_generic : U32 = 0
+public trap_reason_null_ptr : U32 = 1
+public trap_reason_unaligned_ptr : U32 = 2
+public trap_reason_oob_index : U32 = 3
+public trap_reason_oob_slice : U32 = 4
+public trap_reason_int_overflow : U32 = 5
+public trap_reason_div_by_zero : U32 = 6
+public trap_reason_invalid_bool : U32 = 7
+public trap_reason_invalid_niche : U32 = 8
+public trap_reason_unreachable : U32 = 9
+public trap_reason_unhandled_unwind : U32 = 10
+
+public SiteTrap = struct {
+    .blk: sids/BlockId = sids/BlockId.invalid
+    .reason: U32 = 0
+    .loc: sop/SourceLoc = sop/SourceLoc{}
+}
 
 public PtrBaseKey = union [/attr/tagged] {
     .imm_local: mids/LocalId
@@ -51,11 +72,16 @@ public FnCtx = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rsm: Region
         .cc: stgt/CallConv
         .can_unwind: ptr Rs slice Bool
         .fn_can_unwind: Bool
+        .debug_info: stgt/DebugInfoLevel = .none
+        .line_cursor: mmod/LineCursor = mmod/LineCursor{}
+        .last_span_start: U32 = 0xFFFFFFFF
         .ret_out_ptr: sids/ValueId = sids/ValueId.invalid
         .scratch_slot: sids/SlotId = sids/SlotId.invalid
         .exn_slot: sids/SlotId = sids/SlotId.invalid
         .eh_ret_slot: sids/SlotId = sids/SlotId.invalid
         .trap_blk: sids/BlockId = sids/BlockId.invalid
+        .reason_trap_blks: array 11 sids/BlockId = [sids/BlockId.invalid] ** 11
+        .site_traps: /mem/ArrayList Re SiteTrap = (/mem/ArrayList Re SiteTrap).empty
         .unwind_blk: sids/BlockId = sids/BlockId.invalid
         .used_trap: Bool = false
         .used_unwind: Bool = false
@@ -93,6 +119,7 @@ public FnCtx = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rsm: Region
             self.checked_ptrs.deinit ()
             self.checked_ptr_undos.deinit ()
             self.checked_niche_opts.deinit ()
+            self.site_traps.deinit ()
 
 public FnEffects = fun Rm: Region, Rmod: Region, Rd: Region, Ri: Region, Rsm: Region, Rtc: Region, Rs: Region, Re: Region, Rc: Region -> Row.
     [
@@ -158,6 +185,55 @@ public allocNoEscapeSlotPtr = fun
         add_i = ctx.b.binary .add .i64 raw_i (ctx.b.iconst .i64 (al - 1))
         aligned_i = ctx.b.binary .and_op .i64 add_i (ctx.b.iconst .i64 (bnot al - 1))
         ctx.b.unary .bitcast .ptr aligned_i
+
+;;; Updates `ctx.b.cur_loc` from `span` using the per-function monotonic line cursor when debug info is enabled.
+public updateLocForSpan = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    span: sp/Span
+-> () with [/mem/Read Rm, /mem/Read Rmod, /mem/ReadWrite Rc].
+    when ctx.debug_info == .none. return
+    when sp/isSentinelSpan span. return
+    when span.start == ctx.last_span_start. return
+    src_id = ctx.func.source_id
+    when src_id == 0xFFFFFFFF. return
+    lc = ctx.mod.lookupLineCol src_id span.start @ctx.line_cursor
+    when lc.line > 0.
+        ctx.last_span_start <- span.start
+        ctx.b.setLoc sop/SourceLoc{ .file_id = src_id, .line = lc.line, .col = lc.col }
+
+;;; Allocates a debug-annotated stack slot (emitting `DebugVar` + `.dbg_declare` in `.full` mode).
+public allocDebugSlotPtr = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    size: U64
+    align_b: U64
+    no_escape: Bool
+    name: ids/NameId
+    ty: mids/MirTypeId
+    is_param: Bool
+    param_idx: U16
+    decl_loc: sop/SourceLoc
+-> sids/ValueId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    when ctx.debug_info != .full or name == tm/invalid_name.
+        return if no_escape. allocNoEscapeSlotPtr ctx size align_b else allocAlignedSlotPtr ctx size align_b
+    sz = if size > 0. size else U64 1
+    al = if align_b > 0. align_b else U64 1
+    when al > 16.
+        return if no_escape. allocNoEscapeSlotPtr ctx size align_b else allocAlignedSlotPtr ctx size align_b
+    nm_str = ctx.smod.intern (ctx.interner.get name)
+    sid = if no_escape.
+        ctx.b.addNoEscapeStackSlot (/instr/castWrap U32 sz) (/instr/castWrap U32 al) nm_str
+    else
+        ctx.b.addStackSlot (/instr/castWrap U32 sz) (/instr/castWrap U32 al) nm_str
+    ssa_ty : stgt/Type = if nty/storageClass ctx.mod ty == .scalar. nty/scalarSsaType ctx.mod ty else .ptr
+    vid = ctx.b.addDebugVar sm/DebugVar{
+        .name = nm_str
+        .ty = ssa_ty
+        .decl_loc = decl_loc
+        .is_param = is_param
+        .param_index = param_idx
+    }
+    _ = ctx.b.dbgDeclare vid sid 0
+    ctx.b.slotAddr sid 0
 
 ;;; Returns the SSA `ValueId` for a MIR instruction (scalar value or aggregate pointer).
 public instVal = fun
@@ -353,15 +429,38 @@ public storeMirValue = fun
                 _ = ctx.b.store dst_ptr v_cast 0 (stgt/typeByteSize sty)
         .aggregate => copyMem ctx val_v dst_ptr (nty/byteSize ctx.mod ty)
 
-;;; Branches to the shared trap block if `cond_i8 != 0`.
+;;; Returns a cold trap block for `reason` (per-site with exact `SourceLoc` in `.full` mode, shared per-reason otherwise).
+public getTrapBlock = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    reason: U32
+-> sids/BlockId with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    r = if reason < 11. reason else trap_reason_generic
+    when ctx.debug_info == .full.
+        blk = ctx.b.createBlock ()
+        ctx.site_traps.append SiteTrap{ .blk = blk, .reason = r, .loc = ctx.b.cur_loc }
+        return blk
+    ri = USize r
+    unless ctx.reason_trap_blks[ri].isValid ().
+        ctx.reason_trap_blks[ri] <- ctx.b.createBlock ()
+    ctx.reason_trap_blks[ri]
+
+;;; Branches to a cold trap block tagged with `reason` if `cond_i8 != 0`.
+public emitTrapIfReason = fun
+    ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    cond_i8: sids/ValueId
+    reason: U32
+-> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    tblk = getTrapBlock ctx reason
+    ok_blk = ctx.b.createBlock ()
+    _ = ctx.b.brIf cond_i8 tblk ctx.empty_args ok_blk ctx.empty_args
+    ctx.b.switchTo ok_blk
+
+;;; Branches to the generic trap block if `cond_i8 != 0`.
 public emitTrapIf = fun
     ctx: ptr $Rc (FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
     cond_i8: sids/ValueId
 -> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
-    ctx.used_trap <- true
-    ok_blk = ctx.b.createBlock ()
-    _ = ctx.b.brIf cond_i8 ctx.trap_blk ctx.empty_args ok_blk ctx.empty_args
-    ctx.b.switchTo ok_blk
+    emitTrapIfReason ctx cond_i8 trap_reason_generic
 
 ;;; Saves the dominating safety-check scope before entering a structured MIR region.
 public saveCheckScope = fun
@@ -414,7 +513,7 @@ public emitBoolRangeTrapVal = fun
 -> () with [...(FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
     when ctx.mod.safety != .safe. return
     bad = ctx.b.icmp .ugt b_val (ctx.b.iconst .i8 1)
-    emitTrapIf ctx bad
+    emitTrapIfReason ctx bad trap_reason_invalid_bool
 
 ;;; Traps in `.safe` mode unless `bool_iid` is statically guaranteed to produce `0` or `1`.
 public emitBoolRangeTrapInst = fun
@@ -425,7 +524,7 @@ public emitBoolRangeTrapInst = fun
     when ctx.mod.safety != .safe. return
     when isKnownValidBoolRec ctx.mod ctx.body (ctx.local_valid_bool.slice ()) bool_iid 0. return
     bad = ctx.b.icmp .ugt b_val (ctx.b.iconst .i8 1)
-    emitTrapIf ctx bad
+    emitTrapIfReason ctx bad trap_reason_invalid_bool
 
 ;;; Checks whether a pointer is provably non-null and aligned from a stack slot, global, or static data segment.
 public isProvablyValidAlignedPtr = fun
@@ -527,19 +626,19 @@ public emitPtrCheck = fun
         ;; Already proven non-null in a dominating region; only verify stronger alignment.
         masked = ctx.b.binary .and_op .i64 pi (ctx.b.iconst .i64 (eff_align - 1))
         misaligned = ctx.b.icmp .ne masked (ctx.b.iconst .i64 0)
-        emitTrapIf ctx misaligned
+        emitTrapIfReason ctx misaligned trap_reason_unaligned_ptr
         when existing_idx is val eidx.
             ctx.checked_ptr_undos.append CheckedPtrUndo{ .idx = eidx, .old_align = prev_align }
             (ctx.checked_ptrs.slice ())[eidx].align <- eff_align
     else
         is_null = ctx.b.icmp .eq pi (ctx.b.iconst .i64 0)
         if eff_align <= 1.
-            emitTrapIf ctx is_null
+            emitTrapIfReason ctx is_null trap_reason_null_ptr
         else
             masked = ctx.b.binary .and_op .i64 pi (ctx.b.iconst .i64 (eff_align - 1))
             misaligned = ctx.b.icmp .ne masked (ctx.b.iconst .i64 0)
             bad = ctx.b.binary .or_op .i8 is_null misaligned
-            emitTrapIf ctx bad
+            emitTrapIfReason ctx bad trap_reason_null_ptr
         ctx.checked_ptrs.append CheckedPtrEntry{ .key = key, .align = eff_align }
 
 ;;; Traps in `.safe` mode if a niche optional holds the `0xAA...AA` uninitialized poison pattern,
@@ -565,10 +664,10 @@ public emitNicheOptCheck = fun
     if vty == .ptr or vty == .i64.
         vi = toI64 ctx opt_v opt_ty false
         bad = ctx.b.icmp .eq vi (ctx.b.iconst .i64 0xAAAAAAAAAAAAAAAA)
-        emitTrapIf ctx bad
+        emitTrapIfReason ctx bad trap_reason_invalid_niche
     else when vty == .i32.
         bad = ctx.b.icmp .eq opt_v (ctx.b.iconst .i32 0xAAAAAAAA)
-        emitTrapIf ctx bad
+        emitTrapIfReason ctx bad trap_reason_invalid_niche
     ctx.checked_niche_opts.append val_id
 
 ;;; Unconditionally branches to the active `try_table` unwind dispatch block (or function unwind exit).

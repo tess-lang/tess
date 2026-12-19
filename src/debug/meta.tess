@@ -1,0 +1,479 @@
+;;; Parser and query engine for embedded `.tess_trace` (`TTRC` v1) and `.tess_dbg` (`TDBG` v1) tables.
+
+eb = ~/debug/elf_bin
+
+public trace_magic : U32 = 0x43525454
+public dbg_magic : U32 = 0x47424454
+
+public TraceFunc = struct {
+    .addr: U64 = 0
+    .size: U32 = 0
+    .name_off: U32 = 0
+    .file_idx: U32 = 0
+    .line_off: U32 = 0
+    .line_len: U32 = 0
+}
+
+public ResolvedLoc = struct {
+    .func_idx: USize = 0
+    .func_addr: U64 = 0
+    .func_size: U32 = 0
+    .func_name_off: U32 = 0
+    .file_name_off: U32 = 0
+    .line: U32 = 0
+    .col: U32 = 0
+}
+
+public DbgFuncMeta = struct {
+    .name_off: U32 = 0
+    .link_name_off: U32 = 0
+    .file_off: U32 = 0
+    .decl_line: U32 = 0
+    .prolog_end: U32 = 0
+    .frame_size: U32 = 0
+    .code_size: U32 = 0
+    .vars_start: U32 = 0
+    .vars_len: U32 = 0
+    .notes_start: U32 = 0
+    .notes_len: U32 = 0
+    .caps_start: U32 = 0
+    .caps_len: U32 = 0
+}
+
+public DbgVarMeta = struct {
+    .name_off: U32 = 0
+    .ssa_ty: U8 = 0
+    .is_param: Bool = false
+    .param_index: U16 = 0
+    .type_id: U32 = 0xFFFFFFFF
+    .decl_line: U32 = 0
+    .locs_start: U32 = 0
+    .locs_len: U32 = 0
+}
+
+public DbgVarLoc = struct {
+    .start_off: U32 = 0
+    .end_off: U32 = 0
+    .fp_off: I32 = 0
+    .reg: U8 = 0
+    .cls: U8 = 0
+    .is_slot: Bool = false
+}
+
+public DbgFrameNote = struct {
+    .pc_off: U32 = 0
+    .kind: U8 = 0
+    .tag: U64 = 0
+}
+
+public DbgRegionCap = struct {
+    .name_off: U32 = 0
+    .access_mask: U8 = 0
+}
+
+public DbgEvOp = struct {
+    .ev_slot: U32 = 0
+    .effect_name_off: U32 = 0
+    .op_name_off: U32 = 0
+    .style: U8 = 0
+}
+
+public DbgEffTag = struct {
+    .tag_id: U32 = 0
+    .name_off: U32 = 0
+    .payload_type_id: U32 = 0xFFFFFFFF
+    .is_resumptive: Bool = false
+}
+
+private rdUleb128 = fun bs: ptr $R slice U8, pos: ptr $Rp USize -> opt U64
+    with [/mem/Read R, /mem/ReadWrite Rp].
+        res = local U64 0
+        shift = local U32 0
+        while pos.* < bs.len and shift < 64.
+            b = bs[pos.*]
+            pos.* <- pos.* + 1
+            res <- res bor (U64 (b band 0x7F) bshl U64 shift)
+            when b band 0x80 == 0. return res
+            shift <- shift + 7
+        null
+
+private rdSleb128 = fun bs: ptr $R slice U8, pos: ptr $Rp USize -> opt I64
+    with [/mem/Read R, /mem/ReadWrite Rp].
+        res = local U64 0
+        shift = local U32 0
+        while pos.* < bs.len and shift < 64.
+            b = bs[pos.*]
+            pos.* <- pos.* + 1
+            res <- res bor (U64 (b band 0x7F) bshl U64 shift)
+            shift <- shift + 7
+            when b band 0x80 == 0.
+                when shift < 64 and b band 0x40 != 0.
+                    res <- res bor bnot U64 0 bshl U64 shift
+                return /refl/bitCast I64 res
+        null
+
+public frameNoteKindName = fun k: U8 -> ptr 'Constant slice U8.
+    match k.
+        1 => "cont_entry"
+        2 => "cont_suspend"
+        3 => "effect_handler"
+        4 => "ev_slot_bind"
+        _ => "safepoint"
+
+public DebugMetadata = fun R: Region -> Type.
+    newtype struct {
+        ;; Parsed `.tess_trace` table
+        .has_trace: Bool = false
+        .trace_funcs: /mem/ArrayList R TraceFunc = (/mem/ArrayList R TraceFunc).empty
+        .trace_file_offs: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .trace_lines: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .trace_strs: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+
+        ;; Parsed `.tess_dbg` table
+        .has_dbg: Bool = false
+        .dbg_funcs: /mem/ArrayList R DbgFuncMeta = (/mem/ArrayList R DbgFuncMeta).empty
+        .dbg_vars: /mem/ArrayList R DbgVarMeta = (/mem/ArrayList R DbgVarMeta).empty
+        .dbg_vlocs: /mem/ArrayList R DbgVarLoc = (/mem/ArrayList R DbgVarLoc).empty
+        .dbg_notes: /mem/ArrayList R DbgFrameNote = (/mem/ArrayList R DbgFrameNote).empty
+        .dbg_caps: /mem/ArrayList R DbgRegionCap = (/mem/ArrayList R DbgRegionCap).empty
+        .dbg_ev_ops: /mem/ArrayList R DbgEvOp = (/mem/ArrayList R DbgEvOp).empty
+        .dbg_eff_tags: /mem/ArrayList R DbgEffTag = (/mem/ArrayList R DbgEffTag).empty
+        .dbg_strs: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.trace_funcs.deinit ()
+            self.trace_file_offs.deinit ()
+            self.trace_lines.deinit ()
+            self.trace_strs.deinit ()
+            self.dbg_funcs.deinit ()
+            self.dbg_vars.deinit ()
+            self.dbg_vlocs.deinit ()
+            self.dbg_notes.deinit ()
+            self.dbg_caps.deinit ()
+            self.dbg_ev_ops.deinit ()
+            self.dbg_eff_tags.deinit ()
+            self.dbg_strs.deinit ()
+
+        traceStr = fun self: ptr $R2 Self, off: U32 -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            eb/cStrAt (self.trace_strs.slice ()) (USize off)
+
+        dbgStr = fun self: ptr $R2 Self, off: U32 -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            eb/cStrAt (self.dbg_strs.slice ()) (USize off)
+
+        effTagName = fun self: ptr $R2 Self, tag_id: U32 -> opt (ptr R slice U8) with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            ets = self.dbg_eff_tags.slice ()
+            i = local USize 0
+            while i < ets.len.
+                when ets[i].tag_id == tag_id.
+                    return self.dbgStr ets[i].name_off
+                i <- i + 1
+            null
+
+        ;;; Loads both `.tess_trace` and `.tess_dbg` from an `ElfBinary`.
+        loadFromElf = fun bin: ptr $Rb (eb/ElfBinary R) -> Self
+            with [/mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                md = local Self{}
+                unwind defer md.deinit ()
+
+                ;; Parse `.tess_trace` header via `bin.trace_hdr_vaddr`.
+                when bin.trace_hdr_vaddr != 0.
+                    when bin.readVirtSlice bin.trace_hdr_vaddr 40 is val hdr.
+                        magic = eb/rdU32Le hdr 0
+                        ver = eb/rdU32Le hdr 4
+                        nf = USize (eb/rdU32Le hdr 8)
+                        nfiles = USize (eb/rdU32Le hdr 12)
+                        addrs_va = eb/rdU64Le hdr 16
+                        ro_va = eb/rdU64Le hdr 24
+                        ro_sz = /instr/castWrap USize (eb/rdU64Le hdr 32)
+                        when magic == trace_magic and ver == 1 and ro_sz >= 16.
+                            when
+                                bin.readVirtSlice addrs_va (nf * 8) is val addrs_bs
+                                bin.readVirtSlice ro_va ro_sz is val ro_bs
+                            .
+                                meta_off = USize (eb/rdU32Le ro_bs 0)
+                                files_off = USize (eb/rdU32Le ro_bs 4)
+                                lines_off = USize (eb/rdU32Le ro_bs 8)
+                                strtab_off = USize (eb/rdU32Le ro_bs 12)
+                                when
+                                    meta_off + nf * 20 <= ro_sz
+                                    files_off + nfiles * 4 <= ro_sz
+                                    lines_off <= strtab_off
+                                    strtab_off <= ro_sz
+                                .
+                                    md.has_trace <- true
+                                    md.trace_funcs.ensureCapacity nf
+                                    fi = local USize 0
+                                    while fi < nf.
+                                        mo = meta_off + fi * 20
+                                        md.trace_funcs.append TraceFunc{
+                                            .addr = eb/rdU64Le addrs_bs (fi * 8)
+                                            .size = eb/rdU32Le ro_bs mo
+                                            .name_off = eb/rdU32Le ro_bs (mo + 4)
+                                            .file_idx = eb/rdU32Le ro_bs (mo + 8)
+                                            .line_off = eb/rdU32Le ro_bs (mo + 12)
+                                            .line_len = eb/rdU32Le ro_bs (mo + 16)
+                                        }
+                                        fi <- fi + 1
+                                    md.trace_file_offs.ensureCapacity nfiles
+                                    fj = local USize 0
+                                    while fj < nfiles.
+                                        md.trace_file_offs.append (eb/rdU32Le ro_bs (files_off + fj * 4))
+                                        fj <- fj + 1
+                                    md.trace_lines.appendSlice ro_bs[lines_off ..< strtab_off]
+                                    md.trace_strs.appendSlice ro_bs[strtab_off ..< ro_sz]
+
+                ;; Parse `.tess_dbg` (`TDBG` v1) section if present.
+                db_bs = bin.tessDbgSlice ()
+                when
+                    db_bs.len >= 72
+                    eb/rdU32Le db_bs 0 == dbg_magic
+                    eb/rdU32Le db_bs 4 == 1
+                .
+                    nf = USize (eb/rdU32Le db_bs 8)
+                    nev = USize (eb/rdU32Le db_bs 12)
+                    net = USize (eb/rdU32Le db_bs 16)
+                    funcs_off = USize (eb/rdU32Le db_bs 28)
+                    vars_off = USize (eb/rdU32Le db_bs 32)
+                    vlocs_off = USize (eb/rdU32Le db_bs 36)
+                    notes_off = USize (eb/rdU32Le db_bs 40)
+                    caps_off = USize (eb/rdU32Le db_bs 44)
+                    ev_ops_off = USize (eb/rdU32Le db_bs 48)
+                    eff_tags_off = USize (eb/rdU32Le db_bs 52)
+                    strtab_off = USize (eb/rdU32Le db_bs 64)
+                    total_sz = USize (eb/rdU32Le db_bs 68)
+                    when total_sz <= db_bs.len and strtab_off <= total_sz.
+                        md.has_dbg <- true
+                        md.dbg_funcs.ensureCapacity nf
+                        i = local USize 0
+                        while i < nf.
+                            o = funcs_off + i * 52
+                            when o + 52 <= vars_off.
+                                md.dbg_funcs.append DbgFuncMeta{
+                                    .name_off = eb/rdU32Le db_bs o
+                                    .link_name_off = eb/rdU32Le db_bs (o + 4)
+                                    .file_off = eb/rdU32Le db_bs (o + 8)
+                                    .decl_line = eb/rdU32Le db_bs (o + 12)
+                                    .prolog_end = eb/rdU32Le db_bs (o + 16)
+                                    .frame_size = eb/rdU32Le db_bs (o + 20)
+                                    .code_size = eb/rdU32Le db_bs (o + 24)
+                                    .vars_start = eb/rdU32Le db_bs (o + 28)
+                                    .vars_len = eb/rdU32Le db_bs (o + 32)
+                                    .notes_start = eb/rdU32Le db_bs (o + 36)
+                                    .notes_len = eb/rdU32Le db_bs (o + 40)
+                                    .caps_start = eb/rdU32Le db_bs (o + 44)
+                                    .caps_len = eb/rdU32Le db_bs (o + 48)
+                                }
+                            i <- i + 1
+
+                        n_vars = if vlocs_off >= vars_off. (vlocs_off - vars_off) / 24 else USize 0
+                        md.dbg_vars.ensureCapacity n_vars
+                        vi = local USize 0
+                        while vi < n_vars.
+                            o = vars_off + vi * 24
+                            md.dbg_vars.append DbgVarMeta{
+                                .name_off = eb/rdU32Le db_bs o
+                                .ssa_ty = db_bs[o + 4]
+                                .is_param = db_bs[o + 5] != 0
+                                .param_index = eb/rdU16Le db_bs (o + 6)
+                                .type_id = eb/rdU32Le db_bs (o + 8)
+                                .decl_line = eb/rdU32Le db_bs (o + 12)
+                                .locs_start = eb/rdU32Le db_bs (o + 16)
+                                .locs_len = eb/rdU32Le db_bs (o + 20)
+                            }
+                            vi <- vi + 1
+
+                        n_vlocs = if notes_off >= vlocs_off. (notes_off - vlocs_off) / 20 else USize 0
+                        md.dbg_vlocs.ensureCapacity n_vlocs
+                        vli = local USize 0
+                        while vli < n_vlocs.
+                            o = vlocs_off + vli * 20
+                            md.dbg_vlocs.append DbgVarLoc{
+                                .start_off = eb/rdU32Le db_bs o
+                                .end_off = eb/rdU32Le db_bs (o + 4)
+                                .fp_off = /refl/bitCast I32 (eb/rdU32Le db_bs (o + 8))
+                                .reg = db_bs[o + 12]
+                                .cls = db_bs[o + 13]
+                                .is_slot = db_bs[o + 14] != 0
+                            }
+                            vli <- vli + 1
+
+                        n_notes = if caps_off >= notes_off. (caps_off - notes_off) / 16 else USize 0
+                        md.dbg_notes.ensureCapacity n_notes
+                        ni = local USize 0
+                        while ni < n_notes.
+                            o = notes_off + ni * 16
+                            md.dbg_notes.append DbgFrameNote{
+                                .pc_off = eb/rdU32Le db_bs o
+                                .kind = db_bs[o + 4]
+                                .tag = eb/rdU64Le db_bs (o + 8)
+                            }
+                            ni <- ni + 1
+
+                        n_caps = if ev_ops_off >= caps_off. (ev_ops_off - caps_off) / 8 else USize 0
+                        md.dbg_caps.ensureCapacity n_caps
+                        ci = local USize 0
+                        while ci < n_caps.
+                            o = caps_off + ci * 8
+                            md.dbg_caps.append DbgRegionCap{
+                                .name_off = eb/rdU32Le db_bs o
+                                .access_mask = db_bs[o + 4]
+                            }
+                            ci <- ci + 1
+
+                        ei = local USize 0
+                        while ei < nev.
+                            o = ev_ops_off + ei * 16
+                            when o + 16 <= eff_tags_off.
+                                md.dbg_ev_ops.append DbgEvOp{
+                                    .ev_slot = eb/rdU32Le db_bs o
+                                    .effect_name_off = eb/rdU32Le db_bs (o + 4)
+                                    .op_name_off = eb/rdU32Le db_bs (o + 8)
+                                    .style = db_bs[o + 12]
+                                }
+                            ei <- ei + 1
+
+                        ti = local USize 0
+                        while ti < net.
+                            o = eff_tags_off + ti * 16
+                            when o + 16 <= total_sz.
+                                md.dbg_eff_tags.append DbgEffTag{
+                                    .tag_id = eb/rdU32Le db_bs o
+                                    .name_off = eb/rdU32Le db_bs (o + 4)
+                                    .payload_type_id = eb/rdU32Le db_bs (o + 8)
+                                    .is_resumptive = db_bs[o + 12] != 0
+                                }
+                            ti <- ti + 1
+
+                        md.dbg_strs.appendSlice db_bs[strtab_off ..< total_sz]
+
+                md
+
+        ;;; Resolves a link-time virtual PC to `(func, file, line, col)` via `.tess_trace`.
+        symbolizePc = fun self: ptr $R2 Self, pc: U64 -> opt ResolvedLoc with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            fs = self.trace_funcs.slice ()
+            found = local (opt USize) null
+            i = local USize 0
+            while i < fs.len.
+                f = fs[i]
+                when pc >= f.addr and pc < f.addr + U64 f.size.
+                    found <- i
+                    break
+                i <- i + 1
+            fidx = found orelse return null
+            f = fs[fidx]
+            rel_pc = /instr/castWrap U32 (pc - f.addr)
+            cur_file = local f.file_idx
+            cur_line = local U32 0
+            cur_col = local U32 0
+            ls = self.trace_lines.slice ()
+            ls_s = USize f.line_off
+            ls_e = ls_s + USize f.line_len
+            when f.line_len > 0 and ls_e <= ls.len.
+                lp = ls[ls_s ..< ls_e]
+                pos = local USize 0
+                acc_pc = local U32 0
+                acc_line = local I64 0
+                acc_file = local f.file_idx
+                while pos < lp.len.
+                    hdr_v = rdUleb128 lp @pos orelse break
+                    acc_pc <- acc_pc + /instr/castWrap U32 (hdr_v bshr 1)
+                    when hdr_v band 1 != 0.
+                        nf_v = rdUleb128 lp @pos orelse break
+                        acc_file <- /instr/castWrap U32 nf_v
+                    d_line = rdSleb128 lp @pos orelse break
+                    col_v = rdUleb128 lp @pos orelse break
+                    acc_line <- acc_line + d_line
+                    when acc_pc > rel_pc and cur_line > 0. break
+                    cur_file <- acc_file
+                    cur_line <- if acc_line > 0. /instr/castWrap U32 acc_line else U32 0
+                    cur_col <- /instr/castWrap U32 col_v
+                    when acc_pc > rel_pc. break
+            foffs = self.trace_file_offs.slice ()
+            f_off = if USize cur_file < foffs.len. foffs[USize cur_file] else U32 0
+            ResolvedLoc{
+                .func_idx = fidx
+                .func_addr = f.addr
+                .func_size = f.size
+                .func_name_off = f.name_off
+                .file_name_off = f_off
+                .line = cur_line
+                .col = cur_col
+            }
+
+        ;;; Resolves a `file:line` specification (matching file suffix) to its first machine-code PC.
+        findLineAddr = fun self: ptr $R2 Self, file_pat: ptr $Rf slice U8, target_line: U32 -> opt U64
+            with [/mem/Read R2, /mem/Read R, /mem/Read Rf].
+                fs = self.trace_funcs.slice ()
+                foffs = self.trace_file_offs.slice ()
+                ls = self.trace_lines.slice ()
+                best_addr = local (opt U64) null
+                best_line = local U32 0xFFFFFFFF
+                fi = local USize 0
+                while fi < fs.len.
+                    f = fs[fi]
+                    ls_s = USize f.line_off
+                    ls_e = ls_s + USize f.line_len
+                    when f.line_len > 0 and ls_e <= ls.len.
+                        lp = ls[ls_s ..< ls_e]
+                        pos = local USize 0
+                        acc_pc = local U32 0
+                        acc_line = local I64 0
+                        acc_file = local f.file_idx
+                        while pos < lp.len.
+                            hdr_v = rdUleb128 lp @pos orelse break
+                            acc_pc <- acc_pc + /instr/castWrap U32 (hdr_v bshr 1)
+                            when hdr_v band 1 != 0.
+                                nf_v = rdUleb128 lp @pos orelse break
+                                acc_file <- /instr/castWrap U32 nf_v
+                            d_line = rdSleb128 lp @pos orelse break
+                            _ = rdUleb128 lp @pos orelse break
+                            acc_line <- acc_line + d_line
+                            when USize acc_file < foffs.len and acc_line > 0.
+                                fname = self.traceStr foffs[USize acc_file]
+                                ln_u32 = /instr/castWrap U32 acc_line
+                                when
+                                    /str/endsWith fname file_pat
+                                    ln_u32 >= target_line
+                                    ln_u32 < best_line
+                                .
+                                    best_line <- ln_u32
+                                    best_addr <- f.addr + U64 acc_pc
+                                    when ln_u32 == target_line. return best_addr
+                    fi <- fi + 1
+                best_addr
+
+        ;;; Resolves a Tess function name (exact or suffix match) to its post-prologue entry PC.
+        findFuncAddr = fun self: ptr $R2 Self, name_pat: ptr $Rn slice U8 -> opt U64
+            with [/mem/Read R2, /mem/Read R, /mem/Read Rn].
+                fs = self.trace_funcs.slice ()
+                dfs = self.dbg_funcs.slice ()
+                ;; Prefer exact match, then suffix match.
+                i = local USize 0
+                while i < fs.len.
+                    fnm = self.traceStr fs[i].name_off
+                    when /str/eql fnm name_pat.
+                        pro = if i < dfs.len. U64 dfs[i].prolog_end else U64 0
+                        return fs[i].addr + pro
+                    i <- i + 1
+                j = local USize 0
+                while j < fs.len.
+                    fnm = self.traceStr fs[j].name_off
+                    when /str/endsWith fnm name_pat.
+                        pro = if j < dfs.len. U64 dfs[j].prolog_end else U64 0
+                        return fs[j].addr + pro
+                    j <- j + 1
+                null

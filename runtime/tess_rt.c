@@ -64,14 +64,405 @@ _Static_assert(offsetof(tess_eh_d, unwound) == 8, "tess_eh_d unwound offset mism
 
 #if !(defined(_WIN32) && defined(TESS_RT_NO_LIBC))
 TESS_RT_TLS tess_exn_t tess_eh_cur;
+static _Thread_local uintptr_t tess_eh_bt[48];
+static _Thread_local uint32_t tess_eh_bt_len = 0u;
 #endif
 
-TESS_RT_NORETURN void tess_trap(void) {
+#define TESS_TRACE_MAGIC 0x43525454u
+#define TESS_DBG_RT_MAGIC 0x54444247u
+#define TESS_BT_CONT_SENTINEL ((uintptr_t)1u)
+
+typedef struct tess_trace_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t func_count;
+    uint32_t file_count;
+    const uint64_t* func_addrs;
+    const uint8_t* ro_blob;
+    uint64_t ro_size;
+} tess_trace_header_t;
+
+tess_dbg_runtime_t __tess_dbg_rt = {
+    TESS_DBG_RT_MAGIC, 1u, NULL, NULL, NULL, NULL, 0u, 1u
+};
+
+static const tess_trace_header_t* tess_rt_trace_hdr = NULL;
+static uint32_t tess_rt_error_tag = 0xFFFFFFFFu;
+static uint32_t tess_rt_bt_mode = 0u;
+
+#ifdef TESS_RT_ENABLE_FIBERS
+#if defined(_WIN32) && defined(TESS_RT_NO_LIBC)
+#define tess_cur_cont (*(tess_cont_t**)&tess_rt_tls_get()->cur_cont)
+#else
+static TESS_RT_TLS tess_cont_t* tess_cur_cont = NULL;
+#endif
+#endif
+
+static void tess_rt_stderr_cstr(const char* s);
+static void tess_rt_stderr_u32(uint32_t v);
+
+static TESS_UNUSED void tess_rt_stderr_hex64(uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    uint8_t buf[18];
+    buf[0] = (uint8_t)'0';
+    buf[1] = (uint8_t)'x';
+    for (int i = 0; i < 16; ++i) {
+        buf[2 + i] = (uint8_t)hex[(v >> ((15 - i) * 4)) & 0xFu];
+    }
+    tess_rt_stderr_write(buf, 18u);
+}
+
+static uint32_t tess_rd_u32_le(const uint8_t* p) {
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
+}
+
+static int tess_rd_uleb128(const uint8_t* p, size_t len, size_t* pos, uint64_t* out) {
+    uint64_t res = 0u;
+    unsigned shift = 0u;
+    while (*pos < len && shift < 64u) {
+        uint8_t b = p[(*pos)++];
+        res |= (uint64_t)(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0u) {
+            *out = res;
+            return 1;
+        }
+        shift += 7u;
+    }
+    return 0;
+}
+
+static int tess_rd_sleb128(const uint8_t* p, size_t len, size_t* pos, int64_t* out) {
+    uint64_t res = 0u;
+    unsigned shift = 0u;
+    uint8_t b = 0u;
+    while (*pos < len && shift < 64u) {
+        b = p[(*pos)++];
+        res |= (uint64_t)(b & 0x7Fu) << shift;
+        shift += 7u;
+        if ((b & 0x80u) == 0u) {
+            if (shift < 64u && (b & 0x40u) != 0u) {
+                res |= (~(uint64_t)0u) << shift;
+            }
+            *out = (int64_t)res;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int tess_trace_lookup(
+    uintptr_t pc,
+    const char** out_fn,
+    const char** out_file,
+    uint32_t* out_line,
+    uint32_t* out_col
+) {
+    const tess_trace_header_t* hdr = tess_rt_trace_hdr;
+    if (!hdr || hdr->magic != TESS_TRACE_MAGIC || hdr->version != 1u || hdr->func_count == 0u) {
+        return 0;
+    }
+    if (!hdr->func_addrs || !hdr->ro_blob || hdr->ro_size < 16u) return 0;
+
+    const uint8_t* ro = hdr->ro_blob;
+    uint64_t ro_sz = hdr->ro_size;
+    uint32_t meta_off = tess_rd_u32_le(ro + 0u);
+    uint32_t files_off = tess_rd_u32_le(ro + 4u);
+    uint32_t lines_off = tess_rd_u32_le(ro + 8u);
+    uint32_t strtab_off = tess_rd_u32_le(ro + 12u);
+    if ((uint64_t)meta_off + (uint64_t)hdr->func_count * 20u > ro_sz) return 0;
+    if ((uint64_t)files_off + (uint64_t)hdr->file_count * 4u > ro_sz) return 0;
+    if ((uint64_t)lines_off > ro_sz || (uint64_t)strtab_off >= ro_sz) return 0;
+
+    uint64_t target = (uint64_t)pc;
+    uint32_t nf = hdr->func_count;
+    uint32_t found = 0xFFFFFFFFu;
+
+    /* Fast binary search assuming standard ascending .text placement. */
+    uint32_t lo = 0u, hi = nf;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        uint64_t faddr = hdr->func_addrs[mid];
+        if (target < faddr) {
+            hi = mid;
+        } else {
+            uint32_t fsz = tess_rd_u32_le(ro + meta_off + (size_t)mid * 20u);
+            if (target < faddr + (uint64_t)fsz) {
+                found = mid;
+                break;
+            }
+            lo = mid + 1u;
+        }
+    }
+    /* Linear fallback handles arbitrary linker section reordering (e.g. split .text chunks). */
+    if (found == 0xFFFFFFFFu) {
+        for (uint32_t i = 0u; i < nf; ++i) {
+            uint64_t faddr = hdr->func_addrs[i];
+            uint32_t fsz = tess_rd_u32_le(ro + meta_off + (size_t)i * 20u);
+            if (target >= faddr && target < faddr + (uint64_t)fsz) {
+                found = i;
+                break;
+            }
+        }
+    }
+    if (found == 0xFFFFFFFFu) return 0;
+
+    const uint8_t* fm = ro + meta_off + (size_t)found * 20u;
+    uint32_t name_off = tess_rd_u32_le(fm + 4u);
+    uint32_t fn_file = tess_rd_u32_le(fm + 8u);
+    uint32_t line_start = tess_rd_u32_le(fm + 12u);
+    uint32_t line_len = tess_rd_u32_le(fm + 16u);
+
+    const char* fn_name = ((uint64_t)strtab_off + name_off < ro_sz)
+        ? (const char*)(ro + strtab_off + name_off)
+        : "<unknown>";
+    uint32_t cur_file = fn_file;
+    uint32_t cur_line = 0u;
+    uint32_t cur_col = 0u;
+
+    uint32_t rel_pc = (uint32_t)(target - hdr->func_addrs[found]);
+    if (line_len > 0u && (uint64_t)lines_off + line_start + line_len <= ro_sz) {
+        const uint8_t* lp = ro + lines_off + line_start;
+        size_t pos = 0u;
+        uint32_t acc_pc = 0u;
+        int64_t acc_line = 0;
+        uint32_t acc_file = fn_file;
+        while (pos < (size_t)line_len) {
+            uint64_t hdr_v = 0u;
+            int64_t d_line = 0;
+            uint64_t col_v = 0u;
+            if (!tess_rd_uleb128(lp, (size_t)line_len, &pos, &hdr_v)) break;
+            acc_pc += (uint32_t)(hdr_v >> 1);
+            if (hdr_v & 1u) {
+                uint64_t nf_v = 0u;
+                if (!tess_rd_uleb128(lp, (size_t)line_len, &pos, &nf_v)) break;
+                acc_file = (uint32_t)nf_v;
+            }
+            if (!tess_rd_sleb128(lp, (size_t)line_len, &pos, &d_line)) break;
+            if (!tess_rd_uleb128(lp, (size_t)line_len, &pos, &col_v)) break;
+            acc_line += d_line;
+            if (acc_pc > rel_pc && cur_line > 0u) break;
+            cur_file = acc_file;
+            cur_line = (acc_line > 0) ? (uint32_t)acc_line : 0u;
+            cur_col = (uint32_t)col_v;
+            if (acc_pc > rel_pc) break;
+        }
+    }
+
+    const char* file_name = NULL;
+    if (cur_file < hdr->file_count) {
+        uint32_t foff = tess_rd_u32_le(ro + files_off + (size_t)cur_file * 4u);
+        if ((uint64_t)strtab_off + foff < ro_sz) {
+            file_name = (const char*)(ro + strtab_off + foff);
+        }
+    }
+    *out_fn = fn_name;
+    *out_file = file_name;
+    *out_line = cur_line;
+    *out_col = cur_col;
+    return 1;
+}
+
+static uint32_t tess_rt_capture_bt(void* start_fp, uintptr_t start_pc, uintptr_t* out_pcs, uint32_t max_frames) {
+    uint32_t n = 0u;
+    if (start_pc != 0u && n < max_frames) {
+        out_pcs[n++] = start_pc;
+    }
+    uintptr_t fp = (uintptr_t)start_fp;
+#ifdef TESS_RT_ENABLE_FIBERS
+    tess_cont_t* cur_cont = tess_cur_cont;
+#endif
+    uint32_t guard = 0u;
+    while (n < max_frames && guard < 128u) {
+        ++guard;
+        int fp_ok = (fp != 0u && (fp & 7u) == 0u && fp >= 4096u);
+#ifdef TESS_RT_ENABLE_FIBERS
+        if (fp_ok && cur_cont && cur_cont->stack_base) {
+            uintptr_t sb = (uintptr_t)cur_cont->stack_base;
+            uintptr_t se = sb + (uintptr_t)TESS_FIBER_STACK_SIZE;
+            if (fp < sb || fp + 16u > se) fp_ok = 0;
+        }
+#endif
+        if (fp_ok) {
+            const uintptr_t* frame = (const uintptr_t*)fp;
+            uintptr_t next_fp = frame[0];
+            uintptr_t ret_pc = frame[1];
+            if (ret_pc != 0u && n < max_frames) {
+                out_pcs[n++] = ret_pc > 0u ? (ret_pc - 1u) : ret_pc;
+            }
+            if (next_fp > fp && next_fp - fp < (uintptr_t)(8u * 1024u * 1024u)) {
+                fp = next_fp;
+                continue;
+            }
+        }
+#ifdef TESS_RT_ENABLE_FIBERS
+        if (cur_cont && cur_cont->caller_ctx) {
+            if (n + 2u <= max_frames) {
+                out_pcs[n++] = TESS_BT_CONT_SENTINEL;
+                out_pcs[n++] = (uintptr_t)cur_cont->dbg_id;
+            }
+            tess_ctx_t* cctx = cur_cont->caller_ctx;
+#if defined(__x86_64__)
+            uintptr_t c_pc = (uintptr_t)cctx->rip;
+            fp = (uintptr_t)cctx->rbp;
+#elif defined(__aarch64__)
+            uintptr_t c_pc = (uintptr_t)cctx->x30;
+            fp = (uintptr_t)cctx->x29;
+#else
+            uintptr_t c_pc = 0u;
+            fp = 0u;
+#endif
+            cur_cont = cur_cont->parent_cont;
+            if (c_pc != 0u && n < max_frames) {
+                out_pcs[n++] = c_pc > 0u ? (c_pc - 1u) : c_pc;
+            }
+            continue;
+        }
+#endif
+        break;
+    }
+    return n;
+}
+
+static void tess_rt_print_bt_pcs(const uintptr_t* pcs, uint32_t count) {
+    if (count == 0u) return;
+    tess_rt_stderr_cstr("stack backtrace:\n");
+    uint32_t frame_idx = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (pcs[i] == TESS_BT_CONT_SENTINEL && i + 1u < count) {
+            uint32_t cid = (uint32_t)pcs[++i];
+            tess_rt_stderr_cstr("   --- continuation boundary (cont #");
+            tess_rt_stderr_u32(cid);
+            tess_rt_stderr_cstr(") ---\n");
+            continue;
+        }
+        tess_rt_stderr_cstr("  ");
+        tess_rt_stderr_u32(frame_idx++);
+        tess_rt_stderr_cstr(": ");
+        const char* fn_name = NULL;
+        const char* file_name = NULL;
+        uint32_t line = 0u, col = 0u;
+        if (tess_trace_lookup(pcs[i], &fn_name, &file_name, &line, &col)) {
+            tess_rt_stderr_cstr(fn_name ? fn_name : "<unknown>");
+            if (file_name && line > 0u) {
+                tess_rt_stderr_cstr(" (");
+                tess_rt_stderr_cstr(file_name);
+                tess_rt_stderr_cstr(":");
+                tess_rt_stderr_u32(line);
+                if (col > 0u) {
+                    tess_rt_stderr_cstr(":");
+                    tess_rt_stderr_u32(col);
+                }
+                tess_rt_stderr_cstr(")");
+            }
+        } else {
+            tess_rt_stderr_hex64((uint64_t)pcs[i]);
+        }
+        tess_rt_stderr_cstr("\n");
+    }
+}
+
+TESS_RT_API void tess_rt_register_trace(const void* trace_header) {
+    tess_rt_trace_hdr = (const tess_trace_header_t*)trace_header;
+    __tess_dbg_rt.trace_header = trace_header;
+}
+
+TESS_RT_API void tess_rt_register_dbg_meta(const void* dbg_meta) {
+    __tess_dbg_rt.dbg_meta = dbg_meta;
+}
+
+TESS_RT_API void tess_rt_set_error_tag(uint32_t tag) {
+    tess_rt_error_tag = tag;
+}
+
+TESS_RT_API void tess_rt_set_backtrace_mode(uint32_t enabled) {
+    tess_rt_bt_mode = enabled;
+}
+
+TESS_RT_API void tess_rt_print_backtrace(void* fp, uintptr_t pc) {
+    uintptr_t pcs[48];
+    uint32_t n = tess_rt_capture_bt(fp, pc, pcs, 48u);
+    tess_rt_print_bt_pcs(pcs, n);
+}
+
+static const char* tess_trap_reason_str(uint32_t reason) {
+    switch (reason) {
+        case TESS_TRAP_NULL_PTR: return "null pointer dereference";
+        case TESS_TRAP_UNALIGNED_PTR: return "unaligned pointer dereference";
+        case TESS_TRAP_OOB_INDEX: return "index out of bounds";
+        case TESS_TRAP_OOB_SLICE: return "slice range out of bounds";
+        case TESS_TRAP_INT_OVERFLOW: return "integer overflow";
+        case TESS_TRAP_DIV_BY_ZERO: return "division or remainder by zero";
+        case TESS_TRAP_INVALID_BOOL: return "invalid Bool value (poison or out of range)";
+        case TESS_TRAP_INVALID_NICHE: return "invalid optional niche value (poison)";
+        case TESS_TRAP_UNREACHABLE: return "reached unreachable code";
+        case TESS_TRAP_UNHANDLED_UNWIND: return "unhandled effect unwind";
+        default: return "runtime trap";
+    }
+}
+
+static TESS_NORETURN TESS_UNUSED void tess_trap_raw(void) {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_trap();
 #else
     abort();
 #endif
+}
+
+TESS_RT_NORETURN void tess_rt_trap_reason(uint32_t reason) {
+    void* fp = NULL;
+    uintptr_t ret_pc = 0u;
+#if defined(__GNUC__) || defined(__clang__)
+    fp = __builtin_frame_address(0);
+    ret_pc = (uintptr_t)__builtin_return_address(0);
+    if (ret_pc > 0u) ret_pc -= 1u;
+#endif
+    tess_rt_stderr_cstr("panic: ");
+    tess_rt_stderr_cstr(tess_trap_reason_str(reason));
+    tess_rt_stderr_cstr("\n");
+    if (fp && (tess_rt_trace_hdr != NULL || tess_rt_bt_mode != 0u)) {
+        const uintptr_t* cur = (const uintptr_t*)fp;
+        tess_rt_print_backtrace((void*)cur[0], ret_pc);
+    }
+    tess_trap_raw();
+}
+
+TESS_RT_NORETURN void tess_trap(void) {
+    tess_rt_trap_reason(TESS_TRAP_GENERIC);
+}
+
+TESS_RT_NORETURN void tess_rt_unhandled_unwind(void) {
+    void* fp = NULL;
+    uintptr_t ret_pc = 0u;
+#if defined(__GNUC__) || defined(__clang__)
+    fp = __builtin_frame_address(0);
+    ret_pc = (uintptr_t)__builtin_return_address(0);
+    if (ret_pc > 0u) ret_pc -= 1u;
+#endif
+    if (tess_eh_cur.tag == tess_rt_error_tag && tess_eh_cur.payload_size == 16u) {
+        const uint8_t* msg_ptr = NULL;
+        uint64_t msg_len = 0u;
+        memcpy(&msg_ptr, tess_eh_cur.payload, sizeof(msg_ptr));
+        memcpy(&msg_len, tess_eh_cur.payload + 8u, sizeof(msg_len));
+        tess_rt_stderr_cstr("panic: unhandled /ctrl/Error: ");
+        if (msg_ptr && msg_len > 0u && msg_len < (1u << 20)) {
+            tess_rt_stderr_write(msg_ptr, (size_t)msg_len);
+        }
+        tess_rt_stderr_cstr("\n");
+    } else {
+        tess_rt_stderr_cstr("panic: unhandled effect unwind (tag=");
+        tess_rt_stderr_u32(tess_eh_cur.tag);
+        tess_rt_stderr_cstr(")\n");
+    }
+    if (tess_eh_bt_len > 0u) {
+        tess_rt_print_bt_pcs(tess_eh_bt, tess_eh_bt_len);
+    } else if (fp && tess_rt_trace_hdr != NULL) {
+        const uintptr_t* cur = (const uintptr_t*)fp;
+        tess_rt_print_backtrace((void*)cur[0], ret_pc);
+    }
+    tess_rt_exit(1);
 }
 
 TESS_RT_NORETURN void tess_unreachable(void) {
@@ -105,6 +496,18 @@ TESS_RT_API void tess_eh_set(uint32_t tag, const void* payload, uint64_t size) {
     tess_eh_cur.payload_size = size;
     if (payload && size > 0u) {
         memcpy(tess_eh_cur.payload, payload, (size_t)size);
+    }
+    tess_eh_bt_len = 0u;
+    if (TESS_UNLIKELY(tag == tess_rt_error_tag && tess_rt_bt_mode != 0u)) {
+#if defined(__GNUC__) || defined(__clang__)
+        void* fp = __builtin_frame_address(0);
+        uintptr_t rpc = (uintptr_t)__builtin_return_address(0);
+        if (rpc > 0u) rpc -= 1u;
+        if (fp) {
+            const uintptr_t* cur = (const uintptr_t*)fp;
+            tess_eh_bt_len = tess_rt_capture_bt((void*)cur[0], rpc, tess_eh_bt, 48u);
+        }
+#endif
     }
 }
 
@@ -159,14 +562,30 @@ TESS_RT_API int tess_run_one_test(void (*fn)(void), const char* name) {
 }
 
 TESS_RT_API int tess_run_one_test_eh(uint8_t (*fn)(void), const char* name) {
+    tess_eh_bt_len = 0u;
     if (fn() == 0u) {
         return 0;
     } else {
         tess_rt_stderr_cstr("test '");
         tess_rt_stderr_cstr(name ? name : "");
-        tess_rt_stderr_cstr("' failed (unhandled exception tag=");
-        tess_rt_stderr_u32(tess_eh_cur.tag);
-        tess_rt_stderr_cstr(")\n");
+        if (tess_eh_cur.tag == tess_rt_error_tag && tess_eh_cur.payload_size == 16u) {
+            const uint8_t* msg_ptr = NULL;
+            uint64_t msg_len = 0u;
+            memcpy(&msg_ptr, tess_eh_cur.payload, sizeof(msg_ptr));
+            memcpy(&msg_len, tess_eh_cur.payload + 8u, sizeof(msg_len));
+            tess_rt_stderr_cstr("' failed: ");
+            if (msg_ptr && msg_len > 0u && msg_len < (1u << 20)) {
+                tess_rt_stderr_write(msg_ptr, (size_t)msg_len);
+            }
+            tess_rt_stderr_cstr("\n");
+        } else {
+            tess_rt_stderr_cstr("' failed (unhandled exception tag=");
+            tess_rt_stderr_u32(tess_eh_cur.tag);
+            tess_rt_stderr_cstr(")\n");
+        }
+        if (tess_eh_bt_len > 0u) {
+            tess_rt_print_bt_pcs(tess_eh_bt, tess_eh_bt_len);
+        }
         return 1;
     }
 }
@@ -1975,9 +2394,13 @@ __asm__(
     ".globl " TESS_ASM_SYM("tess_fiber_entry_asm") "\n"
     TESS_ASM_ELF_TYPE("tess_fiber_entry_asm")
     TESS_ASM_SYM("tess_fiber_entry_asm") ":\n"
+    "    .cfi_startproc\n"
+    "    .cfi_undefined rip\n"
+    "    xorq %rbp, %rbp\n"
     "    movq %r12, %rdi\n"
     "    call " TESS_ASM_SYM("tess_fiber_trampoline") "\n"
     "    ud2\n"
+    "    .cfi_endproc\n"
     TESS_ASM_ELF_SIZE("tess_fiber_entry_asm")
 );
 #undef TESS_ASM_SYM
@@ -2024,25 +2447,40 @@ __asm__(
     ".globl " TESS_ASM_SYM("tess_fiber_entry_asm") "\n"
     TESS_ASM_ELF_TYPE("tess_fiber_entry_asm")
     TESS_ASM_SYM("tess_fiber_entry_asm") ":\n"
+    "    .cfi_startproc\n"
+    "    .cfi_undefined x30\n"
+    "    mov x29, xzr\n"
     "    mov x0, x19\n"
     "    bl " TESS_ASM_SYM("tess_fiber_trampoline") "\n"
     "    brk #0\n"
+    "    .cfi_endproc\n"
 );
 #undef TESS_ASM_SYM
 #undef TESS_ASM_ELF_TYPE
 #endif
 
-#if defined(_WIN32) && defined(TESS_RT_NO_LIBC)
-#define tess_cur_cont (*(tess_cont_t**)&tess_rt_tls_get()->cur_cont)
-#else
-TESS_RT_TLS tess_cont_t* tess_cur_cont = NULL;
-#endif
 static tess_ev_base_fn_t tess_ev_base_fn = NULL;
 static size_t tess_ev_count = 0u;
+
+static int tess_dbg_cont_lock = 0;
+
+static void tess_dbg_lock_acquire(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    while (__atomic_test_and_set(&tess_dbg_cont_lock, __ATOMIC_ACQUIRE)) {}
+#endif
+}
+
+static void tess_dbg_lock_release(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_clear(&tess_dbg_cont_lock, __ATOMIC_RELEASE);
+#endif
+}
 
 TESS_RT_API void tess_rt_set_ev_provider(tess_ev_base_fn_t fn, size_t count) {
     tess_ev_base_fn = fn;
     tess_ev_count = count;
+    __tess_dbg_rt.ev_provider_fn = (void*)(uintptr_t)fn;
+    __tess_dbg_rt.ev_count = count;
 }
 
 static void tess_ev_swap(tess_cont_t* c) {
@@ -2102,11 +2540,26 @@ TESS_RT_API tess_cont_t* tess_cont_create(uint8_t (*entry_fn)(tess_cont_t*)) {
     c->ctx.x19 = (uint64_t)(uintptr_t)c;
     c->ctx.x30 = (uint64_t)(uintptr_t)&tess_fiber_entry_asm;
 #endif
+    tess_dbg_lock_acquire();
+    c->dbg_id = __tess_dbg_rt.next_cont_id++;
+    tess_cont_t* head = (tess_cont_t*)__tess_dbg_rt.cont_list_head;
+    c->dbg_prev = NULL;
+    c->dbg_next = head;
+    if (head) head->dbg_prev = c;
+    __tess_dbg_rt.cont_list_head = c;
+    tess_dbg_lock_release();
     return c;
 }
 
 TESS_RT_API void tess_cont_destroy(tess_cont_t* c) {
     if (!c) return;
+    tess_dbg_lock_acquire();
+    if (c->dbg_prev) c->dbg_prev->dbg_next = c->dbg_next;
+    else if (__tess_dbg_rt.cont_list_head == c) __tess_dbg_rt.cont_list_head = c->dbg_next;
+    if (c->dbg_next) c->dbg_next->dbg_prev = c->dbg_prev;
+    c->dbg_prev = NULL;
+    c->dbg_next = NULL;
+    tess_dbg_lock_release();
     tess_rt_free(c->ev_heads);
     if (c->stack_base) {
         size_t guard = tess_fiber_guard_size();
@@ -2132,6 +2585,10 @@ TESS_RT_API tess_cont_t* tess_cont_bind_val(tess_cont_t* c, const void* val, siz
 }
 
 TESS_RT_API uint32_t tess_cont_suspend(uint32_t tag, const void* payload, size_t payload_sz, void* reply_out, size_t reply_sz) {
+#if defined(__GNUC__) || defined(__clang__)
+    /* Preserve frame pointer so `tess debug` (`bt --cont`) and backtraces walk out of suspended fibers. */
+    (void)__builtin_frame_address(0);
+#endif
     tess_cont_t* c = tess_cur_cont;
     if (!c) tess_trap();
     if (payload_sz > sizeof(c->xfer) || reply_sz > sizeof(c->xfer)) tess_trap();
@@ -2158,13 +2615,21 @@ TESS_RT_API uint32_t tess_cont_suspend(uint32_t tag, const void* payload, size_t
 
 TESS_RT_API uint32_t tess_cont_step(tess_cont_t* c) {
     if (!c || c->state == TESS_CONT_DONE) tess_trap();
+#if defined(__GNUC__) || defined(__clang__)
+    /* Force frame pointer preservation so stack traces can unwind cleanly across fiber boundaries. */
+    void* _fp_keep = __builtin_frame_address(0);
+    __asm__ __volatile__("" : "+r"(_fp_keep));
+#endif
     tess_ctx_t caller_ctx;
     tess_cont_t* prev_cont = tess_cur_cont;
     c->caller_ctx = &caller_ctx;
+    c->parent_cont = prev_cont;
     tess_cur_cont = c;
     tess_ev_swap(c);
     tess_ctx_switch(&caller_ctx, &c->ctx);
     tess_ev_swap(c);
+    c->caller_ctx = NULL;
+    c->parent_cont = NULL;
     tess_cur_cont = prev_cont;
     return c->outcome;
 }
@@ -5419,3 +5884,395 @@ TESS_RT_API int32_t tess_rt_dl_error(uint8_t* dst_ptr, size_t dst_len, void* out
 }
 #endif /* TESS_RT_ENABLE_DL */
 #endif /* !TESS_RT_NO_LIBC */
+
+/* Compile-time ABI checks for out-of-process debugger (`tess debug`) struct layouts. */
+_Static_assert(offsetof(tess_dbg_runtime_t, magic) == 0u, "tess_dbg_runtime_t.magic");
+_Static_assert(offsetof(tess_dbg_runtime_t, abi_version) == 4u, "tess_dbg_runtime_t.abi_version");
+_Static_assert(offsetof(tess_dbg_runtime_t, cont_list_head) == 8u, "tess_dbg_runtime_t.cont_list_head");
+_Static_assert(offsetof(tess_dbg_runtime_t, trace_header) == 16u, "tess_dbg_runtime_t.trace_header");
+_Static_assert(offsetof(tess_dbg_runtime_t, dbg_meta) == 24u, "tess_dbg_runtime_t.dbg_meta");
+_Static_assert(offsetof(tess_dbg_runtime_t, ev_provider_fn) == 32u, "tess_dbg_runtime_t.ev_provider_fn");
+_Static_assert(offsetof(tess_dbg_runtime_t, ev_count) == 40u, "tess_dbg_runtime_t.ev_count");
+_Static_assert(offsetof(tess_dbg_runtime_t, next_cont_id) == 48u, "tess_dbg_runtime_t.next_cont_id");
+
+#if defined(TESS_RT_ENABLE_FIBERS) && !defined(_WIN32)
+#if defined(__x86_64__)
+_Static_assert(sizeof(tess_ctx_t) == 64u, "x86_64 tess_ctx_t size");
+_Static_assert(offsetof(tess_cont_t, caller_ctx) == 64u, "x86_64 tess_cont_t.caller_ctx");
+_Static_assert(offsetof(tess_cont_t, stack_base) == 72u, "x86_64 tess_cont_t.stack_base");
+_Static_assert(offsetof(tess_cont_t, ev_heads) == 80u, "x86_64 tess_cont_t.ev_heads");
+_Static_assert(offsetof(tess_cont_t, ev_count) == 88u, "x86_64 tess_cont_t.ev_count");
+_Static_assert(offsetof(tess_cont_t, entry_fn) == 96u, "x86_64 tess_cont_t.entry_fn");
+_Static_assert(offsetof(tess_cont_t, state) == 104u, "x86_64 tess_cont_t.state");
+_Static_assert(offsetof(tess_cont_t, outcome) == 108u, "x86_64 tess_cont_t.outcome");
+_Static_assert(offsetof(tess_cont_t, suspend_tag) == 112u, "x86_64 tess_cont_t.suspend_tag");
+_Static_assert(offsetof(tess_cont_t, parent_cont) == 928u, "x86_64 tess_cont_t.parent_cont");
+_Static_assert(offsetof(tess_cont_t, dbg_prev) == 936u, "x86_64 tess_cont_t.dbg_prev");
+_Static_assert(offsetof(tess_cont_t, dbg_next) == 944u, "x86_64 tess_cont_t.dbg_next");
+_Static_assert(offsetof(tess_cont_t, dbg_id) == 952u, "x86_64 tess_cont_t.dbg_id");
+#elif defined(__aarch64__)
+_Static_assert(sizeof(tess_ctx_t) == 168u, "aarch64 tess_ctx_t size");
+_Static_assert(offsetof(tess_cont_t, caller_ctx) == 168u, "aarch64 tess_cont_t.caller_ctx");
+_Static_assert(offsetof(tess_cont_t, stack_base) == 176u, "aarch64 tess_cont_t.stack_base");
+_Static_assert(offsetof(tess_cont_t, ev_heads) == 184u, "aarch64 tess_cont_t.ev_heads");
+_Static_assert(offsetof(tess_cont_t, ev_count) == 192u, "aarch64 tess_cont_t.ev_count");
+_Static_assert(offsetof(tess_cont_t, entry_fn) == 200u, "aarch64 tess_cont_t.entry_fn");
+_Static_assert(offsetof(tess_cont_t, state) == 208u, "aarch64 tess_cont_t.state");
+_Static_assert(offsetof(tess_cont_t, outcome) == 212u, "aarch64 tess_cont_t.outcome");
+_Static_assert(offsetof(tess_cont_t, suspend_tag) == 216u, "aarch64 tess_cont_t.suspend_tag");
+_Static_assert(offsetof(tess_cont_t, parent_cont) == 1040u, "aarch64 tess_cont_t.parent_cont");
+_Static_assert(offsetof(tess_cont_t, dbg_prev) == 1048u, "aarch64 tess_cont_t.dbg_prev");
+_Static_assert(offsetof(tess_cont_t, dbg_next) == 1056u, "aarch64 tess_cont_t.dbg_next");
+_Static_assert(offsetof(tess_cont_t, dbg_id) == 1064u, "aarch64 tess_cont_t.dbg_id");
+#endif
+#endif
+
+/* =========================================================================
+ * Native Debugger Process-Control Primitives (`tess debug`)
+ * Unified direct-syscall Linux ptrace backend (works in both libc & --libc=none)
+ * ========================================================================= */
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+
+#if defined(__x86_64__)
+#define TESS_DBG_SYS_read       0
+#define TESS_DBG_SYS_close      3
+#define TESS_DBG_SYS_pread64    17
+#define TESS_DBG_SYS_fork       57
+#define TESS_DBG_SYS_execve     59
+#define TESS_DBG_SYS_exit       60
+#define TESS_DBG_SYS_wait4      61
+#define TESS_DBG_SYS_kill       62
+#define TESS_DBG_SYS_ptrace     101
+#define TESS_DBG_SYS_openat     257
+static inline int64_t tess_dbg_sys4(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4) {
+    int64_t r;
+    register int64_t r10 __asm__("r10") = a4;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a1), "S"(a2), "d"(a3), "r"(r10) : "rcx", "r11", "memory");
+    return r;
+}
+#elif defined(__aarch64__)
+#define TESS_DBG_SYS_openat     56
+#define TESS_DBG_SYS_close      57
+#define TESS_DBG_SYS_read       63
+#define TESS_DBG_SYS_pread64    67
+#define TESS_DBG_SYS_exit       93
+#define TESS_DBG_SYS_ptrace     117
+#define TESS_DBG_SYS_kill       129
+#define TESS_DBG_SYS_clone      220
+#define TESS_DBG_SYS_execve     221
+#define TESS_DBG_SYS_wait4      260
+static inline int64_t tess_dbg_sys4(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4) {
+    register int64_t x8 __asm__("x8") = n;
+    register int64_t x0 __asm__("x0") = a1;
+    register int64_t x1 __asm__("x1") = a2;
+    register int64_t x2 __asm__("x2") = a3;
+    register int64_t x3 __asm__("x3") = a4;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return x0;
+}
+#endif
+
+#define TESS_PTRACE_TRACEME    0
+#define TESS_PTRACE_PEEKDATA   2
+#define TESS_PTRACE_POKEDATA   5
+#define TESS_PTRACE_CONT       7
+#define TESS_PTRACE_KILL       8
+#define TESS_PTRACE_SINGLESTEP 9
+#define TESS_PTRACE_GETREGSET  0x4204
+#define TESS_PTRACE_SETREGSET  0x4205
+#define TESS_NT_PRSTATUS       1
+#define TESS_AT_FDCWD          (-100)
+
+typedef struct tess_dbg_iovec {
+    void* iov_base;
+    size_t iov_len;
+} tess_dbg_iovec_t;
+
+static void tess_dbg_fmt_proc_path(char* out, size_t cap, int64_t pid, const char* suffix) {
+    size_t p = 0u;
+    const char* pfx = "/proc/";
+    while (*pfx && p + 1u < cap) out[p++] = *pfx++;
+    char digs[24];
+    size_t dn = 0u;
+    uint64_t v = (pid < 0) ? 0u : (uint64_t)pid;
+    if (v == 0u) digs[dn++] = '0';
+    else while (v > 0u && dn < sizeof(digs)) { digs[dn++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (dn > 0u && p + 1u < cap) out[p++] = digs[--dn];
+    while (*suffix && p + 1u < cap) out[p++] = *suffix++;
+    out[p] = '\0';
+}
+
+TESS_RT_API int64_t tess_rt_dbg_spawn(const uint8_t* exe_ptr, size_t exe_len, const uint8_t* packed_args, size_t packed_len) {
+    if (!exe_ptr || exe_len == 0u || exe_len >= 4096u) return -1;
+    char exe_c[4096];
+    memcpy(exe_c, exe_ptr, exe_len);
+    exe_c[exe_len] = '\0';
+
+    char* argv_buf[128];
+    char arg_storage[16384];
+    size_t argc = 0u;
+    argv_buf[argc++] = exe_c;
+    if (packed_args && packed_len > 0u && packed_len < sizeof(arg_storage)) {
+        memcpy(arg_storage, packed_args, packed_len);
+        arg_storage[packed_len] = '\0';
+        size_t pos = 0u;
+        while (pos < packed_len && argc + 1u < 128u) {
+            argv_buf[argc++] = arg_storage + pos;
+            while (pos < packed_len && arg_storage[pos] != '\0') ++pos;
+            ++pos;
+        }
+    }
+    argv_buf[argc] = NULL;
+
+    char* empty_env[1] = { NULL };
+    char** envp = empty_env;
+#if !defined(TESS_RT_NO_LIBC)
+    extern char** environ;
+    if (environ) envp = environ;
+#endif
+
+#if defined(__x86_64__)
+    int64_t pid = tess_dbg_sys4(TESS_DBG_SYS_fork, 0, 0, 0, 0);
+#else
+    int64_t pid = tess_dbg_sys4(TESS_DBG_SYS_clone, 17 /* SIGCHLD */, 0, 0, 0);
+#endif
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        (void)tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_TRACEME, 0, 0, 0);
+        (void)tess_dbg_sys4(TESS_DBG_SYS_execve, (int64_t)(uintptr_t)exe_c, (int64_t)(uintptr_t)argv_buf, (int64_t)(uintptr_t)envp, 0);
+        (void)tess_dbg_sys4(TESS_DBG_SYS_exit, 127, 0, 0, 0);
+        for (;;) {}
+    }
+
+    int32_t wstatus = 0;
+    int64_t wr = 0;
+    do {
+        wr = tess_dbg_sys4(TESS_DBG_SYS_wait4, pid, (int64_t)(uintptr_t)&wstatus, 0, 0);
+    } while (wr == -4 /* EINTR */);
+    if (wr < 0) return -1;
+    if ((wstatus & 0x7F) != 0x7F) return -1; /* child failed before execve stop */
+    return pid;
+}
+
+TESS_RT_API int32_t tess_rt_dbg_wait(int64_t pid, uint32_t* out_kind, uint32_t* out_code) {
+    int32_t wstatus = 0;
+    int64_t wr = 0;
+    do {
+        wr = tess_dbg_sys4(TESS_DBG_SYS_wait4, pid, (int64_t)(uintptr_t)&wstatus, 0, 0);
+    } while (wr == -4 /* EINTR */);
+    if (wr < 0) return -1;
+    uint32_t kind = 0u;
+    uint32_t code = 0u;
+    int low7 = wstatus & 0x7F;
+    if (low7 == 0) {
+        kind = 1u; /* exited */
+        code = (uint32_t)((wstatus >> 8) & 0xFF);
+    } else if (low7 == 0x7F) {
+        kind = 2u; /* stopped by signal */
+        code = (uint32_t)((wstatus >> 8) & 0xFF);
+    } else {
+        kind = 3u; /* killed by signal */
+        code = (uint32_t)low7;
+    }
+    if (out_kind) *out_kind = kind;
+    if (out_code) *out_code = code;
+    return 0;
+}
+
+TESS_RT_API int32_t tess_rt_dbg_cont(int64_t pid, int32_t sig) {
+    int64_t r = tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_CONT, pid, 0, (int64_t)sig);
+    return (r < 0) ? -1 : 0;
+}
+
+TESS_RT_API int32_t tess_rt_dbg_step(int64_t pid) {
+    int64_t r = tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_SINGLESTEP, pid, 0, 0);
+    return (r < 0) ? -1 : 0;
+}
+
+TESS_RT_API int32_t tess_rt_dbg_kill(int64_t pid) {
+    (void)tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_KILL, pid, 0, 0);
+    (void)tess_dbg_sys4(TESS_DBG_SYS_kill, pid, 9, 0, 0);
+    int32_t ws = 0;
+    (void)tess_dbg_sys4(TESS_DBG_SYS_wait4, pid, (int64_t)(uintptr_t)&ws, 0, 0);
+    return 0;
+}
+
+TESS_RT_API int32_t tess_rt_dbg_get_regs(int64_t pid, uint64_t* out_regs, uint32_t max_regs) {
+    if (!out_regs) return -1;
+#if defined(__x86_64__)
+    if (max_regs < 18u) return -1;
+    uint64_t raw[27];
+    memset(raw, 0, sizeof(raw));
+    tess_dbg_iovec_t iov = { raw, sizeof(raw) };
+    int64_t r = tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_GETREGSET, pid, TESS_NT_PRSTATUS, (int64_t)(uintptr_t)&iov);
+    if (r < 0) return -1;
+    /* Linux x86_64 user_regs_struct layout: r15(0), r14(1), r13(2), r12(3), rbp(4), rbx(5), r11(6),
+     * r10(7), r9(8), r8(9), rax(10), rcx(11), rdx(12), rsi(13), rdi(14), orig_rax(15), rip(16), cs(17),
+     * eflags(18), rsp(19). Normalize to [rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8..r15, rip, rflags]. */
+    out_regs[0] = raw[10];  /* rax */
+    out_regs[1] = raw[5];   /* rbx */
+    out_regs[2] = raw[11];  /* rcx */
+    out_regs[3] = raw[12];  /* rdx */
+    out_regs[4] = raw[13];  /* rsi */
+    out_regs[5] = raw[14];  /* rdi */
+    out_regs[6] = raw[4];   /* rbp */
+    out_regs[7] = raw[19];  /* rsp */
+    out_regs[8] = raw[9];   /* r8 */
+    out_regs[9] = raw[8];   /* r9 */
+    out_regs[10] = raw[7];  /* r10 */
+    out_regs[11] = raw[6];  /* r11 */
+    out_regs[12] = raw[3];  /* r12 */
+    out_regs[13] = raw[2];  /* r13 */
+    out_regs[14] = raw[1];  /* r14 */
+    out_regs[15] = raw[0];  /* r15 */
+    out_regs[16] = raw[16]; /* rip */
+    out_regs[17] = raw[18]; /* rflags */
+    return 18;
+#elif defined(__aarch64__)
+    if (max_regs < 34u) return -1;
+    uint64_t raw[34];
+    memset(raw, 0, sizeof(raw));
+    tess_dbg_iovec_t iov = { raw, sizeof(raw) };
+    int64_t r = tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_GETREGSET, pid, TESS_NT_PRSTATUS, (int64_t)(uintptr_t)&iov);
+    if (r < 0) return -1;
+    memcpy(out_regs, raw, 34u * sizeof(uint64_t));
+    return 34;
+#endif
+}
+
+TESS_RT_API int32_t tess_rt_dbg_set_regs(int64_t pid, const uint64_t* regs, uint32_t count) {
+    if (!regs) return -1;
+#if defined(__x86_64__)
+    if (count < 18u) return -1;
+    uint64_t raw[27];
+    memset(raw, 0, sizeof(raw));
+    tess_dbg_iovec_t iov = { raw, sizeof(raw) };
+    if (tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_GETREGSET, pid, TESS_NT_PRSTATUS, (int64_t)(uintptr_t)&iov) < 0) return -1;
+    raw[10] = regs[0];  /* rax */
+    raw[5]  = regs[1];  /* rbx */
+    raw[11] = regs[2];  /* rcx */
+    raw[12] = regs[3];  /* rdx */
+    raw[13] = regs[4];  /* rsi */
+    raw[14] = regs[5];  /* rdi */
+    raw[4]  = regs[6];  /* rbp */
+    raw[19] = regs[7];  /* rsp */
+    raw[9]  = regs[8];  /* r8 */
+    raw[8]  = regs[9];  /* r9 */
+    raw[7]  = regs[10]; /* r10 */
+    raw[6]  = regs[11]; /* r11 */
+    raw[3]  = regs[12]; /* r12 */
+    raw[2]  = regs[13]; /* r13 */
+    raw[1]  = regs[14]; /* r14 */
+    raw[0]  = regs[15]; /* r15 */
+    raw[16] = regs[16]; /* rip */
+    raw[18] = regs[17]; /* rflags */
+    return (tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_SETREGSET, pid, TESS_NT_PRSTATUS, (int64_t)(uintptr_t)&iov) < 0) ? -1 : 0;
+#elif defined(__aarch64__)
+    if (count < 34u) return -1;
+    uint64_t raw[34];
+    memcpy(raw, regs, 34u * sizeof(uint64_t));
+    tess_dbg_iovec_t iov = { raw, sizeof(raw) };
+    return (tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_SETREGSET, pid, TESS_NT_PRSTATUS, (int64_t)(uintptr_t)&iov) < 0) ? -1 : 0;
+#endif
+}
+
+TESS_RT_API int64_t tess_rt_dbg_read_mem(int64_t pid, uint64_t addr, uint8_t* dst, size_t len) {
+    if (!dst || len == 0u) return 0;
+    char pbuf[64];
+    tess_dbg_fmt_proc_path(pbuf, sizeof(pbuf), pid, "/mem");
+    int64_t fd = tess_dbg_sys4(TESS_DBG_SYS_openat, TESS_AT_FDCWD, (int64_t)(uintptr_t)pbuf, 0 /* O_RDONLY */, 0);
+    if (fd >= 0) {
+        int64_t got = tess_dbg_sys4(TESS_DBG_SYS_pread64, fd, (int64_t)(uintptr_t)dst, (int64_t)len, (int64_t)addr);
+        (void)tess_dbg_sys4(TESS_DBG_SYS_close, fd, 0, 0, 0);
+        if (got >= 0) return got;
+    }
+    /* Fallback to word-by-word PTRACE_PEEKDATA. */
+    size_t done = 0u;
+    while (done < len) {
+        uint64_t aligned = (addr + done) & ~(uint64_t)7u;
+        size_t boff = (size_t)((addr + done) - aligned);
+        uint64_t word = 0u;
+        int64_t r = tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_PEEKDATA, pid, (int64_t)aligned, (int64_t)(uintptr_t)&word);
+        if (r < 0) return (done > 0u) ? (int64_t)done : -1;
+        size_t avail = 8u - boff;
+        size_t take = (len - done < avail) ? (len - done) : avail;
+        memcpy(dst + done, ((const uint8_t*)&word) + boff, take);
+        done += take;
+    }
+    return (int64_t)done;
+}
+
+TESS_RT_API int64_t tess_rt_dbg_write_mem(int64_t pid, uint64_t addr, const uint8_t* src, size_t len) {
+    if (!src || len == 0u) return 0;
+    size_t done = 0u;
+    while (done < len) {
+        uint64_t aligned = (addr + done) & ~(uint64_t)7u;
+        size_t boff = (size_t)((addr + done) - aligned);
+        size_t avail = 8u - boff;
+        size_t take = (len - done < avail) ? (len - done) : avail;
+        uint64_t word = 0u;
+        if (boff != 0u || take != 8u) {
+            if (tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_PEEKDATA, pid, (int64_t)aligned, (int64_t)(uintptr_t)&word) < 0) {
+                return (done > 0u) ? (int64_t)done : -1;
+            }
+        }
+        memcpy(((uint8_t*)&word) + boff, src + done, take);
+        if (tess_dbg_sys4(TESS_DBG_SYS_ptrace, TESS_PTRACE_POKEDATA, pid, (int64_t)aligned, (int64_t)word) < 0) {
+            return (done > 0u) ? (int64_t)done : -1;
+        }
+        done += take;
+    }
+    return (int64_t)done;
+}
+
+TESS_RT_API int32_t tess_rt_dbg_proc_base(int64_t pid, uint64_t* out_base) {
+    if (!out_base) return -1;
+    char pbuf[64];
+    tess_dbg_fmt_proc_path(pbuf, sizeof(pbuf), pid, "/maps");
+    int64_t fd = tess_dbg_sys4(TESS_DBG_SYS_openat, TESS_AT_FDCWD, (int64_t)(uintptr_t)pbuf, 0, 0);
+    if (fd < 0) return -1;
+    char buf[256];
+    int64_t n = tess_dbg_sys4(TESS_DBG_SYS_read, fd, (int64_t)(uintptr_t)buf, (int64_t)(sizeof(buf) - 1u), 0);
+    (void)tess_dbg_sys4(TESS_DBG_SYS_close, fd, 0, 0, 0);
+    if (n <= 0) return -1;
+    uint64_t v = 0u;
+    for (int64_t i = 0; i < n; ++i) {
+        char c = buf[i];
+        if (c == '-') { *out_base = v; return 0; }
+        if (c >= '0' && c <= '9') v = (v << 4) | (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') v = (v << 4) | (uint64_t)(10 + c - 'a');
+        else if (c >= 'A' && c <= 'F') v = (v << 4) | (uint64_t)(10 + c - 'A');
+        else break;
+    }
+    return -1;
+}
+
+#else
+
+TESS_RT_API int64_t tess_rt_dbg_spawn(const uint8_t* exe_ptr, size_t exe_len, const uint8_t* packed_args, size_t packed_len) {
+    (void)exe_ptr; (void)exe_len; (void)packed_args; (void)packed_len; return -1;
+}
+TESS_RT_API int32_t tess_rt_dbg_wait(int64_t pid, uint32_t* out_kind, uint32_t* out_code) {
+    (void)pid; (void)out_kind; (void)out_code; return -1;
+}
+TESS_RT_API int32_t tess_rt_dbg_cont(int64_t pid, int32_t sig) { (void)pid; (void)sig; return -1; }
+TESS_RT_API int32_t tess_rt_dbg_step(int64_t pid) { (void)pid; return -1; }
+TESS_RT_API int32_t tess_rt_dbg_kill(int64_t pid) { (void)pid; return -1; }
+TESS_RT_API int32_t tess_rt_dbg_get_regs(int64_t pid, uint64_t* out_regs, uint32_t max_regs) {
+    (void)pid; (void)out_regs; (void)max_regs; return -1;
+}
+TESS_RT_API int32_t tess_rt_dbg_set_regs(int64_t pid, const uint64_t* regs, uint32_t count) {
+    (void)pid; (void)regs; (void)count; return -1;
+}
+TESS_RT_API int64_t tess_rt_dbg_read_mem(int64_t pid, uint64_t addr, uint8_t* dst, size_t len) {
+    (void)pid; (void)addr; (void)dst; (void)len; return -1;
+}
+TESS_RT_API int64_t tess_rt_dbg_write_mem(int64_t pid, uint64_t addr, const uint8_t* src, size_t len) {
+    (void)pid; (void)addr; (void)src; (void)len; return -1;
+}
+TESS_RT_API int32_t tess_rt_dbg_proc_base(int64_t pid, uint64_t* out_base) {
+    (void)pid; (void)out_base; return -1;
+}
+
+#endif

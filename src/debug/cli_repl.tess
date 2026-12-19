@@ -1,0 +1,795 @@
+;;; Interactive CLI/REPL and offline inspector for `tess debug`.
+;;;
+;;; Reuses `~/driver/line_edit` for raw-mode line editing, history, Tab completion, and
+;;; clean non-TTY piped execution.
+
+eb = ~/debug/elf_bin
+dm = ~/debug/meta
+sess = ~/debug/session
+le = ~/driver/line_edit
+
+private writeHexU64 = fun v: U64 -> () with [/host/Interop].
+    /io/stdout.writeAll "0x"
+    buf = local [U8 0] ** 16
+    s = /str/formatHex buf[0 ..< 16] v catch unreachable
+    /io/stdout.writeAll s
+
+private writeHexByte = fun b: U8 -> () with [/host/Interop].
+    hex = "0123456789abcdef"
+    out = local [hex[USize (b bshr 4)], hex[USize (b band 0xF)]]
+    /io/stdout.writeAll out[0 ..< 2]
+
+private writeSignedI64 = fun v: I64 -> () with [/host/Interop].
+    if v < 0.
+        /io/stdout.writeAll "-"
+        mag = /instr/subWrap U64 0 (/instr/castWrap U64 v)
+        /io/stdout.writeUInt mag
+    else
+        /io/stdout.writeUInt (/instr/castWrap U64 v)
+
+private archName = fun a: eb/ElfArch -> ptr 'Constant slice U8.
+    match a.
+        .x86_64 => "x86_64"
+        .aarch64 => "aarch64"
+        .unknown => "unknown"
+
+private writeAccessMask = fun mask: U8 -> () with [/host/Interop].
+    wrote = local false
+    when mask band 1 != 0.
+        /io/stdout.writeAll "Read"
+        wrote <- true
+    when mask band 2 != 0.
+        when wrote. /io/stdout.writeAll "+"
+        /io/stdout.writeAll "Write"
+        wrote <- true
+    when mask band 4 != 0.
+        when wrote. /io/stdout.writeAll "+"
+        /io/stdout.writeAll "Alloc"
+        wrote <- true
+    unless wrote.
+        /io/stdout.writeAll "None"
+
+private printVarValue = fun
+    s: ptr $Rs (sess/DebugSession $R)
+    v: sess/VarValue
+-> () with [/mem/Read Rs, /mem/Read R, /host/Interop].
+    nm = s.meta.dbgStr v.name_off
+    /io/stdout.writeAll "  "
+    if v.is_param. /io/stdout.writeAll "(param) " else /io/stdout.writeAll "(local) "
+    /io/stdout.writeAll nm
+    /io/stdout.writeAll " : "
+    /io/stdout.writeAll (sess/ssaTypeName v.ssa_ty)
+    /io/stdout.writeAll " = "
+    if not v.available.
+        /io/stdout.writeAll "<unavailable>"
+    else if v.ssa_ty == 1 or v.ssa_ty == 2 or v.ssa_ty == 3.
+        iv = /instr/castWrap I32 v.raw_u64
+        writeSignedI64 (I64 iv)
+        /io/stdout.writeAll " ("
+        writeHexU64 (v.raw_u64 band 0xFFFFFFFF)
+        /io/stdout.writeAll ")"
+    else if v.ssa_ty == 5.
+        fv = /refl/bitCast F32 (/instr/castWrap U32 v.raw_u64)
+        /io/stdout.writeAll "f32("
+        writeHexU64 (v.raw_u64 band 0xFFFFFFFF)
+        /io/stdout.writeAll ", "
+        /io/stdout.writeF64 (F64 fv)
+        /io/stdout.writeAll ")"
+    else if v.ssa_ty == 6.
+        fv = /refl/bitCast F64 v.raw_u64
+        /io/stdout.writeF64 fv
+    else if v.ssa_ty == 7.
+        writeHexU64 v.raw_u64
+    else
+        writeSignedI64 (/refl/bitCast I64 v.raw_u64)
+        /io/stdout.writeAll " ("
+        writeHexU64 v.raw_u64
+        /io/stdout.writeAll ")"
+    /io/stdout.writeAll "\n"
+
+private printLocationAt = fun
+    s: ptr $Rs (sess/DebugSession $R)
+    rt_pc: U64
+-> () with [/mem/Read Rs, /mem/Read R, /host/Interop].
+    lpc = s.toLinkAddr rt_pc
+    writeHexU64 rt_pc
+    when s.meta.symbolizePc lpc is val loc.
+        /io/stdout.writeAll " in "
+        /io/stdout.writeAll (s.meta.traceStr loc.func_name_off)
+        when loc.line > 0.
+            /io/stdout.writeAll " at "
+            /io/stdout.writeAll (s.meta.traceStr loc.file_name_off)
+            /io/stdout.writeAll ":"
+            /io/stdout.writeUInt (U64 loc.line)
+            when loc.col > 0.
+                /io/stdout.writeAll ":"
+                /io/stdout.writeUInt (U64 loc.col)
+
+private printStopEvent = fun
+    s: ptr $Rs (sess/DebugSession $R)
+    ev: sess/StopEvent
+-> () with [/mem/Read Rs, /mem/Read R, /host/Interop].
+    match ev.reason.
+        .breakpoint => do
+            /io/stdout.writeAll "Stopped at breakpoint #"
+            /io/stdout.writeUInt (U64 ev.bp_id)
+            /io/stdout.writeAll " ("
+            printLocationAt s ev.pc
+            /io/stdout.writeAll ")\n"
+        .step => do
+            /io/stdout.writeAll "Stopped at "
+            printLocationAt s ev.pc
+            /io/stdout.writeAll "\n"
+        .signal => do
+            /io/stdout.writeAll "Stopped by signal "
+            /io/stdout.writeAll (sess/signalName ev.code)
+            /io/stdout.writeAll " ("
+            /io/stdout.writeUInt (U64 ev.code)
+            /io/stdout.writeAll ") at "
+            printLocationAt s ev.pc
+            /io/stdout.writeAll "\n"
+        .exited => do
+            /io/stdout.writeAll "Process exited with code "
+            /io/stdout.writeUInt (U64 ev.code)
+            /io/stdout.writeAll "\n"
+        .killed => do
+            /io/stdout.writeAll "Process terminated by signal "
+            /io/stdout.writeAll (sess/signalName ev.code)
+            /io/stdout.writeAll " ("
+            /io/stdout.writeUInt (U64 ev.code)
+            /io/stdout.writeAll ")\n"
+        .not_started => do
+            /io/stdout.writeAll "No active target process. Use `run` first.\n"
+        .error_stop => do
+            /io/stdout.writeAll "Debugger error (code "
+            /io/stdout.writeUInt (U64 ev.code)
+            /io/stdout.writeAll "). Live ptrace requires Linux x86_64/aarch64.\n"
+        .none => ()
+
+private printFrames = fun
+    s: ptr $Rs (sess/DebugSession $R)
+    frames: ptr $Rf slice sess/StackFrame
+-> () with [/mem/Read Rs, /mem/Read R, /mem/Read Rf, /host/Interop].
+    when frames.len == 0.
+        /io/stdout.writeAll "(no stack frames)\n"
+        return ()
+    tfs = s.meta.trace_funcs.slice ()
+    foffs = s.meta.trace_file_offs.slice ()
+    i = local USize 0
+    while i < frames.len.
+        fr = frames[i]
+        if i == s.selected_frame. /io/stdout.writeAll "* #" else /io/stdout.writeAll "  #"
+        /io/stdout.writeUInt (U64 fr.index)
+        /io/stdout.writeAll "  "
+        writeHexU64 fr.pc
+        /io/stdout.writeAll "  "
+        if fr.func_idx is val fidx, fidx < tfs.len.
+            tf = tfs[fidx]
+            /io/stdout.writeAll (s.meta.traceStr tf.name_off)
+            when fr.line > 0.
+                /io/stdout.writeAll " ("
+                when USize tf.file_idx < foffs.len.
+                    /io/stdout.writeAll (s.meta.traceStr foffs[USize tf.file_idx])
+                /io/stdout.writeAll ":"
+                /io/stdout.writeUInt (U64 fr.line)
+                when fr.col > 0.
+                    /io/stdout.writeAll ":"
+                    /io/stdout.writeUInt (U64 fr.col)
+                /io/stdout.writeAll ")"
+        else
+            /io/stdout.writeAll "<unknown>"
+        /io/stdout.writeAll "\n"
+        i <- i + 1
+
+private printDisasm = fun
+    s: ptr $Rs (sess/DebugSession $R)
+    rt_addr: U64
+    count: USize
+-> () with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+    lines = local (/mem/ArrayList R sess/DisasmLine).empty
+    defer lines.deinit ()
+    s.disassembleAt rt_addr count @lines
+    ls = lines.slice ()
+    when ls.len == 0.
+        /io/stdout.writeAll "(unable to read code at address)\n"
+        return ()
+    last_line = local U32 0
+    i = local USize 0
+    while i < ls.len.
+        dl = ls[i]
+        when dl.line != 0 and dl.line != last_line.
+            last_line <- dl.line
+            when s.meta.symbolizePc dl.link_addr is val loc.
+                /io/stdout.writeAll "  ; "
+                /io/stdout.writeAll (s.meta.traceStr loc.file_name_off)
+                /io/stdout.writeAll ":"
+                /io/stdout.writeUInt (U64 dl.line)
+                /io/stdout.writeAll "\n"
+        if dl.is_pc. /io/stdout.writeAll "=> "
+        else if dl.has_bp. /io/stdout.writeAll "*  "
+        else /io/stdout.writeAll "   "
+        writeHexU64 dl.addr
+        /io/stdout.writeAll "  "
+        ;; Show raw instruction bytes (up to 8 bytes padded cleanly).
+        blen = USize dl.len
+        k = local USize 0
+        while k < blen and k < 8.
+            writeHexByte dl.bytes[k]
+            /io/stdout.writeAll " "
+            k <- k + 1
+        while k < 8.
+            /io/stdout.writeAll "   "
+            k <- k + 1
+        tlen = USize dl.text_len
+        /io/stdout.writeAll dl.text[0 ..< tlen]
+        /io/stdout.writeAll "\n"
+        i <- i + 1
+
+private printRegionsForFunc = fun
+    s: ptr $Rs (sess/DebugSession $R)
+    fidx: USize
+-> () with [/mem/Read Rs, /mem/Read R, /host/Interop].
+    dfs = s.meta.dbg_funcs.slice ()
+    caps = s.meta.dbg_caps.slice ()
+    when fidx >= dfs.len.
+        /io/stdout.writeAll "(no `.tess_dbg` capability metadata for frame)\n"
+        return ()
+    df = dfs[fidx]
+    /io/stdout.writeAll "Capability regions for "
+    /io/stdout.writeAll (s.meta.dbgStr df.name_off)
+    /io/stdout.writeAll ":\n"
+    when df.caps_len == 0.
+        /io/stdout.writeAll "  (none — pure / no region capabilities)\n"
+        return ()
+    cs = USize df.caps_start
+    ce = cs + USize df.caps_len
+    i = local cs
+    while i < ce and i < caps.len.
+        /io/stdout.writeAll "  "
+        /io/stdout.writeAll (s.meta.dbgStr caps[i].name_off)
+        /io/stdout.writeAll ": "
+        writeAccessMask caps[i].access_mask
+        /io/stdout.writeAll "\n"
+        i <- i + 1
+
+;;; Offline inspection report (`tess debug --inspect <bin>`).
+public runInspect = fun s: ptr $Rs (sess/DebugSession $R) -> I32
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+        /io/stdout.writeAll "Tess Debug Inspection: "
+        /io/stdout.writeAll (s.exe_path.slice ())
+        /io/stdout.writeAll "\n"
+        /io/stdout.writeAll "  Arch: "
+        /io/stdout.writeAll (archName s.bin.arch)
+        if s.bin.is_pie. /io/stdout.writeAll " (PIE)\n" else /io/stdout.writeAll " (EXEC)\n"
+        /io/stdout.writeAll "  Entry: "
+        writeHexU64 s.bin.entry_addr
+        /io/stdout.writeAll "\n"
+        /io/stdout.writeAll "  .tess_trace: "
+        if s.meta.has_trace.
+            /io/stdout.writeUInt (U64 (s.meta.trace_funcs.len ()))
+            /io/stdout.writeAll " functions, "
+            /io/stdout.writeUInt (U64 (s.meta.trace_file_offs.len ()))
+            /io/stdout.writeAll " files\n"
+        else
+            /io/stdout.writeAll "absent\n"
+        /io/stdout.writeAll "  .tess_dbg: "
+        if s.meta.has_dbg.
+            /io/stdout.writeUInt (U64 (s.meta.dbg_funcs.len ()))
+            /io/stdout.writeAll " functions, "
+            /io/stdout.writeUInt (U64 (s.meta.dbg_vars.len ()))
+            /io/stdout.writeAll " vars, "
+            /io/stdout.writeUInt (U64 (s.meta.dbg_notes.len ()))
+            /io/stdout.writeAll " frame notes, "
+            /io/stdout.writeUInt (U64 (s.meta.dbg_caps.len ()))
+            /io/stdout.writeAll " region caps, "
+            /io/stdout.writeUInt (U64 (s.meta.dbg_eff_tags.len ()))
+            /io/stdout.writeAll " effect tags, "
+            /io/stdout.writeUInt (U64 (s.meta.dbg_ev_ops.len ()))
+            /io/stdout.writeAll " ev slots\n"
+        else
+            /io/stdout.writeAll "absent\n"
+
+        tfs = s.meta.trace_funcs.slice ()
+        dfs = s.meta.dbg_funcs.slice ()
+        caps = s.meta.dbg_caps.slice ()
+        when tfs.len > 0.
+            /io/stdout.writeAll "\nFunctions:\n"
+            lim = if tfs.len > 64. USize 64 else tfs.len
+            i = local USize 0
+            while i < lim.
+                tf = tfs[i]
+                /io/stdout.writeAll "  "
+                writeHexU64 tf.addr
+                /io/stdout.writeAll " ("
+                /io/stdout.writeUInt (U64 tf.size)
+                /io/stdout.writeAll "B)  "
+                /io/stdout.writeAll (s.meta.traceStr tf.name_off)
+                when i < dfs.len.
+                    df = dfs[i]
+                    when df.decl_line > 0.
+                        /io/stdout.writeAll "  "
+                        /io/stdout.writeAll (s.meta.dbgStr df.file_off)
+                        /io/stdout.writeAll ":"
+                        /io/stdout.writeUInt (U64 df.decl_line)
+                    when df.vars_len > 0.
+                        /io/stdout.writeAll "  [vars="
+                        /io/stdout.writeUInt (U64 df.vars_len)
+                        /io/stdout.writeAll "]"
+                    when df.caps_len > 0.
+                        /io/stdout.writeAll "  [regions="
+                        ci = local USize df.caps_start
+                        ce = ci + USize df.caps_len
+                        first = local true
+                        while ci < ce and ci < caps.len.
+                            unless first. /io/stdout.writeAll ","
+                            first <- false
+                            /io/stdout.writeAll (s.meta.dbgStr caps[ci].name_off)
+                            /io/stdout.writeAll ":"
+                            writeAccessMask caps[ci].access_mask
+                            ci <- ci + 1
+                        /io/stdout.writeAll "]"
+                /io/stdout.writeAll "\n"
+                i <- i + 1
+            when tfs.len > lim.
+                /io/stdout.writeAll "  ... ("
+                /io/stdout.writeUInt (U64 (tfs.len - lim))
+                /io/stdout.writeAll " more)\n"
+
+        ets = s.meta.dbg_eff_tags.slice ()
+        when ets.len > 0.
+            /io/stdout.writeAll "\nEffect Tags:\n"
+            ti = local USize 0
+            while ti < ets.len.
+                /io/stdout.writeAll "  #"
+                /io/stdout.writeUInt (U64 ets[ti].tag_id)
+                /io/stdout.writeAll "  "
+                /io/stdout.writeAll (s.meta.dbgStr ets[ti].name_off)
+                if ets[ti].is_resumptive. /io/stdout.writeAll " (resumptive)\n" else /io/stdout.writeAll " (unwind)\n"
+                ti <- ti + 1
+
+        evs = s.meta.dbg_ev_ops.slice ()
+        when evs.len > 0.
+            /io/stdout.writeAll "\nEvidence Slots:\n"
+            ei = local USize 0
+            while ei < evs.len.
+                /io/stdout.writeAll "  slot "
+                /io/stdout.writeUInt (U64 evs[ei].ev_slot)
+                /io/stdout.writeAll ": "
+                /io/stdout.writeAll (s.meta.dbgStr evs[ei].effect_name_off)
+                /io/stdout.writeAll "\n"
+                ei <- ei + 1
+
+        when s.meta.findFuncAddr "main" is val mva.
+            /io/stdout.writeAll "\nDisassembly (main):\n"
+            printDisasm s mva 12
+
+        I32 0
+
+private trimSlice = fun sl: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    lo = local USize 0
+    while lo < sl.len and (sl[lo] == ' ' or sl[lo] == '\t' or sl[lo] == '\r' or sl[lo] == '\n').
+        lo <- lo + 1
+    hi = local sl.len
+    while
+        hi > lo
+        sl[hi - 1] == ' ' or sl[hi - 1] == '\t' or sl[hi - 1] == '\r' or sl[hi - 1] == '\n'
+    .
+        hi <- hi - 1
+    sl[lo ..< hi]
+
+private nextToken = fun sl: ptr $R slice U8, pos: ptr $Rp USize -> ptr R slice U8
+    with [/mem/Read R, /mem/ReadWrite Rp].
+        while pos.* < sl.len and (sl[pos.*] == ' ' or sl[pos.*] == '\t').
+            pos.* <- pos.* + 1
+        start = pos.*
+        while pos.* < sl.len and sl[pos.*] != ' ' and sl[pos.*] != '\t'.
+            pos.* <- pos.* + 1
+        sl[start ..< pos.*]
+
+private parseAddrOrDec = fun tok: ptr $R slice U8 -> opt U64 with [/mem/Read R].
+    when tok.len > 2 and tok[0] == '0' and (tok[1] == 'x' or tok[1] == 'X').
+        return (/str/parseHexU64 tok[2 ..< tok.len]) catch null
+    (/str/parseU64 tok) catch null
+
+private printHelp = fun () -> () with [/host/Interop].
+    /io/stdout.writeAll "Commands:\n"
+    /io/stdout.writeAll "  run / r                 Start or restart the target process\n"
+    /io/stdout.writeAll "  continue / c            Continue execution\n"
+    /io/stdout.writeAll "  step / s                Step into next source line\n"
+    /io/stdout.writeAll "  next / n                Step over to next source line\n"
+    /io/stdout.writeAll "  finish / fin            Step out of current function\n"
+    /io/stdout.writeAll "  stepi / si              Step one machine instruction\n"
+    /io/stdout.writeAll "  break / b <spec>        Set breakpoint at `file:line`, `func`, or `0xaddr`\n"
+    /io/stdout.writeAll "  delete / d <id>         Delete breakpoint by ID\n"
+    /io/stdout.writeAll "  bt [--cont <id>]        Print backtrace (current thread or continuation #id)\n"
+    /io/stdout.writeAll "  frame / f <n>           Select stack frame #n\n"
+    /io/stdout.writeAll "  vars / locals           Show parameters and locals in selected frame\n"
+    /io/stdout.writeAll "  print / p <name>        Print a local variable or parameter\n"
+    /io/stdout.writeAll "  conts                   List live/suspended `/ctrl/Cont` continuations\n"
+    /io/stdout.writeAll "  effects                 List active effect handlers & frame markers\n"
+    /io/stdout.writeAll "  regions                 Show capability regions for selected frame\n"
+    /io/stdout.writeAll "  regs                    Show CPU registers\n"
+    /io/stdout.writeAll "  disasm [spec] [n]       Disassemble n instructions using `/isa/*`\n"
+    /io/stdout.writeAll "  x <0xaddr> [len]        Examine memory bytes in hex\n"
+    /io/stdout.writeAll "  info <b|funcs|effects|regions|conts|regs>\n"
+    /io/stdout.writeAll "  help / h                Show this help\n"
+    /io/stdout.writeAll "  quit / q                Exit debugger\n"
+
+private dbgComplete = fun
+    R: Region
+    buf: ptr R slice U8
+    out: ptr R (/mem/ArrayList R (/mem/ArrayList R U8))
+-> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    cmds = [
+        "run"
+        "continue"
+        "step"
+        "next"
+        "finish"
+        "stepi"
+        "break"
+        "delete"
+        "bt"
+        "frame"
+        "vars"
+        "print"
+        "conts"
+        "effects"
+        "regions"
+        "regs"
+        "disasm"
+        "info"
+        "help"
+        "quit"
+    ]
+    i = local USize 0
+    while i < cmds.len.
+        when /str/startsWith cmds[i] buf.
+            al = local (/mem/ArrayList R U8).empty
+            al.appendSlice cmds[i]
+            out.append al
+        i <- i + 1
+
+;;; Runs the interactive CLI/REPL debugger loop.
+public runRepl = fun s: ptr $Rs (sess/DebugSession $R) -> I32
+    with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/ReadWrite 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        /io/stdout.writeAll "tess debug: loaded "
+        /io/stdout.writeAll (s.exe_path.slice ())
+        /io/stdout.writeAll " ("
+        /io/stdout.writeAll (archName s.bin.arch)
+        if s.meta.has_dbg. /io/stdout.writeAll ", .tess_dbg"
+        else if s.meta.has_trace. /io/stdout.writeAll ", .tess_trace"
+        else ()
+        /io/stdout.writeAll ")\n"
+
+        ed = local (le/LineEditor R).init ()
+        defer ed.deinit ()
+
+        frames = local (/mem/ArrayList R sess/StackFrame).empty
+        defer frames.deinit ()
+
+        while true.
+            res = local ed.readLine "(tess-dbg) ". fun buf_sl, out. dbgComplete R buf_sl out
+            defer res.deinit ()
+            when res.status == .eof. break
+            when res.status == .interrupted. continue
+            raw_line = trimSlice (res.text.slice ())
+            when raw_line.len == 0. continue
+            ed.addHistory raw_line
+
+            pos = local USize 0
+            cmd = nextToken raw_line @pos
+
+            if /str/eql cmd "q" or /str/eql cmd "quit" or /str/eql cmd "exit".
+                break
+            else if /str/eql cmd "h" or /str/eql cmd "help" or /str/eql cmd "?".
+                printHelp ()
+            else if /str/eql cmd "r" or /str/eql cmd "run".
+                ev = s.launch false
+                printStopEvent s ev
+            else if /str/eql cmd "start".
+                ev = s.launch true
+                printStopEvent s ev
+            else if /str/eql cmd "c" or /str/eql cmd "cont" or /str/eql cmd "continue".
+                ev = s.continueRun ()
+                printStopEvent s ev
+            else if /str/eql cmd "si" or /str/eql cmd "stepi".
+                ev = s.stepInstruction ()
+                printStopEvent s ev
+            else if /str/eql cmd "s" or /str/eql cmd "step".
+                ev = s.stepLine false
+                printStopEvent s ev
+            else if /str/eql cmd "n" or /str/eql cmd "next".
+                ev = s.stepLine true
+                printStopEvent s ev
+            else if /str/eql cmd "fin" or /str/eql cmd "finish".
+                ev = s.stepFinish ()
+                printStopEvent s ev
+            else if /str/eql cmd "b" or /str/eql cmd "break".
+                spec = nextToken raw_line @pos
+                if spec.len == 0.
+                    /io/stdout.writeAll "Usage: break <file:line|func|0xaddr>\n"
+                else if s.resolveSpec spec is val va.
+                    bid = s.addBreakpoint va false
+                    /io/stdout.writeAll "Breakpoint #"
+                    /io/stdout.writeUInt (U64 bid)
+                    /io/stdout.writeAll " at "
+                    writeHexU64 va
+                    when s.meta.symbolizePc va is val loc.
+                        /io/stdout.writeAll " ("
+                        /io/stdout.writeAll (s.meta.traceStr loc.func_name_off)
+                        when loc.line > 0.
+                            /io/stdout.writeAll " "
+                            /io/stdout.writeAll (s.meta.traceStr loc.file_name_off)
+                            /io/stdout.writeAll ":"
+                            /io/stdout.writeUInt (U64 loc.line)
+                        /io/stdout.writeAll ")"
+                    /io/stdout.writeAll "\n"
+                else
+                    /io/stdout.writeAll "Could not resolve breakpoint target: "
+                    /io/stdout.writeAll spec
+                    /io/stdout.writeAll "\n"
+            else if /str/eql cmd "d" or /str/eql cmd "delete".
+                id_tok = nextToken raw_line @pos
+                if parseAddrOrDec id_tok is val id_u64.
+                    if s.removeBreakpoint (/instr/castWrap U32 id_u64).
+                        /io/stdout.writeAll "Deleted breakpoint #"
+                        /io/stdout.writeUInt id_u64
+                        /io/stdout.writeAll "\n"
+                    else
+                        /io/stdout.writeAll "No breakpoint with ID #"
+                        /io/stdout.writeUInt id_u64
+                        /io/stdout.writeAll "\n"
+                else
+                    /io/stdout.writeAll "Usage: delete <id>\n"
+            else if /str/eql cmd "bt" or /str/eql cmd "backtrace".
+                arg1 = nextToken raw_line @pos
+                if /str/eql arg1 "--cont".
+                    arg2 = nextToken raw_line @pos
+                    if parseAddrOrDec arg2 is val cid.
+                        if s.unwindContinuation cid @frames.
+                            /io/stdout.writeAll "Backtrace for continuation #"
+                            /io/stdout.writeUInt cid
+                            /io/stdout.writeAll ":\n"
+                            printFrames s (frames.slice ())
+                        else
+                            /io/stdout.writeAll "Continuation #"
+                            /io/stdout.writeUInt cid
+                            /io/stdout.writeAll " not found.\n"
+                    else
+                        /io/stdout.writeAll "Usage: bt --cont <id>\n"
+                else
+                    s.unwindCurrent @frames
+                    printFrames s (frames.slice ())
+            else if /str/eql cmd "f" or /str/eql cmd "frame".
+                arg1 = nextToken raw_line @pos
+                if parseAddrOrDec arg1 is val fnum.
+                    s.unwindCurrent @frames
+                    fi_u = /instr/castWrap USize fnum
+                    if fi_u < frames.len ().
+                        s.selected_frame <- fi_u
+                        fr = (frames.slice ())[fi_u]
+                        /io/stdout.writeAll "Selected frame #"
+                        /io/stdout.writeUInt fnum
+                        /io/stdout.writeAll " at "
+                        printLocationAt s fr.pc
+                        /io/stdout.writeAll "\n"
+                    else
+                        /io/stdout.writeAll "Frame index out of range.\n"
+                else
+                    /io/stdout.writeAll "Selected frame #"
+                    /io/stdout.writeUInt (U64 s.selected_frame)
+                    /io/stdout.writeAll "\n"
+            else if /str/eql cmd "vars" or /str/eql cmd "locals".
+                s.unwindCurrent @frames
+                fsl = frames.slice ()
+                if s.selected_frame < fsl.len.
+                    vs = local (/mem/ArrayList R sess/VarValue).empty
+                    defer vs.deinit ()
+                    s.readFrameVars fsl[s.selected_frame] @vs
+                    vsl = vs.slice ()
+                    if vsl.len == 0.
+                        /io/stdout.writeAll "(no variables in scope)\n"
+                    else
+                        vi = local USize 0
+                        while vi < vsl.len.
+                            printVarValue s vsl[vi]
+                            vi <- vi + 1
+                else
+                    /io/stdout.writeAll "No active stack frame.\n"
+            else if /str/eql cmd "p" or /str/eql cmd "print".
+                vname = nextToken raw_line @pos
+                if vname.len == 0.
+                    /io/stdout.writeAll "Usage: print <var>\n"
+                else
+                    s.unwindCurrent @frames
+                    fsl = frames.slice ()
+                    if s.selected_frame < fsl.len.
+                        vs = local (/mem/ArrayList R sess/VarValue).empty
+                        defer vs.deinit ()
+                        s.readFrameVars fsl[s.selected_frame] @vs
+                        vsl = vs.slice ()
+                        found = local false
+                        vi = local USize 0
+                        while vi < vsl.len.
+                            when /str/eql (s.meta.dbgStr vsl[vi].name_off) vname.
+                                printVarValue s vsl[vi]
+                                found <- true
+                            vi <- vi + 1
+                        unless found.
+                            /io/stdout.writeAll "Variable not found in frame: "
+                            /io/stdout.writeAll vname
+                            /io/stdout.writeAll "\n"
+                    else
+                        /io/stdout.writeAll "No active stack frame.\n"
+            else if /str/eql cmd "conts".
+                cs = local (/mem/ArrayList R sess/ContInfo).empty
+                defer cs.deinit ()
+                s.listContinuations @cs
+                csl = cs.slice ()
+                if csl.len == 0.
+                    /io/stdout.writeAll "(no active or suspended continuations)\n"
+                else
+                    ci = local USize 0
+                    while ci < csl.len.
+                        c = csl[ci]
+                        /io/stdout.writeAll "  cont #"
+                        /io/stdout.writeUInt c.id
+                        /io/stdout.writeAll "  state="
+                        /io/stdout.writeAll (sess/contStateName c.state)
+                        when c.suspend_tag != 0.
+                            /io/stdout.writeAll "  tag="
+                            if s.meta.effTagName c.suspend_tag is val tn.
+                                /io/stdout.writeAll tn
+                            else
+                                /io/stdout.writeUInt (U64 c.suspend_tag)
+                        /io/stdout.writeAll "  pc="
+                        printLocationAt s c.saved_pc
+                        /io/stdout.writeAll "\n"
+                        ci <- ci + 1
+            else if /str/eql cmd "effects".
+                s.unwindCurrent @frames
+                evs = local (/mem/ArrayList R sess/EffectHandlerInfo).empty
+                defer evs.deinit ()
+                notes = local (/mem/ArrayList R sess/FrameNoteHit).empty
+                defer notes.deinit ()
+                s.collectEffectHandlers (frames.slice ()) @evs @notes
+                nsl = notes.slice ()
+                esl = evs.slice ()
+                if nsl.len == 0 and esl.len == 0.
+                    /io/stdout.writeAll "(no active effect handlers recorded)\n"
+                else
+                    ni = local USize 0
+                    while ni < nsl.len.
+                        nh = nsl[ni]
+                        /io/stdout.writeAll "  frame #"
+                        /io/stdout.writeUInt (U64 nh.frame_idx)
+                        /io/stdout.writeAll "  "
+                        /io/stdout.writeAll (dm/frameNoteKindName nh.kind)
+                        when nh.tag != 0.
+                            /io/stdout.writeAll "  tag="
+                            if s.meta.effTagName (/instr/castWrap U32 nh.tag) is val tn.
+                                /io/stdout.writeAll tn
+                            else
+                                /io/stdout.writeUInt nh.tag
+                        /io/stdout.writeAll "\n"
+                        ni <- ni + 1
+                    ei = local USize 0
+                    while ei < esl.len.
+                        eh = esl[ei]
+                        /io/stdout.writeAll "  ev["
+                        /io/stdout.writeUInt (U64 eh.ev_slot)
+                        /io/stdout.writeAll "] "
+                        /io/stdout.writeAll (s.meta.dbgStr eh.effect_name_off)
+                        /io/stdout.writeAll "  cont=#"
+                        /io/stdout.writeUInt eh.cont_id
+                        /io/stdout.writeAll "  head="
+                        writeHexU64 eh.head_ptr
+                        /io/stdout.writeAll "\n"
+                        ei <- ei + 1
+            else if /str/eql cmd "regions".
+                s.unwindCurrent @frames
+                fsl = frames.slice ()
+                if s.selected_frame < fsl.len, fsl[s.selected_frame].func_idx is val fidx.
+                    printRegionsForFunc s fidx
+                else
+                    /io/stdout.writeAll "No active Tess frame selected.\n"
+            else if /str/eql cmd "regs".
+                if not s.regs_valid.
+                    /io/stdout.writeAll "(registers unavailable — process not stopped)\n"
+                else
+                    rcnt = if s.bin.arch == .aarch64. USize 34 else USize 18
+                    ri = local USize 0
+                    while ri < rcnt.
+                        /io/stdout.writeAll "  "
+                        /io/stdout.writeAll (sess/regNameForArch s.bin.arch ri)
+                        /io/stdout.writeAll " = "
+                        writeHexU64 s.regs[ri]
+                        if ri band 1 == 1 or ri + 1 == rcnt.
+                            /io/stdout.writeAll "\n"
+                        else
+                            /io/stdout.writeAll "\t"
+                        ri <- ri + 1
+            else if /str/eql cmd "disasm" or /str/eql cmd "dis".
+                a1 = nextToken raw_line @pos
+                a2 = nextToken raw_line @pos
+                addr = local (if s.isLive (). s.currentPc () else s.bin.entry_addr)
+                cnt = local USize 12
+                when a1.len > 0.
+                    if s.resolveSpec a1 is val va.
+                        addr <- s.toRuntimeAddr va
+                        when a2.len > 0, parseAddrOrDec a2 is val c2.
+                            cnt <- /instr/castWrap USize c2
+                    else when parseAddrOrDec a1 is val c1.
+                        cnt <- /instr/castWrap USize c1
+                printDisasm s addr cnt
+            else if /str/eql cmd "x".
+                a1 = nextToken raw_line @pos
+                a2 = nextToken raw_line @pos
+                if parseAddrOrDec a1 is val maddr.
+                    len_u = if
+                        a2.len > 0
+                        parseAddrOrDec a2 is val lu
+                    .
+                        /instr/castWrap USize lu else USize 32
+                    clamped = if len_u > 256. USize 256 else len_u
+                    mbuf = local [U8 0] ** 256
+                    got = s.readMem maddr mbuf[0 ..< clamped]
+                    if got == 0.
+                        /io/stdout.writeAll "(cannot read memory at address)\n"
+                    else
+                        off = local USize 0
+                        while off < got.
+                            writeHexU64 (/instr/addWrap U64 maddr (U64 off))
+                            /io/stdout.writeAll ": "
+                            k = local USize 0
+                            while k < 16 and off + k < got.
+                                writeHexByte mbuf[off + k]
+                                /io/stdout.writeAll " "
+                                k <- k + 1
+                            /io/stdout.writeAll "\n"
+                            off <- off + 16
+                else
+                    /io/stdout.writeAll "Usage: x <0xaddr> [len]\n"
+            else if /str/eql cmd "info".
+                sub = nextToken raw_line @pos
+                if /str/eql sub "b" or /str/eql sub "breakpoints".
+                    bps = s.bps.slice ()
+                    if bps.len == 0.
+                        /io/stdout.writeAll "(no breakpoints)\n"
+                    else
+                        bi = local USize 0
+                        while bi < bps.len.
+                            unless bps[bi].is_temp.
+                                /io/stdout.writeAll "  #"
+                                /io/stdout.writeUInt (U64 bps[bi].id)
+                                /io/stdout.writeAll "  "
+                                writeHexU64 bps[bi].vaddr
+                                when s.meta.symbolizePc bps[bi].vaddr is val loc.
+                                    /io/stdout.writeAll "  "
+                                    /io/stdout.writeAll (s.meta.traceStr loc.func_name_off)
+                                    when loc.line > 0.
+                                        /io/stdout.writeAll " ("
+                                        /io/stdout.writeAll (s.meta.traceStr loc.file_name_off)
+                                        /io/stdout.writeAll ":"
+                                        /io/stdout.writeUInt (U64 loc.line)
+                                        /io/stdout.writeAll ")"
+                                /io/stdout.writeAll "\n"
+                            bi <- bi + 1
+                else if /str/eql sub "funcs".
+                    _ = runInspect s
+                else
+                    /io/stdout.writeAll "Unknown `info` subcommand. Try: info b | info funcs\n"
+            else
+                /io/stdout.writeAll "Unknown command `"
+                /io/stdout.writeAll cmd
+                /io/stdout.writeAll "`. Type `help` for available commands.\n"
+
+        I32 0

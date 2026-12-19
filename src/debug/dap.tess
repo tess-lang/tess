@@ -1,0 +1,790 @@
+;;; Debug Adapter Protocol (DAP) server over stdio (`tess debug --dap`).
+;;;
+;;; Reuses `~/lsp/jsonrpc` `Content-Length` framing and `/json/*`, exposing live/suspended
+;;; `/ctrl/Cont` continuations as virtual DAP threads, Tess-specific scopes (`Locals`,
+;;; `Effect Handlers`, `Capability Regions`, `Registers`), and `/isa/*` disassembly.
+
+dm = ~/debug/meta
+sess = ~/debug/session
+rpc = ~/lsp/jsonrpc
+
+private DapServer = fun R: Region -> Type.
+    newtype struct {
+        .seq: I64 = 1
+        .has_session: Bool = false
+        .session: sess/DebugSession R = (sess/DebugSession R).empty
+        .stop_on_entry: Bool = false
+        .pending_launch: Bool = false
+        .done: Bool = false
+    } with
+        init = Self{}
+
+        deinit = fun self: ptr $Rs Self -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /host/Interop].
+                when self.has_session.
+                    self.session.deinit ()
+                    self.has_session <- false
+
+        private nextSeq = fun self: ptr $Rs Self -> I64 with [/mem/ReadWrite Rs].
+            s : I64 = self.seq
+            self.seq <- s + 1
+            s
+
+        private sendRaw = fun payload: ptr $Rp slice U8 -> () with [/mem/Read Rp, /io/Out 'Lsp].
+            rpc/writeMessage payload
+
+        private sendResponse = fun
+            self: ptr $Rs Self
+            req_seq: I64
+            cmd: ptr $Rc slice U8
+            success: Bool
+            body_json: opt ptr $Rb slice U8
+            err_msg: opt ptr $Re slice U8
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rc
+            /mem/Read Rb
+            /mem/Read Re
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            out = local (/mem/ArrayList R U8).empty
+            defer out.deinit ()
+            s = self.nextSeq ()
+            /io/withArrayListOut 'Dap @out. fun ().
+                /io/write 'Dap "{\"seq\":"
+                /json/writeInt 'Dap s
+                /io/write 'Dap ",\"type\":\"response\",\"request_seq\":"
+                /json/writeInt 'Dap req_seq
+                /io/write 'Dap ",\"success\":"
+                if success. /io/write 'Dap "true" else /io/write 'Dap "false"
+                /io/write 'Dap ",\"command\":"
+                /json/writeString 'Dap cmd
+                when err_msg is val em.
+                    /io/write 'Dap ",\"message\":"
+                    /json/writeString 'Dap em
+                when body_json is val bj.
+                    /io/write 'Dap ",\"body\":"
+                    /io/write 'Dap bj
+                /io/writeByte 'Dap '}'
+            sendRaw (out.slice ())
+
+        private sendEvent = fun
+            self: ptr $Rs Self
+            ev_name: ptr $Rn slice U8
+            body_json: opt ptr $Rb slice U8
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/Read Rb
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            out = local (/mem/ArrayList R U8).empty
+            defer out.deinit ()
+            s = self.nextSeq ()
+            /io/withArrayListOut 'Dap @out. fun ().
+                /io/write 'Dap "{\"seq\":"
+                /json/writeInt 'Dap s
+                /io/write 'Dap ",\"type\":\"event\",\"event\":"
+                /json/writeString 'Dap ev_name
+                when body_json is val bj.
+                    /io/write 'Dap ",\"body\":"
+                    /io/write 'Dap bj
+                /io/writeByte 'Dap '}'
+            sendRaw (out.slice ())
+
+        private emitStopEvents = fun self: ptr $Rs Self, ev: sess/StopEvent -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /io/Out 'Lsp, /ctrl/Err].
+                body = local (/mem/ArrayList R U8).empty
+                defer body.deinit ()
+                match ev.reason.
+                    .breakpoint => do
+                        /io/withArrayListOut 'Dap @body. fun ().
+                            /io/write 'Dap "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true}"
+                        self.sendEvent "stopped" (body.slice ())
+                    .step => do
+                        /io/withArrayListOut 'Dap @body. fun ().
+                            /io/write 'Dap "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}"
+                        self.sendEvent "stopped" (body.slice ())
+                    .signal => do
+                        /io/withArrayListOut 'Dap @body. fun ().
+                            /io/write 'Dap "{\"reason\":\"exception\",\"description\":"
+                            /json/writeString 'Dap (sess/signalName ev.code)
+                            /io/write 'Dap ",\"threadId\":1,\"allThreadsStopped\":true}"
+                        self.sendEvent "stopped" (body.slice ())
+                    .exited => do
+                        /io/withArrayListOut 'Dap @body. fun ().
+                            /io/write 'Dap "{\"exitCode\":"
+                            /json/writeInt 'Dap (I64 ev.code)
+                            /io/writeByte 'Dap '}'
+                        self.sendEvent "exited" (body.slice ())
+                        no_b : opt ptr 'Constant slice U8 = null
+                        self.sendEvent "terminated" no_b
+                    .killed => do
+                        no_b : opt ptr 'Constant slice U8 = null
+                        self.sendEvent "terminated" no_b
+                    _ => ()
+
+        private handleLaunch = fun
+            self: ptr $Rs Self
+            req_seq: I64
+            doc: ptr $Rd (/json/Document $Rdoc)
+            args_opt: opt /json/NodeId
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/Read Rdoc
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /host/Interop
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            no_b : opt ptr 'Constant slice U8 = null
+            args_id = args_opt orelse do
+                self.sendResponse req_seq "launch" false no_b "missing launch arguments"
+                return ()
+            prog_node = doc.getField args_id "program" orelse do
+                self.sendResponse req_seq "launch" false no_b "missing `program` field in launch arguments"
+                return ()
+            prog_path = doc.asStr prog_node
+            when self.has_session.
+                self.session.deinit ()
+                self.has_session <- false
+            s_opt = (sess/DebugSession R).load prog_path false
+            s_v = s_opt orelse do
+                self.sendResponse req_seq "launch" false no_b "failed to load ELF executable (build with `tess build --mode=debug` first)"
+                return ()
+            self.session <- s_v
+            self.has_session <- true
+
+            ;; Optional `args` string array
+            when doc.getField args_id "args" is val an, doc.kind an == .array.
+                n_a = doc.arrayLen an
+                ai = local USize 0
+                while ai < n_a.
+                    elem = doc.arrayGet an ai
+                    when doc.kind elem == .string.
+                        al = local (/mem/ArrayList R U8).empty
+                        al.appendSlice (doc.asStr elem)
+                        self.session.run_args.append al
+                    ai <- ai + 1
+
+            self.stop_on_entry <- false
+            when doc.getField args_id "stopOnEntry" is val soe, doc.kind soe == .bool.
+                self.stop_on_entry <- doc.asBool soe
+            self.pending_launch <- true
+            no_e : opt ptr 'Constant slice U8 = null
+            self.sendResponse req_seq "launch" true no_b no_e
+
+        private handleSetBreakpoints = fun
+            self: ptr $Rs Self
+            req_seq: I64
+            doc: ptr $Rd (/json/Document $Rdoc)
+            args_opt: opt /json/NodeId
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/Read Rdoc
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /host/Interop
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            no_e : opt ptr 'Constant slice U8 = null
+            when not self.has_session or args_opt == null.
+                self.sendResponse req_seq "setBreakpoints" true "{\"breakpoints\":[]}" no_e
+                return ()
+            args_id = args_opt orelse unreachable
+            src_path = local (ptr Rdoc slice U8) (/mem/emptySlice Rdoc U8)
+            when doc.getField args_id "source" is val sn, doc.kind sn == .object.
+                when doc.getField sn "path" is val pn, doc.kind pn == .string.
+                    src_path <- doc.asStr pn
+            self.session.clearNonTempBreakpoints ()
+
+            body = local (/mem/ArrayList R U8).empty
+            defer body.deinit ()
+            /io/withArrayListOut 'Dap @body. fun ().
+                /io/write 'Dap "{\"breakpoints\":["
+                when doc.getField args_id "breakpoints" is val bns, doc.kind bns == .array.
+                    nb = doc.arrayLen bns
+                    bi = local USize 0
+                    while bi < nb.
+                        when bi > 0. /io/writeByte 'Dap ','
+                        bn = doc.arrayGet bns bi
+                        ln = local U32 0
+                        when doc.getField bn "line" is val lnode, doc.kind lnode == .int.
+                            ln <- /instr/castWrap U32 (doc.asI64 lnode)
+                        if ln > 0, self.session.meta.findLineAddr src_path ln is val va.
+                            bid = self.session.addBreakpoint va false
+                            res_ln = if
+                                self.session.meta.symbolizePc va is val loc
+                                loc.line > 0
+                            .
+                                loc.line else ln
+                            /io/write 'Dap "{\"id\":"
+                            /json/writeInt 'Dap (I64 bid)
+                            /io/write 'Dap ",\"verified\":true,\"line\":"
+                            /json/writeInt 'Dap (I64 res_ln)
+                            /io/writeByte 'Dap '}'
+                        else
+                            /io/write 'Dap "{\"verified\":false,\"line\":"
+                            /json/writeInt 'Dap (I64 ln)
+                            /io/writeByte 'Dap '}'
+                        bi <- bi + 1
+                /io/write 'Dap "]}"
+            self.sendResponse req_seq "setBreakpoints" true (body.slice ()) no_e
+
+        private handleSetFunctionBreakpoints = fun
+            self: ptr $Rs Self
+            req_seq: I64
+            doc: ptr $Rd (/json/Document $Rdoc)
+            args_opt: opt /json/NodeId
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/Read Rdoc
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /host/Interop
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            no_e : opt ptr 'Constant slice U8 = null
+            when not self.has_session or args_opt == null.
+                self.sendResponse req_seq "setFunctionBreakpoints" true "{\"breakpoints\":[]}" no_e
+                return ()
+            args_id = args_opt orelse unreachable
+            body = local (/mem/ArrayList R U8).empty
+            defer body.deinit ()
+            /io/withArrayListOut 'Dap @body. fun ().
+                /io/write 'Dap "{\"breakpoints\":["
+                when doc.getField args_id "breakpoints" is val bns, doc.kind bns == .array.
+                    nb = doc.arrayLen bns
+                    bi = local USize 0
+                    while bi < nb.
+                        when bi > 0. /io/writeByte 'Dap ','
+                        bn = doc.arrayGet bns bi
+                        if
+                            doc.getField bn "name" is val nnode
+                            doc.kind nnode == .string
+                            self.session.resolveSpec (doc.asStr nnode) is val va
+                        .
+                            bid = self.session.addBreakpoint va false
+                            /io/write 'Dap "{\"id\":"
+                            /json/writeInt 'Dap (I64 bid)
+                            /io/write 'Dap ",\"verified\":true}"
+                        else
+                            /io/write 'Dap "{\"verified\":false}"
+                        bi <- bi + 1
+                /io/write 'Dap "]}"
+            self.sendResponse req_seq "setFunctionBreakpoints" true (body.slice ()) no_e
+
+        private handleThreads = fun self: ptr $Rs Self, req_seq: I64 -> ()
+            with [
+                /mem/ReadWrite Rs
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /host/Interop
+                /io/Out 'Lsp
+                /ctrl/Err
+            ].
+                body = local (/mem/ArrayList R U8).empty
+                defer body.deinit ()
+                conts = local (/mem/ArrayList R sess/ContInfo).empty
+                defer conts.deinit ()
+                when self.has_session and self.session.isLive ().
+                    self.session.listContinuations @conts
+                csl = conts.slice ()
+                /io/withArrayListOut 'Dap @body. fun ().
+                    /io/write 'Dap "{\"threads\":[{\"id\":1,\"name\":\"main\"}"
+                    ci = local USize 0
+                    while ci < csl.len.
+                        c = csl[ci]
+                        /io/write 'Dap ",{\"id\":"
+                        /json/writeInt 'Dap (/instr/castWrap I64 (1000 + c.id))
+                        /io/write 'Dap ",\"name\":\"cont #"
+                        /io/writeUInt 'Dap c.id
+                        /io/write 'Dap " ("
+                        /io/write 'Dap (sess/contStateName c.state)
+                        /io/write 'Dap ")\"}"
+                        ci <- ci + 1
+                    /io/write 'Dap "]}"
+                no_e : opt ptr 'Constant slice U8 = null
+                self.sendResponse req_seq "threads" true (body.slice ()) no_e
+
+        private handleStackTrace = fun
+            self: ptr $Rs Self
+            req_seq: I64
+            doc: ptr $Rd (/json/Document $Rdoc)
+            args_opt: opt /json/NodeId
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/Read Rdoc
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /host/Interop
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            no_e : opt ptr 'Constant slice U8 = null
+            when not self.has_session or not self.session.isLive ().
+                self.sendResponse req_seq "stackTrace" true "{\"stackFrames\":[],\"totalFrames\":0}" no_e
+                return ()
+            tid = local I64 1
+            when args_opt is val aid, doc.getField aid "threadId" is val tn, doc.kind tn == .int.
+                tid <- doc.asI64 tn
+
+            frames = local (/mem/ArrayList R sess/StackFrame).empty
+            defer frames.deinit ()
+            if tid > 1000.
+                _ = self.session.unwindContinuation (/instr/castWrap U64 (tid - 1000)) @frames
+            else
+                self.session.unwindCurrent @frames
+
+            fsl = frames.slice ()
+            tfs = self.session.meta.trace_funcs.slice ()
+            foffs = self.session.meta.trace_file_offs.slice ()
+            body = local (/mem/ArrayList R U8).empty
+            defer body.deinit ()
+            /io/withArrayListOut 'Dap @body. fun ().
+                /io/write 'Dap "{\"stackFrames\":["
+                i = local USize 0
+                while i < fsl.len.
+                    when i > 0. /io/writeByte 'Dap ','
+                    fr = fsl[i]
+                    fid = (tid * 1000) + /instr/castWrap I64 i
+                    /io/write 'Dap "{\"id\":"
+                    /json/writeInt 'Dap fid
+                    /io/write 'Dap ",\"name\":"
+                    if fr.func_idx is val fidx, fidx < tfs.len.
+                        /json/writeString 'Dap (self.session.meta.traceStr tfs[fidx].name_off)
+                        when USize tfs[fidx].file_idx < foffs.len.
+                            fpath = self.session.meta.traceStr foffs[USize tfs[fidx].file_idx]
+                            /io/write 'Dap ",\"source\":{\"path\":"
+                            /json/writeString 'Dap fpath
+                            /io/writeByte 'Dap '}'
+                    else
+                        /json/writeString 'Dap "<unknown>"
+                    /io/write 'Dap ",\"line\":"
+                    /json/writeInt 'Dap (I64 fr.line)
+                    /io/write 'Dap ",\"column\":"
+                    /json/writeInt 'Dap (I64 (if fr.col > 0. fr.col else U32 1))
+                    /io/write 'Dap ",\"instructionPointerReference\":\"0x"
+                    hbuf = local [U8 0] ** 16
+                    hs = /str/formatHex hbuf[0 ..< 16] fr.pc catch unreachable
+                    /io/write 'Dap hs
+                    /io/write 'Dap "\"}"
+                    i <- i + 1
+                /io/write 'Dap "],\"totalFrames\":"
+                /json/writeInt 'Dap (/instr/castWrap I64 fsl.len)
+                /io/writeByte 'Dap '}'
+            self.sendResponse req_seq "stackTrace" true (body.slice ()) no_e
+
+        private handleScopes = fun
+            self: ptr $Rs Self
+            req_seq: I64
+            doc: ptr $Rd (/json/Document $Rdoc)
+            args_opt: opt /json/NodeId
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/Read Rdoc
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            fid = local I64 1000
+            when args_opt is val aid, doc.getField aid "frameId" is val fn, doc.kind fn == .int.
+                fid <- doc.asI64 fn
+            ;; Encode `variablesReference = fid * 10 + scope_kind` (1=Locals, 2=Effects, 3=Regions, 4=Registers).
+            body = local (/mem/ArrayList R U8).empty
+            defer body.deinit ()
+            /io/withArrayListOut 'Dap @body. fun ().
+                /io/write 'Dap "{\"scopes\":["
+                /io/write 'Dap "{\"name\":\"Locals\",\"variablesReference\":"
+                /json/writeInt 'Dap (fid * 10 + 1)
+                /io/write 'Dap ",\"expensive\":false},"
+                /io/write 'Dap "{\"name\":\"Effect Handlers\",\"variablesReference\":"
+                /json/writeInt 'Dap (fid * 10 + 2)
+                /io/write 'Dap ",\"expensive\":false},"
+                /io/write 'Dap "{\"name\":\"Capability Regions\",\"variablesReference\":"
+                /json/writeInt 'Dap (fid * 10 + 3)
+                /io/write 'Dap ",\"expensive\":false},"
+                /io/write 'Dap "{\"name\":\"Registers\",\"variablesReference\":"
+                /json/writeInt 'Dap (fid * 10 + 4)
+                /io/write 'Dap ",\"expensive\":false}]}"
+            no_e : opt ptr 'Constant slice U8 = null
+            self.sendResponse req_seq "scopes" true (body.slice ()) no_e
+
+        private handleVariables = fun
+            self: ptr $Rs Self
+            req_seq: I64
+            doc: ptr $Rd (/json/Document $Rdoc)
+            args_opt: opt /json/NodeId
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/Read Rdoc
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /host/Interop
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            no_e : opt ptr 'Constant slice U8 = null
+            when not self.has_session or not self.session.isLive ().
+                self.sendResponse req_seq "variables" true "{\"variables\":[]}" no_e
+                return ()
+            vref = local I64 0
+            when
+                args_opt is val aid
+                doc.getField aid "variablesReference" is val vn
+                doc.kind vn == .int
+            .
+                vref <- doc.asI64 vn
+            scope_kind = vref % 10
+            fid = vref / 10
+            tid = fid / 1000
+            fidx_num = /instr/castWrap USize (if fid % 1000 >= 0. fid % 1000 else 0)
+
+            frames = local (/mem/ArrayList R sess/StackFrame).empty
+            defer frames.deinit ()
+            if tid > 1000.
+                _ = self.session.unwindContinuation (/instr/castWrap U64 (tid - 1000)) @frames
+            else
+                self.session.unwindCurrent @frames
+            fsl = frames.slice ()
+
+            body = local (/mem/ArrayList R U8).empty
+            defer body.deinit ()
+            /io/withArrayListOut 'Dap @body. fun ().
+                /io/write 'Dap "{\"variables\":["
+                if scope_kind == 1 and fidx_num < fsl.len.
+                    vs = local (/mem/ArrayList R sess/VarValue).empty
+                    defer vs.deinit ()
+                    self.session.readFrameVars fsl[fidx_num] @vs
+                    vsl = vs.slice ()
+                    vi = local USize 0
+                    while vi < vsl.len.
+                        when vi > 0. /io/writeByte 'Dap ','
+                        v = vsl[vi]
+                        /io/write 'Dap "{\"name\":"
+                        /json/writeString 'Dap (self.session.meta.dbgStr v.name_off)
+                        /io/write 'Dap ",\"type\":"
+                        /json/writeString 'Dap (sess/ssaTypeName v.ssa_ty)
+                        /io/write 'Dap ",\"value\":\""
+                        if not v.available.
+                            /io/write 'Dap "<unavailable>"
+                        else if v.ssa_ty == 1 or v.ssa_ty == 2 or v.ssa_ty == 3.
+                            /io/writeInt 'Dap (I64 (/instr/castWrap I32 v.raw_u64))
+                        else if v.ssa_ty == 5.
+                            /io/writeF64 'Dap (F64 (/refl/bitCast F32 (/instr/castWrap U32 v.raw_u64)))
+                        else if v.ssa_ty == 6.
+                            /io/writeF64 'Dap (/refl/bitCast F64 v.raw_u64)
+                        else if v.ssa_ty == 7.
+                            /io/write 'Dap "0x"
+                            hbuf = local [U8 0] ** 16
+                            hs = /str/formatHex hbuf[0 ..< 16] v.raw_u64 catch unreachable
+                            /io/write 'Dap hs
+                        else
+                            /io/writeInt 'Dap (/refl/bitCast I64 v.raw_u64)
+                        /io/write 'Dap "\",\"variablesReference\":0}"
+                        vi <- vi + 1
+                else if scope_kind == 2.
+                    evs = local (/mem/ArrayList R sess/EffectHandlerInfo).empty
+                    defer evs.deinit ()
+                    notes = local (/mem/ArrayList R sess/FrameNoteHit).empty
+                    defer notes.deinit ()
+                    self.session.collectEffectHandlers fsl @evs @notes
+                    nsl = notes.slice ()
+                    esl = evs.slice ()
+                    wrote = local false
+                    ni = local USize 0
+                    while ni < nsl.len.
+                        when wrote. /io/writeByte 'Dap ','
+                        wrote <- true
+                        /io/write 'Dap "{\"name\":"
+                        /json/writeString 'Dap (dm/frameNoteKindName nsl[ni].kind)
+                        /io/write 'Dap ",\"value\":"
+                        if self.session.meta.effTagName (/instr/castWrap U32 nsl[ni].tag) is val tn.
+                            /json/writeString 'Dap tn
+                        else
+                            /io/write 'Dap "\"frame #"
+                            /io/writeUInt 'Dap (U64 nsl[ni].frame_idx)
+                            /io/writeByte 'Dap '"'
+                        /io/write 'Dap ",\"variablesReference\":0}"
+                        ni <- ni + 1
+                    ei = local USize 0
+                    while ei < esl.len.
+                        when wrote. /io/writeByte 'Dap ','
+                        wrote <- true
+                        /io/write 'Dap "{\"name\":"
+                        /json/writeString 'Dap (self.session.meta.dbgStr esl[ei].effect_name_off)
+                        /io/write 'Dap ",\"value\":\"0x"
+                        hbuf = local [U8 0] ** 16
+                        hs = /str/formatHex hbuf[0 ..< 16] esl[ei].head_ptr catch unreachable
+                        /io/write 'Dap hs
+                        /io/write 'Dap "\",\"variablesReference\":0}"
+                        ei <- ei + 1
+                else if scope_kind == 3 and fidx_num < fsl.len, fsl[fidx_num].func_idx is val func_i.
+                    dfs = self.session.meta.dbg_funcs.slice ()
+                    caps = self.session.meta.dbg_caps.slice ()
+                    when func_i < dfs.len.
+                        df = dfs[func_i]
+                        cs = USize df.caps_start
+                        ce = cs + USize df.caps_len
+                        ci = local cs
+                        while ci < ce and ci < caps.len.
+                            when ci > cs. /io/writeByte 'Dap ','
+                            /io/write 'Dap "{\"name\":"
+                            /json/writeString 'Dap (self.session.meta.dbgStr caps[ci].name_off)
+                            /io/write 'Dap ",\"value\":\""
+                            m = caps[ci].access_mask
+                            w = local false
+                            when m band 1 != 0.
+                                /io/write 'Dap "Read"
+                                w <- true
+                            when m band 2 != 0.
+                                when w. /io/writeByte 'Dap '+'
+                                /io/write 'Dap "Write"
+                                w <- true
+                            when m band 4 != 0.
+                                when w. /io/writeByte 'Dap '+'
+                                /io/write 'Dap "Alloc"
+                            /io/write 'Dap "\",\"variablesReference\":0}"
+                            ci <- ci + 1
+                else when scope_kind == 4 and self.session.regs_valid.
+                    rcnt = if self.session.bin.arch == .aarch64. USize 34 else USize 18
+                    ri = local USize 0
+                    while ri < rcnt.
+                        when ri > 0. /io/writeByte 'Dap ','
+                        /io/write 'Dap "{\"name\":"
+                        /json/writeString 'Dap (sess/regNameForArch self.session.bin.arch ri)
+                        /io/write 'Dap ",\"value\":\"0x"
+                        hbuf = local [U8 0] ** 16
+                        hs = /str/formatHex hbuf[0 ..< 16] self.session.regs[ri] catch unreachable
+                        /io/write 'Dap hs
+                        /io/write 'Dap "\",\"variablesReference\":0}"
+                        ri <- ri + 1
+                /io/write 'Dap "]}"
+            self.sendResponse req_seq "variables" true (body.slice ()) no_e
+
+        private handleDisassemble = fun
+            self: ptr $Rs Self
+            req_seq: I64
+            doc: ptr $Rd (/json/Document $Rdoc)
+            args_opt: opt /json/NodeId
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/Read Rdoc
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /host/Interop
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            no_e : opt ptr 'Constant slice U8 = null
+            when not self.has_session or args_opt == null.
+                self.sendResponse req_seq "disassemble" true "{\"instructions\":[]}" no_e
+                return ()
+            aid = args_opt orelse unreachable
+            addr = local self.session.currentPc ()
+            cnt = local USize 16
+            when doc.getField aid "memoryReference" is val mr, doc.kind mr == .string.
+                ms = doc.asStr mr
+                when ms.len > 2 and ms[0] == '0' and (ms[1] == 'x' or ms[1] == 'X').
+                    parsed_a : opt U64 = (/str/parseHexU64 ms[2 ..< ms.len]) catch null
+                    when parsed_a is val v.
+                        addr <- v
+            when doc.getField aid "instructionCount" is val ic, doc.kind ic == .int.
+                v = doc.asI64 ic
+                when v > 0 and v <= 256. cnt <- /instr/castWrap USize v
+
+            lines = local (/mem/ArrayList R sess/DisasmLine).empty
+            defer lines.deinit ()
+            self.session.disassembleAt addr cnt @lines
+            ls = lines.slice ()
+            body = local (/mem/ArrayList R U8).empty
+            defer body.deinit ()
+            /io/withArrayListOut 'Dap @body. fun ().
+                /io/write 'Dap "{\"instructions\":["
+                i = local USize 0
+                while i < ls.len.
+                    when i > 0. /io/writeByte 'Dap ','
+                    dl = ls[i]
+                    /io/write 'Dap "{\"address\":\"0x"
+                    hbuf = local [U8 0] ** 16
+                    hs = /str/formatHex hbuf[0 ..< 16] dl.addr catch unreachable
+                    /io/write 'Dap hs
+                    /io/write 'Dap "\",\"instruction\":"
+                    /json/writeString 'Dap dl.text[0 ..< USize dl.text_len]
+                    when dl.line > 0.
+                        /io/write 'Dap ",\"line\":"
+                        /json/writeInt 'Dap (I64 dl.line)
+                    /io/writeByte 'Dap '}'
+                    i <- i + 1
+                /io/write 'Dap "]}"
+            self.sendResponse req_seq "disassemble" true (body.slice ()) no_e
+
+        private handleEvaluate = fun
+            self: ptr $Rs Self
+            req_seq: I64
+            doc: ptr $Rd (/json/Document $Rdoc)
+            args_opt: opt /json/NodeId
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/Read Rdoc
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /host/Interop
+            /io/Out 'Lsp
+            /ctrl/Err
+        ].
+            no_b : opt ptr 'Constant slice U8 = null
+            no_e : opt ptr 'Constant slice U8 = null
+            when not self.has_session or not self.session.isLive () or args_opt == null.
+                self.sendResponse req_seq "evaluate" false no_b "no active target"
+                return ()
+            aid = args_opt orelse unreachable
+            expr_node = doc.getField aid "expression" orelse do
+                self.sendResponse req_seq "evaluate" false no_b "missing expression"
+                return ()
+            expr = doc.asStr expr_node
+            frames = local (/mem/ArrayList R sess/StackFrame).empty
+            defer frames.deinit ()
+            self.session.unwindCurrent @frames
+            fsl = frames.slice ()
+            when fsl.len > 0.
+                vs = local (/mem/ArrayList R sess/VarValue).empty
+                defer vs.deinit ()
+                self.session.readFrameVars fsl[0] @vs
+                vsl = vs.slice ()
+                vi = local USize 0
+                while vi < vsl.len.
+                    when /str/eql (self.session.meta.dbgStr vsl[vi].name_off) expr.
+                        body = local (/mem/ArrayList R U8).empty
+                        defer body.deinit ()
+                        /io/withArrayListOut 'Dap @body. fun ().
+                            /io/write 'Dap "{\"result\":\""
+                            if not vsl[vi].available. /io/write 'Dap "<unavailable>"
+                            else if vsl[vi].ssa_ty == 1 or vsl[vi].ssa_ty == 2 or vsl[vi].ssa_ty == 3. /io/writeInt 'Dap (I64 (/instr/castWrap I32 vsl[vi].raw_u64))
+                            else /io/writeInt 'Dap (/refl/bitCast I64 vsl[vi].raw_u64)
+                            /io/write 'Dap "\",\"variablesReference\":0}"
+                        self.sendResponse req_seq "evaluate" true (body.slice ()) no_e
+                        return ()
+                    vi <- vi + 1
+            self.sendResponse req_seq "evaluate" false no_b "symbol not found in current frame"
+
+        private handleMessage = fun self: ptr $Rs Self, raw: ptr $Rm slice U8 -> ()
+            with [
+                /mem/ReadWrite Rs
+                /mem/Read Rm
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /host/Interop
+                /io/Out 'Lsp
+                /ctrl/Err
+            ].
+                jdoc_opt : opt (/json/Document R) = (/json/parse R raw) catch null
+                jdoc = local jdoc_opt orelse return ()
+                defer jdoc.deinit ()
+                root = jdoc.root ()
+                when jdoc.kind root != .object. return ()
+                seq_node = jdoc.getField root "seq" orelse return ()
+                req_seq = jdoc.asI64 seq_node
+                cmd_node = jdoc.getField root "command" orelse return ()
+                cmd = jdoc.asStr cmd_node
+                args_opt = jdoc.getField root "arguments"
+                no_b : opt ptr 'Constant slice U8 = null
+                no_e : opt ptr 'Constant slice U8 = null
+
+                if /str/eql cmd "initialize".
+                    caps = "{\"supportsConfigurationDoneRequest\":true,\"supportsFunctionBreakpoints\":true,\"supportsDisassembleRequest\":true,\"supportsTerminateRequest\":true,\"supportsEvaluateForHovers\":true}"
+                    self.sendResponse req_seq cmd true caps no_e
+                    self.sendEvent "initialized" no_b
+                else if /str/eql cmd "launch".
+                    self.handleLaunch req_seq @jdoc args_opt
+                else if /str/eql cmd "setBreakpoints".
+                    self.handleSetBreakpoints req_seq @jdoc args_opt
+                else if /str/eql cmd "setFunctionBreakpoints".
+                    self.handleSetFunctionBreakpoints req_seq @jdoc args_opt
+                else if /str/eql cmd "setExceptionBreakpoints".
+                    self.sendResponse req_seq cmd true "{\"breakpoints\":[]}" no_e
+                else if /str/eql cmd "configurationDone".
+                    self.sendResponse req_seq cmd true no_b no_e
+                    when self.pending_launch and self.has_session.
+                        self.pending_launch <- false
+                        ev = self.session.launch self.stop_on_entry
+                        self.emitStopEvents ev
+                else if /str/eql cmd "threads".
+                    self.handleThreads req_seq
+                else if /str/eql cmd "stackTrace".
+                    self.handleStackTrace req_seq @jdoc args_opt
+                else if /str/eql cmd "scopes".
+                    self.handleScopes req_seq @jdoc args_opt
+                else if /str/eql cmd "variables".
+                    self.handleVariables req_seq @jdoc args_opt
+                else if /str/eql cmd "disassemble".
+                    self.handleDisassemble req_seq @jdoc args_opt
+                else if /str/eql cmd "evaluate".
+                    self.handleEvaluate req_seq @jdoc args_opt
+                else if /str/eql cmd "continue".
+                    self.sendResponse req_seq cmd true "{\"allThreadsContinued\":true}" no_e
+                    when self.has_session.
+                        ev = self.session.continueRun ()
+                        self.emitStopEvents ev
+                else if /str/eql cmd "next".
+                    self.sendResponse req_seq cmd true no_b no_e
+                    when self.has_session.
+                        ev = self.session.stepLine true
+                        self.emitStopEvents ev
+                else if /str/eql cmd "stepIn".
+                    self.sendResponse req_seq cmd true no_b no_e
+                    when self.has_session.
+                        ev = self.session.stepLine false
+                        self.emitStopEvents ev
+                else if /str/eql cmd "stepOut".
+                    self.sendResponse req_seq cmd true no_b no_e
+                    when self.has_session.
+                        ev = self.session.stepFinish ()
+                        self.emitStopEvents ev
+                else if /str/eql cmd "terminate" or /str/eql cmd "disconnect".
+                    when self.has_session.
+                        self.session.deinit ()
+                        self.has_session <- false
+                    self.sendResponse req_seq cmd true no_b no_e
+                    self.done <- true
+                else
+                    self.sendResponse req_seq cmd false no_b "unsupported DAP command"
+
+;;; Runs the Tess DAP server over stdin/stdout until `disconnect` or EOF.
+public runStdio = fun R: Region -> I32
+    with [/mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /host/Interop, /ctrl/Err].
+        srv = local (DapServer R).init
+        defer srv.deinit ()
+        rbuf = local [U8 0] ** 8192
+        br = local /io/bufReader 'Lsp rbuf[0 ..< 8192]
+        msg = local (/mem/ArrayList R U8).empty
+        defer msg.deinit ()
+        /io/withStdin 'Lsp. fun ().
+            /io/withStdout 'Lsp. fun ().
+                while not srv.done.
+                    st = rpc/readMessage @br @msg
+                    match st.
+                        .ok => srv.handleMessage (msg.slice ())
+                        .eof => break
+                        _ => break
+        I32 0

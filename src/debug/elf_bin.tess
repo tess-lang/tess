@@ -1,0 +1,276 @@
+;;; Pure-Tess ELF64 binary loader for `tess debug` (live Linux ptrace & cross-platform offline inspection).
+;;;
+;;; Parses ELF64 program/section headers, `.symtab`/`.strtab`, `.tess_dbg`, `.tess_trace`
+;;; (by resolving `tess_trace_header` virtual pointers through ELF load segments), and `.text`.
+
+public ElfArch = enum [/attr/backing U8] {
+    .unknown = 0
+    .x86_64 = 1
+    .aarch64 = 2
+}
+
+public ElfSym = struct {
+    .name_off: U32 = 0
+    .addr: U64 = 0
+    .size: U64 = 0
+    .sec_idx: U16 = 0
+    .info: U8 = 0
+}
+
+public ElfSeg = struct {
+    .vaddr: U64 = 0
+    .offset: U64 = 0
+    .filesz: U64 = 0
+    .memsz: U64 = 0
+    .flags: U32 = 0
+}
+
+public ElfSec = struct {
+    .name_off: U32 = 0
+    .sh_type: U32 = 0
+    .addr: U64 = 0
+    .offset: U64 = 0
+    .size: U64 = 0
+    .link: U32 = 0
+}
+
+public rdU16Le = fun bs: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    when off + 2 > bs.len. return 0
+    U16 bs[off] bor (U16 bs[off + 1] bshl 8)
+
+public rdU32Le = fun bs: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    when off + 4 > bs.len. return 0
+    U32 bs[off] bor (U32 bs[off + 1] bshl 8) bor (U32 bs[off + 2] bshl 16) bor (U32 bs[off + 3] bshl 24)
+
+public rdU64Le = fun bs: ptr $R slice U8, off: USize -> U64 with [/mem/Read R].
+    when off + 8 > bs.len. return 0
+    lo = U64 (rdU32Le bs off)
+    hi = U64 (rdU32Le bs (off + 4))
+    lo bor (hi bshl 32)
+
+public cStrAt = fun bs: ptr $R slice U8, off: USize -> ptr R slice U8 with [/mem/Read R].
+    when off >= bs.len. return /mem/emptySlice R U8
+    end = local off
+    while end < bs.len and bs[end] != 0.
+        end <- end + 1
+    bs[off ..< end]
+
+public ElfBinary = fun R: Region -> Type.
+    newtype struct {
+        .bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .arch: ElfArch = .unknown
+        .is_pie: Bool = false
+        .entry_addr: U64 = 0
+        .min_load_vaddr: U64 = 0
+        .segs: /mem/ArrayList R ElfSeg = (/mem/ArrayList R ElfSeg).empty
+        .secs: /mem/ArrayList R ElfSec = (/mem/ArrayList R ElfSec).empty
+        .shstr_off: USize = 0
+        .shstr_len: USize = 0
+        .strtab_off: USize = 0
+        .strtab_len: USize = 0
+        .syms: /mem/ArrayList R ElfSym = (/mem/ArrayList R ElfSym).empty
+        .tess_dbg_off: USize = 0
+        .tess_dbg_len: USize = 0
+        .trace_hdr_vaddr: U64 = 0
+        .dbg_rt_vaddr: U64 = 0
+        .ev_heads_vaddr: U64 = 0
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.bytes.deinit ()
+            self.segs.deinit ()
+            self.secs.deinit ()
+            self.syms.deinit ()
+
+        secName = fun self: ptr $R2 Self, s: ElfSec -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            bs = self.bytes.slice ()
+            when self.shstr_off + self.shstr_len > bs.len. return /mem/emptySlice R U8
+            cStrAt bs[self.shstr_off ..< self.shstr_off + self.shstr_len] (USize s.name_off)
+
+        symName = fun self: ptr $R2 Self, s: ElfSym -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            bs = self.bytes.slice ()
+            when self.strtab_off + self.strtab_len > bs.len. return /mem/emptySlice R U8
+            cStrAt bs[self.strtab_off ..< self.strtab_off + self.strtab_len] (USize s.name_off)
+
+        findSymAddr = fun self: ptr $R2 Self, name: ptr $Rn slice U8 -> opt U64
+            with [/mem/Read R2, /mem/Read R, /mem/Read Rn].
+                syms = self.syms.slice ()
+                i = local USize 0
+                while i < syms.len.
+                    when syms[i].addr != 0 and /str/eql (self.symName syms[i]) name.
+                        return syms[i].addr
+                    i <- i + 1
+                null
+
+        ;;; Translates a link-time virtual address into an ELF file byte offset using `PT_LOAD` segments.
+        vaddrToFileOff = fun self: ptr $R2 Self, vaddr: U64 -> opt USize with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            segs = self.segs.slice ()
+            i = local USize 0
+            while i < segs.len.
+                sg = segs[i]
+                when vaddr >= sg.vaddr and vaddr - sg.vaddr < sg.filesz.
+                    return /instr/castWrap USize (sg.offset + (vaddr - sg.vaddr))
+                i <- i + 1
+            null
+
+        readVirtSlice = fun self: ptr $R2 Self, vaddr: U64, len: USize -> opt (ptr R slice U8)
+            with [/mem/Read R2, /mem/Read R].
+                foff = self.vaddrToFileOff vaddr orelse return null
+                bs = self.bytes.slice ()
+                when foff + len > bs.len. return null
+                bs[foff ..< foff + len]
+
+        tessDbgSlice = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2, /mem/Read R].
+            bs = self.bytes.slice ()
+            when self.tess_dbg_len == 0 or self.tess_dbg_off + self.tess_dbg_len > bs.len.
+                return /mem/emptySlice R U8
+            bs[self.tess_dbg_off ..< self.tess_dbg_off + self.tess_dbg_len]
+
+        parse = fun raw: ptr $Rb slice U8 -> opt Self
+            with [/mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when raw.len < 64. return null
+                when raw[0] != 0x7F or raw[1] != U8 'E' or raw[2] != U8 'L' or raw[3] != U8 'F'. return null
+                when raw[4] != 2 or raw[5] != 1. return null
+
+                bin = local Self{}
+                unwind defer bin.deinit ()
+                bin.bytes.appendSlice raw
+                bs = bin.bytes.slice ()
+
+                e_type = rdU16Le bs 16
+                e_machine = rdU16Le bs 18
+                bin.is_pie <- e_type == 3
+                bin.arch <- if e_machine == 62. .x86_64
+                    else if e_machine == 183. .aarch64
+                    else .unknown
+                bin.entry_addr <- rdU64Le bs 24
+
+                e_phoff = /instr/castWrap USize (rdU64Le bs 32)
+                e_shoff = /instr/castWrap USize (rdU64Le bs 40)
+                e_phentsize = USize (rdU16Le bs 54)
+                e_phnum = USize (rdU16Le bs 56)
+                e_shentsize = USize (rdU16Le bs 58)
+                e_shnum = USize (rdU16Le bs 60)
+                e_shstrndx = USize (rdU16Le bs 62)
+
+                ;; Parse `PT_LOAD` program headers (`p_type == 1`).
+                min_v = local U64 0xFFFFFFFFFFFFFFFF
+                pi = local USize 0
+                while pi < e_phnum and e_phentsize >= 56.
+                    po = e_phoff + pi * e_phentsize
+                    when po + 56 <= bs.len.
+                        p_type = rdU32Le bs po
+                        when p_type == 1.
+                            p_flags = rdU32Le bs (po + 4)
+                            p_off = rdU64Le bs (po + 8)
+                            p_vaddr = rdU64Le bs (po + 16)
+                            p_filesz = rdU64Le bs (po + 32)
+                            p_memsz = rdU64Le bs (po + 40)
+                            when p_vaddr < min_v. min_v <- p_vaddr
+                            bin.segs.append ElfSeg{
+                                .vaddr = p_vaddr
+                                .offset = p_off
+                                .filesz = p_filesz
+                                .memsz = p_memsz
+                                .flags = p_flags
+                            }
+                    pi <- pi + 1
+                when min_v != 0xFFFFFFFFFFFFFFFF.
+                    bin.min_load_vaddr <- min_v
+
+                ;; Parse section headers.
+                si = local USize 0
+                while si < e_shnum and e_shentsize >= 64.
+                    so = e_shoff + si * e_shentsize
+                    when so + 64 <= bs.len.
+                        bin.secs.append ElfSec{
+                            .name_off = rdU32Le bs so
+                            .sh_type = rdU32Le bs (so + 4)
+                            .addr = rdU64Le bs (so + 16)
+                            .offset = rdU64Le bs (so + 24)
+                            .size = rdU64Le bs (so + 32)
+                            .link = rdU32Le bs (so + 40)
+                        }
+                    si <- si + 1
+
+                secs = bin.secs.slice ()
+                when e_shstrndx < secs.len.
+                    bin.shstr_off <- /instr/castWrap USize secs[e_shstrndx].offset
+                    bin.shstr_len <- /instr/castWrap USize secs[e_shstrndx].size
+
+                ;; Locate `.tess_dbg`, `.symtab` (`SHT_SYMTAB == 2`), and apply `RELATIVE` relocs in PIE binaries
+                ;; so link-time pointer tables (like `tess_trace_header` and `tess_trace_addrs`) resolve offline.
+                symtab_sec = local (opt USize) null
+                si2 = local USize 0
+                while si2 < secs.len.
+                    nm = bin.secName secs[si2]
+                    if /str/eql nm ".tess_dbg".
+                        bin.tess_dbg_off <- /instr/castWrap USize secs[si2].offset
+                        bin.tess_dbg_len <- /instr/castWrap USize secs[si2].size
+                    else if secs[si2].sh_type == 2.
+                        symtab_sec <- si2
+                    else when bin.is_pie and secs[si2].sh_type == 4.
+                        r_off = /instr/castWrap USize secs[si2].offset
+                        r_cnt = /instr/castWrap USize (secs[si2].size / 24)
+                        ri = local USize 0
+                        while ri < r_cnt.
+                            ro = r_off + ri * 24
+                            when ro + 24 <= bin.bytes.len ().
+                                r_bs = bin.bytes.slice ()
+                                r_vaddr = rdU64Le r_bs ro
+                                r_info = rdU64Le r_bs (ro + 8)
+                                r_type = /instr/castWrap U32 (r_info band 0xFFFFFFFF)
+                                r_addend = rdU64Le r_bs (ro + 16)
+                                ;; R_X86_64_RELATIVE (8) or R_AARCH64_RELATIVE (1027)
+                                when r_type == 8 or r_type == 1027.
+                                    when bin.vaddrToFileOff r_vaddr is val foff.
+                                        when foff + 8 <= bin.bytes.len ().
+                                            bmut = bin.bytes.slice ()
+                                            bi = local USize 0
+                                            while bi < 8.
+                                                bmut[foff + bi] <- /instr/castWrap U8 ((r_addend bshr U64 (bi * 8)) band 0xFF)
+                                                bi <- bi + 1
+                            ri <- ri + 1
+                    si2 <- si2 + 1
+
+                when symtab_sec is val sidx.
+                    st_sec = secs[sidx]
+                    link_idx = USize st_sec.link
+                    when link_idx < secs.len.
+                        bin.strtab_off <- /instr/castWrap USize secs[link_idx].offset
+                        bin.strtab_len <- /instr/castWrap USize secs[link_idx].size
+                    n_syms = /instr/castWrap USize (st_sec.size / 24)
+                    bin.syms.ensureCapacity n_syms
+                    base_off = /instr/castWrap USize st_sec.offset
+                    k = local USize 0
+                    while k < n_syms.
+                        eo = base_off + k * 24
+                        when eo + 24 <= bs.len.
+                            s_entry = ElfSym{
+                                .name_off = rdU32Le bs eo
+                                .info = bs[eo + 4]
+                                .sec_idx = rdU16Le bs (eo + 6)
+                                .addr = rdU64Le bs (eo + 8)
+                                .size = rdU64Le bs (eo + 16)
+                            }
+                            bin.syms.append s_entry
+                            snm = bin.symName s_entry
+                            if /str/eql snm "__tess_dbg_rt".
+                                bin.dbg_rt_vaddr <- s_entry.addr
+                            else if /str/eql snm "tess_trace_header" or /str/endsWith snm "_trace_header".
+                                when bin.trace_hdr_vaddr == 0. bin.trace_hdr_vaddr <- s_entry.addr
+                            else when /str/eql snm "tess_ev_heads" or /str/endsWith snm "_ev_heads".
+                                when bin.ev_heads_vaddr == 0. bin.ev_heads_vaddr <- s_entry.addr
+                        k <- k + 1
+
+                bin

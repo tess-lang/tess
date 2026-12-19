@@ -1,0 +1,1181 @@
+;;; Native Tess-aware debugger session (`tess debug` CLI & DAP engine).
+;;;
+;;; Combines pure-Tess ELF64 / `.tess_trace` / `.tess_dbg` inspection with live Linux `ptrace`
+;;; process control (`x86_64` & `aarch64`), software breakpoints, source-level stepping,
+;;; continuation-aware stack unwinding, effect-handler/capability-region inspection, and
+;;; `/isa/x86_64` + `/isa/aarch64` disassembly.
+
+eb = ~/debug/elf_bin
+dm = ~/debug/meta
+x64 = /isa/x86_64
+a64 = /isa/aarch64
+
+private host_dbg_spawn =
+    external "tess_rt"/"dbg_spawn"
+        fun exe_ptr: ptr $Re buffer U8, exe_len: USize, args_ptr: ptr $Ra buffer U8, args_len: USize -> I64
+        with [/mem/Read Re, /mem/Read Ra, /host/Interop]
+
+private host_dbg_wait =
+    external "tess_rt"/"dbg_wait"
+        fun pid: I64, out_kind: ptr $Rk U32, out_code: ptr $Rc U32 -> I32
+        with [/mem/ReadWrite Rk, /mem/ReadWrite Rc, /host/Interop]
+
+private host_dbg_cont =
+    external "tess_rt"/"dbg_cont"
+        fun pid: I64, sig: I32 -> I32
+        with [/host/Interop]
+
+private host_dbg_step =
+    external "tess_rt"/"dbg_step"
+        fun pid: I64 -> I32
+        with [/host/Interop]
+
+private host_dbg_kill =
+    external "tess_rt"/"dbg_kill"
+        fun pid: I64 -> I32
+        with [/host/Interop]
+
+private host_dbg_get_regs =
+    external "tess_rt"/"dbg_get_regs"
+        fun pid: I64, out_regs: ptr $Rr buffer U64, max_regs: U32 -> I32
+        with [/mem/ReadWrite Rr, /host/Interop]
+
+private host_dbg_set_regs =
+    external "tess_rt"/"dbg_set_regs"
+        fun pid: I64, regs: ptr $Rr buffer U64, count: U32 -> I32
+        with [/mem/Read Rr, /host/Interop]
+
+private host_dbg_read_mem =
+    external "tess_rt"/"dbg_read_mem"
+        fun pid: I64, addr: U64, dst: ptr $Rd buffer U8, len: USize -> I64
+        with [/mem/ReadWrite Rd, /host/Interop]
+
+private host_dbg_write_mem =
+    external "tess_rt"/"dbg_write_mem"
+        fun pid: I64, addr: U64, src: ptr $Rs buffer U8, len: USize -> I64
+        with [/mem/Read Rs, /host/Interop]
+
+private host_dbg_proc_base =
+    external "tess_rt"/"dbg_proc_base"
+        fun pid: I64, out_base: ptr $Rb U64 -> I32
+        with [/mem/ReadWrite Rb, /host/Interop]
+
+public StopReason = enum [/attr/backing U8] {
+    .none = 0
+    .not_started = 1
+    .breakpoint = 2
+    .step = 3
+    .signal = 4
+    .exited = 5
+    .killed = 6
+    .error_stop = 7
+}
+
+public StopEvent = struct {
+    .reason: StopReason = .none
+    .code: U32 = 0
+    .pc: U64 = 0
+    .bp_id: U32 = 0
+}
+
+public Breakpoint = struct {
+    .id: U32 = 0
+    .vaddr: U64 = 0
+    .runtime_addr: U64 = 0
+    .enabled: Bool = true
+    .installed: Bool = false
+    .is_temp: Bool = false
+    .saved: array 4 U8 = [U8 0] ** 4
+    .saved_len: U8 = 0
+}
+
+public StackFrame = struct {
+    .index: USize = 0
+    .pc: U64 = 0
+    .link_pc: U64 = 0
+    .fp: U64 = 0
+    .sp: U64 = 0
+    .func_idx: opt USize = null
+    .line: U32 = 0
+    .col: U32 = 0
+    .is_cont_boundary: Bool = false
+    .cont_id: U64 = 0
+}
+
+public ContInfo = struct {
+    .id: U64 = 0
+    .addr: U64 = 0
+    .state: U32 = 0
+    .outcome: U32 = 0
+    .suspend_tag: U32 = 0
+    .entry_fn: U64 = 0
+    .saved_pc: U64 = 0
+    .saved_fp: U64 = 0
+    .saved_sp: U64 = 0
+    .caller_ctx: U64 = 0
+    .parent_addr: U64 = 0
+    .ev_heads: U64 = 0
+    .ev_count: U64 = 0
+}
+
+public VarValue = struct {
+    .name_off: U32 = 0
+    .ssa_ty: U8 = 0
+    .is_param: Bool = false
+    .available: Bool = false
+    .is_float: Bool = false
+    .raw_u64: U64 = 0
+    .loc_kind: U8 = 0
+    .reg: U8 = 0
+    .fp_off: I32 = 0
+}
+
+public EffectHandlerInfo = struct {
+    .ev_slot: U32 = 0
+    .effect_name_off: U32 = 0
+    .op_name_off: U32 = 0
+    .head_ptr: U64 = 0
+    .handler_fn: U64 = 0
+    .cont_id: U64 = 0
+}
+
+public FrameNoteHit = struct {
+    .frame_idx: USize = 0
+    .func_idx: USize = 0
+    .pc_off: U32 = 0
+    .kind: U8 = 0
+    .tag: U64 = 0
+}
+
+public DisasmLine = struct {
+    .addr: U64 = 0
+    .link_addr: U64 = 0
+    .len: U8 = 0
+    .bytes: array 16 U8 = [U8 0] ** 16
+    .text: array 128 U8 = [U8 0] ** 128
+    .text_len: U8 = 0
+    .line: U32 = 0
+    .has_bp: Bool = false
+    .is_pc: Bool = false
+}
+
+public signalName = fun sig: U32 -> ptr 'Constant slice U8.
+    match sig.
+        2 => "SIGINT"
+        4 => "SIGILL"
+        5 => "SIGTRAP"
+        6 => "SIGABRT"
+        7 => "SIGBUS"
+        8 => "SIGFPE"
+        9 => "SIGKILL"
+        11 => "SIGSEGV"
+        13 => "SIGPIPE"
+        15 => "SIGTERM"
+        _ => "SIG"
+
+public contStateName = fun st: U32 -> ptr 'Constant slice U8.
+    match st.
+        0 => "new"
+        1 => "suspended"
+        2 => "done"
+        _ => "unknown"
+
+public ssaTypeName = fun ty: U8 -> ptr 'Constant slice U8.
+    match ty.
+        0 => "Void"
+        1 => "I8"
+        2 => "I16"
+        3 => "I32"
+        4 => "I64"
+        5 => "F32"
+        6 => "F64"
+        7 => "Ptr"
+        8 => "V128"
+        _ => "Val"
+
+public regNameForArch = fun arch: eb/ElfArch, idx: USize -> ptr 'Constant slice U8.
+    if arch == .aarch64.
+        match idx.
+            0 => "x0"
+            1 => "x1"
+            2 => "x2"
+            3 => "x3"
+            4 => "x4"
+            5 => "x5"
+            6 => "x6"
+            7 => "x7"
+            8 => "x8"
+            9 => "x9"
+            10 => "x10"
+            11 => "x11"
+            12 => "x12"
+            13 => "x13"
+            14 => "x14"
+            15 => "x15"
+            16 => "x16"
+            17 => "x17"
+            18 => "x18"
+            19 => "x19"
+            20 => "x20"
+            21 => "x21"
+            22 => "x22"
+            23 => "x23"
+            24 => "x24"
+            25 => "x25"
+            26 => "x26"
+            27 => "x27"
+            28 => "x28"
+            29 => "fp"
+            30 => "lr"
+            31 => "sp"
+            32 => "pc"
+            33 => "pstate"
+            _ => "reg"
+    else
+        match idx.
+            0 => "rax"
+            1 => "rbx"
+            2 => "rcx"
+            3 => "rdx"
+            4 => "rsi"
+            5 => "rdi"
+            6 => "rbp"
+            7 => "rsp"
+            8 => "r8"
+            9 => "r9"
+            10 => "r10"
+            11 => "r11"
+            12 => "r12"
+            13 => "r13"
+            14 => "r14"
+            15 => "r15"
+            16 => "rip"
+            17 => "rflags"
+            _ => "reg"
+
+private ssaGprToPtraceIdx = fun arch: eb/ElfArch, reg_id: U8 -> opt USize.
+    if arch == .aarch64.
+        if reg_id <= 31. USize reg_id else null
+    else
+        match reg_id.
+            0 => USize 0
+            1 => USize 2
+            2 => USize 3
+            3 => USize 1
+            4 => USize 7
+            5 => USize 6
+            6 => USize 4
+            7 => USize 5
+            _ => if reg_id < 16. USize reg_id else null
+
+private archPcIdx = fun arch: eb/ElfArch -> USize.
+    if arch == .aarch64. 32 else 16
+
+private archFpIdx = fun arch: eb/ElfArch -> USize.
+    if arch == .aarch64. 29 else 6
+
+private archSpIdx = fun arch: eb/ElfArch -> USize.
+    if arch == .aarch64. 31 else 7
+
+private rfindByte = fun s: ptr $R slice U8, b: U8 -> opt USize with [/mem/Read R].
+    i = local s.len
+    while i > 0.
+        i <- i - 1
+        when s[i] == b. return i
+    null
+
+private archRegCount = fun arch: eb/ElfArch -> U32.
+    if arch == .aarch64. 34 else 18
+
+public DebugSession = fun R: Region -> Type.
+    newtype struct {
+        .exe_path: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .run_args: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .bin: eb/ElfBinary R = (eb/ElfBinary R).empty
+        .meta: dm/DebugMetadata R = (dm/DebugMetadata R).empty
+        .offline: Bool = false
+        .pid: I64 = -1
+        .running: Bool = false
+        .stopped: Bool = false
+        .load_bias: U64 = 0
+        .regs: array 34 U64 = [U64 0] ** 34
+        .regs_valid: Bool = false
+        .bps: /mem/ArrayList R Breakpoint = (/mem/ArrayList R Breakpoint).empty
+        .next_bp_id: U32 = 1
+        .at_bp_id: U32 = 0
+        .selected_frame: USize = 0
+        .last_stop: StopEvent = StopEvent{}
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /host/Interop].
+                when self.pid > 0.
+                    _ = host_dbg_kill self.pid
+                    self.pid <- -1
+                self.exe_path.deinit ()
+                rs = self.run_args.slice ()
+                i = local USize 0
+                while i < rs.len.
+                    rs[i].deinit ()
+                    i <- i + 1
+                self.run_args.deinit ()
+                self.bin.deinit ()
+                self.meta.deinit ()
+                self.bps.deinit ()
+
+        ;;; Loads an ELF64 executable from disk and parses `.tess_trace` + `.tess_dbg`.
+        load = fun exe_path: ptr $Rp slice U8, offline: Bool -> opt Self
+            with [
+                /mem/Read Rp
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /host/Interop
+                /ctrl/Err
+            ].
+                raw = (/fs/readFile R exe_path) catch return null
+                defer /mem/free raw
+                bin_opt = (eb/ElfBinary R).parse raw
+                bin_v = bin_opt orelse return null
+                s = local Self{ .offline = offline }
+                unwind defer s.deinit ()
+                s.exe_path.appendSlice exe_path
+                s.bin <- bin_v
+                s.meta <- (dm/DebugMetadata R).loadFromElf @s.bin
+                s
+
+        setRunArgs = fun self: ptr $R2 Self, args: ptr $Ra slice (ptr 'Constant slice U8) -> ()
+            with [/mem/ReadWrite R2, /mem/Read Ra, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                old = self.run_args.slice ()
+                k = local USize 0
+                while k < old.len.
+                    old[k].deinit ()
+                    k <- k + 1
+                self.run_args.clear ()
+                i = local USize 0
+                while i < args.len.
+                    al = local (/mem/ArrayList R U8).empty
+                    al.appendSlice args[i]
+                    self.run_args.append al
+                    i <- i + 1
+
+        isLive = fun self: ptr $R2 Self -> Bool with [/mem/Read R2].
+            not self.offline and self.pid > 0 and self.stopped
+
+        toRuntimeAddr = fun self: ptr $R2 Self, link_vaddr: U64 -> U64 with [/mem/Read R2].
+            /instr/addWrap U64 link_vaddr self.load_bias
+
+        toLinkAddr = fun self: ptr $R2 Self, rt_addr: U64 -> U64 with [/mem/Read R2].
+            /instr/subWrap U64 rt_addr self.load_bias
+
+        currentPc = fun self: ptr $R2 Self -> U64 with [/mem/Read R2].
+            when not self.regs_valid. return 0
+            idx = archPcIdx self.bin.arch
+            self.regs[idx]
+
+        currentFp = fun self: ptr $R2 Self -> U64 with [/mem/Read R2].
+            when not self.regs_valid. return 0
+            idx = archFpIdx self.bin.arch
+            self.regs[idx]
+
+        currentSp = fun self: ptr $R2 Self -> U64 with [/mem/Read R2].
+            when not self.regs_valid. return 0
+            idx = archSpIdx self.bin.arch
+            self.regs[idx]
+
+        refreshRegs = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /host/Interop].
+            when self.pid <= 0.
+                self.regs_valid <- false
+                return false
+            n = host_dbg_get_regs self.pid (self.regs[0 ..< 34]).ptr (archRegCount self.bin.arch)
+            self.regs_valid <- n > 0
+            self.regs_valid
+
+        flushRegs = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /host/Interop].
+            when self.pid <= 0 or not self.regs_valid. return false
+            host_dbg_set_regs self.pid (self.regs[0 ..< 34]).ptr (archRegCount self.bin.arch) == 0
+
+        readMem = fun self: ptr $R2 Self, rt_addr: U64, dst: ptr $Rd slice U8 -> USize
+            with [/mem/Read R2, /mem/Read R, /mem/ReadWrite Rd, /host/Interop].
+                when dst.len == 0. return 0
+                if self.pid > 0 and not self.offline.
+                    got = host_dbg_read_mem self.pid rt_addr dst.ptr dst.len
+                    if got <= 0. USize 0 else /instr/castWrap USize got
+                else
+                    laddr = self.toLinkAddr rt_addr
+                    sl = self.bin.readVirtSlice laddr dst.len orelse return 0
+                    i = local USize 0
+                    while i < sl.len.
+                        dst[i] <- sl[i]
+                        i <- i + 1
+                    sl.len
+
+        readU32Mem = fun self: ptr $R2 Self, rt_addr: U64 -> opt U32
+            with [/mem/Read R2, /mem/Read R, /host/Interop].
+                b = local [U8 0] ** 4
+                got = self.readMem rt_addr b[0 ..< 4]
+                when got < 4. return null
+                eb/rdU32Le b[0 ..< 4] 0
+
+        readU64Mem = fun self: ptr $R2 Self, rt_addr: U64 -> opt U64
+            with [/mem/Read R2, /mem/Read R, /host/Interop].
+                b = local [U8 0] ** 8
+                got = self.readMem rt_addr b[0 ..< 8]
+                when got < 8. return null
+                eb/rdU64Le b[0 ..< 8] 0
+
+        private installBpAt = fun self: ptr $R2 Self, idx: USize -> Bool
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /host/Interop].
+                when self.pid <= 0 or self.offline. return false
+                bps = self.bps.slice ()
+                when idx >= bps.len. return false
+                when bps[idx].installed or not bps[idx].enabled. return bps[idx].installed
+                rt_addr = self.toRuntimeAddr bps[idx].vaddr
+                bps[idx].runtime_addr <- rt_addr
+                if self.bin.arch == .aarch64.
+                    saved = local [U8 0] ** 4
+                    when host_dbg_read_mem self.pid rt_addr (saved[0 ..< 4]).ptr 4 != 4. return false
+                    bps[idx].saved[0] <- saved[0]
+                    bps[idx].saved[1] <- saved[1]
+                    bps[idx].saved[2] <- saved[2]
+                    bps[idx].saved[3] <- saved[3]
+                    bps[idx].saved_len <- 4
+                    ;; `brk #0` = 0xD4200000 (little-endian)
+                    trap_ins = local [U8 0x00, 0x00, 0x20, 0xD4]
+                    when host_dbg_write_mem self.pid rt_addr (trap_ins[0 ..< 4]).ptr 4 != 4. return false
+                else
+                    saved = local [U8 0] ** 1
+                    when host_dbg_read_mem self.pid rt_addr (saved[0 ..< 1]).ptr 1 != 1. return false
+                    bps[idx].saved[0] <- saved[0]
+                    bps[idx].saved_len <- 1
+                    trap_ins = local [U8 0xCC]
+                    when host_dbg_write_mem self.pid rt_addr (trap_ins[0 ..< 1]).ptr 1 != 1. return false
+                bps[idx].installed <- true
+                true
+
+        private uninstallBpAt = fun self: ptr $R2 Self, idx: USize -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /host/Interop].
+                bps = self.bps.slice ()
+                when idx >= bps.len or not bps[idx].installed. return ()
+                when self.pid > 0 and not self.offline and bps[idx].saved_len > 0.
+                    slen = USize bps[idx].saved_len
+                    saved = local [U8 0] ** 4
+                    k = local USize 0
+                    while k < slen.
+                        saved[k] <- bps[idx].saved[k]
+                        k <- k + 1
+                    _ = host_dbg_write_mem self.pid bps[idx].runtime_addr (saved[0 ..< slen]).ptr slen
+                bps[idx].installed <- false
+
+        private installAllBps = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /host/Interop].
+                i = local USize 0
+                while i < self.bps.len ().
+                    _ = self.installBpAt i
+                    i <- i + 1
+
+        private findBpIdxById = fun self: ptr $R2 Self, id: U32 -> opt USize
+            with [/mem/Read R2, /mem/Read R].
+                bps = self.bps.slice ()
+                i = local USize 0
+                while i < bps.len.
+                    when bps[i].id == id. return i
+                    i <- i + 1
+                null
+
+        private findBpIdxByRtAddr = fun self: ptr $R2 Self, rt_addr: U64 -> opt USize
+            with [/mem/Read R2, /mem/Read R].
+                bps = self.bps.slice ()
+                i = local USize 0
+                while i < bps.len.
+                    when bps[i].installed and bps[i].runtime_addr == rt_addr. return i
+                    i <- i + 1
+                null
+
+        ;;; Adds a software breakpoint at link-time address `vaddr`, returning its ID.
+        addBreakpoint = fun self: ptr $R2 Self, vaddr: U64, is_temp: Bool -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+                ;; Reuse existing non-temp breakpoint at same address when not temp.
+                bps = self.bps.slice ()
+                unless is_temp.
+                    i = local USize 0
+                    while i < bps.len.
+                        when not bps[i].is_temp and bps[i].vaddr == vaddr.
+                            bps[i].enabled <- true
+                            when self.isLive (). _ = self.installBpAt i
+                            return bps[i].id
+                        i <- i + 1
+                id = self.next_bp_id
+                self.next_bp_id <- id + 1
+                self.bps.append Breakpoint{
+                    .id = id
+                    .vaddr = vaddr
+                    .runtime_addr = self.toRuntimeAddr vaddr
+                    .enabled = true
+                    .installed = false
+                    .is_temp = is_temp
+                }
+                when self.isLive ().
+                    _ = self.installBpAt (self.bps.len () - 1)
+                id
+
+        removeBreakpoint = fun self: ptr $R2 Self, id: U32 -> Bool
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /host/Interop].
+                idx = self.findBpIdxById id orelse return false
+                self.uninstallBpAt idx
+                when self.at_bp_id == id. self.at_bp_id <- 0
+                ;; Swap-remove or disable; keep order by shifting left.
+                bps = self.bps.slice ()
+                i = local idx
+                while i + 1 < bps.len.
+                    bps[i] <- bps[i + 1]
+                    i <- i + 1
+                self.bps.count <- self.bps.count - 1
+                true
+
+        clearNonTempBreakpoints = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /host/Interop].
+                i = local self.bps.len ()
+                while i > 0.
+                    i <- i - 1
+                    bps = self.bps.slice ()
+                    unless bps[i].is_temp.
+                        _ = self.removeBreakpoint bps[i].id
+
+        ;;; Resolves a breakpoint spec (`file:line`, function name, or `0xaddr`) to a link-time virtual address.
+        resolveSpec = fun self: ptr $R2 Self, spec: ptr $Rs slice U8 -> opt U64
+            with [/mem/Read R2, /mem/Read R, /mem/Read Rs].
+                when spec.len == 0. return null
+                when spec.len > 2 and spec[0] == '0' and (spec[1] == 'x' or spec[1] == 'X').
+                    v = (/str/parseHexU64 spec[2 ..< spec.len]) catch return null
+                    return v
+                when rfindByte spec ':' is val cpos.
+                    when cpos + 1 < spec.len.
+                        fpat = spec[0 ..< cpos]
+                        ln_opt : opt U64 = (/str/parseU64 spec[cpos + 1 ..< spec.len]) catch null
+                        when ln_opt is val ln_u64, ln_u64 > 0.
+                            return self.meta.findLineAddr fpat (/instr/castWrap U32 ln_u64)
+                when self.meta.findFuncAddr spec is val fa.
+                    return fa
+                self.bin.findSymAddr spec
+
+        ;;; Spawns the inferior under Linux `ptrace`, computes load bias, and installs all breakpoints.
+        launch = fun self: ptr $R2 Self, stop_at_entry: Bool -> StopEvent
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+                when self.offline.
+                    return StopEvent{ .reason = .error_stop, .code = 1 }
+                when self.pid > 0.
+                    _ = host_dbg_kill self.pid
+                    self.pid <- -1
+                ;; Reset installed flags on breakpoints.
+                bps = self.bps.slice ()
+                bi = local USize 0
+                while bi < bps.len.
+                    bps[bi].installed <- false
+                    bi <- bi + 1
+                self.at_bp_id <- 0
+                self.selected_frame <- 0
+
+                ;; Pack NUL-delimited argv for `tess_rt_dbg_spawn`.
+                packed = local (/mem/ArrayList R U8).empty
+                defer packed.deinit ()
+                ra = self.run_args.slice ()
+                ai = local USize 0
+                while ai < ra.len.
+                    packed.appendSlice (ra[ai].slice ())
+                    packed.append 0
+                    ai <- ai + 1
+                empty_b = local [U8 0] ** 1
+                exe_sl = self.exe_path.slice ()
+                arg_sl = packed.slice ()
+                pid = if arg_sl.len > 0.
+                    host_dbg_spawn exe_sl.ptr exe_sl.len arg_sl.ptr arg_sl.len
+                else
+                    host_dbg_spawn exe_sl.ptr exe_sl.len (empty_b[0 ..< 1]).ptr 0
+                when pid <= 0.
+                    self.last_stop <- StopEvent{ .reason = .error_stop, .code = 2 }
+                    return self.last_stop
+
+                self.pid <- pid
+                self.running <- true
+                self.stopped <- true
+
+                base = local U64 0
+                if self.bin.is_pie and host_dbg_proc_base pid @base == 0.
+                    self.load_bias <- /instr/subWrap U64 base self.bin.min_load_vaddr
+                else
+                    self.load_bias <- 0
+
+                _ = self.refreshRegs ()
+                self.installAllBps ()
+
+                when stop_at_entry.
+                    ;; Stop at user `main` if present in `.tess_trace` or `.symtab`, else at initial entry.
+                    main_va = self.meta.findFuncAddr "main" orelse self.bin.findSymAddr "main"
+                    when main_va is val mva.
+                        tbp = self.addBreakpoint mva true
+                        ev = self.continueRun ()
+                        _ = self.removeBreakpoint tbp
+                        return ev
+                    ev = StopEvent{ .reason = .step, .pc = self.currentPc () }
+                    self.last_stop <- ev
+                    return ev
+
+                self.continueRun ()
+
+        private stepOverCurrentBp = fun self: ptr $R2 Self -> opt StopEvent
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /host/Interop].
+                when self.at_bp_id == 0. return null
+                bp_id = self.at_bp_id
+                self.at_bp_id <- 0
+                idx_opt = self.findBpIdxById bp_id
+                when idx_opt is val idx.
+                    self.uninstallBpAt idx
+                    when host_dbg_step self.pid != 0.
+                        return StopEvent{ .reason = .error_stop, .code = 3 }
+                    kind = local U32 0
+                    code = local U32 0
+                    when host_dbg_wait self.pid @kind @code != 0.
+                        return StopEvent{ .reason = .error_stop, .code = 4 }
+                    _ = self.refreshRegs ()
+                    bps = self.bps.slice ()
+                    when idx < bps.len and bps[idx].enabled and not bps[idx].is_temp.
+                        _ = self.installBpAt idx
+                    when kind == 1.
+                        self.pid <- -1
+                        self.running <- false
+                        self.stopped <- false
+                        ev = StopEvent{ .reason = .exited, .code = code }
+                        self.last_stop <- ev
+                        return ev
+                    when kind == 3.
+                        self.pid <- -1
+                        self.running <- false
+                        self.stopped <- false
+                        ev = StopEvent{ .reason = .killed, .code = code }
+                        self.last_stop <- ev
+                        return ev
+                    when kind == 2 and code != 5.
+                        ev = StopEvent{ .reason = .signal, .code = code, .pc = self.currentPc () }
+                        self.last_stop <- ev
+                        return ev
+                null
+
+        private waitAndClassify = fun self: ptr $R2 Self, was_step: Bool -> StopEvent
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /host/Interop].
+                kind = local U32 0
+                code = local U32 0
+                when host_dbg_wait self.pid @kind @code != 0.
+                    ev = StopEvent{ .reason = .error_stop, .code = 5 }
+                    self.last_stop <- ev
+                    return ev
+                when kind == 1.
+                    self.pid <- -1
+                    self.running <- false
+                    self.stopped <- false
+                    self.regs_valid <- false
+                    ev = StopEvent{ .reason = .exited, .code = code }
+                    self.last_stop <- ev
+                    return ev
+                when kind == 3.
+                    self.pid <- -1
+                    self.running <- false
+                    self.stopped <- false
+                    self.regs_valid <- false
+                    ev = StopEvent{ .reason = .killed, .code = code }
+                    self.last_stop <- ev
+                    return ev
+                self.stopped <- true
+                self.selected_frame <- 0
+                _ = self.refreshRegs ()
+                pc = self.currentPc ()
+                when code == 5.
+                    ;; Check if stopped on a software breakpoint (`rip - 1` on x86_64, `pc` on aarch64).
+                    probe = if self.bin.arch == .aarch64. pc else /instr/subWrap U64 pc 1
+                    when not was_step, self.findBpIdxByRtAddr probe is val bidx.
+                        bps = self.bps.slice ()
+                        bid = bps[bidx].id
+                        unless self.bin.arch == .aarch64.
+                            self.regs[archPcIdx self.bin.arch] <- probe
+                            _ = self.flushRegs ()
+                        self.at_bp_id <- bid
+                        ev = StopEvent{ .reason = .breakpoint, .code = 5, .pc = probe, .bp_id = bid }
+                        self.last_stop <- ev
+                        return ev
+                    when was_step, self.findBpIdxByRtAddr pc is val bidx2.
+                        bps = self.bps.slice ()
+                        self.at_bp_id <- bps[bidx2].id
+                    ev = StopEvent{ .reason = .step, .code = 5, .pc = pc }
+                    self.last_stop <- ev
+                    return ev
+                ev = StopEvent{ .reason = .signal, .code = code, .pc = pc }
+                self.last_stop <- ev
+                ev
+
+        continueRun = fun self: ptr $R2 Self -> StopEvent
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /host/Interop].
+                when not self.isLive ().
+                    return StopEvent{ .reason = .not_started }
+                when self.stepOverCurrentBp () is val sev.
+                    return sev
+                when host_dbg_cont self.pid 0 != 0.
+                    return StopEvent{ .reason = .error_stop, .code = 6 }
+                self.waitAndClassify false
+
+        stepInstruction = fun self: ptr $R2 Self -> StopEvent
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /host/Interop].
+                when not self.isLive ().
+                    return StopEvent{ .reason = .not_started }
+                when self.at_bp_id != 0.
+                    when self.stepOverCurrentBp () is val sev.
+                        return sev
+                    ev = StopEvent{ .reason = .step, .code = 5, .pc = self.currentPc () }
+                    self.last_stop <- ev
+                    return ev
+                when host_dbg_step self.pid != 0.
+                    return StopEvent{ .reason = .error_stop, .code = 7 }
+                self.waitAndClassify true
+
+        ;;; Steps out of the current frame to the caller's return address.
+        stepFinish = fun self: ptr $R2 Self -> StopEvent
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+                when not self.isLive ().
+                    return StopEvent{ .reason = .not_started }
+                fp = self.currentFp ()
+                when fp == 0. return self.stepInstruction ()
+                ret_pc = self.readU64Mem (fp + 8) orelse return self.stepInstruction ()
+                when ret_pc == 0. return self.stepInstruction ()
+                tbp = self.addBreakpoint (self.toLinkAddr ret_pc) true
+                ev = self.continueRun ()
+                _ = self.removeBreakpoint tbp
+                ev
+
+        ;;; Source-level step (`step_over = false` for `step`, `step_over = true` for `next`).
+        stepLine = fun self: ptr $R2 Self, step_over: Bool -> StopEvent
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
+                when not self.isLive ().
+                    return StopEvent{ .reason = .not_started }
+                start_fp = self.currentFp ()
+                start_loc = self.meta.symbolizePc (self.toLinkAddr (self.currentPc ()))
+                start_fidx : opt USize = if start_loc is val sl. sl.func_idx else null
+                start_line = if start_loc is val sl. sl.line else U32 0
+
+                steps = local USize 0
+                while steps < 20000.
+                    ev = self.stepInstruction ()
+                    when ev.reason != .step. return ev
+                    cur_pc = self.currentPc ()
+                    cur_fp = self.currentFp ()
+                    ;; For `next`, if we descended into a callee frame (`cur_fp < start_fp`), run back to caller.
+                    when step_over and start_fp != 0 and cur_fp != 0 and cur_fp < start_fp.
+                        when self.readU64Mem (cur_fp + 8) is val ret_pc, ret_pc != 0.
+                            tbp = self.addBreakpoint (self.toLinkAddr ret_pc) true
+                            cev = self.continueRun ()
+                            _ = self.removeBreakpoint tbp
+                            when cev.reason != .breakpoint or cev.bp_id != tbp.
+                                return cev
+                            cur_pc_after = self.currentPc ()
+                            loc_after = self.meta.symbolizePc (self.toLinkAddr cur_pc_after)
+                            when loc_after is val la, la.line != 0.
+                                when
+                                    start_fidx is val sf
+                                    la.func_idx == sf
+                                    la.line != start_line
+                                .
+                                    return StopEvent{ .reason = .step, .code = 5, .pc = cur_pc_after }
+                                when start_fidx == null or la.func_idx != (start_fidx orelse 0).
+                                    return StopEvent{ .reason = .step, .code = 5, .pc = cur_pc_after }
+                            steps <- steps + 1
+                            continue
+
+                    cur_loc = self.meta.symbolizePc (self.toLinkAddr cur_pc)
+                    when cur_loc is val cl, cl.line != 0.
+                        if start_fidx is val sf.
+                            when cl.func_idx != sf or cl.line != start_line.
+                                return ev
+                        else
+                            return ev
+                    steps <- steps + 1
+                self.last_stop
+
+        ;;; Reads the linked list of live/suspended `/ctrl/Cont` continuations from `__tess_dbg_rt`.
+        listContinuations = fun self: ptr $R2 Self, out: ptr $Ro (/mem/ArrayList R ContInfo) -> ()
+            with [
+                /mem/Read R2
+                /mem/ReadWrite Ro
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /host/Interop
+                /ctrl/Err
+            ].
+                out.clear ()
+                when not self.isLive () or self.bin.dbg_rt_vaddr == 0. return ()
+                rt_va = self.toRuntimeAddr self.bin.dbg_rt_vaddr
+                magic = self.readU32Mem rt_va orelse return ()
+                when magic != 0x54444247. return ()
+                head = self.readU64Mem (rt_va + 8) orelse return ()
+                cur = local head
+                is_arm = self.bin.arch == .aarch64
+                limit = local USize 0
+                while cur != 0 and limit < 256.
+                    ;; Offsets verified by `_Static_assert` in `tess_rt.c`.
+                    saved_sp = self.readU64Mem (cur + (if is_arm. 96 else 0)) orelse break
+                    saved_fp = self.readU64Mem (cur + (if is_arm. 80 else 8)) orelse break
+                    saved_pc = self.readU64Mem (cur + (if is_arm. 88 else 56)) orelse break
+                    caller_ctx = self.readU64Mem (cur + (if is_arm. 168 else 64)) orelse 0
+                    ev_heads = self.readU64Mem (cur + (if is_arm. 184 else 80)) orelse 0
+                    ev_count = self.readU64Mem (cur + (if is_arm. 192 else 88)) orelse 0
+                    entry_fn = self.readU64Mem (cur + (if is_arm. 200 else 96)) orelse 0
+                    st = self.readU32Mem (cur + (if is_arm. 208 else 104)) orelse 0
+                    oc = self.readU32Mem (cur + (if is_arm. 212 else 108)) orelse 0
+                    stag = self.readU32Mem (cur + (if is_arm. 216 else 112)) orelse 0
+                    parent_c = self.readU64Mem (cur + (if is_arm. 1040 else 928)) orelse 0
+                    next_c = self.readU64Mem (cur + (if is_arm. 1056 else 944)) orelse 0
+                    cid = self.readU64Mem (cur + (if is_arm. 1064 else 952)) orelse 0
+                    out.append ContInfo{
+                        .id = cid
+                        .addr = cur
+                        .state = st
+                        .outcome = oc
+                        .suspend_tag = stag
+                        .entry_fn = entry_fn
+                        .saved_pc = saved_pc
+                        .saved_fp = saved_fp
+                        .saved_sp = saved_sp
+                        .caller_ctx = caller_ctx
+                        .parent_addr = parent_c
+                        .ev_heads = ev_heads
+                        .ev_count = ev_count
+                    }
+                    cur <- next_c
+                    limit <- limit + 1
+
+        ;;; Unwinds stack frames starting from `(start_pc, start_fp, start_sp)`.
+        unwindFrom = fun
+            self: ptr $R2 Self
+            start_pc: U64
+            start_fp: U64
+            start_sp: U64
+            out: ptr $Ro (/mem/ArrayList R StackFrame)
+        -> () with [
+            /mem/Read R2
+            /mem/ReadWrite Ro
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /host/Interop
+            /ctrl/Err
+        ].
+            out.clear ()
+            when not self.isLive () or start_pc == 0. return ()
+            pc = local start_pc
+            fp = local start_fp
+            sp = local start_sp
+            depth = local USize 0
+            while depth < 64 and pc != 0.
+                lpc = self.toLinkAddr pc
+                probe_pc = if depth > 0 and lpc > 0. lpc - 1 else lpc
+                loc_opt = self.meta.symbolizePc probe_pc
+                fidx_opt : opt USize = if loc_opt is val lo. lo.func_idx else null
+                out.append StackFrame{
+                    .index = depth
+                    .pc = pc
+                    .link_pc = lpc
+                    .fp = fp
+                    .sp = sp
+                    .func_idx = fidx_opt
+                    .line = if loc_opt is val lo. lo.line else U32 0
+                    .col = if loc_opt is val lo. lo.col else U32 0
+                }
+                when fp == 0 or fp band 7 != 0. break
+                next_fp = self.readU64Mem fp orelse break
+                ret_pc = self.readU64Mem (fp + 8) orelse break
+                when ret_pc == 0. break
+                when next_fp != 0 and next_fp <= fp. break
+                sp <- fp + 16
+                fp <- next_fp
+                pc <- ret_pc
+                depth <- depth + 1
+
+        unwindCurrent = fun self: ptr $R2 Self, out: ptr $Ro (/mem/ArrayList R StackFrame) -> ()
+            with [
+                /mem/Read R2
+                /mem/ReadWrite Ro
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /host/Interop
+                /ctrl/Err
+            ].
+                self.unwindFrom (self.currentPc ()) (self.currentFp ()) (self.currentSp ()) out
+
+        unwindContinuation = fun self: ptr $R2 Self, cont_id: U64, out: ptr $Ro (/mem/ArrayList R StackFrame) -> Bool
+            with [
+                /mem/Read R2
+                /mem/ReadWrite Ro
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /host/Interop
+                /ctrl/Err
+            ].
+                conts = local (/mem/ArrayList R ContInfo).empty
+                defer conts.deinit ()
+                self.listContinuations @conts
+                cs = conts.slice ()
+                i = local USize 0
+                while i < cs.len.
+                    when cs[i].id == cont_id.
+                        self.unwindFrom cs[i].saved_pc cs[i].saved_fp cs[i].saved_sp out
+                        return true
+                    i <- i + 1
+                false
+
+        ;;; Reads live local variables and parameters for `frame` using `.tess_dbg` location ranges.
+        readFrameVars = fun self: ptr $R2 Self, frame: StackFrame, out: ptr $Ro (/mem/ArrayList R VarValue) -> ()
+            with [
+                /mem/Read R2
+                /mem/ReadWrite Ro
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /host/Interop
+                /ctrl/Err
+            ].
+                out.clear ()
+                fidx = frame.func_idx orelse return ()
+                dfs = self.meta.dbg_funcs.slice ()
+                tfs = self.meta.trace_funcs.slice ()
+                when fidx >= dfs.len or fidx >= tfs.len. return ()
+                df = dfs[fidx]
+                tf = tfs[fidx]
+                rel_pc = if frame.link_pc >= tf.addr. /instr/castWrap U32 (frame.link_pc - tf.addr) else U32 0
+                dvs = self.meta.dbg_vars.slice ()
+                vlocs = self.meta.dbg_vlocs.slice ()
+                vs = USize df.vars_start
+                ve = vs + USize df.vars_len
+                vi = local vs
+                while vi < ve and vi < dvs.len.
+                    v = dvs[vi]
+                    vv = local VarValue{
+                        .name_off = v.name_off
+                        .ssa_ty = v.ssa_ty
+                        .is_param = v.is_param
+                        .is_float = v.ssa_ty == 5 or v.ssa_ty == 6
+                    }
+                    ;; Find matching location range covering `rel_pc` (preferring latest valid range).
+                    ls = USize v.locs_start
+                    le = ls + USize v.locs_len
+                    li = local ls
+                    chosen = local (opt dm/DbgVarLoc) null
+                    while li < le and li < vlocs.len.
+                        vl = vlocs[li]
+                        when rel_pc >= vl.start_off and (vl.end_off == 0 or rel_pc <= vl.end_off).
+                            chosen <- vl
+                        li <- li + 1
+                    when chosen is val vl.
+                        if vl.cls == 0 and frame.index == 0 and self.regs_valid.
+                            when ssaGprToPtraceIdx self.bin.arch vl.reg is val pidx.
+                                vv.available <- true
+                                vv.raw_u64 <- self.regs[pidx]
+                                vv.loc_kind <- 1
+                                vv.reg <- vl.reg
+                        else when vl.cls == 2 and frame.fp != 0.
+                            slot_addr = /instr/addWrap U64 frame.fp (/instr/castWrap U64 (I64 vl.fp_off))
+                            vv.loc_kind <- if vl.is_slot. 3 else 2
+                            vv.fp_off <- vl.fp_off
+                            if v.ssa_ty == 1 or v.ssa_ty == 2 or v.ssa_ty == 3 or v.ssa_ty == 5.
+                                when self.readU32Mem slot_addr is val u32v.
+                                    vv.available <- true
+                                    vv.raw_u64 <- U64 u32v
+                            else
+                                when self.readU64Mem slot_addr is val u64v.
+                                    vv.available <- true
+                                    vv.raw_u64 <- u64v
+                    out.append vv
+                    vi <- vi + 1
+
+        ;;; Collects active effect handler records from `.tess_dbg` frame notes & live continuation `ev_heads`.
+        collectEffectHandlers = fun
+            self: ptr $R2 Self
+            frames: ptr $Rf slice StackFrame
+            out_ev: ptr $Roe (/mem/ArrayList R EffectHandlerInfo)
+            out_notes: ptr $Ron (/mem/ArrayList R FrameNoteHit)
+        -> () with [
+            /mem/Read R2
+            /mem/Read Rf
+            /mem/ReadWrite Roe
+            /mem/ReadWrite Ron
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /host/Interop
+            /ctrl/Err
+        ].
+            out_ev.clear ()
+            out_notes.clear ()
+            ;; Collect `.frame_note` effect/continuation markers along the active call stack.
+            dfs = self.meta.dbg_funcs.slice ()
+            tfs = self.meta.trace_funcs.slice ()
+            notes = self.meta.dbg_notes.slice ()
+            fi = local USize 0
+            while fi < frames.len.
+                when frames[fi].func_idx is val fidx, fidx < dfs.len and fidx < tfs.len.
+                    df = dfs[fidx]
+                    tf = tfs[fidx]
+                    rel_pc = if frames[fi].link_pc >= tf.addr. /instr/castWrap U32 (frames[fi].link_pc - tf.addr) else U32 0
+                    ns = USize df.notes_start
+                    ne = ns + USize df.notes_len
+                    ni = local ns
+                    while ni < ne and ni < notes.len.
+                        when notes[ni].pc_off <= rel_pc + 16.
+                            out_notes.append FrameNoteHit{
+                                .frame_idx = fi
+                                .func_idx = fidx
+                                .pc_off = notes[ni].pc_off
+                                .kind = notes[ni].kind
+                                .tag = notes[ni].tag
+                            }
+                        ni <- ni + 1
+                fi <- fi + 1
+
+            ;; Collect active `ev_heads` slots from live/suspended continuations.
+            ev_ops = self.meta.dbg_ev_ops.slice ()
+            conts = local (/mem/ArrayList R ContInfo).empty
+            defer conts.deinit ()
+            self.listContinuations @conts
+            cs = conts.slice ()
+            ci = local USize 0
+            while ci < cs.len.
+                c = cs[ci]
+                when c.ev_heads != 0 and c.ev_count > 0.
+                    slot = local USize 0
+                    lim = /instr/castWrap USize (if c.ev_count > 64. 64 else c.ev_count)
+                    while slot < lim.
+                        when self.readU64Mem (c.ev_heads + U64 (slot * 8)) is val hptr, hptr != 0.
+                            hfn = self.readU64Mem hptr orelse 0
+                            enm = if slot < ev_ops.len. ev_ops[slot].effect_name_off else U32 0
+                            onm = if slot < ev_ops.len. ev_ops[slot].op_name_off else U32 0
+                            out_ev.append EffectHandlerInfo{
+                                .ev_slot = /instr/castWrap U32 slot
+                                .effect_name_off = enm
+                                .op_name_off = onm
+                                .head_ptr = hptr
+                                .handler_fn = hfn
+                                .cont_id = c.id
+                            }
+                        slot <- slot + 1
+                ci <- ci + 1
+
+        ;;; Disassembles up to `count` instructions starting at runtime address `start_rt_addr`
+        ;;; using `/isa/x86_64` or `/isa/aarch64`, unmasking software breakpoints so original code is shown.
+        disassembleAt = fun
+            self: ptr $R2 Self
+            start_rt_addr: U64
+            count: USize
+            out: ptr $Ro (/mem/ArrayList R DisasmLine)
+        -> () with [
+            /mem/Read R2
+            /mem/ReadWrite Ro
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /host/Interop
+            /ctrl/Err
+        ].
+            out.clear ()
+            when count == 0. return ()
+            max_bytes = if self.bin.arch == .aarch64. count * 4 else count * 15
+            fetch_len = if max_bytes > 2048. USize 2048 else max_bytes
+            raw = local [U8 0] ** 2048
+            got = self.readMem start_rt_addr raw[0 ..< fetch_len]
+            when got == 0. return ()
+            bs = raw[0 ..< got]
+
+            ;; Unmask any installed software breakpoints overlapping `[start_rt_addr, start_rt_addr + got)`.
+            bps = self.bps.slice ()
+            bi = local USize 0
+            while bi < bps.len.
+                when bps[bi].installed and bps[bi].runtime_addr >= start_rt_addr.
+                    off = bps[bi].runtime_addr - start_rt_addr
+                    slen = USize bps[bi].saved_len
+                    when off < U64 got.
+                        uo = /instr/castWrap USize off
+                        k = local USize 0
+                        while k < slen and uo + k < got.
+                            bs[uo + k] <- bps[bi].saved[k]
+                            k <- k + 1
+                bi <- bi + 1
+
+            cur_pc = self.currentPc ()
+            if self.bin.arch == .aarch64.
+                dis = local a64/disassembler bs start_rt_addr
+                n = local USize 0
+                while n < count.
+                    item_opt = dis.next ()
+                    item_res = item_opt orelse break
+                    dl = local DisasmLine{}
+                    match item_res.
+                        .okay it => do
+                            dl.addr <- it.pc
+                            dl.link_addr <- self.toLinkAddr it.pc
+                            dl.len <- 4
+                            dl.bytes[0] <- bs[it.offset]
+                            dl.bytes[1] <- bs[it.offset + 1]
+                            dl.bytes[2] <- bs[it.offset + 2]
+                            dl.bytes[3] <- bs[it.offset + 3]
+                            fopts = a64/FormatOptions{ .pc = it.pc }
+                            tlen = a64/formatToSlice dl.text[0 ..< 128] it.inst fopts
+                            dl.text_len <- /instr/castWrap U8 (if tlen > 127. 127 else tlen)
+                        .error _ => do
+                            off = if dis.pos >= 4. dis.pos - 4 else 0
+                            addr = /instr/addWrap U64 start_rt_addr (U64 off)
+                            dl.addr <- addr
+                            dl.link_addr <- self.toLinkAddr addr
+                            dl.len <- 4
+                            s_unk = ".word <unknown>"
+                            k = local USize 0
+                            while k < s_unk.len.
+                                dl.text[k] <- s_unk[k]
+                                k <- k + 1
+                            dl.text_len <- /instr/castWrap U8 s_unk.len
+                    dl.is_pc <- self.isLive () and dl.addr == cur_pc
+                    dl.has_bp <- self.findBpIdxByRtAddr dl.addr != null
+                    when self.meta.symbolizePc dl.link_addr is val loc.
+                        dl.line <- loc.line
+                    out.append dl
+                    n <- n + 1
+            else
+                dis = local x64/disassembler bs start_rt_addr
+                n = local USize 0
+                while n < count.
+                    when dis.pos >= got. break
+                    off = dis.pos
+                    addr = /instr/addWrap U64 start_rt_addr (U64 off)
+                    item_opt = dis.next ()
+                    item_res = item_opt orelse break
+                    dl = local DisasmLine{
+                        .addr = addr
+                        .link_addr = self.toLinkAddr addr
+                        .is_pc = self.isLive () and addr == cur_pc
+                        .has_bp = self.findBpIdxByRtAddr addr != null
+                    }
+                    match item_res.
+                        .okay it => do
+                            dl.len <- it.len
+                            k = local USize 0
+                            while k < USize it.len and k < 16 and it.offset + k < got.
+                                dl.bytes[k] <- bs[it.offset + k]
+                                k <- k + 1
+                            fopts = x64/FormatOptions{ .rip = it.rip, .inst_len = it.len }
+                            tlen = x64/formatToSlice dl.text[0 ..< 128] it.inst fopts
+                            dl.text_len <- /instr/castWrap U8 (if tlen > 127. 127 else tlen)
+                        .error _ => do
+                            dl.len <- 1
+                            dl.bytes[0] <- bs[off]
+                            dis.pos <- off + 1
+                            s_unk = ".byte <unknown>"
+                            k = local USize 0
+                            while k < s_unk.len.
+                                dl.text[k] <- s_unk[k]
+                                k <- k + 1
+                            dl.text_len <- /instr/castWrap U8 s_unk.len
+                    when self.meta.symbolizePc dl.link_addr is val loc.
+                        dl.line <- loc.line
+                    out.append dl
+                    n <- n + 1

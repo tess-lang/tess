@@ -205,6 +205,8 @@ typedef struct tess_rt_tls_block {
     uint64_t tid;
     char dl_last_err[512];
     size_t dl_last_err_len;
+    uintptr_t eh_bt[48];
+    uint32_t eh_bt_len;
 } tess_rt_tls_block_t;
 
 TESS_RT_API tess_rt_tls_block_t* tess_rt_tls_get(void);
@@ -214,15 +216,52 @@ TESS_RT_API tess_rt_tls_block_t* tess_rt_tls_get(void);
 #define tess_rt_tls_tid (tess_rt_tls_get()->tid)
 #define tess_rt_dl_last_err (tess_rt_tls_get()->dl_last_err)
 #define tess_rt_dl_last_err_len (tess_rt_tls_get()->dl_last_err_len)
+#define tess_eh_bt (tess_rt_tls_get()->eh_bt)
+#define tess_eh_bt_len (tess_rt_tls_get()->eh_bt_len)
 #else
 #ifndef TESS_RT_STATIC
 extern _Thread_local tess_exn_t tess_eh_cur;
 #endif
 #endif
 
-/* ---- Core Trap / Unwind / Test Runner ---- */
+/* ---- Core Trap / Unwind / Stack Trace / Test Runner ---- */
+#define TESS_TRAP_GENERIC 0u
+#define TESS_TRAP_NULL_PTR 1u
+#define TESS_TRAP_UNALIGNED_PTR 2u
+#define TESS_TRAP_OOB_INDEX 3u
+#define TESS_TRAP_OOB_SLICE 4u
+#define TESS_TRAP_INT_OVERFLOW 5u
+#define TESS_TRAP_DIV_BY_ZERO 6u
+#define TESS_TRAP_INVALID_BOOL 7u
+#define TESS_TRAP_INVALID_NICHE 8u
+#define TESS_TRAP_UNREACHABLE 9u
+#define TESS_TRAP_UNHANDLED_UNWIND 10u
+
+/* Exported runtime debug anchor read out-of-process by `tess debug`. */
+typedef struct tess_dbg_runtime {
+    uint32_t magic;
+    uint32_t abi_version;
+    void* cont_list_head;
+    const void* trace_header;
+    const void* dbg_meta;
+    void* ev_provider_fn;
+    size_t ev_count;
+    uint64_t next_cont_id;
+} tess_dbg_runtime_t;
+
+#ifndef TESS_RT_STATIC
+extern tess_dbg_runtime_t __tess_dbg_rt;
+#endif
+
 TESS_RT_NORETURN void tess_trap(void);
+TESS_RT_NORETURN void tess_rt_trap_reason(uint32_t reason);
+TESS_RT_NORETURN void tess_rt_unhandled_unwind(void);
 TESS_RT_NORETURN void tess_unreachable(void);
+TESS_RT_API void tess_rt_register_trace(const void* trace_header);
+TESS_RT_API void tess_rt_register_dbg_meta(const void* dbg_meta);
+TESS_RT_API void tess_rt_set_error_tag(uint32_t tag);
+TESS_RT_API void tess_rt_set_backtrace_mode(uint32_t enabled);
+TESS_RT_API void tess_rt_print_backtrace(void* fp, uintptr_t pc);
 #ifdef TESS_RT_STATIC
 static inline TESS_UNUSED void tess_check_ptr(const void* p, size_t align) {
     uintptr_t u = (uintptr_t)p;
@@ -496,6 +535,10 @@ typedef struct tess_cont {
     _Alignas(16) uint8_t xfer[256];
     _Alignas(16) uint8_t bind_buf[256];
     tess_exn_t thrown_exn;
+    struct tess_cont* parent_cont;
+    struct tess_cont* dbg_prev;
+    struct tess_cont* dbg_next;
+    uint64_t dbg_id;
 } tess_cont_t;
 
 extern void tess_ctx_switch(tess_ctx_t* from, tess_ctx_t* to);
@@ -630,5 +673,17 @@ TESS_RT_API void* tess_rt_dl_sym(void* handle, const uint8_t* sym_ptr, size_t sy
 TESS_RT_API int32_t tess_rt_dl_close(void* handle);
 TESS_RT_API int32_t tess_rt_dl_error(uint8_t* dst_ptr, size_t dst_len, void* out_len);
 #endif /* TESS_RT_ENABLE_DL */
+
+/* Native Debugger Process-Control Primitives (Linux ptrace on x86_64/aarch64; -1 on unsupported OS) */
+TESS_RT_API int64_t tess_rt_dbg_spawn(const uint8_t* exe_ptr, size_t exe_len, const uint8_t* packed_args, size_t packed_len);
+TESS_RT_API int32_t tess_rt_dbg_wait(int64_t pid, uint32_t* out_kind, uint32_t* out_code);
+TESS_RT_API int32_t tess_rt_dbg_cont(int64_t pid, int32_t sig);
+TESS_RT_API int32_t tess_rt_dbg_step(int64_t pid);
+TESS_RT_API int32_t tess_rt_dbg_kill(int64_t pid);
+TESS_RT_API int32_t tess_rt_dbg_get_regs(int64_t pid, uint64_t* out_regs, uint32_t max_regs);
+TESS_RT_API int32_t tess_rt_dbg_set_regs(int64_t pid, const uint64_t* regs, uint32_t count);
+TESS_RT_API int64_t tess_rt_dbg_read_mem(int64_t pid, uint64_t addr, uint8_t* dst, size_t len);
+TESS_RT_API int64_t tess_rt_dbg_write_mem(int64_t pid, uint64_t addr, const uint8_t* src, size_t len);
+TESS_RT_API int32_t tess_rt_dbg_proc_base(int64_t pid, uint64_t* out_base);
 
 #endif /* TESS_RT_H */
