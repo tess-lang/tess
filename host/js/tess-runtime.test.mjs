@@ -22,7 +22,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const tessDir = path.resolve(__dirname, "../..");
-const stdDir = path.join(tessDir, "std");
+const stdDir = path.resolve(tessDir, "../base");
 
 function resolveTessBin() {
   if (process.env.TESS_BIN) return process.env.TESS_BIN;
@@ -337,7 +337,7 @@ public wave_shader = shader.
 bda_shader = shader [/attr/target .spirv64].
     pos = shared 'Output [/attr/builtin .position] (vec 4 F32)
     public vert = fun () -> () with [/attr/stage .vertex, /mem/Write 'Output].
-        pos <- /gpu/vec4 0.0 0.0 0.0 1.0
+        pos <- /math/vec4 0.0 0.0 0.0 1.0
 
 public first_word = fun () -> U32.
     wave_shader.blob.spirv[0]

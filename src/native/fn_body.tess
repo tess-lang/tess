@@ -1,4 +1,4 @@
-;;; MIR function body lowering to `/ssa/ir/Function`: frame layout, calls, aggregates, and structured CF.
+;;; MIR function body lowering to `/granite/ir/Function`: frame layout, calls, aggregates, and structured CF.
 
 sp = ~/core/span
 tm = ~/ir/term
@@ -6,17 +6,18 @@ mids = ~/mir/ids
 mty = ~/mir/types
 minst = ~/mir/inst
 mmod = ~/mir/module
+mvis = ~/mir/visitor
 nty = ~/native/types
 nci = ~/native/const_init
 fctx = ~/native/fn_ctx
 fops = ~/native/fn_ops
 fcast = ~/native/fn_cast
 feh = ~/native/fn_eh_cont
-stgt = /ssa/target
-sids = /ssa/ir/ids
-sop = /ssa/ir/op
-sm = /ssa/ir/module
-sb = /ssa/ir/builder
+stgt = /granite/target
+sids = /granite/ir/ids
+sop = /granite/ir/op
+sm = /granite/ir/module
+sb = /granite/ir/builder
 
 private CalleeTarget = union [/attr/tagged] {
     .direct: mids/FuncId
@@ -173,9 +174,31 @@ private emitEvSlotAddr = fun
         ctx.b.tlsAddr esym
     nci/ptrAddConst @ctx.b base (U64 slot * 8)
 
+private isPureConstAggOp = fun op: minst/MirOp -> Bool.
+    match op.
+        .const_undef | .const_ref _ | .const_i64 _ => true
+        _ => false
+
+private canEmplaceAggOp = fun op: minst/MirOp -> Bool.
+    match op.
+        .const_undef | .const_ref _ | .const_i64 _ | .make_struct _ | .make_array _ | .make_vec _ | .make_slice _ | .opt_none | .opt_some _ | .union_init _ | .call_direct _ | .call_indirect _ | .call_closure _ => true
+        _ => false
+
+private UseCounter = fun Re: Region -> Type.
+    newtype struct {
+        .counts: ptr Re slice U32
+    } with
+        instance mvis/MirOperandVisitor Self.
+            Effects = [/mem/ReadWrite Re]
+            onOperand = fun self, iid.
+                idx = iid.toUSize ()
+                when idx < self.counts.len.
+                    self.counts[idx] <- self.counts[idx] + 1
+
 private emitInst = fun
     ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
     iid: mids/InstId
+    dst_hint: sids/ValueId
 -> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
     when ctx.terminated. return
     inst = ctx.body.insts[iid.toUSize ()]
@@ -191,8 +214,11 @@ private emitInst = fun
         .extract_elem _ | .opt_unwrap_unchecked _ | .union_payload _ => false
         _ => true)
     when needs_agg_slot.
-        ap = fctx/allocNoEscapeSlotPtr ctx (nty/abiByteSize ctx.mod inst.ty) (nty/alignBytes ctx.mod inst.ty)
-        fctx/setInstVal ctx iid ap
+        if dst_hint.isValid ().
+            fctx/setInstVal ctx iid dst_hint
+        else
+            ap = fctx/allocNoEscapeSlotPtr ctx (nty/abiByteSize ctx.mod inst.ty) (nty/alignBytes ctx.mod inst.ty)
+            fctx/setInstVal ctx iid ap
 
     match inst.op.
         .const_unit => ()
@@ -410,11 +436,57 @@ private emitInst = fun
                     unless nty/isDenseArray ctx.mod a elems.len abi_sz.
                         nci/emitFillConstToPtr @ctx.b dst_p 0 abi_sz (nty/alignBytes ctx.mod inst.ty)
                     unless nty/isVoidType ctx.mod a.elem.
-                        ei = local USize 0
-                        while ei < elems.len.
-                            ep = nci/ptrAddConst @ctx.b dst_p ((U64 ei) * a.stride_bytes)
-                            fctx/storeMirValue ctx (fctx/instVal ctx elems[ei]) a.elem ep
-                            ei <- ei + 1
+                        ;; Collapse large repeated array initializers (e.g. `[0] ** 4096`) into a single fill or loop.
+                        all_same = local elems.len >= 8
+                        when all_same.
+                            e0 = elems[0]
+                            si = local USize 1
+                            while si < elems.len.
+                                when elems[si] != e0.
+                                    all_same <- false
+                                    break
+                                si <- si + 1
+                        handled = local false
+                        when all_same.
+                            e0 = elems[0]
+                            e0_op = ctx.body.insts[e0.toUSize ()].op
+                            fill_b : opt U8 = match e0_op.
+                                .const_bool bv => if bv. null else U8 0
+                                .const_i64 iv =>
+                                    if iv == 0. U8 0
+                                    else if a.stride_bytes == 1. /instr/castWrap U8 iv
+                                    else null
+                                .const_f64 fv => if /refl/bitCast U64 fv == U64 0. U8 0 else null
+                                _ => null
+                            if fill_b is val fb.
+                                nci/emitFillConstToPtr @ctx.b dst_p fb ((U64 elems.len) * a.stride_bytes) (nty/alignBytes ctx.mod inst.ty)
+                                handled <- true
+                            else when elems.len >= 16.
+                                idx_slot = ctx.b.addNoEscapeStackSlot 8 8 sids/StrId.invalid
+                                idx_p = ctx.b.slotAddr idx_slot 0
+                                _ = ctx.b.store idx_p (ctx.b.iconst .i64 0) 0 8
+                                hdr_b = ctx.b.createBlock ()
+                                body_b = ctx.b.createBlock ()
+                                done_b = ctx.b.createBlock ()
+                                _ = ctx.b.jmp hdr_b ctx.empty_args
+                                ctx.b.switchTo hdr_b
+                                iv = ctx.b.load .i64 idx_p 0 8
+                                cond = ctx.b.icmp .ult iv (ctx.b.iconst .i64 (U64 elems.len))
+                                _ = ctx.b.brIf cond body_b ctx.empty_args done_b ctx.empty_args
+                                ctx.b.switchTo body_b
+                                boff = if a.stride_bytes == 1. iv else ctx.b.binary .mul .i64 iv (ctx.b.iconst .i64 a.stride_bytes)
+                                ep = ctx.b.binary .add .ptr dst_p boff
+                                fctx/storeMirValue ctx (fctx/instVal ctx e0) a.elem ep
+                                _ = ctx.b.store idx_p (ctx.b.binary .add .i64 iv (ctx.b.iconst .i64 1)) 0 8
+                                _ = ctx.b.jmp hdr_b ctx.empty_args
+                                ctx.b.switchTo done_b
+                                handled <- true
+                        unless handled.
+                            ei = local USize 0
+                            while ei < elems.len.
+                                ep = nci/ptrAddConst @ctx.b dst_p ((U64 ei) * a.stride_bytes)
+                                fctx/storeMirValue ctx (fctx/instVal ctx elems[ei]) a.elem ep
+                                ei <- ei + 1
                         when a.sentinel is val sent_cid.
                             sp = nci/ptrAddConst @ctx.b dst_p (a.len * a.stride_bytes)
                             nci/emitConstInitToPtr ctx.mod ctx.interner ctx.smod @ctx.b sent_cid a.elem sp
@@ -869,9 +941,58 @@ private emitRegion = fun
     defer fctx/restoreCheckScope ctx chk_mark
     reg = ctx.body.regions[rid.toUSize ()]
     iids = ctx.body.getRegionInsts reg
+    uc_sl = ctx.inst_use_count.slice ()
+    sac_sl = ctx.slot_addr_count.slice ()
+    is_entry_nrvo = rid == ctx.body.entry and ctx.fn_can_unwind and ctx.ret_out_ptr.isValid ()
     i = local USize 0
     while i < iids.len.
-        emitInst ctx iids[i]
+        iid = iids[i]
+        hint = local sids/ValueId.invalid
+        inst_i = ctx.body.insts[iid.toUSize ()]
+        when
+            nty/storageClass ctx.mod inst_i.ty == .aggregate
+            uc_sl[iid.toUSize ()] == 1
+            canEmplaceAggOp inst_i.op
+        .
+            if i + 1 < iids.len.
+                nxt_op = ctx.body.insts[iids[i + 1].toUSize ()].op
+                match nxt_op.
+                    .local_set ls => when
+                        ls.val == iid
+                        ctx.body.locals[ls.local_id.toUSize ()].ty == inst_i.ty
+                    .
+                        hint <- ctx.local_ptrs[ls.local_id.toUSize ()]
+                    .store st => when st.val == iid.
+                        when ctx.body.insts[st.ptr_val.toUSize ()].op is .slot_addr sid.
+                            when
+                                ctx.body.stack_slots[sid.toUSize ()].ty == inst_i.ty
+                                isPureConstAggOp inst_i.op or sac_sl[sid.toUSize ()] == 1
+                            .
+                                hint <- ctx.stack_slot_ptrs[sid.toUSize ()]
+                    .slot_addr sid => when i + 2 < iids.len.
+                        when ctx.body.insts[iids[i + 2].toUSize ()].op is .store st.
+                            when
+                                st.val == iid
+                                st.ptr_val == iids[i + 1]
+                                ctx.body.stack_slots[sid.toUSize ()].ty == inst_i.ty
+                                isPureConstAggOp inst_i.op or sac_sl[sid.toUSize ()] == 1
+                            .
+                                hint <- ctx.stack_slot_ptrs[sid.toUSize ()]
+                    .ret rv => when
+                        rv is val rvid
+                        rvid == iid
+                        ctx.fn_can_unwind
+                        ctx.ret_out_ptr.isValid ()
+                        inst_i.ty == ctx.func.sig.result
+                    .
+                        hint <- ctx.ret_out_ptr
+                    _ => ()
+            else when reg.result is val res_id, res_id == iid.
+                if dst_ptr is val dp, dst_ty is val dt, dt == inst_i.ty.
+                    hint <- dp
+                else when is_entry_nrvo and inst_i.ty == ctx.func.sig.result.
+                    hint <- ctx.ret_out_ptr
+        emitInst ctx iid hint
         i <- i + 1
     when not ctx.terminated, dst_ptr is val dp, dst_ty is val dt, reg.result is val res_id.
         unless nty/isVoidType ctx.mod dt.
@@ -1122,13 +1243,26 @@ public emitFunction = fun
             ctx.lbl_slot.append sids/SlotId.invalid
         lbi <- lbi + 1
 
-    ;; Initialize per-instruction SSA value table (aggregate slots are allocated lazily at each `emitInst` definition site).
+    ;; Initialize per-instruction SSA value table and use/slot-address counts for NRVO & direct emplacement.
     insts = body.insts.slice ()
     ctx.inst_val.ensureCapacity insts.len
+    ctx.inst_use_count.resizeFill insts.len 0
+    ctx.slot_addr_count.resizeFill ss_len 0
+    uc_counter = local (UseCounter Re){ .counts = ctx.inst_use_count.slice () }
+    sac_init = ctx.slot_addr_count.slice ()
     ii = local USize 0
     while ii < insts.len.
         ctx.inst_val.append sids/ValueId.invalid
+        mvis/walkOpOperands @uc_counter body insts[ii].op
+        when insts[ii].op is .slot_addr sid.
+            sac_init[sid.toUSize ()] <- sac_init[sid.toUSize ()] + 1
         ii <- ii + 1
+    regs_sl = body.regions.slice ()
+    ri_uc = local USize 0
+    while ri_uc < regs_sl.len.
+        when regs_sl[ri_uc].result is val res_id.
+            (ctx.inst_use_count.slice ())[res_id.toUSize ()] <- (ctx.inst_use_count.slice ())[res_id.toUSize ()] + 1
+        ri_uc <- ri_uc + 1
 
     ;; Ensure module globals are initialized when a public function is invoked directly.
     when func.visibility == .public and not mod.is_runtime_fragment.
