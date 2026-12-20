@@ -1,0 +1,182 @@
+;;; Unified thread-local runtime state, thread identity, and per-thread evidence heads.
+
+mo = ~/mem_ops
+
+private rt_trap =
+    external "c"/"tess_trap"
+        fun () -> ()
+        with [/host/Interop]
+
+private rt_calloc =
+    external "c"/"tess_rt_calloc"
+        fun nmemb: USize, size: USize -> USize
+        with [/host/Interop]
+
+private rt_realloc =
+    external "c"/"tess_rt_realloc"
+        fun p: USize, size: USize -> USize
+        with [/host/Interop]
+
+private rt_free =
+    external "c"/"tess_rt_free"
+        fun p: USize -> ()
+        with [/host/Interop]
+
+private win_tls_alloc =
+    external "c"/"TlsAlloc"
+        fun () -> U32
+        with [/host/Interop]
+
+private win_tls_get =
+    external "c"/"TlsGetValue"
+        fun idx: U32 -> USize
+        with [/host/Interop]
+
+private win_tls_set =
+    external "c"/"TlsSetValue"
+        fun idx: U32, val_p: USize -> I32
+        with [/host/Interop]
+
+public TessExn = struct [/attr/align 16] {
+    .tag: U32 = 0
+    ._pad: U32 = 0
+    .payload_size: U64 = 0
+    .payload: array 256 U8 = [U8 0] ** 256
+}
+
+public TessRtTlsBlock = struct {
+    .eh_cur: TessExn = TessExn{}
+    .ev_heads_buf: USize = 0
+    .ev_heads_cap: USize = 0
+    .cur_cont: USize = 0
+    .tid: U64 = 0
+    .dl_last_err: array 512 U8 = [U8 0] ** 512
+    .dl_last_err_len: USize = 0
+    .eh_bt: array 48 USize = [USize 0] ** 48
+    .eh_bt_len: U32 = 0
+}
+
+;; Store only an 8-byte pointer in `.tbss` so `dlopen`ed shared libraries stay well within glibc's static TLS surplus.
+private native_tls_ptr = shared [/attr/threadLocal] USize 0
+
+private win_tls_slot = shared U32 0xFFFFFFFF
+private win_tls_lock = shared U32 0
+
+public main_claimed = shared U32 0
+public next_tid = shared U64 2
+
+private getWinTlsBlock = fun () -> ptr 'C TessRtTlsBlock with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    slot = local /instr/atomicLoad U32 @win_tls_slot 1
+    when slot == 0xFFFFFFFF.
+        while /instr/atomicXchg U32 @win_tls_lock 1 1 != 0. ()
+        slot <- /instr/atomicLoad U32 @win_tls_slot 0
+        when slot == 0xFFFFFFFF.
+            s = win_tls_alloc ()
+            when s == 0xFFFFFFFF. rt_trap ()
+            /instr/atomicStore U32 @win_tls_slot s 2
+            slot <- s
+        /instr/atomicStore U32 @win_tls_lock 0 2
+    p = local win_tls_get slot
+    when p == 0.
+        sz = USize (/refl/sizeOf TessRtTlsBlock)
+        p <- rt_calloc 1 sz
+        when p == 0. rt_trap ()
+        _ = win_tls_set slot p
+    /unsafe/eraseAction (/refl/bitCast (ptr 'C TessRtTlsBlock) p)
+
+;;; Returns a pointer to the current thread's `TessRtTlsBlock`.
+public get = fun () -> ptr 'C TessRtTlsBlock with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    if /comptime/targetOs == .windows and /comptime/noLibc.
+        getWinTlsBlock ()
+    else
+        p = local USize native_tls_ptr
+        when p == 0.
+            sz = USize (/refl/sizeOf TessRtTlsBlock)
+            p <- rt_calloc 1 sz
+            when p == 0. rt_trap ()
+            native_tls_ptr <- p
+        /unsafe/eraseAction (/refl/bitCast (ptr 'C TessRtTlsBlock) p)
+
+;;; Releases per-thread heap allocations (`ev_heads_buf` and the TLS block) before a worker thread exits.
+public cleanupCurrentThread = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    if /comptime/targetOs == .windows and /comptime/noLibc.
+        slot = /instr/atomicLoad U32 @win_tls_slot 1
+        when slot != 0xFFFFFFFF.
+            p = win_tls_get slot
+            when p != 0.
+                blk : ptr 'C TessRtTlsBlock = /unsafe/eraseAction (/refl/bitCast (ptr 'C TessRtTlsBlock) p)
+                when blk.ev_heads_buf != 0.
+                    rt_free blk.ev_heads_buf
+                    blk.ev_heads_buf <- 0
+                    blk.ev_heads_cap <- 0
+                _ = win_tls_set slot 0
+                rt_free p
+    else
+        p : USize = native_tls_ptr
+        when p != 0.
+            blk : ptr 'C TessRtTlsBlock = /unsafe/eraseAction (/refl/bitCast (ptr 'C TessRtTlsBlock) p)
+            when blk.ev_heads_buf != 0.
+                rt_free blk.ev_heads_buf
+                blk.ev_heads_buf <- 0
+                blk.ev_heads_cap <- 0
+            native_tls_ptr <- 0
+            rt_free p
+
+public tlsGetExport = external "c"/"tess_rt_tls_get" fun () -> ptr 'C TessRtTlsBlock with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    get ()
+
+;;; Ensures the calling thread has a unique non-zero runtime thread ID (`1` for the main thread).
+public ensureTid = fun () -> U64 with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'C, /host/Interop].
+    blk = get ()
+    when blk.tid != 0. return blk.tid
+    exp = local U32 0
+    if /instr/atomicCas U32 @main_claimed @exp 1 3 1.
+        blk.tid <- 1
+    else
+        blk.tid <- /instr/atomicRmw U64 @next_tid 0 1 0
+    blk.tid
+
+public threadCurrentId = external "c"/"tess_rt_thread_current_id" fun () -> U64 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    ensureTid ()
+
+public threadIsMain = external "c"/"tess_rt_thread_is_main" fun () -> U8 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    if ensureTid () == 1. U8 1 else U8 0
+
+;;; Returns the per-thread evidence heads array, growing and zero-initializing as needed.
+public evHeadsPtr = external "c"/"tess_rt_ev_heads_ptr" fun count: USize -> USize with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    blk = get ()
+    when count > blk.ev_heads_cap.
+        nb = rt_realloc blk.ev_heads_buf (count * 8)
+        when nb == 0. rt_trap ()
+        mo/zeroBytes (nb + blk.ev_heads_cap * 8) ((count - blk.ev_heads_cap) * 8)
+        blk.ev_heads_buf <- nb
+        blk.ev_heads_cap <- count
+    blk.ev_heads_buf

@@ -1,0 +1,384 @@
+;;; Linux `--libc=system` adapter: libc heap, pthreads, `getenv`, `/proc/self/environ`, and optional `dlopen`.
+
+mo = ~/mem_ops
+tls = ~/tls
+os = ~/os_linux
+
+private c_malloc =
+    external "c"/"malloc"
+        fun size: USize -> USize
+        with [/host/Interop]
+
+private c_calloc =
+    external "c"/"calloc"
+        fun nmemb: USize, size: USize -> USize
+        with [/host/Interop]
+
+private c_realloc =
+    external "c"/"realloc"
+        fun p: USize, size: USize -> USize
+        with [/host/Interop]
+
+private c_free =
+    external "c"/"free"
+        fun p: USize -> ()
+        with [/host/Interop]
+
+private c_getenv =
+    external "c"/"getenv"
+        fun name: USize -> USize
+        with [/host/Interop]
+
+private c_pthread_attr_init =
+    external "c"/"pthread_attr_init"
+        fun attr: USize -> I32
+        with [/host/Interop]
+
+private c_pthread_attr_destroy =
+    external "c"/"pthread_attr_destroy"
+        fun attr: USize -> I32
+        with [/host/Interop]
+
+private c_pthread_attr_getstacksize =
+    external "c"/"pthread_attr_getstacksize"
+        fun attr: USize, out_sz: USize -> I32
+        with [/host/Interop]
+
+private c_pthread_attr_setstacksize =
+    external "c"/"pthread_attr_setstacksize"
+        fun attr: USize, sz: USize -> I32
+        with [/host/Interop]
+
+private c_pthread_create =
+    external "c"/"pthread_create"
+        fun out_thr: USize, attr: USize, start_fn: USize, arg: USize -> I32
+        with [/host/Interop]
+
+private c_pthread_join =
+    external "c"/"pthread_join"
+        fun thr: U64, retval: USize -> I32
+        with [/host/Interop]
+
+private c_pthread_detach =
+    external "c"/"pthread_detach"
+        fun thr: U64 -> I32
+        with [/host/Interop]
+
+private c_dlopen =
+    external "c"/"dlopen"
+        fun path: USize, flags: I32 -> USize
+        with [/host/Interop]
+
+private c_dlsym =
+    external "c"/"dlsym"
+        fun handle: USize, sym: USize -> USize
+        with [/host/Interop]
+
+private c_dlclose =
+    external "c"/"dlclose"
+        fun handle: USize -> I32
+        with [/host/Interop]
+
+private c_dlerror =
+    external "c"/"dlerror"
+        fun () -> USize
+        with [/host/Interop]
+
+;;; Heap delegation to system libc allocator.
+public rtAlloc = external "c"/"tess_rt_alloc" fun size: USize -> USize with [/host/Interop].
+    c_malloc (if size == 0. USize 1 else size)
+
+public rtCalloc = external "c"/"tess_rt_calloc" fun nmemb: USize, size: USize -> USize with [/host/Interop].
+    c_calloc nmemb size
+
+public rtRealloc = external "c"/"tess_rt_realloc" fun p: USize, size: USize -> USize with [/host/Interop].
+    c_realloc p size
+
+public rtFree = external "c"/"tess_rt_free" fun p: USize -> () with [/host/Interop].
+    when p != 0. c_free p
+
+;;; Environment lookup via `getenv` and lazy `/proc/self/environ` snapshot for child process spawning.
+public envGet = external "c"/"tess_rt_env_get" fun key_ptr: USize, key_len: USize, out_ptr: USize, out_len: USize -> I32 with [
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when out_ptr != 0. mo/writeU64Unaligned out_ptr 0
+    when out_len != 0. mo/writeU64Unaligned out_len 0
+    when key_ptr == 0 or key_len == 0 or mo/findByte key_ptr 0 key_len != 0. return 1
+    k = mo/allocCstr key_ptr key_len
+    when k == 0. return 1
+    val_p = c_getenv k
+    c_free k
+    when val_p == 0. return 1
+    val_n = mo/cstrLen val_p
+    when out_ptr != 0. mo/writeU64Unaligned out_ptr (U64 val_p)
+    when out_len != 0. mo/writeU64Unaligned out_len (U64 val_n)
+    0
+
+private cached_envp_lock = shared U32 0
+private cached_envp_init = shared U32 0
+private cached_envp = shared USize 0
+
+public linuxEnvp = external "c"/"tess_rt_linux_envp" fun () -> USize with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when /instr/atomicLoad U32 @cached_envp_init 1 != 0.
+        return cached_envp
+    while /instr/atomicXchg U32 @cached_envp_lock 1 1 != 0. ()
+    when /instr/atomicLoad U32 @cached_envp_init 0 == 0.
+        pe_s = "/proc/self/environ\0"
+        p_a = /instr/castWrap I64 (/unsafe/eraseAction (/refl/bitCast USize @pe_s[0]))
+        fd = os/sys4 (os/SYS_openat ()) os/AT_FDCWD p_a (os/O_RDONLY bor os/O_CLOEXEC) 0
+        when fd >= 0.
+            cap = local USize 8192
+            buf = local c_malloc (cap + 1)
+            n = local USize 0
+            when buf != 0.
+                while true.
+                    when n == cap.
+                        new_cap = cap * 2
+                        nb = c_realloc buf (new_cap + 1)
+                        when nb == 0. break
+                        buf <- nb
+                        cap <- new_cap
+                    got = os/sys3 (os/SYS_read ()) fd (/instr/castWrap I64 (buf + n)) (/instr/castWrap I64 (cap - n))
+                    when got == -4. continue
+                    when got <= 0. break
+                    n <- n + /instr/castWrap USize got
+                mo/writeByte (buf + n) 0
+                cnt = local USize 0
+                pos = local USize 0
+                while pos < n.
+                    when mo/readByte (buf + pos) != 0.
+                        cnt <- cnt + 1
+                        while pos < n and mo/readByte (buf + pos) != 0. pos <- pos + 1
+                    pos <- pos + 1
+                arr = c_malloc ((cnt + 1) * 8)
+                when arr != 0.
+                    ai = local USize 0
+                    q = local USize 0
+                    while q < n and ai < cnt.
+                        when mo/readByte (buf + q) != 0.
+                            mo/writeU64Unaligned (arr + ai * 8) (U64 (buf + q))
+                            ai <- ai + 1
+                            while q < n and mo/readByte (buf + q) != 0. q <- q + 1
+                        q <- q + 1
+                    mo/writeU64Unaligned (arr + ai * 8) 0
+                    cached_envp <- arr
+            _ = os/sys1 (os/SYS_close ()) fd
+        /instr/atomicStore U32 @cached_envp_init 1 2
+    /instr/atomicStore U32 @cached_envp_lock 0 2
+    cached_envp
+
+;;; OS threads via system `libpthread`.
+private ThreadStart = struct {
+    .entry: USize = 0
+    .arg: USize = 0
+}
+
+private threadTrampoline = fun raw_st: USize -> USize with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    st : ptr 'C ThreadStart = /unsafe/eraseAction (/refl/bitCast (ptr 'C ThreadStart) raw_st)
+    entry_a : USize = st.entry
+    uarg : USize = st.arg
+    c_free raw_st
+    _ = tls/ensureTid ()
+    entry_fn : ptr 'Constant (fun arg: USize -> () with [/host/Interop]) = /unsafe/eraseAction (/refl/bitCast (ptr 'Constant (fun arg: USize -> () with [/host/Interop])) entry_a)
+    entry_fn uarg
+    tls/cleanupCurrentThread ()
+    0
+
+public threadSpawn = external "c"/"tess_rt_thread_spawn" fun entry: USize, arg: USize, out_handle: USize -> I32 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when out_handle != 0. mo/writeU64Unaligned out_handle 0
+    when entry == 0. return 1
+    _ = tls/ensureTid ()
+    st_a = c_malloc (USize (/refl/sizeOf ThreadStart))
+    when st_a == 0. return 1
+    st : ptr 'C ThreadStart = /unsafe/eraseAction (/refl/bitCast (ptr 'C ThreadStart) st_a)
+    st.entry <- entry
+    st.arg <- arg
+
+    h_a = c_malloc 8
+    when h_a == 0.
+        c_free st_a
+        return 1
+
+    attr = local [U64 0] ** 16
+    attr_a = /unsafe/eraseAction (/refl/bitCast USize @attr)
+    has_attr = c_pthread_attr_init attr_a == 0
+    when has_attr.
+        cur_sz = local USize 0
+        min_stack = USize (8 * 1024 * 1024)
+        when c_pthread_attr_getstacksize attr_a (/unsafe/eraseAction (/refl/bitCast USize @cur_sz)) != 0 or cur_sz < min_stack.
+            _ = c_pthread_attr_setstacksize attr_a min_stack
+    tramp_a = /unsafe/eraseAction (/refl/bitCast USize @threadTrampoline)
+    rc = c_pthread_create h_a (if has_attr. attr_a else USize 0) tramp_a st_a
+    when has_attr. _ = c_pthread_attr_destroy attr_a
+    when rc != 0.
+        c_free h_a
+        c_free st_a
+        return 1
+    when out_handle != 0. mo/writeU64Unaligned out_handle (U64 h_a)
+    0
+
+public threadJoin = external "c"/"tess_rt_thread_join" fun handle: U64 -> I32 with [
+    /mem/Read 'C
+    /host/Interop
+].
+    when handle == 0. return 1
+    h_a = /instr/castWrap USize handle
+    thr = mo/readU64Unaligned h_a
+    rc = c_pthread_join thr 0
+    c_free h_a
+    if rc == 0. I32 0 else I32 1
+
+public threadDetach = external "c"/"tess_rt_thread_detach" fun handle: U64 -> I32 with [
+    /mem/Read 'C
+    /host/Interop
+].
+    when handle == 0. return 1
+    h_a = /instr/castWrap USize handle
+    thr = mo/readU64Unaligned h_a
+    rc = c_pthread_detach thr
+    c_free h_a
+    if rc == 0. I32 0 else I32 1
+
+;;; Optional dynamic library loading (`dlopen` / `dlsym` / `dlclose` / `dlerror`).
+private dlSetErrCstr = fun msg: USize -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    blk = tls/get ()
+    dst = /unsafe/eraseAction (/refl/bitCast USize @blk.dl_last_err)
+    when msg == 0.
+        mo/writeByte dst 0
+        blk.dl_last_err_len <- 0
+        return
+    n = local mo/cstrLen msg
+    when n >= 512. n <- 511
+    mo/copyBytes dst msg n
+    mo/writeByte (dst + n) 0
+    blk.dl_last_err_len <- n
+
+private dlSetErrSlice = fun s: ptr 'Constant slice U8 -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    blk = tls/get ()
+    dst = /unsafe/eraseAction (/refl/bitCast USize @blk.dl_last_err)
+    n = if s.len >= 512. USize 511 else s.len
+    i = local USize 0
+    while i < n.
+        mo/writeByte (dst + i) s[i]
+        i <- i + 1
+    mo/writeByte (dst + n) 0
+    blk.dl_last_err_len <- n
+
+private dlCopyCstr = fun ptr_a: USize, len: USize, dst: USize, cap: USize -> Bool with [/mem/ReadWrite 'C].
+    when ptr_a == 0 or len == 0 or len >= cap. return false
+    when mo/findByte ptr_a 0 len != 0. return false
+    mo/copyBytes dst ptr_a len
+    mo/writeByte (dst + len) 0
+    true
+
+public dlOpen = external "c"/"tess_rt_dl_open" fun path_ptr: USize, path_len: USize -> USize with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    if /comptime/enableDl.
+        cpath = local [U8 0] ** 4096
+        cpath_a = /unsafe/eraseAction (/refl/bitCast USize @cpath)
+        unless dlCopyCstr path_ptr path_len cpath_a 4096.
+            dlSetErrSlice "invalid dynamic library path"
+            return 0
+        dlSetErrCstr 0
+        _ = c_dlerror ()
+        ;; Linux RTLD_NOW | RTLD_LOCAL = 2 | 0 = 2.
+        h = c_dlopen cpath_a 2
+        when h == 0.
+            e = c_dlerror ()
+            if e != 0. dlSetErrCstr e else dlSetErrSlice "dlopen failed"
+        h
+    else
+        _ = path_ptr
+        _ = path_len
+        USize 0
+
+public dlSym = external "c"/"tess_rt_dl_sym" fun handle: USize, sym_ptr: USize, sym_len: USize -> USize with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    if /comptime/enableDl.
+        when handle == 0.
+            dlSetErrSlice "null dynamic library handle"
+            return 0
+        csym = local [U8 0] ** 1024
+        csym_a = /unsafe/eraseAction (/refl/bitCast USize @csym)
+        unless dlCopyCstr sym_ptr sym_len csym_a 1024.
+            dlSetErrSlice "invalid dynamic symbol name"
+            return 0
+        dlSetErrCstr 0
+        _ = c_dlerror ()
+        p = c_dlsym handle csym_a
+        e = c_dlerror ()
+        when e != 0.
+            dlSetErrCstr e
+            return 0
+        p
+    else
+        _ = handle
+        _ = sym_ptr
+        _ = sym_len
+        USize 0
+
+public dlClose = external "c"/"tess_rt_dl_close" fun handle: USize -> I32 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    if /comptime/enableDl.
+        when handle == 0. return 0
+        dlSetErrCstr 0
+        _ = c_dlerror ()
+        rc = c_dlclose handle
+        when rc != 0.
+            e = c_dlerror ()
+            if e != 0. dlSetErrCstr e else dlSetErrSlice "dlclose failed"
+            return -1
+        0
+    else
+        _ = handle
+        I32 (-1)
+
+public dlError = external "c"/"tess_rt_dl_error" fun dst_ptr: USize, dst_len: USize, out_len: USize -> I32 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    if /comptime/enableDl.
+        blk = tls/get ()
+        n = blk.dl_last_err_len
+        copy_n = if n < dst_len. n else dst_len
+        when dst_ptr != 0 and copy_n > 0.
+            src = /unsafe/eraseAction (/refl/bitCast USize @blk.dl_last_err)
+            mo/copyBytes dst_ptr src copy_n
+        when out_len != 0. mo/writeU64Unaligned out_len (U64 copy_n)
+        0
+    else
+        _ = dst_ptr
+        _ = dst_len
+        when out_len != 0. mo/writeU64Unaligned out_len 0
+        0

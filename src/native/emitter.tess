@@ -8,7 +8,6 @@ mmod = ~/mir/module
 cgb = ~/codegen/backend
 eha = ~/mir/opt/eh_analysis
 cty = ~/runtime/c_types
-rc = ~/native/runtime_c
 nty = ~/native/types
 nci = ~/native/const_init
 fbody = ~/native/fn_body
@@ -46,7 +45,6 @@ public EmitOutput = fun Re: Region -> Type.
         .obj_bytes: /mem/ArrayList Re U8 = (/mem/ArrayList Re U8).empty
         .ssa_text: /mem/ArrayList Re U8 = (/mem/ArrayList Re U8).empty
         .disasm: /mem/ArrayList Re U8 = (/mem/ArrayList Re U8).empty
-        .runtime_c: /mem/ArrayList Re U8 = (/mem/ArrayList Re U8).empty
     } with
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
@@ -56,7 +54,6 @@ public EmitOutput = fun Re: Region -> Type.
             self.obj_bytes.deinit ()
             self.ssa_text.deinit ()
             self.disasm.deinit ()
-            self.runtime_c.deinit ()
 
 private pushScalarStaticBytes = fun
     mod: ptr $Rmod (mmod/MirModule $Rm)
@@ -183,7 +180,25 @@ private emitDataAndGlobals = fun
             nm = local (/mem/ArrayList R U8).empty
             defer nm.deinit ()
             nty/writeGlobalSym mod interner gid @nm
-            if nty/canStaticInitScalarGlobal mod g.
+            if g.is_tls.
+                if nty/canStaticInitScalarGlobal mod g.
+                    tmp_bytes.clear ()
+                    pushScalarStaticBytes mod g sz @tmp_bytes
+                    all_zero = local true
+                    tbi = local USize 0
+                    tbs = tmp_bytes.slice ()
+                    while tbi < tbs.len.
+                        when tbs[tbi] != 0.
+                            all_zero <- false
+                            break
+                        tbi <- tbi + 1
+                    if all_zero.
+                        _ = smod.addDataZero (nm.slice ()) link true al sz
+                    else
+                        _ = smod.addDataBytes (nm.slice ()) link .tdata al tbs empty_rels
+                else
+                    _ = smod.addDataZero (nm.slice ()) link true al sz
+            else if nty/canStaticInitScalarGlobal mod g.
                 tmp_bytes.clear ()
                 pushScalarStaticBytes mod g sz @tmp_bytes
                 _ = smod.addDataBytes (nm.slice ()) link .data al (tmp_bytes.slice ()) empty_rels
@@ -191,8 +206,8 @@ private emitDataAndGlobals = fun
                 _ = smod.addDataZero (nm.slice ()) link false al sz
         gi <- gi + 1
 
-    ;; Thread-local evidence heads (`<prefix>ev_heads`) on ELF targets (Windows & macOS use `tess_rt_ev_heads_ptr`).
-    when mod.ev_slot_count > 0 and mod.target.os != .windows and mod.target.os != .macos.
+    ;; Thread-local evidence heads (`<prefix>ev_heads`) on ELF and Mach-O targets (Windows uses `tess_rt_ev_heads_ptr`).
+    when mod.ev_slot_count > 0 and mod.target.os != .windows.
         enm = local (/mem/ArrayList R U8).empty
         defer enm.deinit ()
         mod.writeSymPrefix @enm
@@ -251,6 +266,7 @@ private emitGlobalInitAndEvHeads = fun
         g = gs[i]
         when
             g.ev_slot == null
+            not g.is_tls
             not nty/isVoidType mod g.ty
             not nty/canStaticInitScalarGlobal mod g
         .
@@ -287,7 +303,7 @@ private emitGlobalInitAndEvHeads = fun
         eb.setAbiRet stgt/AbiParam{ .ty = .ptr }
         eb_start = eb.createBlock ()
         eb.switchTo eb_start
-        if mod.target.os == .windows or mod.target.os == .macos.
+        if mod.target.os == .windows.
             hsym = smod.declareSymbol "tess_rt_ev_heads_ptr" .func .import false
             cargs = local [eb.iconst .i64 (U64 mod.ev_slot_count)]
             _ = eb.ret (eb.call .ptr hsym (@cargs)[0 ..< 1])
@@ -472,38 +488,603 @@ public prepareSsaModule = fun
         .can_unwind = can_unwind
     }
 
-;;; Emits library auto-init constructor anchors into `smod` after all functions are added.
-public finalizeSsaModule = fun
+private findErrorTagId = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+-> opt U32 with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rd, /mem/Read Ri].
+    ts = mod.tags.slice ()
+    i = local USize 0
+    while i < ts.len.
+        te = mod.getType ts[i].payload_ty
+        when te.debug_name != tm/invalid_name and /str/eql (interner.get te.debug_name) "Error".
+            return /instr/castWrap U32 i
+        i <- i + 1
+    null
+
+private findEntryFunc = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+-> opt mids/FuncId with [/mem/Read Rm, /mem/Read Rmod, /mem/Read Rd, /mem/Read Ri].
+    when mod.entry_func is val ef. return ef
+    fs = mod.functions.slice ()
+    i = local USize 0
+    while i < fs.len.
+        when fs[i].body_kind == .defined and /str/eql (interner.get fs[i].name) "main".
+            return mids/FuncId.fromUSize i
+        i <- i + 1
+    null
+
+private emitStartupSequence = fun
     Re: Region
     mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
     opts: EmitOptions
+    smod: ptr $Rs (sm/Module Re)
+    b: ptr $Rb (sb/FuncBuilder Re)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    empty_args = /mem/emptySlice 'Constant sids/ValueId
+    when opts.debug_info != .none.
+        tnm = local (/mem/ArrayList Re U8).empty
+        defer tnm.deinit ()
+        mod.writeSymPrefix @tnm
+        tnm.appendSlice "trace_header"
+        tsym = smod.declareSymbol (tnm.slice ()) .data .import false
+        rsym = smod.declareSymbol "tess_rt_register_trace" .func .import false
+        targs = local [b.symAddr tsym]
+        _ = b.call .void_ty rsym (@targs)[0 ..< 1]
+    when opts.debug_info == .full.
+        dnm = local (/mem/ArrayList Re U8).empty
+        defer dnm.deinit ()
+        mod.writeSymPrefix @dnm
+        dnm.appendSlice "dbg_meta"
+        dsym = smod.declareSymbol (dnm.slice ()) .data .import false
+        drsym = smod.declareSymbol "tess_rt_register_dbg_meta" .func .import false
+        dargs = local [b.symAddr dsym]
+        _ = b.call .void_ty drsym (@dargs)[0 ..< 1]
+    when findErrorTagId mod interner is val etag.
+        esym = smod.declareSymbol "tess_rt_set_error_tag" .func .import false
+        eargs = local [b.iconst .i32 (U64 etag)]
+        _ = b.call .void_ty esym (@eargs)[0 ..< 1]
+    when opts.debug_info != .none or opts.emit_test_runner_main.
+        bsym = smod.declareSymbol "tess_rt_set_backtrace_mode" .func .import false
+        bargs = local [b.iconst .i32 1]
+        _ = b.call .void_ty bsym (@bargs)[0 ..< 1]
+    inm = local (/mem/ArrayList Re U8).empty
+    defer inm.deinit ()
+    mod.writeSymPrefix @inm
+    inm.appendSlice "init_globals"
+    isym = smod.declareSymbol (inm.slice ()) .func .export false
+    _ = b.call .void_ty isym empty_args
+    when mod.ev_slot_count > 0 and cty/moduleUsesContinuations mod.
+        evnm = local (/mem/ArrayList Re U8).empty
+        defer evnm.deinit ()
+        mod.writeSymPrefix @evnm
+        evnm.appendSlice "ev_heads_addr"
+        evsym = smod.declareSymbol (evnm.slice ()) .func .export false
+        psym = smod.declareSymbol "tess_rt_set_ev_provider" .func .import false
+        pargs = local [b.symAddr evsym, b.iconst .i64 (U64 mod.ev_slot_count)]
+        _ = b.call .void_ty psym (@pargs)[0 ..< 2]
+
+private emitContTrampolinesIntoSsa = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    tc: ptr $Rtc (nty/TypeCache Re)
+    can_unwind: ptr $Rcu slice Bool
     smod: ptr $Rs (sm/Module Re)
 -> () with [
     /mem/Read Rm
     /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rcu
+    /mem/ReadWrite Rtc
     /mem/ReadWrite Rs
     /mem/ReadWrite Re
     /mem/Alloc Re
     /ctrl/Err
 ].
-    when
-        not mod.is_runtime_fragment
-        not opts.emit_main_wrapper
-        not opts.emit_test_runner_main
-    .
-        uses_cont = cty/moduleUsesContinuations mod
+    n_fn = mod.functions.len ()
+    seen = local (/mem/ArrayList Re Bool).empty
+    defer seen.deinit ()
+    seen.ensureCapacity n_fn
+    i0 = local USize 0
+    while i0 < n_fn.
+        seen.append false
+        i0 <- i0 + 1
+
+    any = local false
+    fs = mod.functions.slice ()
+    fi = local USize 0
+    while fi < fs.len.
+        when fs[fi].body_kind == .defined.
+            when fs[fi].defined_body is val bp.
+                insts = bp.insts.slice ()
+                ii = local USize 0
+                while ii < insts.len.
+                    when insts[ii].op is .cont_new target.
+                        tidx = target.toUSize ()
+                        unless seen[tidx].
+                            (seen.slice ())[tidx] <- true
+                            any <- true
+                    ii <- ii + 1
+        fi <- fi + 1
+    unless any. return
+
+    cc = stgt/defaultCallConv smod.target
+    empty_args = /mem/emptySlice 'Constant sids/ValueId
+    bind_buf_sym = smod.declareSymbol "tess_cont_bind_buf_ptr" .func .import false
+    set_xfer_sym = smod.declareSymbol "tess_cont_set_xfer" .func .import false
+
+    seen_sl = seen.slice ()
+    ti = local USize 0
+    while ti < seen_sl.len.
+        when seen_sl[ti].
+            fid = mids/FuncId.fromUSize ti
+            tf = mod.getFuncPtr fid
+            ptys = mod.types.getTypeList tf.sig.params
+            unwinds = can_unwind[ti]
+            ret_ty = tf.sig.result
+            rsc = nty/storageClass mod ret_ty
+            ret_sz = nty/abiByteSize mod ret_ty
+            ret_al = nty/alignBytes mod ret_ty
+
+            tr_nm = local (/mem/ArrayList Re U8).empty
+            defer tr_nm.deinit ()
+            mod.writeSymPrefix @tr_nm
+            tr_nm.appendSlice "cont_tramp_f"
+            nty/writeUSize @tr_nm ti
+
+            sfid = smod.addFunc (tr_nm.slice ()) .export cc
+            sfp = smod.getFuncPtr sfid
+            b = local (sb/FuncBuilder Re).init sfp
+            b.addAbiParam stgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+            b.setAbiRet stgt/AbiParam{ .ty = .i8, .kind = .scalar }
+            entry_b = b.createBlock ()
+            b.switchTo entry_b
+            c_param = b.addBlockParam entry_b .ptr
+
+            cargs = local (/mem/ArrayList Re sids/ValueId).empty
+            defer cargs.deinit ()
+            pabis = local (/mem/ArrayList Re stgt/AbiParam).empty
+            defer pabis.deinit ()
+            need_sig = local false
+
+            ret_slot_p = local sids/ValueId.invalid
+            when rsc == .aggregate.
+                rslot = b.addNoEscapeStackSlot (if ret_sz > 0. /instr/castWrap U32 ret_sz else U32 1) (if ret_al > 0. /instr/castWrap U32 ret_al else U32 1) sids/StrId.invalid
+                ret_slot_p <- b.slotAddr rslot 0
+                when unwinds.
+                    cargs.append ret_slot_p
+                    pabis.append stgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+
+            has_params = local false
+            pi0 = local USize 0
+            while pi0 < ptys.len.
+                unless nty/isVoidType mod ptys[pi0].
+                    has_params <- true
+                    break
+                pi0 <- pi0 + 1
+
+            when has_params.
+                bb_args = local [c_param]
+                bind_p = b.call .ptr bind_buf_sym (@bb_args)[0 ..< 1]
+                off = local U64 0
+                pi = local USize 0
+                while pi < ptys.len.
+                    pt = ptys[pi]
+                    unless nty/isVoidType mod pt.
+                        psz = nty/abiByteSize mod pt
+                        pal = nty/alignBytes mod pt
+                        abi_p = tc.abiParamForType mod pt
+                        pslot = b.addNoEscapeStackSlot (if psz > 0. /instr/castWrap U32 psz else U32 1) (if pal > 0. /instr/castWrap U32 pal else U32 1) sids/StrId.invalid
+                        sp = b.slotAddr pslot 0
+                        src_p = nci/ptrAddConst @b bind_p off
+                        _ = b.memcpy sp src_p (b.iconst .i64 psz) 1
+                        if abi_p.kind == .by_val.
+                            need_sig <- true
+                            cargs.append sp
+                        else
+                            sty = nty/scalarSsaType mod pt
+                            cargs.append (b.load sty sp 0 (/instr/castWrap U32 pal))
+                        pabis.append abi_p
+                        off <- off + psz
+                    pi <- pi + 1
+
+            tgt_sym = nci/symForFunc mod interner smod fid
+            if not unwinds.
+                match rsc.
+                    .void_sc => do
+                        if need_sig.
+                            sig = smod.addCallSig (pabis.slice ()) stgt/AbiParam{ .ty = .void_ty }
+                            _ = b.callWithSig .void_ty tgt_sym (cargs.slice ()) sig null
+                        else
+                            _ = b.call .void_ty tgt_sym (cargs.slice ())
+                        xargs = local [c_param, b.iconst .ptr 0, b.iconst .i64 0]
+                        _ = b.call .void_ty set_xfer_sym (@xargs)[0 ..< 3]
+                        _ = b.ret (b.iconst .i8 0)
+                    .scalar => do
+                        sty = nty/scalarSsaType mod ret_ty
+                        rv = if need_sig. do
+                            sig = smod.addCallSig (pabis.slice ()) (tc.abiParamForType mod ret_ty)
+                            b.callWithSig sty tgt_sym (cargs.slice ()) sig null
+                        else
+                            b.call sty tgt_sym (cargs.slice ())
+                        rslot = b.addNoEscapeStackSlot (if ret_sz > 0. /instr/castWrap U32 ret_sz else U32 1) (if ret_al > 0. /instr/castWrap U32 ret_al else U32 1) sids/StrId.invalid
+                        rp = b.slotAddr rslot 0
+                        _ = b.store rp rv 0 (/instr/castWrap U32 ret_al)
+                        xargs = local [c_param, rp, b.iconst .i64 ret_sz]
+                        _ = b.call .void_ty set_xfer_sym (@xargs)[0 ..< 3]
+                        _ = b.ret (b.iconst .i8 0)
+                    .aggregate => do
+                        rabi = tc.abiParamForType mod ret_ty
+                        sig = smod.addCallSig (pabis.slice ()) rabi
+                        _ = b.callWithSig .void_ty tgt_sym (cargs.slice ()) sig ret_slot_p
+                        ret_slot_v : sids/ValueId = ret_slot_p
+                        xargs = local [c_param, ret_slot_v, b.iconst .i64 ret_sz]
+                        _ = b.call .void_ty set_xfer_sym (@xargs)[0 ..< 3]
+                        _ = b.ret (b.iconst .i8 0)
+            else
+                unw_b = b.createBlock ()
+                ok_b = b.createBlock ()
+                match rsc.
+                    .void_sc => do
+                        unw = if need_sig. do
+                            sig = smod.addCallSig (pabis.slice ()) stgt/AbiParam{ .ty = .i32 }
+                            b.callWithSig .i32 tgt_sym (cargs.slice ()) sig null
+                        else
+                            b.call .i32 tgt_sym (cargs.slice ())
+                        is_u = b.icmp .ne unw (b.iconst .i32 0)
+                        _ = b.brIf is_u unw_b empty_args ok_b empty_args
+                        b.switchTo unw_b
+                        _ = b.ret (b.iconst .i8 1)
+                        b.switchTo ok_b
+                        xargs = local [c_param, b.iconst .ptr 0, b.iconst .i64 0]
+                        _ = b.call .void_ty set_xfer_sym (@xargs)[0 ..< 3]
+                        _ = b.ret (b.iconst .i8 0)
+                    .scalar => do
+                        eh_rabi = tc.ehRetAbiParam mod ret_ty
+                        sig = smod.addCallSig (pabis.slice ()) eh_rabi
+                        eh_slot = b.addNoEscapeStackSlot 16 8 sids/StrId.invalid
+                        eh_p = b.slotAddr eh_slot 0
+                        _ = b.callWithSig .void_ty tgt_sym (cargs.slice ()) sig eh_p
+                        unw = b.load .i8 eh_p (nty/ehReturnFlagOffset mod ret_ty) 1
+                        is_u = b.icmp .ne unw (b.iconst .i8 0)
+                        _ = b.brIf is_u unw_b empty_args ok_b empty_args
+                        b.switchTo unw_b
+                        _ = b.ret (b.iconst .i8 1)
+                        b.switchTo ok_b
+                        xargs = local [c_param, eh_p, b.iconst .i64 ret_sz]
+                        _ = b.call .void_ty set_xfer_sym (@xargs)[0 ..< 3]
+                        _ = b.ret (b.iconst .i8 0)
+                    .aggregate => do
+                        unw = if need_sig. do
+                            sig = smod.addCallSig (pabis.slice ()) stgt/AbiParam{ .ty = .i32 }
+                            b.callWithSig .i32 tgt_sym (cargs.slice ()) sig null
+                        else
+                            b.call .i32 tgt_sym (cargs.slice ())
+                        is_u = b.icmp .ne unw (b.iconst .i32 0)
+                        _ = b.brIf is_u unw_b empty_args ok_b empty_args
+                        b.switchTo unw_b
+                        _ = b.ret (b.iconst .i8 1)
+                        b.switchTo ok_b
+                        ret_slot_v : sids/ValueId = ret_slot_p
+                        xargs = local [c_param, ret_slot_v, b.iconst .i64 ret_sz]
+                        _ = b.call .void_ty set_xfer_sym (@xargs)[0 ..< 3]
+                        _ = b.ret (b.iconst .i8 0)
+        ti <- ti + 1
+
+private convertIntToI32 = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    b: ptr $Rb (sb/FuncBuilder $Re)
+    ty: mids/MirTypeId
+    v: sids/ValueId
+-> sids/ValueId with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    sty = nty/scalarSsaType mod ty
+    if sty == .i32.
+        v
+    else if sty == .i64.
+        b.unary .trunc .i32 v
+    else
+        signed = match (mod.getType ty).kind.
+            .int_ty it => it.signed
+            _ => false
+        b.unary (if signed. .sext else .zext) .i32 v
+
+private emitMainWrapperIntoSsa = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    tc: ptr $Rtc (nty/TypeCache Re)
+    can_unwind: ptr $Rcu slice Bool
+    opts: EmitOptions
+    smod: ptr $Rs (sm/Module Re)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rcu
+    /mem/ReadWrite Rtc
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    fid = findEntryFunc mod interner orelse return
+    f = mod.getFuncPtr fid
+    unwinds = can_unwind[fid.toUSize ()]
+    ret_ty = f.sig.result
+    rsc = nty/storageClass mod ret_ty
+    cc = stgt/defaultCallConv smod.target
+    empty_args = /mem/emptySlice 'Constant sids/ValueId
+
+    mfid = smod.addFunc "main" .export cc
+    mfp = smod.getFuncPtr mfid
+    b = local (sb/FuncBuilder Re).init mfp
+    b.addAbiParam stgt/AbiParam{ .ty = .i32, .kind = .scalar }
+    b.addAbiParam stgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+    b.setAbiRet stgt/AbiParam{ .ty = .i32, .kind = .scalar }
+    entry_b = b.createBlock ()
+    b.switchTo entry_b
+    argc_v = b.addBlockParam entry_b .i32
+    argv_v = b.addBlockParam entry_b .ptr
+
+    set_args_sym = smod.declareSymbol "tess_rt_set_args" .func .import false
+    sa_args = local [argc_v, argv_v]
+    _ = b.call .void_ty set_args_sym (@sa_args)[0 ..< 2]
+    emitStartupSequence Re mod interner opts smod @b
+
+    entry_sym = nci/symForFunc mod interner smod fid
+    empty_pabis = /mem/emptySlice 'Constant stgt/AbiParam
+    if not unwinds.
+        match rsc.
+            .void_sc => do
+                _ = b.call .void_ty entry_sym empty_args
+                _ = b.ret (b.iconst .i32 0)
+            .scalar => do
+                sty = nty/scalarSsaType mod ret_ty
+                rv = b.call sty entry_sym empty_args
+                if nty/intBits mod ret_ty != null.
+                    _ = b.ret (convertIntToI32 mod @b ret_ty rv)
+                else
+                    _ = b.ret (b.iconst .i32 0)
+            .aggregate => do
+                ret_sz = nty/abiByteSize mod ret_ty
+                ret_al = nty/alignBytes mod ret_ty
+                rslot = b.addNoEscapeStackSlot (if ret_sz > 0. /instr/castWrap U32 ret_sz else U32 1) (if ret_al > 0. /instr/castWrap U32 ret_al else U32 1) sids/StrId.invalid
+                rp = b.slotAddr rslot 0
+                sig = smod.addCallSig empty_pabis (tc.abiParamForType mod ret_ty)
+                _ = b.callWithSig .void_ty entry_sym empty_args sig rp
+                _ = b.ret (b.iconst .i32 0)
+    else
+        unw_sym = smod.declareSymbol "tess_rt_unhandled_unwind" .func .import false
+        unw_b = b.createBlock ()
+        ok_b = b.createBlock ()
+        match rsc.
+            .void_sc => do
+                unw = b.call .i32 entry_sym empty_args
+                _ = b.brIf (b.icmp .ne unw (b.iconst .i32 0)) unw_b empty_args ok_b empty_args
+                b.switchTo unw_b
+                _ = b.call .void_ty unw_sym empty_args
+                _ = b.unreachableInst ()
+                b.switchTo ok_b
+                _ = b.ret (b.iconst .i32 0)
+            .scalar => do
+                eh_rabi = tc.ehRetAbiParam mod ret_ty
+                sig = smod.addCallSig empty_pabis eh_rabi
+                eh_slot = b.addNoEscapeStackSlot 16 8 sids/StrId.invalid
+                eh_p = b.slotAddr eh_slot 0
+                _ = b.callWithSig .void_ty entry_sym empty_args sig eh_p
+                unw = b.load .i8 eh_p (nty/ehReturnFlagOffset mod ret_ty) 1
+                _ = b.brIf (b.icmp .ne unw (b.iconst .i8 0)) unw_b empty_args ok_b empty_args
+                b.switchTo unw_b
+                _ = b.call .void_ty unw_sym empty_args
+                _ = b.unreachableInst ()
+                b.switchTo ok_b
+                if nty/intBits mod ret_ty != null.
+                    sty = nty/scalarSsaType mod ret_ty
+                    rv = b.load sty eh_p 0 (stgt/typeByteSize sty)
+                    _ = b.ret (convertIntToI32 mod @b ret_ty rv)
+                else
+                    _ = b.ret (b.iconst .i32 0)
+            .aggregate => do
+                ret_sz = nty/abiByteSize mod ret_ty
+                ret_al = nty/alignBytes mod ret_ty
+                rslot = b.addNoEscapeStackSlot (if ret_sz > 0. /instr/castWrap U32 ret_sz else U32 1) (if ret_al > 0. /instr/castWrap U32 ret_al else U32 1) sids/StrId.invalid
+                rp = b.slotAddr rslot 0
+                a1 = local [rp]
+                unw = b.call .i32 entry_sym (@a1)[0 ..< 1]
+                _ = b.brIf (b.icmp .ne unw (b.iconst .i32 0)) unw_b empty_args ok_b empty_args
+                b.switchTo unw_b
+                _ = b.call .void_ty unw_sym empty_args
+                _ = b.unreachableInst ()
+                b.switchTo ok_b
+                _ = b.ret (b.iconst .i32 0)
+
+private emitTestRunnerMainIntoSsa = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    can_unwind: ptr $Rcu slice Bool
+    opts: EmitOptions
+    smod: ptr $Rs (sm/Module Re)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rcu
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    empty_rels = /mem/emptySlice 'Constant sm/DataReloc
+    tbl_bytes = local (/mem/ArrayList Re U8).empty
+    defer tbl_bytes.deinit ()
+    tbl_rels = local (/mem/ArrayList Re sm/DataReloc).empty
+    defer tbl_rels.deinit ()
+
+    n_tests = local U64 0
+    fs = mod.functions.slice ()
+    i = local USize 0
+    while i < fs.len.
+        when fs[i].body_kind == .defined and fs[i].visibility == .test_vis.
+            fid = mids/FuncId.fromUSize i
+            name = interner.get fs[i].name
+
+            ;; Emit NUL-terminated test name string in `.rodata`
+            snm = local (/mem/ArrayList Re U8).empty
+            defer snm.deinit ()
+            mod.writeSymPrefix @snm
+            snm.appendSlice "test_name_"
+            nty/writeUSize @snm i
+            nbytes = local (/mem/ArrayList Re U8).empty
+            defer nbytes.deinit ()
+            nbytes.appendSlice name
+            nbytes.append 0
+            name_did = smod.addDataBytes (snm.slice ()) .internal .rodata 1 (nbytes.slice ()) empty_rels
+            name_sym = smod.data[name_did.toUSize ()].sym
+
+            fn_sym = nci/symForFunc mod interner smod fid
+            entry_off = /instr/castWrap U32 (tbl_bytes.len ())
+            tbl_rels.append sm/DataReloc{ .offset = entry_off, .target = name_sym, .addend = 0, .kind = .abs64 }
+            tbl_rels.append sm/DataReloc{ .offset = entry_off + 8, .target = fn_sym, .addend = 0, .kind = .abs64 }
+            ;; 16 zero placeholder bytes for (name_ptr, fn_ptr) + 4-byte is_eh + 4-byte pad
+            k = local USize 0
+            while k < 16.
+                tbl_bytes.append 0
+                k <- k + 1
+            eh_b : U8 = if can_unwind[i]. U8 1 else U8 0
+            tbl_bytes.append eh_b
+            tbl_bytes.append 0
+            tbl_bytes.append 0
+            tbl_bytes.append 0
+            tbl_bytes.append 0
+            tbl_bytes.append 0
+            tbl_bytes.append 0
+            tbl_bytes.append 0
+            n_tests <- n_tests + 1
+        i <- i + 1
+
+    tbl_sym = local sids/SymId.invalid
+    when n_tests > 0.
+        tnm = local (/mem/ArrayList Re U8).empty
+        defer tnm.deinit ()
+        mod.writeSymPrefix @tnm
+        tnm.appendSlice "test_entries"
+        tbl_did = smod.addDataBytes (tnm.slice ()) .internal .data 8 (tbl_bytes.slice ()) (tbl_rels.slice ())
+        tbl_sym <- smod.data[tbl_did.toUSize ()].sym
+
+    cc = stgt/defaultCallConv smod.target
+    mfid = smod.addFunc "main" .export cc
+    mfp = smod.getFuncPtr mfid
+    b = local (sb/FuncBuilder Re).init mfp
+    b.addAbiParam stgt/AbiParam{ .ty = .i32, .kind = .scalar }
+    b.addAbiParam stgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+    b.setAbiRet stgt/AbiParam{ .ty = .i32, .kind = .scalar }
+    entry_b = b.createBlock ()
+    b.switchTo entry_b
+    argc_v = b.addBlockParam entry_b .i32
+    argv_v = b.addBlockParam entry_b .ptr
+
+    set_args_sym = smod.declareSymbol "tess_rt_set_args" .func .import false
+    sa_args = local [argc_v, argv_v]
+    _ = b.call .void_ty set_args_sym (@sa_args)[0 ..< 2]
+    emitStartupSequence Re mod interner opts smod @b
+
+    tbl_ptr = if tbl_sym.isValid (). b.symAddr tbl_sym else b.iconst .ptr 0
+    run_sym = smod.declareSymbol "tess_rt_run_test_suite" .func .import false
+    rargs = local [argc_v, argv_v, tbl_ptr, b.iconst .i64 n_tests]
+    rc_v = b.call .i32 run_sym (@rargs)[0 ..< 4]
+    _ = b.ret rc_v
+
+;;; Emits continuation trampolines, `main` / test-runner wrappers, and library `.init_array`
+;;; constructors directly into `smod` (zero C companion needed).
+public finalizeSsaModule = fun
+    Re: Region
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    interner: ptr $Ri (/mem/StringInterner $Rd)
+    tc: ptr $Rtc (nty/TypeCache Re)
+    can_unwind: ptr $Rcu slice Bool
+    opts: EmitOptions
+    smod: ptr $Rs (sm/Module Re)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rd
+    /mem/Read Ri
+    /mem/Read Rcu
+    /mem/ReadWrite Rtc
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    when mod.is_runtime_fragment. return
+    uses_cont = cty/moduleUsesContinuations mod
+    when uses_cont.
+        emitContTrampolinesIntoSsa Re mod interner tc can_unwind smod
+
+    if opts.emit_test_runner_main.
+        emitTestRunnerMainIntoSsa Re mod interner can_unwind opts smod
+    else if opts.emit_main_wrapper and not nty/hasNativeCExportFuncNamed mod interner "main".
+        emitMainWrapperIntoSsa Re mod interner tc can_unwind opts smod
+    else when not opts.emit_main_wrapper and not opts.emit_test_runner_main.
         when nty/hasRuntimeInitGlobals mod or (uses_cont and mod.ev_slot_count > 0) or opts.debug_info != .none.
+            cc = stgt/defaultCallConv smod.target
+            inm = local (/mem/ArrayList Re U8).empty
+            defer inm.deinit ()
+            mod.writeSymPrefix @inm
+            inm.appendSlice "lib_auto_init"
+            ifid = smod.addFunc (inm.slice ()) .internal cc
+            ifp = smod.getFuncPtr ifid
+            ib = local (sb/FuncBuilder Re).init ifp
+            ib_entry = ib.createBlock ()
+            ib.switchTo ib_entry
+            emitStartupSequence Re mod interner opts smod @ib
+            _ = ib.ret null
+            ianm = local (/mem/ArrayList Re U8).empty
+            defer ianm.deinit ()
+            mod.writeSymPrefix @ianm
+            ianm.appendSlice "lib_auto_init_entry"
+            _ = smod.addInitArrayEntry (ianm.slice ()) ifp.sym
+
             anm = local (/mem/ArrayList Re U8).empty
             defer anm.deinit ()
             mod.writeSymPrefix @anm
             anm.appendSlice "lib_init_anchor"
-            asym = smod.declareSymbol (anm.slice ()) .func .import false
+            afid = smod.addFunc (anm.slice ()) .export cc
+            afp = smod.getFuncPtr afid
+            ab = local (sb/FuncBuilder Re).init afp
+            ab_entry = ab.createBlock ()
+            ab.switchTo ab_entry
+            _ = ab.ret null
+
             rnm = local (/mem/ArrayList Re U8).empty
             defer rnm.deinit ()
             mod.writeSymPrefix @rnm
             rnm.appendSlice "lib_init_ref"
             z8 = local [U8 0] ** 8
-            rels = local [sm/DataReloc{ .offset = 0, .target = asym, .addend = 0, .kind = .abs64 }]
+            rels = local [sm/DataReloc{ .offset = 0, .target = afp.sym, .addend = 0, .kind = .abs64 }]
             _ = smod.addDataBytes (rnm.slice ()) .internal .data 8 (@z8)[0 ..< 8] (@rels)[0 ..< 1]
 
 ;;; Builds an `/granite/ir/Module` from a verified `MirModule`.
@@ -540,43 +1121,14 @@ public buildSsaModule = fun
                 sa.reset ()
             fi <- fi + 1
 
-    finalizeSsaModule Re mod opts @prep.smod
+    finalizeSsaModule Re mod interner @prep.tc cu_sl opts @prep.smod
     smod_out = prep.smod
     prep.tc.deinit ()
     prep.exported.deinit ()
     prep.can_unwind.deinit ()
     smod_out
 
-;;; Emits the thin C11 runtime companion for `mod` into `out_runtime_c`.
-public emitRuntimeCompanion = fun
-    mod: ptr $Rmod (mmod/MirModule $Rm)
-    interner: ptr $Ri (/mem/StringInterner $Rd)
-    opts: EmitOptions
-    out_runtime_c: ptr $Ro (/mem/ArrayList $R U8)
--> () with [
-    /mem/Read Rm
-    /mem/Read Rmod
-    /mem/Read Rd
-    /mem/Read Ri
-    /mem/ReadWrite Ro
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    unless mod.is_runtime_fragment.
-        rc/emit mod interner rc/RuntimeCOptions{
-            .emit_main_wrapper = opts.emit_main_wrapper
-            .emit_test_runner_main = opts.emit_test_runner_main
-            .emit_tess_rt = opts.emit_tess_rt
-            .emit_static_asserts = opts.emit_static_asserts
-            .no_libc = opts.no_libc
-            .emit_trace = opts.debug_info != .none
-            .emit_dbg_meta = opts.debug_info == .full
-            .enable_bt_capture = opts.debug_info != .none
-        } out_runtime_c
-
-;;; Compiles a closed, verified `MirModule` directly to a native object file (`.o` / `.obj`)
-;;; via `/ssa` plus its thin C11 runtime companion (`.c`).
+;;; Compiles a closed, verified `MirModule` directly to a native object file (`.o` / `.obj`) via Granite.
 public emitModule = fun
     Re: Region
     mod: ptr $Rmod (mmod/MirModule $Rm)
@@ -613,8 +1165,6 @@ public emitModule = fun
     out.obj_bytes.appendSlice (cout.obj_bytes.slice ())
     when opts.emit_disasm.
         out.disasm.appendSlice (cout.disasm.slice ())
-
-    emitRuntimeCompanion mod interner opts @out.runtime_c
     out
 
 ;;; Builds and prints the human-readable `/ssa` IR for `mod` into `out` (used by `tess dump ssa`).

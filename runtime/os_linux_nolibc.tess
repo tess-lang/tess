@@ -1,0 +1,345 @@
+;;; Linux `--libc=none` startup (`_start`, ELF `PT_TLS`), `SYS_clone` OS threads, environment lookup, and dynamic-loading stubs.
+
+mo = ~/mem_ops
+tls = ~/tls
+os = ~/os_linux
+hp = ~/heap
+
+private rt_trap =
+    external "c"/"tess_trap"
+        fun () -> ()
+        with [/host/Interop]
+
+private rt_set_args =
+    external "c"/"tess_rt_set_args"
+        fun argc: I32, argv: USize -> ()
+        with [/host/Interop]
+
+private user_main =
+    external "c"/"main"
+        fun argc: I32, argv: USize -> I32
+        with [/host/Interop]
+
+private ARCH_SET_FS : I64 = 0x1002
+
+private CLONE_VM : U64 = 0x00000100
+private CLONE_FS : U64 = 0x00000200
+private CLONE_FILES : U64 = 0x00000400
+private CLONE_SIGHAND : U64 = 0x00000800
+private CLONE_THREAD : U64 = 0x00010000
+private CLONE_SYSVSEM : U64 = 0x00040000
+private CLONE_SETTLS : U64 = 0x00080000
+private CLONE_PARENT_SETTID : U64 = 0x00100000
+private CLONE_CHILD_CLEARTID : U64 = 0x00200000
+
+private THREAD_STACK_SZ : USize = 2 * 1024 * 1024
+
+private saved_envp = shared USize 0
+private tls_image = shared USize 0
+private tls_filesz = shared USize 0
+private tls_memsz = shared USize 0
+private tls_align = shared USize 16
+
+;;; ELF `PT_TLS` allocation for main and worker threads.
+private TlsAllocRes = struct {
+    .tp: USize = 0
+    .raw_base: USize = 0
+    .raw_size: USize = 0
+}
+
+private allocTlsBlock = fun () -> TlsAllocRes with [
+    /mem/Read 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    align = if tls_align < 16. USize 16 else tls_align
+    pg = os/getPageSize ()
+    if /comptime/targetArch == .x86_64.
+        tls_sz = mo/alignUp tls_memsz align
+        tcb_sz = USize 64
+        total = mo/alignUp (tls_sz + tcb_sz + align) pg
+        raw = os/vmemMap total
+        when raw == 0. rt_trap ()
+        tp = mo/alignUp (raw + tls_sz) align
+        when tls_filesz > 0 and tls_image != 0.
+            mo/copyBytes (tp - tls_sz) tls_image tls_filesz
+        ;; Variant II TCB self-pointer at `fs:0`.
+        mo/writeU64Unaligned tp (U64 tp)
+        TlsAllocRes{ .tp = tp, .raw_base = raw, .raw_size = total }
+    else
+        tcb_sz = mo/alignUp 16 align
+        total = mo/alignUp (tcb_sz + tls_memsz + align) pg
+        raw = os/vmemMap total
+        when raw == 0. rt_trap ()
+        tp = mo/alignUp raw align
+        when tls_filesz > 0 and tls_image != 0.
+            mo/copyBytes (tp + tcb_sz) tls_image tls_filesz
+        TlsAllocRes{ .tp = tp, .raw_base = raw, .raw_size = total }
+
+;;; Startup entry called from `_start` with the initial Linux kernel stack pointer.
+public linuxStartC = external "c"/"tess_linux_start_c" fun sp: USize -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    argc = /instr/castWrap I32 (mo/readU64Unaligned sp)
+    argv = sp + 8
+    envp = argv + /instr/castWrap USize (argc + 1) * 8
+    saved_envp <- envp
+
+    p = local envp
+    while mo/readU64Unaligned p != 0. p <- p + 8
+    p <- p + 8
+
+    phdr_addr = local USize 0
+    phent = local USize 0
+    phnum = local USize 0
+    while true.
+        tag = mo/readUSizeUnaligned p
+        when tag == 0. break
+        val_v = mo/readUSizeUnaligned (p + 8)
+        if tag == 3. phdr_addr <- val_v
+        else if tag == 4. phent <- val_v
+        else if tag == 5. phnum <- val_v
+        else when tag == 6 and val_v > 0. os/setPageSize val_v
+        p <- p + 16
+
+    ;; Scan program headers (`Elf64_Phdr`, 56 bytes) for `PT_TLS` (`p_type == 7`).
+    when phdr_addr != 0 and phent >= 56.
+        i = local USize 0
+        while i < phnum.
+            ph = phdr_addr + i * phent
+            ptype = mo/readU32Unaligned ph
+            when ptype == 7.
+                tls_image <- mo/readUSizeUnaligned (ph + 16)
+                tls_filesz <- mo/readUSizeUnaligned (ph + 32)
+                tls_memsz <- mo/readUSizeUnaligned (ph + 40)
+                pa = mo/readUSizeUnaligned (ph + 48)
+                tls_align <- if pa > 16. pa else USize 16
+                break
+            i <- i + 1
+
+    tres = allocTlsBlock ()
+    if /comptime/targetArch == .x86_64.
+        _ = os/sys2 (os/SYS_arch_prctl ()) ARCH_SET_FS (/instr/castWrap I64 tres.tp)
+    else
+        tp_v : U64 = U64 tres.tp
+        /unsafe/eraseAction.
+            /unsafe/asm () {
+                .template = "msr tpidr_el0, {tp}"
+                .inputs = { .tp = ("r", tp_v) }
+                .clobbers = ["memory"]
+            }
+
+    rt_set_args argc argv
+    rc = user_main argc argv
+    _ = os/sys1 (os/SYS_exit_group ()) (I64 (rc band 0xFF))
+    rt_trap ()
+
+;;; ELF entry point `_start` (aligns stack and tail-calls `tess_linux_start_c`).
+public linuxStart = external "c"/"_start" fun () -> () with [/attr/naked, /unsafe/Transmute].
+    if /comptime/targetArch == .x86_64.
+        /unsafe/asm () {
+            .template = "xor ebp, ebp\nmov rdi, rsp\nand rsp, -16\ncall {start_c}\nud2\n"
+            .symbols = { .start_c = "tess_linux_start_c" }
+        }
+    else
+        /unsafe/asm () {
+            .template = "mov x29, #0\nmov x30, #0\nmov x0, sp\nbl {start_c}\nbrk #0\n"
+            .symbols = { .start_c = "tess_linux_start_c" }
+        }
+
+;;; Environment access for shared Linux layer and `tess_rt_env_get`.
+public linuxEnvp = external "c"/"tess_rt_linux_envp" fun () -> USize with [/mem/Read 'Shared].
+    saved_envp
+
+public envGet = external "c"/"tess_rt_env_get" fun key_ptr: USize, key_len: USize, out_ptr: USize, out_len: USize -> I32 with [
+    /mem/Read 'Shared
+    /mem/ReadWrite 'C
+].
+    when out_ptr != 0. mo/writeU64Unaligned out_ptr 0
+    when out_len != 0. mo/writeU64Unaligned out_len 0
+    when saved_envp == 0 or key_ptr == 0 or key_len == 0 or mo/findByte key_ptr 0 key_len != 0. return 1
+    i = local USize 0
+    while true.
+        e = mo/readUSizeUnaligned (saved_envp + i * 8)
+        when e == 0. break
+        when mo/cmpBytes e key_ptr key_len == 0 and mo/readByte (e + key_len) == '='.
+            val_a = e + key_len + 1
+            val_n = mo/cstrLen val_a
+            when out_ptr != 0. mo/writeU64Unaligned out_ptr (U64 val_a)
+            when out_len != 0. mo/writeU64Unaligned out_len (U64 val_n)
+            return 0
+        i <- i + 1
+    1
+
+;;; OS thread metadata and naked `SYS_clone` / self-unmap assembly stubs.
+private LinuxThread = struct {
+    .entry: USize = 0
+    .arg: USize = 0
+    .tid: U64 = 0
+    .ctid: U32 = 0
+    .detach_st: U32 = 0
+    .stack_map: USize = 0
+    .stack_map_sz: USize = 0
+    .tls_map: USize = 0
+    .tls_map_sz: USize = 0
+}
+
+public linuxUnmapAndExit = external "c"/"tess_linux_unmap_and_exit" fun map_base: USize, map_sz: USize -> () with [
+    /attr/naked
+    /unsafe/Transmute
+].
+    if /comptime/targetArch == .x86_64.
+        /unsafe/asm () {
+            .template = "mov eax, 11\nsyscall\nxor edi, edi\nmov eax, 60\nsyscall\nud2\n"
+        }
+    else
+        /unsafe/asm () {
+            .template = "mov x8, #215\nsvc #0\nmov x0, #0\nmov x8, #93\nsvc #0\nbrk #0\n"
+        }
+
+public linuxCloneAsm = external "c"/"tess_linux_clone_asm" fun
+    flags: U64
+    child_stack: USize
+    ptid: USize
+    newtls: USize
+    ctid: USize
+    fn_p: USize
+    th_p: USize
+-> I64 with [/attr/naked, /unsafe/Transmute].
+    if /comptime/targetArch == .x86_64.
+        ;; SysV args: rdi=flags, rsi=child_stack, rdx=ptid, rcx=newtls, r8=ctid, r9=fn_p, [rsp+8]=th_p.
+        ;; x86_64 SYS_clone(rdi=flags, rsi=stack, rdx=ptid, r10=ctid, r8=newtls).
+        /unsafe/asm I64 {
+            .template = "mov rax, [rsp + 8]\nsub rsi, 16\nmov [rsi + 0], r9\nmov [rsi + 8], rax\nmov r10, r8\nmov r8, rcx\nmov eax, 56\nsyscall\ntest rax, rax\njnz 1f\nxor ebp, ebp\npop rax\npop rdi\ncall rax\nxor edi, edi\nmov eax, 60\nsyscall\nud2\n1:\nret\n"
+        }
+    else
+        ;; AAPCS64 args: x0=flags, x1=child_stack, x2=ptid, x3=newtls, x4=ctid, x5=fn_p, x6=th_p.
+        /unsafe/asm I64 {
+            .template = "sub x1, x1, #16\nstp x5, x6, [x1]\nmov x8, #220\nsvc #0\ncbnz x0, 1f\nmov x29, #0\nldp x9, x0, [sp], #16\nblr x9\nmov x0, #0\nmov x8, #93\nsvc #0\nbrk #0\n1:\nret\n"
+        }
+
+private linuxThreadEntry = fun th_addr: USize -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    th : ptr 'C LinuxThread = /unsafe/eraseAction (/refl/bitCast (ptr 'C LinuxThread) th_addr)
+    blk = tls/get ()
+    blk.tid <- th.tid
+    entry_fn : ptr 'Constant (fun arg: USize -> () with [/host/Interop]) = /unsafe/eraseAction (/refl/bitCast (ptr 'Constant (fun arg: USize -> () with [/host/Interop])) th.entry)
+    entry_fn th.arg
+    tls/cleanupCurrentThread ()
+    prev = /instr/atomicXchg U32 @th.detach_st 2 3
+    when prev == 1.
+        ;; Detached before exit: free metadata & TLS, then self-unmap stack without touching stack memory.
+        stk : USize = th.stack_map
+        stk_sz : USize = th.stack_map_sz
+        tls_m : USize = th.tls_map
+        tls_sz : USize = th.tls_map_sz
+        hp/rtFree th_addr
+        when tls_m != 0. os/vmemUnmap tls_m tls_sz
+        /unsafe/eraseAction (linuxUnmapAndExit stk stk_sz)
+
+public threadSpawn = external "c"/"tess_rt_thread_spawn" fun entry: USize, arg: USize, out_handle: USize -> I32 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when out_handle != 0. mo/writeU64Unaligned out_handle 0
+    when entry == 0. return 1
+    _ = tls/ensureTid ()
+    th_a = hp/rtCalloc 1 (USize (/refl/sizeOf LinuxThread))
+    when th_a == 0. return 1
+    guard = os/getPageSize ()
+    stk_total = THREAD_STACK_SZ + guard
+    stk_raw = os/vmemMap stk_total
+    when stk_raw == 0.
+        hp/rtFree th_a
+        return 1
+    _ = os/vmemProtect stk_raw guard 0
+    tres = allocTlsBlock ()
+    th : ptr 'C LinuxThread = /unsafe/eraseAction (/refl/bitCast (ptr 'C LinuxThread) th_a)
+    th.entry <- entry
+    th.arg <- arg
+    th.tid <- /instr/atomicRmw U64 @tls/next_tid 0 1 0
+    th.ctid <- 1
+    th.detach_st <- 0
+    th.stack_map <- stk_raw
+    th.stack_map_sz <- stk_total
+    th.tls_map <- tres.raw_base
+    th.tls_map_sz <- tres.raw_size
+
+    stk_top = (stk_raw + stk_total) band bnot USize 15
+    flags = CLONE_VM bor CLONE_FS bor CLONE_FILES bor CLONE_SIGHAND bor CLONE_THREAD bor CLONE_SYSVSEM bor CLONE_SETTLS bor CLONE_PARENT_SETTID bor CLONE_CHILD_CLEARTID
+    ctid_a = /unsafe/eraseAction (/refl/bitCast USize @th.ctid)
+    entry_a = /unsafe/eraseAction (/refl/bitCast USize @linuxThreadEntry)
+    r = /unsafe/eraseAction (linuxCloneAsm flags stk_top ctid_a tres.tp ctid_a entry_a th_a)
+    when r < 0.
+        os/vmemUnmap tres.raw_base tres.raw_size
+        os/vmemUnmap stk_raw stk_total
+        hp/rtFree th_a
+        return 1
+    when out_handle != 0. mo/writeU64Unaligned out_handle (U64 th_a)
+    0
+
+private waitCtidZero = fun th: ptr 'C LinuxThread -> () with [/mem/Read 'C].
+    ctid_a = /unsafe/eraseAction (/refl/bitCast I64 @th.ctid)
+    while true.
+        cur = /instr/atomicLoad U32 @th.ctid 1
+        when cur == 0. break
+        ;; CLONE_CHILD_CLEARTID wakes via shared FUTEX_WAKE.
+        _ = os/sys6 (os/SYS_futex ()) ctid_a os/FUTEX_WAIT (I64 cur) 0 0 0
+
+public threadJoin = external "c"/"tess_rt_thread_join" fun handle: U64 -> I32 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when handle == 0. return 1
+    th_a = /instr/castWrap USize handle
+    th : ptr 'C LinuxThread = /unsafe/eraseAction (/refl/bitCast (ptr 'C LinuxThread) th_a)
+    waitCtidZero th
+    when th.tls_map != 0. os/vmemUnmap th.tls_map th.tls_map_sz
+    when th.stack_map != 0. os/vmemUnmap th.stack_map th.stack_map_sz
+    hp/rtFree th_a
+    0
+
+public threadDetach = external "c"/"tess_rt_thread_detach" fun handle: U64 -> I32 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when handle == 0. return 1
+    th_a = /instr/castWrap USize handle
+    th : ptr 'C LinuxThread = /unsafe/eraseAction (/refl/bitCast (ptr 'C LinuxThread) th_a)
+    prev = /instr/atomicXchg U32 @th.detach_st 1 3
+    when prev == 2.
+        waitCtidZero th
+        when th.tls_map != 0. os/vmemUnmap th.tls_map th.tls_map_sz
+        when th.stack_map != 0. os/vmemUnmap th.stack_map th.stack_map_sz
+        hp/rtFree th_a
+    0
+
+;;; Dynamic library stubs when building with `--libc=none`.
+public dlOpen = external "c"/"tess_rt_dl_open" fun path_ptr: USize, path_len: USize -> USize.
+    _ = path_ptr
+    _ = path_len
+    0
+
+public dlSym = external "c"/"tess_rt_dl_sym" fun handle: USize, sym_ptr: USize, sym_len: USize -> USize.
+    _ = handle
+    _ = sym_ptr
+    _ = sym_len
+    0
+
+public dlClose = external "c"/"tess_rt_dl_close" fun handle: USize -> I32.
+    _ = handle
+    -1
+
+public dlError = external "c"/"tess_rt_dl_error" fun dst_ptr: USize, dst_len: USize, out_len: USize -> I32 with [/mem/Write 'C].
+    _ = dst_ptr
+    _ = dst_len
+    when out_len != 0. mo/writeU64Unaligned out_len 0
+    0

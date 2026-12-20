@@ -290,6 +290,15 @@ TESS_RT_API int tess_run_one_test(void (*fn)(void), const char* name);
 TESS_RT_API int tess_run_one_test_eh(uint8_t (*fn)(void), const char* name);
 TESS_RT_API void tess_rt_report_unknown_test(const char* name);
 
+typedef struct tess_test_entry {
+    const char* name;
+    void* fn;
+    uint32_t is_eh;
+    uint32_t pad;
+} tess_test_entry_t;
+
+TESS_RT_API int32_t tess_rt_run_test_suite(int32_t argc, char** argv, const tess_test_entry_t* entries, size_t count);
+
 /* ---- IEEE-754 f16 <-> f32 ---- */
 TESS_RT_API float tess_f16_to_f32(uint16_t h);
 TESS_RT_API uint16_t tess_f32_to_f16(float f);
@@ -556,6 +565,8 @@ TESS_RT_API uint32_t tess_cont_step(tess_cont_t* c);
 TESS_RT_API uint32_t tess_cont_abort(tess_cont_t* c, uint32_t abort_tag);
 TESS_RT_API uint32_t tess_cont_suspend_tag(const tess_cont_t* c);
 TESS_RT_API void* tess_cont_xfer_ptr(tess_cont_t* c);
+TESS_RT_API void* tess_cont_bind_buf_ptr(tess_cont_t* c);
+TESS_RT_API void tess_cont_set_xfer(tess_cont_t* c, const void* src, size_t sz);
 TESS_RT_API void tess_cont_take_throw(tess_cont_t* c);
 TESS_RT_API uint32_t tess_cont_propagate_suspend(tess_cont_t* c);
 #endif /* TESS_RT_ENABLE_FIBERS */

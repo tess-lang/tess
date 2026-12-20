@@ -1,0 +1,128 @@
+;;; Thread-safe mmap-backed segregated heap allocator for Linux `--libc=none`.
+
+mo = ~/mem_ops
+os = ~/os_linux
+
+private rt_trap =
+    external "c"/"tess_trap"
+        fun () -> ()
+        with [/host/Interop]
+
+private NUM_BINS : USize = 12
+private CHUNK_SZ : USize = 256 * 1024
+private HDR_SZ : USize = 16
+private LARGE_TAG : USize = 0xFFFF
+
+private heap_lock_word = shared U32 0
+private heap_bins = shared (array 12 USize) undefined
+private heap_bump_cur = shared USize 0
+private heap_bump_end = shared USize 0
+
+private heapLock = fun () -> () with [/mem/ReadWrite 'Shared].
+    expected = local U32 0
+    when /instr/atomicCas U32 @heap_lock_word @expected 1 1 0. return
+    while true.
+        when expected == 2 or /instr/atomicXchg U32 @heap_lock_word 2 1 != 0.
+            _ = os/sys6 (os/SYS_futex ()) (/unsafe/eraseAction (/refl/bitCast I64 @heap_lock_word)) os/FUTEX_WAIT_PRIVATE 2 0 0 0
+        expected <- 0
+        when /instr/atomicCas U32 @heap_lock_word @expected 2 1 0. return
+
+private heapUnlock = fun () -> () with [/mem/ReadWrite 'Shared].
+    when /instr/atomicRmw U32 @heap_lock_word 1 1 2 != 1.
+        /instr/atomicStore U32 @heap_lock_word 0 2
+        _ = os/sys6 (os/SYS_futex ()) (/unsafe/eraseAction (/refl/bitCast I64 @heap_lock_word)) os/FUTEX_WAKE_PRIVATE 1 0 0 0
+
+private binIndex = fun sz: USize -> struct { .bin: USize, .cls_sz: USize }.
+    cls = local USize 16
+    i = local USize 0
+    while i < NUM_BINS.
+        when sz <= cls. return { .bin = i, .cls_sz = cls }
+        cls <- cls bshl 1
+        i <- i + 1
+    { .bin = NUM_BINS, .cls_sz = 0 }
+
+public rtAlloc = external "c"/"tess_rt_alloc" fun size_in: USize -> USize with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+].
+    size = if size_in == 0. USize 1 else size_in
+    bi = binIndex size
+    when bi.bin >= NUM_BINS.
+        total = mo/alignUp (size + HDR_SZ) (os/getPageSize ())
+        raw = os/vmemMap total
+        when raw == 0. return 0
+        mo/writeU64Unaligned raw (U64 total)
+        mo/writeU64Unaligned (raw + 8) (U64 LARGE_TAG)
+        return raw + HDR_SZ
+    heapLock ()
+    node : USize = heap_bins[bi.bin]
+    when node != 0.
+        heap_bins[bi.bin] <- mo/readUSizeUnaligned node
+        heapUnlock ()
+        return node
+    need = HDR_SZ + bi.cls_sz
+    when heap_bump_cur == 0 or heap_bump_end - heap_bump_cur < need.
+        chunk = os/vmemMap CHUNK_SZ
+        when chunk == 0.
+            heapUnlock ()
+            return 0
+        heap_bump_cur <- chunk
+        heap_bump_end <- chunk + CHUNK_SZ
+    blk : USize = heap_bump_cur
+    heap_bump_cur <- blk + need
+    heapUnlock ()
+    mo/writeU64Unaligned blk (U64 bi.cls_sz)
+    mo/writeU64Unaligned (blk + 8) (U64 bi.bin)
+    blk + HDR_SZ
+
+public rtCalloc = external "c"/"tess_rt_calloc" fun nmemb: USize, size: USize -> USize with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+].
+    when nmemb == 0 or size == 0. return rtAlloc 1
+    max_u = bnot USize 0
+    when size > max_u / nmemb. return 0
+    total = nmemb * size
+    p = rtAlloc total
+    when p != 0. mo/zeroBytes p total
+    p
+
+public rtFree = external "c"/"tess_rt_free" fun p: USize -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when p == 0. return
+    raw = p - HDR_SZ
+    hdr_sz = mo/readUSizeUnaligned raw
+    hdr_tag = mo/readUSizeUnaligned (raw + 8)
+    when hdr_tag == LARGE_TAG.
+        os/vmemUnmap raw hdr_sz
+        return
+    when hdr_tag >= NUM_BINS.
+        rt_trap ()
+        return
+    heapLock ()
+    mo/writeU64Unaligned p (U64 heap_bins[hdr_tag])
+    heap_bins[hdr_tag] <- p
+    heapUnlock ()
+
+public rtRealloc = external "c"/"tess_rt_realloc" fun p: USize, size: USize -> USize with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when p == 0. return rtAlloc size
+    when size == 0.
+        rtFree p
+        return rtAlloc 1
+    raw = p - HDR_SZ
+    hdr_sz = mo/readUSizeUnaligned raw
+    hdr_tag = mo/readUSizeUnaligned (raw + 8)
+    old_cap = if hdr_tag == LARGE_TAG. hdr_sz - HDR_SZ else hdr_sz
+    when size <= old_cap. return p
+    np = rtAlloc size
+    when np == 0. return 0
+    mo/copyBytes np p old_cap
+    rtFree p
+    np

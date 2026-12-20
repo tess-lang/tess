@@ -647,6 +647,27 @@ TESS_RT_API void tess_rt_report_unknown_test(const char* name) {
     tess_rt_stderr_cstr("'\n");
 }
 
+TESS_RT_API int32_t tess_rt_run_test_suite(int32_t argc, char** argv, const tess_test_entry_t* entries, size_t count) {
+    const char* target = (argc > 1) ? argv[1] : NULL;
+    int32_t failures = 0;
+    int32_t ran = 0;
+    for (size_t i = 0u; i < count; i++) {
+        if (!target || strcmp(target, entries[i].name) == 0) {
+            ran = 1;
+            if (entries[i].is_eh != 0u) {
+                failures += tess_run_one_test_eh((uint8_t (*)(void))entries[i].fn, entries[i].name);
+            } else {
+                failures += tess_run_one_test((void (*)(void))entries[i].fn, entries[i].name);
+            }
+        }
+    }
+    if (target && !ran) {
+        tess_rt_report_unknown_test(target);
+        return 2;
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 /* =========================================================================
  * Bit-width Mask / Sign-Extend / 128-bit Bit Manipulation
  * (f16, clz/ctz/popcnt/rotl/rotr u64, load/store bits u64, i64_min/max,
@@ -2709,6 +2730,16 @@ TESS_RT_API uint32_t tess_cont_suspend_tag(const tess_cont_t* c) {
 
 TESS_RT_API void* tess_cont_xfer_ptr(tess_cont_t* c) {
     return c->xfer;
+}
+
+TESS_RT_API void* tess_cont_bind_buf_ptr(tess_cont_t* c) {
+    return c->bind_buf;
+}
+
+TESS_RT_API void tess_cont_set_xfer(tess_cont_t* c, const void* src, size_t sz) {
+    if (sz > sizeof(c->xfer)) tess_trap();
+    if (sz > 0u && src) memcpy(c->xfer, src, sz);
+    c->xfer_size = sz;
 }
 
 TESS_RT_API void tess_cont_take_throw(tess_cont_t* c) {

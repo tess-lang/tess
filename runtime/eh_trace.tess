@@ -1,0 +1,687 @@
+;;; Traps, exception handling, `.tess_trace` backtraces, debugger anchor, test runner, and argv/host helpers.
+
+mo = ~/mem_ops
+tls = ~/tls
+
+private rt_stderr_write =
+    external "c"/"tess_rt_stderr_write"
+        fun p: USize, len: USize -> ()
+        with [/host/Interop]
+
+private rt_exit =
+    external "c"/"tess_rt_exit"
+        fun code: I32 -> ()
+        with [/host/Interop]
+
+private win_capture_bt =
+    external "c"/"RtlCaptureStackBackTrace"
+        fun skip: U32, max_frames: U32, out_frames: USize, hash: USize -> U16
+        with [/host/Interop]
+
+private TESS_TRACE_MAGIC : U32 = 0x43525454
+private TESS_DBG_RT_MAGIC : U32 = 0x54444247
+private TESS_BT_CONT_SENTINEL : USize = 1
+
+;;; Exported runtime debug anchor read out-of-process by `tess debug`.
+public TessDbgRuntime = struct {
+    .magic: U32 = 0x54444247
+    .abi_version: U32 = 1
+    .cont_list_head: USize = 0
+    .trace_header: USize = 0
+    .dbg_meta: USize = 0
+    .ev_provider_fn: USize = 0
+    .ev_count: USize = 0
+    .next_cont_id: U64 = 1
+}
+
+public dbg_rt = external "c"/"__tess_dbg_rt" shared TessDbgRuntime{
+    .magic = 0x54444247
+    .abi_version = 1
+    .cont_list_head = 0
+    .trace_header = 0
+    .dbg_meta = 0
+    .ev_provider_fn = 0
+    .ev_count = 0
+    .next_cont_id = 1
+}
+
+private trace_hdr_addr = shared USize 0
+private error_tag_id = shared U32 0xFFFFFFFF
+private bt_mode = shared U32 0
+
+public saved_argc = shared I32 0
+public saved_argv = shared USize 0
+
+private stderrSlice = fun s: ptr 'Constant slice U8 -> () with [/host/Interop].
+    when s.len == 0. return
+    p : USize = /unsafe/eraseAction (/refl/bitCast USize @s[0])
+    rt_stderr_write p s.len
+
+private stderrCstr = fun addr: USize -> () with [/mem/Read 'C, /host/Interop].
+    when addr == 0. return
+    n = mo/cstrLen addr
+    when n > 0. rt_stderr_write addr n
+
+private stderrU32 = fun v_in: U32 -> () with [/host/Interop].
+    buf = local (array 16 U8) [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    n = local USize 0
+    if v_in == 0.
+        buf[0] <- U8 '0'
+        n <- 1
+    else
+        rev = local (array 16 U8) [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        rn = local USize 0
+        v = local v_in
+        while v > 0.
+            rev[rn] <- U8 '0' + /instr/castWrap U8 (v % 10)
+            v <- v / 10
+            rn <- rn + 1
+        while rn > 0.
+            rn <- rn - 1
+            buf[n] <- rev[rn]
+            n <- n + 1
+    p : USize = /unsafe/eraseAction (/refl/bitCast USize @buf[0])
+    rt_stderr_write p n
+
+private stderrHex64 = fun v: U64 -> () with [/host/Interop].
+    hex = "0123456789abcdef"
+    buf = local (array 18 U8) [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    buf[0] <- U8 '0'
+    buf[1] <- U8 'x'
+    i = local USize 0
+    while i < 16.
+        sh = U64 ((15 - i) * 4)
+        buf[2 + i] <- hex[/instr/castWrap USize ((v bshr sh) band 0xF)]
+        i <- i + 1
+    p : USize = /unsafe/eraseAction (/refl/bitCast USize @buf[0])
+    rt_stderr_write p 18
+
+private TraceLookup = struct {
+    .ok: Bool = false
+    .fn_name: USize = 0
+    .file_name: USize = 0
+    .line: U32 = 0
+    .col: U32 = 0
+}
+
+private rdUleb128 = fun base: USize, len: USize, pos: ptr $Rp USize, out: ptr $Ro U64 -> Bool
+    with [/mem/Read 'C, /mem/ReadWrite Rp, /mem/ReadWrite Ro].
+        res = local U64 0
+        shift = local U32 0
+        while pos.* < len and shift < 64.
+            bp : ptr 'C U8 = /unsafe/eraseAction (/refl/bitCast (ptr 'C U8) (base + pos.*))
+            b = bp.*
+            pos.* <- pos.* + 1
+            res <- res bor (/instr/shlWrap U64 (U64 (b band 0x7F)) (U64 shift))
+            when b band 0x80 == 0.
+                out.* <- res
+                return true
+            shift <- shift + 7
+        false
+
+private rdSleb128 = fun base: USize, len: USize, pos: ptr $Rp USize, out: ptr $Ro I64 -> Bool
+    with [/mem/Read 'C, /mem/ReadWrite Rp, /mem/ReadWrite Ro].
+        res = local U64 0
+        shift = local U32 0
+        while pos.* < len and shift < 64.
+            bp : ptr 'C U8 = /unsafe/eraseAction (/refl/bitCast (ptr 'C U8) (base + pos.*))
+            b = bp.*
+            pos.* <- pos.* + 1
+            res <- res bor (/instr/shlWrap U64 (U64 (b band 0x7F)) (U64 shift))
+            shift <- shift + 7
+            when b band 0x80 == 0.
+                when shift < 64 and b band 0x40 != 0.
+                    res <- res bor (/instr/shlWrap U64 (U64 0xFFFFFFFFFFFFFFFF) (U64 shift))
+                out.* <- /refl/bitCast I64 res
+                return true
+        false
+
+private traceLookup = fun pc: USize -> TraceLookup with [/mem/Read 'Shared, /mem/Read 'C].
+    hdr = trace_hdr_addr
+    when hdr == 0. return TraceLookup{}
+    magic = mo/readU32Unaligned hdr
+    ver = mo/readU32Unaligned (hdr + 4)
+    nf = mo/readU32Unaligned (hdr + 8)
+    nfiles = mo/readU32Unaligned (hdr + 12)
+    func_addrs = mo/readUSizeUnaligned (hdr + 16)
+    ro = mo/readUSizeUnaligned (hdr + 24)
+    ro_sz = mo/readU64Unaligned (hdr + 32)
+    when magic != TESS_TRACE_MAGIC or ver != 1 or nf == 0. return TraceLookup{}
+    when func_addrs == 0 or ro == 0 or ro_sz < 16. return TraceLookup{}
+
+    meta_off = mo/readU32Unaligned ro
+    files_off = mo/readU32Unaligned (ro + 4)
+    lines_off = mo/readU32Unaligned (ro + 8)
+    strtab_off = mo/readU32Unaligned (ro + 12)
+    when U64 meta_off + U64 nf * 20 > ro_sz. return TraceLookup{}
+    when U64 files_off + U64 nfiles * 4 > ro_sz. return TraceLookup{}
+    when U64 lines_off > ro_sz or U64 strtab_off >= ro_sz. return TraceLookup{}
+
+    target = U64 pc
+    found = local U32 0xFFFFFFFF
+    lo = local U32 0
+    hi = local nf
+    while lo < hi.
+        mid = lo + ((hi - lo) bshr 1)
+        faddr = mo/readU64Unaligned (func_addrs + USize mid * 8)
+        if target < faddr.
+            hi <- mid
+        else
+            fsz = mo/readU32Unaligned (ro + USize meta_off + USize mid * 20)
+            when target < faddr + U64 fsz.
+                found <- mid
+                break
+            lo <- mid + 1
+    when found == 0xFFFFFFFF.
+        fi = local U32 0
+        while fi < nf.
+            faddr = mo/readU64Unaligned (func_addrs + USize fi * 8)
+            fsz = mo/readU32Unaligned (ro + USize meta_off + USize fi * 20)
+            when target >= faddr and target < faddr + U64 fsz.
+                found <- fi
+                break
+            fi <- fi + 1
+    when found == 0xFFFFFFFF. return TraceLookup{}
+
+    fm = ro + USize meta_off + USize found * 20
+    name_off = mo/readU32Unaligned (fm + 4)
+    fn_file = mo/readU32Unaligned (fm + 8)
+    line_start = mo/readU32Unaligned (fm + 12)
+    line_len = mo/readU32Unaligned (fm + 16)
+    fn_name = if U64 strtab_off + U64 name_off < ro_sz. ro + USize strtab_off + USize name_off else USize 0
+    cur_file = local fn_file
+    cur_line = local U32 0
+    cur_col = local U32 0
+
+    fbase = mo/readU64Unaligned (func_addrs + USize found * 8)
+    rel_pc = /instr/castWrap U32 (target - fbase)
+    when line_len > 0 and U64 lines_off + U64 line_start + U64 line_len <= ro_sz.
+        lp = ro + USize lines_off + USize line_start
+        pos = local USize 0
+        acc_pc = local U32 0
+        acc_line = local I64 0
+        acc_file = local fn_file
+        while pos < USize line_len.
+            hdr_v = local U64 0
+            d_line = local I64 0
+            col_v = local U64 0
+            unless rdUleb128 lp (USize line_len) @pos @hdr_v. break
+            acc_pc <- acc_pc + /instr/castWrap U32 (hdr_v bshr 1)
+            when hdr_v band 1 != 0.
+                nf_v = local U64 0
+                unless rdUleb128 lp (USize line_len) @pos @nf_v. break
+                acc_file <- /instr/castWrap U32 nf_v
+            unless rdSleb128 lp (USize line_len) @pos @d_line. break
+            unless rdUleb128 lp (USize line_len) @pos @col_v. break
+            acc_line <- acc_line + d_line
+            when acc_pc > rel_pc and cur_line > 0. break
+            cur_file <- acc_file
+            cur_line <- if acc_line > 0. /instr/castWrap U32 acc_line else U32 0
+            cur_col <- /instr/castWrap U32 col_v
+            when acc_pc > rel_pc. break
+
+    file_name = local USize 0
+    when cur_file < nfiles.
+        foff = mo/readU32Unaligned (ro + USize files_off + USize cur_file * 4)
+        when U64 strtab_off + U64 foff < ro_sz.
+            file_name <- ro + USize strtab_off + USize foff
+
+    TraceLookup{
+        .ok = true
+        .fn_name = fn_name
+        .file_name = file_name
+        .line = cur_line
+        .col = cur_col
+    }
+
+private captureBtWin = fun skip: U32, out_pcs: ptr $Ro slice USize, max_frames_in: U32 -> U32
+    with [/mem/ReadWrite Ro, /mem/Read 'C, /host/Interop].
+        when max_frames_in == 0. return 0
+        max_frames = if max_frames_in > 60. U32 60 else max_frames_in
+        raw = local [USize 0] ** 60
+        rp : USize = /unsafe/eraseAction (/refl/bitCast USize @raw[0])
+        got = U32 (win_capture_bt (skip + 1) max_frames rp 0)
+        n = local U32 0
+        i = local U32 0
+        while i < got and n < max_frames.
+            pc = raw[USize i]
+            when pc != 0.
+                out_pcs[USize n] <- pc - 1
+                n <- n + 1
+            i <- i + 1
+        n
+
+private captureBt = fun start_fp: USize, start_pc: USize, out_pcs: ptr $Ro slice USize, max_frames: U32 -> U32
+    with [/mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/ReadWrite 'C, /host/Interop].
+        when /comptime/targetOs == .windows.
+            return captureBtWin 1 out_pcs max_frames
+        n = local U32 0
+        when start_pc != 0 and n < max_frames.
+            out_pcs[USize n] <- start_pc
+            n <- n + 1
+        fp = local start_fp
+        blk = tls/get ()
+        cur_cont = local blk.cur_cont
+        guard = local U32 0
+        sp_anchor : USize = /unsafe/eraseAction (/refl/bitCast USize @guard)
+        on_main_stack = local true
+        ;; Offsets into TessCont for fiber stack bounds and caller_ctx link.
+        is_arm = /comptime/targetArch == .aarch64
+        off_caller_ctx : USize = if is_arm. 168 else 64
+        off_stack_base : USize = if is_arm. 176 else 72
+        off_parent : USize = if is_arm. 1040 else 928
+        off_dbg_id : USize = if is_arm. 1064 else 952
+        off_ctx_fp : USize = if is_arm. 80 else 8
+        off_ctx_pc : USize = if is_arm. 88 else 56
+        when cur_cont != 0 and mo/readUSizeUnaligned (cur_cont + off_stack_base) != 0.
+            on_main_stack <- false
+
+        while n < max_frames and guard < 128.
+            guard <- guard + 1
+            fp_ok = local fp != 0 and fp band 7 == 0 and fp >= 4096
+            if fp_ok and cur_cont != 0.
+                sb = mo/readUSizeUnaligned (cur_cont + off_stack_base)
+                when sb != 0.
+                    se = sb + 65536
+                    when fp < sb or fp + 16 > se. fp_ok <- false
+            else when fp_ok and on_main_stack.
+                lim : USize = if guard == 1. 8 * 1024 * 1024 else 32 * 1024 * 1024
+                when fp < sp_anchor or fp - sp_anchor >= lim. fp_ok <- false
+            when fp_ok.
+                next_fp = mo/readUSizeUnaligned fp
+                ret_pc = mo/readUSizeUnaligned (fp + 8)
+                when ret_pc != 0 and n < max_frames.
+                    out_pcs[USize n] <- ret_pc - 1
+                    n <- n + 1
+                when next_fp > fp and next_fp - fp < 8 * 1024 * 1024.
+                    fp <- next_fp
+                    continue
+            when cur_cont != 0.
+                cctx = mo/readUSizeUnaligned (cur_cont + off_caller_ctx)
+                when cctx != 0.
+                    when n + 2 <= max_frames.
+                        out_pcs[USize n] <- TESS_BT_CONT_SENTINEL
+                        n <- n + 1
+                        out_pcs[USize n] <- mo/readUSizeUnaligned (cur_cont + off_dbg_id)
+                        n <- n + 1
+                    c_pc = mo/readUSizeUnaligned (cctx + off_ctx_pc)
+                    fp <- mo/readUSizeUnaligned (cctx + off_ctx_fp)
+                    cur_cont <- mo/readUSizeUnaligned (cur_cont + off_parent)
+                    on_main_stack <- false
+                    when c_pc != 0 and n < max_frames.
+                        out_pcs[USize n] <- c_pc - 1
+                        n <- n + 1
+                    continue
+            break
+        n
+
+private printBtPcs = fun pcs: ptr $Rp slice USize, count: U32 -> ()
+    with [/mem/Read Rp, /mem/Read 'Shared, /mem/Read 'C, /host/Interop].
+        when count == 0. return
+        stderrSlice "stack backtrace:\n"
+        frame_idx = local U32 0
+        i = local U32 0
+        while i < count.
+            when pcs[USize i] == TESS_BT_CONT_SENTINEL and i + 1 < count.
+                i <- i + 1
+                cid = /instr/castWrap U32 pcs[USize i]
+                stderrSlice "   --- continuation boundary (cont #"
+                stderrU32 cid
+                stderrSlice ") ---\n"
+                i <- i + 1
+                continue
+            stderrSlice "  "
+            stderrU32 frame_idx
+            frame_idx <- frame_idx + 1
+            stderrSlice ": "
+            lk = traceLookup pcs[USize i]
+            if lk.ok.
+                if lk.fn_name != 0. stderrCstr lk.fn_name else stderrSlice "<unknown>"
+                when lk.file_name != 0 and lk.line > 0.
+                    stderrSlice " ("
+                    stderrCstr lk.file_name
+                    stderrSlice ":"
+                    stderrU32 lk.line
+                    when lk.col > 0.
+                        stderrSlice ":"
+                        stderrU32 lk.col
+                    stderrSlice ")"
+            else
+                stderrHex64 (U64 pcs[USize i])
+            stderrSlice "\n"
+            i <- i + 1
+
+public ensureDbgRtHeader = fun () -> () with [/mem/ReadWrite 'Shared].
+    when dbg_rt.magic != TESS_DBG_RT_MAGIC.
+        dbg_rt.magic <- TESS_DBG_RT_MAGIC
+        dbg_rt.abi_version <- 1
+        when dbg_rt.next_cont_id == 0.
+            dbg_rt.next_cont_id <- 1
+
+public registerTrace = external "c"/"tess_rt_register_trace" fun hdr: USize -> () with [/mem/ReadWrite 'Shared].
+    ensureDbgRtHeader ()
+    trace_hdr_addr <- hdr
+    dbg_rt.trace_header <- hdr
+
+public registerDbgMeta = external "c"/"tess_rt_register_dbg_meta" fun meta: USize -> () with [/mem/ReadWrite 'Shared].
+    ensureDbgRtHeader ()
+    dbg_rt.dbg_meta <- meta
+
+public setErrorTag = external "c"/"tess_rt_set_error_tag" fun tag: U32 -> () with [/mem/ReadWrite 'Shared].
+    error_tag_id <- tag
+
+public setBacktraceMode = external "c"/"tess_rt_set_backtrace_mode" fun enabled: U32 -> () with [/mem/ReadWrite 'Shared].
+    bt_mode <- enabled
+
+public printBacktrace = external "c"/"tess_rt_print_backtrace" fun fp: USize, pc: USize -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    pcs = local [USize 0] ** 48
+    n = captureBt fp pc pcs[0 ..< 48] 48
+    printBtPcs pcs[0 ..< 48] n
+
+private trapReasonStr = fun reason: U32 -> ptr 'Constant slice U8.
+    match reason.
+        1 => "null pointer dereference"
+        2 => "unaligned pointer dereference"
+        3 => "index out of bounds"
+        4 => "slice range out of bounds"
+        5 => "integer overflow"
+        6 => "division or remainder by zero"
+        7 => "invalid Bool value (poison or out of range)"
+        8 => "invalid optional niche value (poison)"
+        9 => "reached unreachable code"
+        10 => "unhandled effect unwind"
+        _ => "runtime trap"
+
+public trapReason = external "c"/"tess_rt_trap_reason" fun reason: U32 -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    stderrSlice "panic: "
+    stderrSlice (trapReasonStr reason)
+    stderrSlice "\n"
+    when trace_hdr_addr != 0 or bt_mode != 0.
+        if /comptime/targetOs == .windows.
+            pcs = local [USize 0] ** 48
+            n = captureBtWin 1 pcs[0 ..< 48] 48
+            printBtPcs pcs[0 ..< 48] n
+        else
+            fp = /instr/frameAddress ()
+            rpc = local /instr/returnAddress ()
+            when rpc > 0. rpc <- rpc - 1
+            when fp != 0 and fp band 7 == 0.
+                caller_fp = mo/readUSizeUnaligned fp
+                printBacktrace caller_fp rpc
+    /unsafe/eraseAction.
+        if /comptime/targetArch == .x86_64.
+            /unsafe/asm () { .template = "ud2" }
+        else
+            /unsafe/asm () { .template = "brk #0" }
+
+public rtTrap = external "c"/"tess_trap" fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    trapReason 0
+
+public rtUnreachable = external "c"/"tess_unreachable" fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    trapReason 9
+
+public unhandledUnwind = external "c"/"tess_rt_unhandled_unwind" fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    blk = tls/get ()
+    if blk.eh_cur.tag == error_tag_id and blk.eh_cur.payload_size == 16.
+        p_base : USize = /unsafe/eraseAction (/refl/bitCast USize @blk.eh_cur.payload[0])
+        msg_ptr = mo/readUSizeUnaligned p_base
+        msg_len = mo/readUSizeUnaligned (p_base + 8)
+        stderrSlice "panic: unhandled /ctrl/Error: "
+        when msg_ptr != 0 and msg_len > 0 and msg_len < 1 bshl 20.
+            rt_stderr_write msg_ptr msg_len
+        stderrSlice "\n"
+    else
+        stderrSlice "panic: unhandled effect unwind (tag="
+        stderrU32 blk.eh_cur.tag
+        stderrSlice ")\n"
+    if blk.eh_bt_len > 0.
+        printBtPcs blk.eh_bt[0 ..< 48] blk.eh_bt_len
+    else when trace_hdr_addr != 0.
+        if /comptime/targetOs == .windows.
+            pcs = local [USize 0] ** 48
+            n = captureBtWin 1 pcs[0 ..< 48] 48
+            printBtPcs pcs[0 ..< 48] n
+        else
+            fp = /instr/frameAddress ()
+            rpc = local /instr/returnAddress ()
+            when rpc > 0. rpc <- rpc - 1
+            when fp != 0 and fp band 7 == 0.
+                caller_fp = mo/readUSizeUnaligned fp
+                printBacktrace caller_fp rpc
+    rt_exit 1
+
+public checkPtr = external "c"/"tess_check_ptr" fun p: USize, align: USize -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when p == 0 or (align > 1 and p band (align - 1) != 0). rtTrap ()
+
+public checkNicheOpt = external "c"/"tess_check_niche_opt" fun p: U64, ptr_bytes: U32 -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when ptr_bytes < 4. return
+    poison : U64 = if ptr_bytes <= 4. 0xAAAAAAAA else 0xAAAAAAAAAAAAAAAA
+    when p == poison. rtTrap ()
+
+public ehSet = external "c"/"tess_eh_set" fun tag: U32, payload: USize, size: U64 -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    when size > 256. rtTrap ()
+    blk = tls/get ()
+    blk.eh_cur.tag <- tag
+    blk.eh_cur.payload_size <- size
+    when payload != 0 and size > 0.
+        dst : USize = /unsafe/eraseAction (/refl/bitCast USize @blk.eh_cur.payload[0])
+        mo/copyBytes dst payload (/instr/castWrap USize size)
+    blk.eh_bt_len <- 0
+    when tag == error_tag_id and bt_mode != 0.
+        if /comptime/targetOs == .windows.
+            blk.eh_bt_len <- captureBtWin 1 blk.eh_bt[0 ..< 48] 48
+        else
+            fp = /instr/frameAddress ()
+            rpc = local /instr/returnAddress ()
+            when rpc > 0. rpc <- rpc - 1
+            when fp != 0 and fp band 7 == 0.
+                caller_fp = mo/readUSizeUnaligned fp
+                blk.eh_bt_len <- captureBt caller_fp rpc blk.eh_bt[0 ..< 48] 48
+
+public ehSetRefPtr = external "c"/"tess_eh_set_ref_ptr" fun exn_ptr: USize -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    blk = tls/get ()
+    dst : USize = /unsafe/eraseAction (/refl/bitCast USize @blk.eh_cur)
+    mo/copyBytes dst exn_ptr (USize (/refl/sizeOf tls/TessExn))
+
+public ehSetReject = external "c"/"tess_eh_set_reject" fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    blk = tls/get ()
+    blk.eh_cur.tag <- 0
+    blk.eh_cur.payload_size <- 0
+
+public ehTakeCur = external "c"/"tess_eh_take_cur" fun exn_out: USize -> U32 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    blk = tls/get ()
+    src : USize = /unsafe/eraseAction (/refl/bitCast USize @blk.eh_cur)
+    mo/copyBytes exn_out src (USize (/refl/sizeOf tls/TessExn))
+    blk.eh_cur.tag
+
+public ehExnPayload = external "c"/"tess_eh_exn_payload" fun exn_ptr: USize -> USize.
+    exn_ptr + USize (/refl/offsetOf tls/TessExn 'payload)
+
+;;; Test runner helpers.
+public runOneTest = external "c"/"tess_run_one_test" fun f: ptr 'Constant (fun () -> () with [/host/Interop]), _name: USize -> I32 with [/host/Interop].
+    f ()
+    0
+
+public runOneTestEh = external "c"/"tess_run_one_test_eh" fun f: ptr 'Constant (fun () -> U8 with [/host/Interop]), name: USize -> I32 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    blk = tls/get ()
+    blk.eh_bt_len <- 0
+    when f () == 0. return 0
+    stderrSlice "test '"
+    when name != 0. stderrCstr name
+    if blk.eh_cur.tag == error_tag_id and blk.eh_cur.payload_size == 16.
+        p_base : USize = /unsafe/eraseAction (/refl/bitCast USize @blk.eh_cur.payload[0])
+        msg_ptr = mo/readUSizeUnaligned p_base
+        msg_len = mo/readUSizeUnaligned (p_base + 8)
+        stderrSlice "' failed: "
+        when msg_ptr != 0 and msg_len > 0 and msg_len < 1 bshl 20.
+            rt_stderr_write msg_ptr msg_len
+        stderrSlice "\n"
+    else
+        stderrSlice "' failed (unhandled exception tag="
+        stderrU32 blk.eh_cur.tag
+        stderrSlice ")\n"
+    when blk.eh_bt_len > 0.
+        printBtPcs blk.eh_bt[0 ..< 48] blk.eh_bt_len
+    1
+
+public reportUnknownTest = external "c"/"tess_rt_report_unknown_test" fun name: USize -> () with [
+    /mem/Read 'C
+    /host/Interop
+].
+    stderrSlice "unknown test '"
+    when name != 0. stderrCstr name
+    stderrSlice "'\n"
+
+public runTestSuite = external "c"/"tess_rt_run_test_suite" fun argc: I32, argv: USize, entries: USize, count: USize -> I32 with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    target : USize = if argc > 1 and argv != 0. mo/readUSizeUnaligned (argv + 8) else USize 0
+    failures = local I32 0
+    ran = local I32 0
+    i = local USize 0
+    while i < count.
+        e = entries + i * 24
+        name_p = mo/readUSizeUnaligned e
+        fn_p = mo/readUSizeUnaligned (e + 8)
+        is_eh = mo/readU32Unaligned (e + 16)
+        should_run = target == 0 or (name_p != 0 and mo/cstrCmp target name_p == 0)
+        when should_run.
+            ran <- 1
+            if is_eh != 0.
+                f_eh : ptr 'Constant (fun () -> U8 with [/host/Interop]) = /unsafe/eraseAction (/refl/bitCast (ptr 'Constant (fun () -> U8 with [/host/Interop])) fn_p)
+                failures <- failures + runOneTestEh f_eh name_p
+            else
+                f_n : ptr 'Constant (fun () -> () with [/host/Interop]) = /unsafe/eraseAction (/refl/bitCast (ptr 'Constant (fun () -> () with [/host/Interop])) fn_p)
+                failures <- failures + runOneTest f_n name_p
+        i <- i + 1
+    when target != 0 and ran == 0.
+        reportUnknownTest target
+        return 2
+    if failures == 0. I32 0 else I32 1
+
+;;; Process arguments and host introspection.
+public setArgs = external "c"/"tess_rt_set_args" fun argc: I32, argv: USize -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+].
+    saved_argc <- argc
+    saved_argv <- argv
+    blk = tls/get ()
+    when blk.tid == 0.
+        /instr/atomicStore U32 @tls/main_claimed 1 2
+        blk.tid <- 1
+
+public argsCount = external "c"/"tess_rt_args_count" fun () -> USize with [/mem/Read 'Shared].
+    if saved_argc > 1. /instr/castWrap USize (saved_argc - 1) else USize 0
+
+public argsGet = external "c"/"tess_rt_args_get" fun idx: USize, out_len: USize -> USize with [
+    /mem/Read 'Shared
+    /mem/ReadWrite 'C
+].
+    n = local USize 0
+    p = local USize 0
+    when saved_argc > 1 and idx < /instr/castWrap USize (saved_argc - 1) and saved_argv != 0.
+        s = mo/readUSizeUnaligned (saved_argv + (idx + 1) * 8)
+        when s != 0.
+            p <- s
+            n <- mo/cstrLen s
+    when out_len != 0. mo/writeU64Unaligned out_len (U64 n)
+    p
+
+public argv0 = external "c"/"tess_rt_argv0" fun out_len: USize -> USize with [
+    /mem/Read 'Shared
+    /mem/ReadWrite 'C
+].
+    n = local USize 0
+    p = local USize 0
+    when saved_argc > 0 and saved_argv != 0.
+        s = mo/readUSizeUnaligned saved_argv
+        when s != 0.
+            p <- s
+            n <- mo/cstrLen s
+    when out_len != 0. mo/writeU64Unaligned out_len (U64 n)
+    p
+
+public hostOs = external "c"/"tess_rt_host_os" fun () -> U32.
+    if /comptime/targetOs == .macos. U32 2
+    else if /comptime/targetOs == .windows. U32 3
+    else if /comptime/targetOs == .linux. U32 1
+    else U32 0
+
+public hostArch = external "c"/"tess_rt_host_arch" fun () -> U32.
+    if /comptime/targetArch == .x86_64. U32 1
+    else if /comptime/targetArch == .aarch64. U32 2
+    else U32 0
+
+private rt_clock_now_parts =
+    external "c"/"tess_rt_clock_now_parts"
+        fun out_sec: USize, out_nsec: USize -> ()
+        with [/host/Interop]
+
+private rt_clock_wall_parts =
+    external "c"/"tess_rt_clock_wall_parts"
+        fun out_sec: USize, out_nsec: USize -> ()
+        with [/host/Interop]
+
+public clockNow = external "c"/"tess_rt_clock_now" fun () -> I64 with [/host/Interop].
+    sec = local I64 0
+    nsec = local U32 0
+    rt_clock_now_parts (/unsafe/eraseAction (/refl/bitCast USize @sec)) (/unsafe/eraseAction (/refl/bitCast USize @nsec))
+    /instr/castWrap I64 (/instr/addWrap U64 (/instr/mulWrap U64 (/instr/castWrap U64 sec) 1000000000) (U64 nsec))
+
+public clockWallNs = external "c"/"tess_rt_clock_wall_ns" fun () -> I64 with [/host/Interop].
+    sec = local I64 0
+    nsec = local U32 0
+    rt_clock_wall_parts (/unsafe/eraseAction (/refl/bitCast USize @sec)) (/unsafe/eraseAction (/refl/bitCast USize @nsec))
+    /instr/castWrap I64 (/instr/addWrap U64 (/instr/mulWrap U64 (/instr/castWrap U64 sec) 1000000000) (U64 nsec))
