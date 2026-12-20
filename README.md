@@ -91,7 +91,6 @@ xz -dc ../stage0/tess0.c.xz | ${CC:-cc} -std=c11 -O1 -x c - -lm -o tess-out/bin/
 Optional external tools:
 - **Rust / Cargo** — for the default production `tess` build (`tess build` / `tess build dist` / `tess build release`, which links embedded Wasmtime v51 for `run`/`test` on `wasm32`, `dump wat`, `--sandbox`, `repl`); omit with `tess build min` for zero-Rust `tess-min`
 - **`wasm-opt` / `spirv-opt` / `spirv-val`** — optional post-pass optimizers and validators on `PATH` (or `$WASM_OPT`, `$SPIRV_OPT`, `$SPIRV_VAL`)
-- **`zig translate-c`** — optional helper only for C header bindgen (`tess bindgen --lang=tess <header.h>`)
 
 ### Common Commands
 
