@@ -5,11 +5,11 @@
 Instead of aliasing exclusivity, Tess tracks memory safety statically through **capability-based regions** (`/mem/Read`, `/mem/Write`) and non-escaping scoped lifetimes (`:'Scope`), while giving you explicit control over layout with pointers to dynamically sized types (`ptr R slice T`, `ptr R buffer T`) and composable attribute rows (`/attr/*`). The effect system stratifies cleanly by runtime cost: capability effects erase completely, errors lower to status-return unwinding with a cold TLS payload sideband (native), WebAssembly Exception Handling (`try_table`), or caught-only `Private`-state unwinding (SPIR-V), tail-resumptive handlers compile to direct evidence passing, and affine one-shot `/ctrl/Cont` continuations run on **WasmFX stack-switching** (or lightweight x86_64/aarch64 fibers on native).
 
 One toolchain compiles Tess directly to:
-- **Native `x86_64` & `aarch64`** — via the self-hosted **Native SSA** backend (`ssa/` + `isa/`, default) or **C11** (`--backend=c`) with direct `external "c"` FFI
+- **Native `x86_64` & `aarch64`** — via the self-hosted **Native SSA** backend ([`granite`](https://github.com/tess-lang/granite) + [`mica`](https://github.com/tess-lang/mica), default) or **C11** (`--backend=c`) with direct `external "c"` FFI
 - **WebAssembly (`wasm32`)** — freestanding multi-memory modules, Wasm EH, WasmFX, `.tess-abi.json`, and multi-language bindgen
 - **SPIR-V 1.6 (`spirv32` / `spirv64`)** — Vulkan & WebGPU vertex, fragment, and compute shaders with `.tess-spv.json` reflection
 
-**Links:** [Website (`tess-lang.dev`)](https://tess-lang.dev/) · [Interactive Playground](https://tess-lang.dev/playground/) · [Guided Walkthrough](https://tess-lang.dev/walkthrough/) · [Quick Reference](https://tess-lang.dev/docs/) · [Stdlib API](https://tess-lang.dev/docs/std/) · [Build Guide](https://tess-lang.dev/docs/build-guide/) · [Language Specification](https://tess-lang.dev/docs/spec/)
+**Links:** [Website (`tess-lang.dev`)](https://tess-lang.dev/) · [Interactive Playground](https://tess-lang.dev/playground/) · [Guided Walkthrough](https://tess-lang.dev/walkthrough/) · [Quick Reference](https://tess-lang.dev/docs/) · [Base Library API](https://tess-lang.dev/docs/base/) · [Build Guide](https://tess-lang.dev/docs/build-guide/) · [Language Specification](https://tess-lang.dev/docs/spec/)
 
 ---
 
@@ -61,11 +61,11 @@ irm https://tess-lang.dev/install.ps1 | iex
 Manage versions with `tessup`:
 
 ```bash
-tessup install latest        # Install latest release (single `bin/tess` + `std/`)
-tessup install 0.2.0         # Install a specific release version
-tessup default 0.2.0         # Switch default toolchain
+tessup install latest        # Install latest release (single `bin/tess` + `base/`)
+tessup install 0.3.0         # Install a specific release version
+tessup default 0.3.0         # Switch default toolchain
 tessup show                  # Show active toolchain and installed versions
-tess +0.2.0 version          # Run a one-off command with a specific toolchain
+tess +0.3.0 version          # Run a one-off command with a specific toolchain
 ```
 
 ### Bootstrapping from Source
@@ -109,23 +109,23 @@ tess bindgen --lang=tess interface.tess-abi.json -o bindings.tess
 
 # Check, format, run unit tests, inspect IR, REPL, or start LSP
 tess check examples/basics/patterns.tess
-tess fmt --check src/ std/ examples/ test/*.tess
+tess fmt --check src/ examples/ test/*.tess
 tess test --target=native --manifest package.tess
 tess dump mir examples/effects/user_effects.tess
 tess repl
 tess lsp
 ```
 
-When developing the compiler from source, `tess build` builds the production Wasmtime-enabled binary (`tess-out/bin/tess`, with Native SSA + Wasmtime + `tess lsp`), `tess build min` builds the fast pure-Tess zero-Rust minimal compiler (`tess-out/bin/tess-min`, Native SSA + `tess lsp`), and `tess build dist` / `tess build release` packages `bin/tess` + `std/`.
+When developing the compiler from source, `tess build` builds the production Wasmtime-enabled binary (`tess-out/bin/tess`, with Native SSA + Wasmtime + `tess lsp`), `tess build min` builds the fast pure-Tess zero-Rust minimal compiler (`tess-out/bin/tess-min`, Native SSA + `tess lsp`), and `tess build dist` / `tess build release` packages `bin/tess` + `base/`.
 
 ---
 
 ## Documentation
 
 - **[Guided Walkthrough](https://tess-lang.dev/walkthrough/)** ([source](https://github.com/tess-lang/docs/blob/main/walkthrough.md)) — Progressive tour from syntax and regions to effects, concurrency, `patt` extractors, interfaces, and multi-target builds.
-- **[Quick Reference](https://tess-lang.dev/docs/)** ([source](https://github.com/tess-lang/docs/blob/main/reference.md)) — Concise overview of syntax, staging, conversions, operators, concurrency, Unicode, and the standard library (`/` modules).
-- **[Standard Library API](https://tess-lang.dev/docs/std/)** ([source](https://github.com/tess-lang/docs/blob/main/std/index.md)) — Generated API reference for the Prelude, intrinsics, and all 23 standard library modules.
-- **[Tess Kit Documentation](https://tess-lang.dev/docs/kit/)** ([source](https://github.com/tess-lang/docs/tree/main/kit)) — Architecture guide, quick reference, and generated API docs for the first-party Layer 2 App Kit (`/kit/*`).
+- **[Quick Reference](https://tess-lang.dev/docs/)** ([source](https://github.com/tess-lang/docs/blob/main/reference.md)) — Concise overview of syntax, staging, conversions, operators, concurrency, Unicode, and the base library (`/` modules).
+- **[Base Library API](https://tess-lang.dev/docs/base/)** ([source](https://github.com/tess-lang/docs/blob/main/base/index.md)) — Generated API reference for the Prelude, intrinsics, and all 24 base library modules.
+- **[Tess Grout Documentation](https://tess-lang.dev/docs/grout/)** ([source](https://github.com/tess-lang/docs/tree/main/grout)) — Architecture guide, quick reference, and generated API docs for the first-party Layer 2 App Kit (`/grout/*`).
 - **[Build System Guide](https://tess-lang.dev/docs/build-guide/)** ([source](https://github.com/tess-lang/docs/blob/main/build-guide.md)) — Guide to `package.tess` manifests, native cached DAG `build.tess` scripts, and sandboxed Wasmtime builds.
 - **[Language Specification](https://tess-lang.dev/docs/spec/)** ([source](https://github.com/tess-lang/docs/blob/main/spec.md)) — Complete specification covering lexical/layout syntax, semantics & NbE, Runtime MIR & backends, the CLI driver, and LSP 3.17.
 
@@ -145,7 +145,7 @@ Hash-consed Core IR (`src/ir/` — closed de Bruijn terms, polar subtyping, Tarj
   ▼  Core-to-MIR Lowering & Optimizer (`src/mir/`)
 Closed Runtime MIR (multi-memory, Wasm EH/FX, SROA, DCE, inlining, SIMD loop vectorization, ICF)
   │
-  ▼  Codegen (`src/native/` + `ssa/` + `isa/`, `src/c/`, `src/wasm/`, `src/spv/`)
+  ▼  Codegen (`src/native/` + `granite` + `mica`, `src/c/`, `src/wasm/`, `src/spv/`)
 Native x86_64/aarch64 (Native SSA | C11) · WebAssembly (wasm32) · SPIR-V 1.6 (spirv32 | spirv64)
 ```
 
@@ -192,7 +192,6 @@ Editor setup:
 package.tess            # Project manifest (`.targets.min`, `.targets.tess`, `.targets.lib`, `.targets.stage0`, `.build = "build/main.tess"`)
 build/                  # Self-hosted pure-Tess build system (`main.tess`, `cli_tests.tess`, `bootstrap.tess`, `dist.tess`, `publish.tess`, `unicode_gen.tess`)
 src/                    # Self-hosted compiler (`core/`, `text/`, `ir/`, `sema/`, `mir/`, `runtime/`, `native/`, `c/`, `wasm/`, `spv/`, `lsp/`, `driver/`, `embed.tess`, `lib_c.tess`)
-std/                    # Standard library (23 modules: `/asset`, `/async`, `/bits`, `/build`, `/c`, `/ctrl`, `/ext`, `/fs`, `/gpu`, `/hash`, `/host`, `/io`, `/json`, `/math`, `/mem`, `/ops`, `/process`, `/refl`, `/str`, `/testing`, `/thread`, `/time`, `/unicode`)
 examples/               # Runnable programs (`basics/`, `effects/`, `shaders/`)
 test/                   # Self-hosted unit tests (`*_test.tess`) and conformance fixtures (`fixtures/`)
 deps/                   # Optional Wasmtime v51 bridge (`wasmtime/`)
@@ -200,11 +199,12 @@ host/js/                # JavaScript multi-memory Wasm guest host runtime (`tess
 ```
 
 Related repositories in [`github.com/tess-lang`](https://github.com/tess-lang):
-- [`tess-lang/isa`](https://github.com/tess-lang/isa) — Standalone `x86_64` & `aarch64` single-source-of-truth encode/decode/disassemble libraries (`libx86_64`, `libaarch64`)
-- [`tess-lang/ssa`](https://github.com/tess-lang/ssa) — Standalone freestanding SSA compiler backend & native object emitter (`libssa`, ELF64/Mach-O 64/COFF-PE64)
+- [`tess-lang/base`](https://github.com/tess-lang/base) — Official freestanding and host-layered Tess Base Library (`/*` modules + binary UCD tables)
+- [`tess-lang/mica`](https://github.com/tess-lang/mica) — Standalone `x86_64` & `aarch64` single-source-of-truth encode/decode/disassemble libraries (`libmica_x64`, `libmica_a64`)
+- [`tess-lang/granite`](https://github.com/tess-lang/granite) — Standalone freestanding SSA compiler backend & native object emitter (`libgranite`, ELF64/Mach-O 64/COFF-PE64)
 - [`tess-lang/tessup`](https://github.com/tess-lang/tessup) — Self-hosted `tessup` toolchain manager and `install.sh` / `install.ps1` installers
-- [`tess-lang/docs`](https://github.com/tess-lang/docs) — Guided walkthrough (`walkthrough.md`), quick reference (`reference.md`), build guide (`build-guide.md`), stdlib API (`std/`), Kit docs & API (`kit/`), and language specification (`spec.md`)
-- [`tess-lang/kit`](https://github.com/tess-lang/kit) — First-party portable Layer 2 App Kit (multi-world ECS, two-tier mod orchestrator, `.tesspack` asset server, hot reload + `/refl` migration, `/kit/gfx`, vendored GLFW 3.4 `/kit/window`, and WebGPU host demo)
+- [`tess-lang/docs`](https://github.com/tess-lang/docs) — Guided walkthrough (`walkthrough.md`), quick reference (`reference.md`), build guide (`build-guide.md`), base library API (`base/`), Grout docs & API (`grout/`), and language specification (`spec.md`)
+- [`tess-lang/grout`](https://github.com/tess-lang/grout) — First-party portable Layer 2 App Kit (multi-world ECS, two-tier mod orchestrator, `.tesspack` asset server, hot reload + `/refl` migration, `/grout/gfx`, vendored GLFW 3.4 `/grout/window`, and WebGPU host demo)
 - [`tess-lang/stage0`](https://github.com/tess-lang/stage0) — Portable C11 Stage 0 bootstrap seed (`tess0.c.xz`)
 - [`tess-lang/site`](https://github.com/tess-lang/site) — Browser Playground (`tess.wasm` + `naga.wasm`) and `tess-lang.dev` static site generator
 - [`tess-lang/vscode-tess`](https://github.com/tess-lang/vscode-tess) — VS Code syntax highlighting & LSP extension
@@ -217,7 +217,7 @@ Related repositories in [`github.com/tess-lang`](https://github.com/tess-lang):
 ./tess-out/bin/tess build test-unit                        # Self-hosted compiler & backend unit tests
 ./tess-out/bin/tess build test-cli                         # End-to-end CLI, Native SSA/C11/Wasm/SPIR-V/LSP/watch/Wasmtime tests
 ./tess-out/bin/tess build bootstrap -Dfixed-point-only=true  # Prove Stage 2 == Stage 3 `.ssa`, `_rt.c`, and `.text` identity
-./tess-out/bin/tess build dist -Dverify=true               # Package & verify standalone single-binary dist (bin/tess + std/)
+./tess-out/bin/tess build dist -Dverify=true               # Package & verify standalone single-binary dist (bin/tess + base/)
 ./tess-out/bin/tess build release -Dmode=release-safe      # Package verified release archive + SHA-256 checksum
 ```
 
