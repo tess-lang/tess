@@ -206,7 +206,7 @@ Related repositories in [`github.com/tess-lang`](https://github.com/tess-lang):
 - [`tess-lang/docs`](https://github.com/tess-lang/docs) — Guided walkthrough (`walkthrough.md`), quick reference (`reference.md`), build guide (`build-guide.md`), base library API (`base/`), Grout docs & API (`grout/`), and language specification (`spec.md`)
 - [`tess-lang/grout`](https://github.com/tess-lang/grout) — First-party portable Layer 2 App Kit (multi-world ECS, two-tier mod orchestrator, `.tesspack` asset server, hot reload + `/refl` migration, `/grout/gfx`, vendored GLFW 3.4 `/grout/window`, and WebGPU host demo)
 - [`tess-lang/stage0`](https://github.com/tess-lang/stage0) — Portable C11 Stage 0 bootstrap seed (`tess0.c.xz`)
-- [`tess-lang/site`](https://github.com/tess-lang/site) — Browser Playground (`tess.wasm` + `naga.wasm`) and `tess-lang.dev` static site generator
+- [`tess-lang/tess-lang.dev`](https://github.com/tess-lang/tess-lang.dev) — Browser Playground (`tess.wasm` + `naga.wasm`) and `tess-lang.dev` static site generator
 - [`tess-lang/vscode-tess`](https://github.com/tess-lang/vscode-tess) — VS Code syntax highlighting & LSP extension
 
 ---
