@@ -4,10 +4,607 @@ mids = ~/mir/ids
 mty = ~/mir/types
 minst = ~/mir/inst
 mmod = ~/mir/module
+iop = ~/ir/op
 enc = ~/wasm/enc
 abi = ~/wasm/abi
 wst = ~/wasm/state
 fc = ~/wasm/fn_ctx
+
+private ActiveMemRange = struct {
+    .start: U32 = 0
+    .size: U32 = 0
+    .end_pos: U32 = 0
+}
+
+private FreeMemRange = struct {
+    .start: U32 = 0
+    .size: U32 = 0
+}
+
+private FrameMemPool = fun R: Region -> Type.
+    struct {
+        .active: /mem/ArrayList R ActiveMemRange = (/mem/ArrayList R ActiveMemRange).empty
+        .free: /mem/ArrayList R FreeMemRange = (/mem/ArrayList R FreeMemRange).empty
+    }
+
+private releaseMemRange = fun
+    pool: ptr $Rp (FrameMemPool $R)
+    start: U32
+    size: U32
+-> () with [/mem/ReadWrite Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when size == 0. return
+    ;; Insert sorted by `start` and coalesce adjacent free intervals.
+    ins = local USize 0
+    n = pool.free.len ()
+    while ins < n and pool.free[ins].start < start.
+        ins <- ins + 1
+    pool.free.append FreeMemRange{}
+    mv = local n
+    while mv > ins.
+        pool.free[mv] <- pool.free[mv - 1]
+        mv <- mv - 1
+    pool.free[ins] <- FreeMemRange{ .start = start, .size = size }
+
+    ;; Merge with next interval if contiguous.
+    when ins + 1 < pool.free.len ().
+        cur = pool.free[ins]
+        nxt = pool.free[ins + 1]
+        when cur.start + cur.size == nxt.start.
+            pool.free[ins] <- FreeMemRange{ .start = cur.start, .size = cur.size + nxt.size }
+            k = local ins + 1
+            while k + 1 < pool.free.len ().
+                pool.free[k] <- pool.free[k + 1]
+                k <- k + 1
+            _ = pool.free.pop ()
+
+    ;; Merge with previous interval if contiguous.
+    when ins > 0.
+        prv = pool.free[ins - 1]
+        cur = pool.free[ins]
+        when prv.start + prv.size == cur.start.
+            pool.free[ins - 1] <- FreeMemRange{ .start = prv.start, .size = prv.size + cur.size }
+            k = local ins
+            while k + 1 < pool.free.len ().
+                pool.free[k] <- pool.free[k + 1]
+                k <- k + 1
+            _ = pool.free.pop ()
+
+private expireMemPool = fun
+    pool: ptr $Rp (FrameMemPool $R)
+    cur_pos: U32
+-> () with [/mem/ReadWrite Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when cur_pos == 0. return
+    ai = local USize 0
+    while ai < pool.active.len ().
+        if pool.active[ai].end_pos < cur_pos.
+            expired = pool.active.swapRemove ai catch unreachable
+            releaseMemRange pool expired.start expired.size
+        else
+            ai <- ai + 1
+
+private acquireMemRange = fun
+    ctx: ptr $Rctx (fc/FnEmit $R)
+    pool: ptr $Rp (FrameMemPool R)
+    byte_size: U32
+    alignment: iop/Alignment
+    end_pos: U32
+-> U32 with [/mem/ReadWrite Rctx, /mem/ReadWrite Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when byte_size == 0. return 0
+    align_bytes = alignment.toByteUnits ()
+    best_idx = local (opt USize) null
+    best_waste = local U64 0xFFFFFFFF_FFFFFFFF
+    best_off = local U32 0
+
+    fi = local USize 0
+    while fi < pool.free.len ().
+        fr = pool.free[fi]
+        f_start = U64 fr.start
+        f_end = f_start + U64 fr.size
+        aligned = mty/alignForward f_start align_bytes
+        when aligned + U64 byte_size <= f_end.
+            waste = (f_end - f_start) - U64 byte_size
+            when waste < best_waste.
+                best_waste <- waste
+                best_idx <- fi
+                best_off <- /instr/castWrap U32 aligned
+        fi <- fi + 1
+
+    when best_idx is val idx.
+        fr = pool.free[idx]
+        f_start = fr.start
+        f_end = fr.start + fr.size
+        ;; Remove chosen free block and return any leading/trailing remainder.
+        k = local idx
+        while k + 1 < pool.free.len ().
+            pool.free[k] <- pool.free[k + 1]
+            k <- k + 1
+        _ = pool.free.pop ()
+        when best_off > f_start.
+            releaseMemRange pool f_start (best_off - f_start)
+        used_end = best_off + byte_size
+        when f_end > used_end.
+            releaseMemRange pool used_end (f_end - used_end)
+        ctx.frame_align <- ctx.frame_align.max alignment
+        pool.active.append ActiveMemRange{ .start = best_off, .size = byte_size, .end_pos = end_pos }
+        return best_off
+
+    off = ctx.allocFrameSlot byte_size alignment
+    pool.active.append ActiveMemRange{ .start = off, .size = byte_size, .end_pos = end_pos }
+    off
+
+private typeMayContainPtr = fun
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+    depth: U32
+-> Bool with [/mem/Read Rmod, /mem/Read Rm].
+    when depth >= 8. return true
+    e = mod.getType tid
+    match e.kind.
+        .unit | .bool_ty | .int_ty _ | .float_ty _ | .enum_ty _ | .never | .opaque_ty => false
+        .ptr_ty _ | .slice_ty _ | .buffer_ty _ | .closure _ | .fn_ref _ | .cont_ref _ | .exn_ref => true
+        .vec_ty v => typeMayContainPtr mod v.elem (depth + 1)
+        .array_ty a => typeMayContainPtr mod a.elem (depth + 1)
+        .optional_ty o => typeMayContainPtr mod o.payload (depth + 1)
+        .struct_ty st => do
+            fs = mod.types.getStructFields st.fields
+            fi = local USize 0
+            while fi < fs.len.
+                when typeMayContainPtr mod fs[fi].ty (depth + 1). return true
+                fi <- fi + 1
+            false
+        .union_ty ut => do
+            vs = mod.types.getUnionVariants ut.variants
+            vi = local USize 0
+            while vi < vs.len.
+                when typeMayContainPtr mod vs[vi].ty (depth + 1). return true
+                vi <- vi + 1
+            false
+        _ => false
+
+private LoopSpan = struct {
+    .start: U32 = 0
+    .end: U32 = 0
+}
+
+private SlotWalk = fun Rm: Region, Rbody: Region, Rw: Region -> Type.
+    struct {
+        .body: ptr Rbody (mmod/MirDefinedBody Rm)
+        .def_pos: ptr Rw slice U32
+        .loops: /mem/ArrayList Rw LoopSpan = (/mem/ArrayList Rw LoopSpan).empty
+        .cursor: U32 = 1
+    }
+
+private slotWalkRegion = fun
+    w: ptr $Rself (SlotWalk $Rm $Rbody $Rw)
+    reg_id: mids/RegionId
+-> () with [
+    /mem/ReadWrite Rself
+    /mem/Read Rm
+    /mem/Read Rbody
+    /mem/ReadWrite Rw
+    /mem/Alloc Rw
+    /ctrl/Err
+].
+    body = w.body
+    reg = body.regions[reg_id.toUSize ()]
+    rinsts = body.getRegionInsts reg
+    ri = local USize 0
+    while ri < rinsts.len.
+        iid = rinsts[ri]
+        pos = w.cursor
+        w.cursor <- pos + 1
+        idx = iid.toUSize ()
+        when w.def_pos[idx] == 0. w.def_pos[idx] <- pos
+        match body.insts[idx].op.
+            .block blk => slotWalkRegion w blk.body
+            .loop_expr lp => do
+                l_start = pos
+                slotWalkRegion w lp.body
+                l_end = w.cursor
+                w.loops.append LoopSpan{ .start = l_start, .end = l_end }
+            .if_expr ie => do
+                slotWalkRegion w ie.then_region
+                when ie.else_region is val er. slotWalkRegion w er
+            .switch_int sw => do
+                cases = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cases.len.
+                    slotWalkRegion w cases[ci].body
+                    ci <- ci + 1
+                slotWalkRegion w sw.default_region
+            .try_table tt => slotWalkRegion w tt.body
+            _ => ()
+        ri <- ri + 1
+    when reg.result != null.
+        w.cursor <- w.cursor + 1
+
+private touchSlot = fun
+    slot_first: ptr $Rw slice U32
+    slot_last: ptr Rw slice U32
+    sid_u: USize
+    pos: U32
+-> () with [/mem/ReadWrite Rw].
+    when slot_first[sid_u] == 0 or pos < slot_first[sid_u].
+        slot_first[sid_u] <- pos
+    when pos > slot_last[sid_u].
+        slot_last[sid_u] <- pos
+
+;;; Computes liveness-packed Wasm32 frame offsets for `body.stack_slots` into `ctx.slot_offsets`,
+;;; reusing shadow-stack bytes across non-overlapping non-escaping slots while keeping any slot
+;;; whose address escapes live through the end of the function.
+public packStackSlots = fun
+    R: Region
+    ctx: ptr $Rctx (fc/FnEmit R)
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rbody (mmod/MirDefinedBody Rm)
+-> () with [
+    /mem/ReadWrite Rctx
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rbody
+    /ctrl/Err
+].
+    n_slots = body.stack_slots.len ()
+    ctx.slot_offsets.clear ()
+    ctx.total_frame_size <- 0
+    ctx.frame_align <- iop/Alignment.one
+    when n_slots == 0. return
+
+    si0 = local USize 0
+    while si0 < n_slots.
+        ctx.slot_offsets.append 0
+        si0 <- si0 + 1
+
+    insts = body.insts.slice ()
+    n_insts = insts.len
+    when n_insts == 0. return
+
+    def_pos = /mem/allocZeroed R U32 n_insts
+    defer /mem/free def_pos
+    sw = local (SlotWalk Rm Rbody R){
+        .body = body
+        .def_pos = def_pos
+    }
+    defer sw.loops.deinit ()
+    slotWalkRegion @sw body.entry
+    max_pos = sw.cursor
+
+    ;; Propagate direct pointer provenance (`slot_addr` -> `ptr_offset`/`ptr_index`/`cast`).
+    inst_slot = /mem/alloc R (opt U32) n_insts
+    defer /mem/free inst_slot
+    i0 = local USize 0
+    while i0 < n_insts.
+        inst_slot[i0] <- null
+        i0 <- i0 + 1
+    pass = local U32 0
+    while pass < 2.
+        i = local USize 0
+        while i < n_insts.
+            match insts[i].op.
+                .slot_addr sid => inst_slot[i] <- sid.raw ()
+                .ptr_offset po => inst_slot[i] <- inst_slot[po.base.toUSize ()]
+                .ptr_index pi => inst_slot[i] <- inst_slot[pi.base.toUSize ()]
+                .cast c => inst_slot[i] <- inst_slot[c.val.toUSize ()]
+                _ => ()
+            i <- i + 1
+        pass <- pass + 1
+
+    slot_first = /mem/allocZeroed R U32 n_slots
+    defer /mem/free slot_first
+    slot_last = /mem/allocZeroed R U32 n_slots
+    defer /mem/free slot_last
+    slot_escaped = /mem/allocZeroed R Bool n_slots
+    defer /mem/free slot_escaped
+
+    mark_escape = fun id: mids/InstId, pos: U32 -> () with [/mem/ReadWrite R].
+        when inst_slot[id.toUSize ()] is val su.
+            touchSlot slot_first slot_last (USize su) pos
+            slot_escaped[USize su] <- true
+
+    regs = body.regions.slice ()
+    ri0 = local USize 0
+    while ri0 < regs.len.
+        when regs[ri0].result is val r.
+            mark_escape r max_pos
+        ri0 <- ri0 + 1
+
+    i = local USize 0
+    while i < n_insts.
+        pos = def_pos[i]
+        when pos == 0.
+            i <- i + 1
+            continue
+        inst = insts[i]
+        match inst.op.
+            .slot_addr sid => touchSlot slot_first slot_last (sid.toUSize ()) pos
+            .ptr_offset po => when inst_slot[po.base.toUSize ()] is val su.
+                touchSlot slot_first slot_last (USize su) pos
+            .ptr_index pi => do
+                when inst_slot[pi.base.toUSize ()] is val su.
+                    touchSlot slot_first slot_last (USize su) pos
+                mark_escape pi.index pos
+            .cast c => when inst_slot[c.val.toUSize ()] is val su.
+                touchSlot slot_first slot_last (USize su) pos
+            .load ld => when inst_slot[ld.ptr_val.toUSize ()] is val su.
+                touchSlot slot_first slot_last (USize su) pos
+            .load_bits lb => when inst_slot[lb.ptr_val.toUSize ()] is val su.
+                touchSlot slot_first slot_last (USize su) pos
+            .store sd => do
+                when inst_slot[sd.ptr_val.toUSize ()] is val su.
+                    touchSlot slot_first slot_last (USize su) pos
+                mark_escape sd.val pos
+            .store_bits sb => do
+                when inst_slot[sb.ptr_val.toUSize ()] is val su.
+                    touchSlot slot_first slot_last (USize su) pos
+                mark_escape sb.val pos
+            .mem_copy mc => do
+                when inst_slot[mc.dst_ptr.toUSize ()] is val su.
+                    touchSlot slot_first slot_last (USize su) pos
+                when inst_slot[mc.src_ptr.toUSize ()] is val su.
+                    touchSlot slot_first slot_last (USize su) pos
+                mark_escape mc.byte_len pos
+            .mem_fill mf => do
+                when inst_slot[mf.dst_ptr.toUSize ()] is val su.
+                    touchSlot slot_first slot_last (USize su) pos
+                mark_escape mf.byte_val pos
+                mark_escape mf.byte_len pos
+            .call_direct cd => do
+                args = body.getInstArgs cd.args
+                ret_has_ptr = typeMayContainPtr mod inst.ty 0
+                ptr_arg_cnt = local USize 0
+                j = local USize 0
+                while j < args.len.
+                    when typeMayContainPtr mod insts[args[j].toUSize ()].ty 0.
+                        ptr_arg_cnt <- ptr_arg_cnt + 1
+                    j <- j + 1
+                j <- 0
+                while j < args.len.
+                    when inst_slot[args[j].toUSize ()] is val su.
+                        if ret_has_ptr or ptr_arg_cnt > 1.
+                            mark_escape args[j] pos
+                        else
+                            touchSlot slot_first slot_last (USize su) pos
+                    j <- j + 1
+            .call_closure cc => do
+                mark_escape cc.closure pos
+                args = body.getInstArgs cc.args
+                j = local USize 0
+                while j < args.len.
+                    mark_escape args[j] pos
+                    j <- j + 1
+            .call_indirect ci => do
+                mark_escape ci.callee pos
+                args = body.getInstArgs ci.args
+                j = local USize 0
+                while j < args.len.
+                    mark_escape args[j] pos
+                    j <- j + 1
+            .local_set ls => mark_escape ls.val pos
+            .global_set gs => mark_escape gs.val pos
+            .unary u => mark_escape u.operand pos
+            .binary b => do
+                mark_escape b.lhs pos
+                mark_escape b.rhs pos
+            .ternary t => do
+                mark_escape t.a pos
+                mark_escape t.b pos
+                mark_escape t.c pos
+            .make_struct rng | .make_array rng | .make_vec rng => do
+                xs = body.getInstArgs rng
+                j = local USize 0
+                while j < xs.len.
+                    mark_escape xs[j] pos
+                    j <- j + 1
+            .make_slice ms => do
+                mark_escape ms.ptr_val pos
+                mark_escape ms.len pos
+            .extract_field ef => mark_escape ef.agg pos
+            .extract_elem ee => do
+                mark_escape ee.agg pos
+                mark_escape ee.index pos
+            .slice_ptr s | .slice_len s => mark_escape s pos
+            .opt_some x | .opt_is_some x | .opt_unwrap_unchecked x => mark_escape x pos
+            .union_init ui => mark_escape ui.payload pos
+            .union_tag x => mark_escape x pos
+            .union_payload up => mark_escape up.agg pos
+            .make_closure mc => mark_escape mc.env_ptr pos
+            .if_expr ie => mark_escape ie.cond pos
+            .switch_int swi => mark_escape swi.scrutinee pos
+            .br b => when b.val is val v. mark_escape v pos
+            .br_if b => do
+                mark_escape b.cond pos
+                when b.val is val v. mark_escape v pos
+            .ret rv => when rv is val v. mark_escape v pos
+            .throw th => when th.payload is val p. mark_escape p pos
+            .throw_ref ex => mark_escape ex pos
+            .effect_suspend es => when es.payload is val p. mark_escape p pos
+            .cont_bind cb => do
+                mark_escape cb.cont pos
+                when cb.val is val v. mark_escape v pos
+            .cont_resume cr => do
+                mark_escape cr.cont pos
+                when cr.sp_slot is val s. mark_escape s pos
+            .cont_resume_throw crt => do
+                mark_escape crt.cont pos
+                when crt.sp_slot is val s. mark_escape s pos
+            .cont_stack_free s => mark_escape s pos
+            _ => ()
+        i <- i + 1
+
+    ;; Extend any slot defined before a loop and referenced inside it across the whole loop.
+    loops = sw.loops.slice ()
+    li = local USize 0
+    while li < loops.len.
+        lp = loops[li]
+        si = local USize 0
+        while si < n_slots.
+            when slot_first[si] > 0, slot_first[si] < lp.start, slot_last[si] >= lp.start.
+                when lp.end > slot_last[si].
+                    slot_last[si] <- lp.end
+            si <- si + 1
+        li <- li + 1
+
+    si1 = local USize 0
+    while si1 < n_slots.
+        when slot_escaped[si1] and slot_first[si1] > 0.
+            slot_last[si1] <- max_pos
+        si1 <- si1 + 1
+
+    order = /mem/alloc R U32 n_slots
+    defer /mem/free order
+    si2 = local USize 0
+    while si2 < n_slots.
+        order[si2] <- /instr/castWrap U32 si2
+        si2 <- si2 + 1
+    /mem/sort order (fun a: U32, b: U32 -> Bool with [/mem/Read R].
+        fa = slot_first[USize a]
+        fb = slot_first[USize b]
+        if fa != fb. fa < fb else a < b
+    )
+
+    pool = local (FrameMemPool R){}
+    defer do
+        pool.active.deinit ()
+        pool.free.deinit ()
+
+    slots = body.stack_slots.slice ()
+    oi = local USize 0
+    while oi < n_slots.
+        si = USize order[oi]
+        oi <- oi + 1
+        fpos = slot_first[si]
+        when fpos == 0. continue
+        expireMemPool @pool fpos
+        sl = slots[si]
+        bytes = /instr/castWrap U32 (mty/divCeilBits sl.layout.size_bits)
+        off = acquireMemRange ctx @pool bytes sl.layout.align slot_last[si]
+        ctx.slot_offsets[si] <- off
+
+;;; Packs non-parameter `.mem` MIR locals by structured liveness into the shadow-stack frame so
+;;; large aggregate locals in disjoint branches reuse the same frame bytes.
+public packMemLocals = fun
+    R: Region
+    ctx: ptr $Rctx (fc/FnEmit R)
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rbody (mmod/MirDefinedBody Rm)
+    st: ptr $Rst (wst/EmitterState R)
+    num_params: USize
+-> () with [
+    /mem/ReadWrite Rctx
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rbody
+    /mem/Read Rst
+    /ctrl/Err
+].
+    locs = body.locals.slice ()
+    n_locs = locs.len
+    when n_locs <= num_params. return
+
+    cont_type_idxs = st.cont_type_idxs.slice ()
+    has_mem_loc = local false
+    li0 = local num_params
+    while li0 < n_locs.
+        when abi/internalReprEx mod locs[li0].ty cont_type_idxs is .mem.
+            has_mem_loc <- true
+            break
+        li0 <- li0 + 1
+    unless has_mem_loc. return
+
+    insts = body.insts.slice ()
+    n_insts = insts.len
+    def_pos = /mem/allocZeroed R U32 (if n_insts == 0. 1 else n_insts)
+    defer /mem/free def_pos
+    sw = local (SlotWalk Rm Rbody R){
+        .body = body
+        .def_pos = def_pos
+    }
+    defer sw.loops.deinit ()
+    when n_insts > 0.
+        slotWalkRegion @sw body.entry
+    max_pos = sw.cursor
+
+    loc_first = /mem/allocZeroed R U32 n_locs
+    defer /mem/free loc_first
+    loc_last = /mem/allocZeroed R U32 n_locs
+    defer /mem/free loc_last
+
+    i = local USize 0
+    while i < n_insts.
+        pos = def_pos[i]
+        when pos == 0.
+            i <- i + 1
+            continue
+        match insts[i].op.
+            .local_set ls => touchSlot loc_first loc_last (ls.local_id.toUSize ()) pos
+            .local_get lid => touchSlot loc_first loc_last (lid.toUSize ()) pos
+            _ => ()
+        i <- i + 1
+
+    ;; Catch/resume handler locals can be written asynchronously on unwind; keep them live across the function.
+    lbls = body.labels.slice ()
+    bi = local USize 0
+    while bi < lbls.len.
+        lbl = lbls[bi]
+        when lbl.catch_payload_local is val pl.
+            loc_first[pl.toUSize ()] <- 1
+            loc_last[pl.toUSize ()] <- max_pos
+        when lbl.catch_exn_local is val el.
+            loc_first[el.toUSize ()] <- 1
+            loc_last[el.toUSize ()] <- max_pos
+        when lbl.resume_cont_local is val rl.
+            loc_first[rl.toUSize ()] <- 1
+            loc_last[rl.toUSize ()] <- max_pos
+        bi <- bi + 1
+
+    ;; Extend any local defined before a loop and referenced inside it across the whole loop.
+    loops = sw.loops.slice ()
+    lpi = local USize 0
+    while lpi < loops.len.
+        lp = loops[lpi]
+        li = local num_params
+        while li < n_locs.
+            when loc_first[li] > 0, loc_first[li] < lp.start, loc_last[li] >= lp.start.
+                when lp.end > loc_last[li].
+                    loc_last[li] <- lp.end
+            li <- li + 1
+        lpi <- lpi + 1
+
+    count = n_locs - num_params
+    order = /mem/alloc R U32 count
+    defer /mem/free order
+    ci = local USize 0
+    while ci < count.
+        order[ci] <- /instr/castWrap U32 (num_params + ci)
+        ci <- ci + 1
+    /mem/sort order (fun a: U32, b: U32 -> Bool with [/mem/Read R].
+        fa = loc_first[USize a]
+        fb = loc_first[USize b]
+        if fa != fb. fa < fb else a < b
+    )
+
+    pool = local (FrameMemPool R){}
+    defer do
+        pool.active.deinit ()
+        pool.free.deinit ()
+
+    oi = local USize 0
+    while oi < count.
+        li = USize order[oi]
+        oi <- oi + 1
+        unless abi/internalReprEx mod locs[li].ty cont_type_idxs is .mem. continue
+        fpos = loc_first[li]
+        if fpos == 0.
+            ctx.local_storage[li] <- .mem 0
+        else
+            expireMemPool @pool fpos
+            entry = mod.getType locs[li].ty
+            off = acquireMemRange ctx @pool (/instr/castWrap U32 (mty/entryByteSize entry)) entry.layout.align loc_last[li]
+            ctx.local_storage[li] <- .mem off
 
 private max_folded_offset : U32 = 0x7FFF_FF00
 
@@ -40,8 +637,7 @@ public analyzeAddrExprs = fun
     while i < n.
         match insts[i].op.
             .slot_addr sid => do
-                slot = body.stack_slots[sid.toUSize ()]
-                ctx.addr_expr[i] <- .frame slot.frame_offset
+                ctx.addr_expr[i] <- .frame ctx.slot_offsets[sid.toUSize ()]
             .global_addr gid => match st.global_locs[gid.toUSize ()].
                 .static_mem sm => ctx.addr_expr[i] <- .static_const sm.addr
                 .void_loc => ctx.addr_expr[i] <- .static_const 16
@@ -492,6 +1088,11 @@ public allocateInstStorageOptimized = fun
     active = local (/mem/ArrayList R ActiveLocal).empty
     defer active.deinit ()
 
+    mem_pool = local (FrameMemPool R){}
+    defer do
+        mem_pool.active.deinit ()
+        mem_pool.free.deinit ()
+
     free_pools = local ((array 5 (/mem/ArrayList R U32)) [
         (/mem/ArrayList R U32).empty
         (/mem/ArrayList R U32).empty
@@ -527,6 +1128,7 @@ public allocateInstStorageOptimized = fun
                     free_pools[expired.pool_idx].append expired.wasm_local
                 else
                     ai <- ai + 1
+            expireMemPool @mem_pool cur_def
 
         irepr = abi/internalReprEx mod inst.ty cont_type_idxs
 
@@ -563,6 +1165,87 @@ public allocateInstStorageOptimized = fun
                 hi = acquirePooledLocal R ctx @free_pools @active .i32 end_p
                 ctx.inst_storage[idx] <- .pair fc/PairLocals{ .lo = lo, .hi = hi }
             .mem => do
-                entry = mod.getType inst.ty
-                slot_off = ctx.allocFrameSlot (/instr/castWrap U32 (mty/entryByteSize entry)) entry.layout.align
-                ctx.inst_storage[idx] <- .mem slot_off
+                if cur_def == 0.
+                    ctx.inst_storage[idx] <- .mem 0
+                else
+                    entry = mod.getType inst.ty
+                    slot_off = acquireMemRange ctx @mem_pool (/instr/castWrap U32 (mty/entryByteSize entry)) entry.layout.align end_p
+                    ctx.inst_storage[idx] <- .mem slot_off
+
+;;; Allocates 1-to-1 Wasm locals for debug builds while still pooling temporary `.mem`
+;;; shadow-stack slots by structured liveness so recursive debug builds stay within 64 KiB.
+public allocateInstStorageDebug = fun
+    R: Region
+    ctx: ptr $Rctx (fc/FnEmit R)
+    mod: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rbody (mmod/MirDefinedBody Rm)
+    st: ptr $Rst (wst/EmitterState R)
+-> () with [
+    /mem/ReadWrite Rctx
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rm
+    /mem/Read Rmod
+    /mem/Read Rbody
+    /mem/Read Rst
+    /ctrl/Err
+].
+    insts = body.insts.slice ()
+    n = insts.len
+    when n == 0. return
+
+    def_pos = /mem/allocZeroed R U32 n
+    defer /mem/free def_pos
+    last_use_pos = /mem/allocZeroed R U32 n
+    defer /mem/free last_use_pos
+
+    walker = local (LivenessWalk Rm Rbody R){
+        .body = body
+        .def_pos = def_pos
+        .last_use_pos = last_use_pos
+        .addr_expr = ctx.addr_expr.slice ()
+    }
+    livenessVisitRegion @walker body.entry
+
+    order = /mem/alloc R U32 n
+    defer /mem/free order
+    i = local USize 0
+    while i < n.
+        order[i] <- /instr/castWrap U32 i
+        i <- i + 1
+    /mem/sort order (fun a: U32, b: U32 -> Bool with [/mem/Read R].
+        da = def_pos[USize a]
+        db = def_pos[USize b]
+        if da != db. da < db else a < b
+    )
+
+    mem_pool = local (FrameMemPool R){}
+    defer do
+        mem_pool.active.deinit ()
+        mem_pool.free.deinit ()
+
+    cont_type_idxs = st.cont_type_idxs.slice ()
+
+    k = local USize 0
+    while k < n.
+        idx = USize order[k]
+        k <- k + 1
+        inst = insts[idx]
+        cur_def = def_pos[idx]
+        when cur_def > 0.
+            expireMemPool @mem_pool cur_def
+        end_p = /math/max cur_def last_use_pos[idx]
+        match abi/internalReprEx mod inst.ty cont_type_idxs.
+            .void_rep => ctx.inst_storage[idx] <- .void_s
+            .scalar vt => ctx.inst_storage[idx] <- .scalar (ctx.allocWasmLocal vt)
+            .pair => do
+                lo = ctx.allocWasmLocal .i32
+                hi = ctx.allocWasmLocal .i32
+                ctx.inst_storage[idx] <- .pair fc/PairLocals{ .lo = lo, .hi = hi }
+            .mem => do
+                if cur_def == 0.
+                    ctx.inst_storage[idx] <- .mem 0
+                else
+                    entry = mod.getType inst.ty
+                    slot_off = acquireMemRange ctx @mem_pool (/instr/castWrap U32 (mty/entryByteSize entry)) entry.layout.align end_p
+                    ctx.inst_storage[idx] <- .mem slot_off
