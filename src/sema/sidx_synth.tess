@@ -11,6 +11,7 @@ iop = ~/ir/op
 tm = ~/ir/term
 tir = ~/ir/intern
 irmod = ~/ir/module
+pre = ~/sema/prelude
 sidx = ~/sema/semantic_index
 
 private cleanIdentSlice = fun raw: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read Rs].
@@ -145,56 +146,241 @@ private collectTableEntrySpans = fun
                 i <- i + 1
         _ => ()
 
+;;; Substitutes de Bruijn `.index` variables at `vd.level == bdepth` with `repls[vd.slot]`
+;;; (shifting outer `.index` variables with `vd.level > bdepth` down by 1).
+private substIndexFrame = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    term: ids/TermId
+    repls: ptr $Rr slice ids/TermId
+-> ids/TermId with [/mem/ReadWrite Rp, /mem/ReadWrite Rd, /mem/Alloc Rd, /mem/Read Rr, /ctrl/Err].
+    unless term.isValid (). return term
+    when (pool.getFlags term).index == 0. return term
+    vf = tir/VarFilter{
+        .check_index = true
+        .index_mask = U64 0xFFFFFFFFFFFFFFFF
+    }
+    pool.mapVars term vf. fun p, bdepth, tid, vd.
+        when vd.scope == .index.
+            if vd.level == bdepth.
+                when USize vd.slot < repls.len.
+                    return repls[USize vd.slot]
+            else when vd.level > bdepth.
+                if vd.has_config.
+                    cfg = iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity }
+                    return p.makeIndexVar cfg (vd.level - 1) vd.slot
+                else
+                    return p.makeLocalIndex (vd.level - 1) vd.slot
+        tid
+
+;;; Lightweight type synthesis directly from a `TermPool` (without needing a full `Tc` / NBE
+;;; context) so `sidx_synth` recovers concrete types for non-function `newtype`/`interface`
+;;; associates (such as `ArrayList.empty`, `SourceId.invalid`, constants, and type aliases).
+private inferSynthTermTypeRec = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    prelude_opt: opt ptr $Rpr (pre/Prelude Rd)
+    term: ids/TermId
+    depth: U32
+-> ids/TermId with [/mem/ReadWrite Rp, /mem/ReadWrite Rd, /mem/Alloc Rd, /mem/Read Rpr, /ctrl/Err].
+    unless term.isValid (). return ids/TermId.invalid
+    when depth >= 16. return ids/TermId.invalid
+    match pool.getNode term.
+        .undef () => pool.builtinTerm .undef
+        .comp_err () => ids/TermId.invalid
+        .bool_val _ => pool.builtinTerm .bool_ty
+        .alignment _ => pool.builtinTerm .alignment
+        .layout _ => pool.builtinTerm .layout
+        .source _ => pool.builtinTerm .source
+        .diag _ => pool.builtinTerm .diagnostic
+        .visibility _ | .op _ | .builtin _ | .pi _ | .newtype_val _ | .set _ | .map _ =>
+            pool.builtinTerm .ty
+        .int_val _ => do
+            xs = local (array 2 ids/TermId) [term, term]
+            pool.makeBuiltinApp .range_int xs[0 ..< 2]
+        .float_val _ => do
+            xs = local (array 2 ids/TermId) [term, term]
+            pool.makeBuiltinApp .range_float xs[0 ..< 2]
+        .ident _ => do
+            xs = local (array 1 ids/TermId) [term]
+            pool.makeBuiltinApp .symbol xs[0 ..< 1]
+        .str_val _ => match prelude_opt.
+            val prl => prl.string_ty
+            null => pool.builtinTerm .any
+        .func fd => fd.ty
+        .fix fx => match pool.getNode fx.group.
+            .rec_group rg => do
+                ts = pool.getArgs rg.types
+                if USize fx.index < ts.len. ts[USize fx.index] else ids/TermId.invalid
+            _ => ids/TermId.invalid
+        .iface idx => do
+            ifc = pool.getIface idx
+            if ifc.params.len == 0 and ifc.kind == .effect_kind.
+                pool.builtinTerm .effect_kind
+            else
+                pool.builtinTerm .ty
+        .inst idx => do
+            inst = pool.getInst idx
+            if inst.params.len == 0.
+                inst.target
+            else
+                pool.makePi (pool.getArgs inst.params) (pool.getArgs inst.param_types) inst.context inst.target
+        .branch br => br.result_ty
+        .block bl => bl.result_ty
+        .sequence sd => inferSynthTermTypeRec pool prelude_opt sd.result (depth + 1)
+        .row _ => pool.builtinTerm .row
+        .table _ => pool.builtinTerm .table
+        .pack _ => pool.builtinTerm .pack
+        .array rng => do
+            xs = pool.getArgs rng
+            elem_ty = if xs.len > 0.
+                inferSynthTermTypeRec pool prelude_opt xs[0] (depth + 1)
+            else match prelude_opt.
+                val prl => prl.u8_ty
+                null => ids/TermId.invalid
+            unless elem_ty.isValid (). return ids/TermId.invalid
+            ax = local (array 3 ids/TermId) [pool.makeIntI64 (/instr/castWrap I64 xs.len), pool.term_empty_row, elem_ty]
+            pool.makeBuiltinApp .array ax[0 ..< 3]
+        .app ad => do
+            args = pool.getArgs ad.args
+            match pool.getNode ad.callee.
+                .builtin b => match b.
+                    .symbol => pool.builtinTerm .symbol
+                    .enumerant => term
+                    .attr => pool.builtinTerm .attr
+                    _ => pool.builtinTerm .ty
+                .iface idx => match (pool.getIface idx).kind.
+                    .effect_kind => pool.builtinTerm .effect_kind
+                    .constraint => pool.builtinTerm .ty
+                .op op => match op.
+                    .construct | .variant | .convert | .convert_checked | .cast_wrap | .cast_checked | .cast_sat | .int_to_float | .float_to_int | .float_to_int_checked | .float_to_int_sat | .bit_cast | .addr | .repeat | .slice_range | .refl_make_variant =>
+                        if args.len >= 2. args[0] else ids/TermId.invalid
+                    .opt_some => if args.len >= 2. do
+                        xs = local (array 1 ids/TermId) [args[0]]
+                        pool.makeBuiltinApp .optional xs[0 ..< 1]
+                    else ids/TermId.invalid
+                    .const_bytes_slice | .const_array_slice => match prelude_opt.
+                        val prl => if args.len >= 2. do
+                            sa = local (array 2 ids/TermId) [pool.term_empty_row, args[0]]
+                            sl = pool.makeBuiltinApp .slice sa[0 ..< 2]
+                            pa = local (array 3 ids/TermId) [prl.constant_region, pool.term_empty_row, sl]
+                            pool.makeBuiltinApp .ptr pa[0 ..< 3]
+                        else ids/TermId.invalid
+                        null => ids/TermId.invalid
+                    .const_bytes_ptr => match prelude_opt.
+                        val prl => if args.len >= 2. do
+                            pa = local (array 3 ids/TermId) [prl.constant_region, pool.term_empty_row, args[0]]
+                            pool.makeBuiltinApp .ptr pa[0 ..< 3]
+                        else ids/TermId.invalid
+                        null => ids/TermId.invalid
+                    .orelse_op | .patt_inst | .pat_branch | .match_expr | .external_import | .refl_field | .refl_field_ptr | .refl_as_variant =>
+                        if args.len >= 3. args[2] else ids/TermId.invalid
+                    .with_instances =>
+                        if args.len >= 1. inferSynthTermTypeRec pool prelude_opt args[0] (depth + 1) else ids/TermId.invalid
+                    .alloc_local | .alloc_shared => if args.len >= 2. do
+                        xs = local (array 2 ids/TermId) [args[0], args[1]]
+                        pool.makeBuiltinApp .place xs[0 ..< 2]
+                    else ids/TermId.invalid
+                    .eq | .ne | .lt | .le | .gt | .ge | .not | .match_is | .patt_apply | .is_portable_layout | .refl_implements =>
+                        pool.builtinTerm .bool_ty
+                    .strify | .type_name | .refl_tag_name => match prelude_opt.
+                        val prl => prl.string_ty
+                        null => ids/TermId.invalid
+                    .align_of => pool.builtinTerm .alignment
+                    .layout_hash => match prelude_opt.
+                        val prl => prl.u64_ty
+                        null => ids/TermId.invalid
+                    .wasm_heap_base | .wasm_memory_size | .frame_addr | .return_addr => match prelude_opt.
+                        val prl => prl.usize_ty
+                        null => ids/TermId.invalid
+                    .wasm_memory_grow => match prelude_opt.
+                        val prl => prl.i32_ty
+                        null => ids/TermId.invalid
+                    .constrain_eq | .constrain_sub_row => pool.builtinTerm .constraint
+                    .map_row => pool.builtinTerm .row
+                    .add | .sub | .mul | .div | .rem | .min | .max | .pow | .add_checked | .sub_checked | .mul_checked | .div_checked | .rem_checked | .add_wrap | .sub_wrap | .mul_wrap | .add_sat | .sub_sat | .mul_sat | .bit_and | .bit_or | .bit_xor | .shl | .shr | .neg | .bit_not =>
+                        if args.len >= 1. inferSynthTermTypeRec pool prelude_opt args[0] (depth + 1) else ids/TermId.invalid
+                    _ => ids/TermId.invalid
+                _ => do
+                    cty = inferSynthTermTypeRec pool prelude_opt ad.callee (depth + 1)
+                    when cty.isValid (), pool.getNode cty is .pi pd.
+                        return substIndexFrame pool pd.result args
+                    ids/TermId.invalid
+        _ => ids/TermId.invalid
+
+private lookupFuncParamDebugName = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    dmap: ids/TermId
+    pval: ids/TermId
+    slot: U32
+-> ids/NameId with [/mem/Read Rp, /mem/Read Rd].
+    when not dmap.isValid () or dmap == pool.term_empty_map. return tm/invalid_name
+    when pool.mapGet dmap pval is val nv.
+        when pool.asIdent nv is val nm. return nm
+    kvs = pool.mapSlice dmap
+    i = local USize 0
+    while i < kvs.len.
+        when pool.asInt kvs[i].key is val iv, iv == I256 slot.
+            when pool.asIdent kvs[i].val is val nm. return nm
+        match pool.getNode kvs[i].key.
+            .variable v => when v.scope == .index and v.level == 0 and v.slot == slot.
+                when pool.asIdent kvs[i].val is val nm. return nm
+            _ => ()
+        i <- i + 1
+    tm/invalid_name
+
 private unwrapTermFuncLambdas = fun
+    R: Region
     pool: ptr $Rp (tir/TermPool $Rd)
     sid: ids/SourceId
     scope_span: sp/Span
     si: ptr $Rsi (sidx/SemanticIndex Rd)
     term_in: ids/TermId
 -> ids/TermId with [
-    /mem/Read Rp
+    /mem/ReadWrite Rp
     /mem/ReadWrite Rsi
     /mem/ReadWrite Rd
     /mem/Alloc Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
     /ctrl/Err
 ].
     cur = local term_in
+    next_lvl = local U32 0
+    rvals = local (/mem/ArrayList R ids/TermId).empty
+    defer rvals.deinit ()
     guard = local USize 0
     while guard < 8.
         match pool.getNode cur.
             .func fd => do
-                ;; Record enclosing generic parameter names so `addDeclScopeParamsToNameMap` prints `T`/`R` instead of `#1.0`.
+                ;; Open enclosing generic parameters to rigid `.level` vars and record their names
+                ;; so `addDeclScopeParamsToNameMap` prints `R`/`T` instead of `@1.0`/`#1.0`.
+                rvals.clear ()
                 when fd.ty.isValid (), pool.getNode fd.ty is .pi pd.
                     ins = pool.getArgs pd.inputs
                     intys = pool.getArgs pd.input_types
-                    dnames_opt = if
-                        fd.debug_names.isValid ()
-                        pool.getNode fd.debug_names is .array dr
-                    .
-                        pool.getArgs dr
-                    else
-                        /mem/emptySlice Rd ids/TermId
                     pi = local USize 0
                     while pi < ins.len.
-                        nm = if
-                            pi < dnames_opt.len
-                            pool.asIdent dnames_opt[pi] is val dn
-                        .
-                            dn else tm/invalid_name
+                        rv = pool.makeLevelVar next_lvl 0
+                        next_lvl <- next_lvl + 1
+                        rvals.append rv
+                        nm = lookupFuncParamDebugName pool fd.debug_names ins[pi] (/instr/castWrap U32 pi)
                         when nm != tm/invalid_name.
-                            pty = if pi < intys.len. intys[pi] else ids/TermId.invalid
+                            raw_pty = if pi < intys.len. intys[pi] else ids/TermId.invalid
+                            pty = substIndexFrame pool raw_pty (rvals.slice ())
                             _ = si.addDef sidx/Def{
                                 .name = nm
                                 .kind = .parameter
-                                .origin = sp/SourceSpan{ .source = sid, .span = scope_span }
-                                .selection_origin = sp/SourceSpan{ .source = sid, .span = scope_span }
+                                .origin = sp/SourceSpan{ .source = sid, .span = sp/span_sentinel }
+                                .selection_origin = sp/SourceSpan{ .source = sid, .span = sp/span_sentinel }
                                 .scope_range = scope_span
-                                .term = ins[pi]
+                                .term = rv
                                 .ty = pty
                                 .finalized = true
                             }
                         pi <- pi + 1
-                cur <- fd.body
+                cur <- if rvals.len () > 0.
+                    substIndexFrame pool fd.body (rvals.slice ())
+                else
+                    fd.body
             _ => break
         guard <- guard + 1
     cur
@@ -210,10 +396,12 @@ private synthesizeTableFields = fun
     fallback_span: sp/Span
     spans_map: ptr $Rm (/mem/HashMap R (ptr Rd slice U8) SpanPair)
     nt_id_opt: opt ids/NewtypeId
+    repls: ptr $Rr slice ids/TermId
 -> () with [
-    /mem/Read Rp
+    /mem/ReadWrite Rp
     /mem/Read Ri
     /mem/Read Rm
+    /mem/Read Rr
     /mem/Read R
     /mem/ReadWrite Rsi
     /mem/ReadWrite Rd
@@ -231,12 +419,13 @@ private synthesizeTableFields = fun
         when ks[i] != pool.term_undef, pool.asIdent ks[i] is val kname.
             kstr = interner.get kname
             spair = spans_map.get kstr orelse SpanPair{ .origin = fallback_span, .sel = fallback_span }
+            fty = if repls.len > 0. substIndexFrame pool vs[i] repls else vs[i]
             did = si.addDef sidx/Def{
                 .name = kname
                 .kind = kind
                 .origin = sp/SourceSpan{ .source = sid, .span = spair.origin }
                 .selection_origin = sp/SourceSpan{ .source = sid, .span = spair.sel }
-                .ty = vs[i]
+                .ty = fty
                 .finalized = true
             }
             si.registerTableField tbl_tid kname did
@@ -254,10 +443,12 @@ private synthesizeStructOrEnumBody = fun
     fallback_span: sp/Span
     spans_map: ptr $Rm (/mem/HashMap R (ptr Rd slice U8) SpanPair)
     nt_id_opt: opt ids/NewtypeId
+    repls: ptr $Rr slice ids/TermId
 -> () with [
-    /mem/Read Rp
+    /mem/ReadWrite Rp
     /mem/Read Ri
     /mem/Read Rm
+    /mem/Read Rr
     /mem/Read R
     /mem/ReadWrite Rsi
     /mem/ReadWrite Rd
@@ -267,9 +458,9 @@ private synthesizeStructOrEnumBody = fun
     ba = pool.asBuiltinApp body_term orelse return
     when ba.args.len < 2. return
     if ba.builtin == .struct_ty.
-        synthesizeTableFields R pool interner sid si ba.args[1] .field fallback_span spans_map nt_id_opt
+        synthesizeTableFields R pool interner sid si ba.args[1] .field fallback_span spans_map nt_id_opt repls
     else when ba.builtin == .enum_ty or ba.builtin == .union_ty.
-        synthesizeTableFields R pool interner sid si ba.args[1] .enum_variant fallback_span spans_map nt_id_opt
+        synthesizeTableFields R pool interner sid si ba.args[1] .enum_variant fallback_span spans_map nt_id_opt repls
 
 private extractBodyTableAst = fun
     tree: ptr $Rt (ast/AstTree $Rd)
@@ -286,37 +477,68 @@ private extractBodyTableAst = fun
         .table _ => aid
         _ => null
 
+private extractNewtypeScopeArgs = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    nt_term: ids/TermId
+-> ids/IdRange with [/mem/Read Rp, /mem/Read Rd].
+    match pool.getNode nt_term.
+        .newtype_val idx => (pool.getNewtype idx).scope_args
+        .fix fx => match pool.getNode fx.group.
+            .rec_group rg => do
+                bods = pool.getArgs rg.bodies
+                when USize fx.index < bods.len.
+                    when pool.getNode bods[USize fx.index] is .newtype_val idx.
+                        return (pool.getNewtype idx).scope_args
+                ids/empty_range
+            _ => ids/empty_range
+        _ => ids/empty_range
+
 private synthesizeNewtypeMembers = fun
     R: Region
     pool: ptr $Rp (tir/TermPool $Rd)
     interner: ptr $Ri (/mem/StringInterner Rd)
+    prelude_opt: opt ptr $Rpr (pre/Prelude Rd)
     sid: ids/SourceId
     si: ptr $Rsi (sidx/SemanticIndex Rd)
     nt_id: ids/NewtypeId
+    nt_term: ids/TermId
     fallback_span: sp/Span
     body_spans: ptr $Rbs (/mem/HashMap R (ptr Rd slice U8) SpanPair)
     scope_spans: ptr $Rss (/mem/HashMap R (ptr Rd slice U8) SpanPair)
 -> () with [
-    /mem/Read Rp
+    /mem/ReadWrite Rp
     /mem/Read Ri
+    /mem/Read Rpr
     /mem/Read Rbs
     /mem/Read Rss
-    /mem/Read R
+    /mem/ReadWrite R
+    /mem/Alloc R
     /mem/ReadWrite Rsi
     /mem/ReadWrite Rd
     /mem/Alloc Rd
     /ctrl/Err
 ].
+    sargs = pool.getArgs (extractNewtypeScopeArgs pool nt_term)
+    repls = local (/mem/ArrayList R ids/TermId).empty
+    defer repls.deinit ()
+
     when pool.getNewtypeBody nt_id is val bt.
+        repls.clear ()
+        repls.appendSlice sargs
+        when bt.has_self. repls.append nt_term
         if bt.is_struct and bt.struct_fields.isValid ().
-            synthesizeTableFields R pool interner sid si bt.struct_fields .field fallback_span body_spans nt_id
+            synthesizeTableFields R pool interner sid si bt.struct_fields .field fallback_span body_spans nt_id (repls.slice ())
         else when bt.template.isValid ().
-            inner_b = unwrapTermFuncLambdas pool sid fallback_span si bt.template
-            synthesizeStructOrEnumBody R pool interner sid si inner_b fallback_span body_spans nt_id
+            inner_b = unwrapTermFuncLambdas R pool sid fallback_span si bt.template
+            synthesizeStructOrEnumBody R pool interner sid si inner_b fallback_span body_spans nt_id (repls.slice ())
 
     when pool.getNewtypeScope nt_id is val sc.
         when sc.template.isValid ().
-            sc_tbl = unwrapTermFuncLambdas pool sid fallback_span si sc.template
+            repls.clear ()
+            repls.appendSlice sargs
+            when sc.has_self. repls.append nt_term
+            repl_sl = repls.slice ()
+            sc_tbl = unwrapTermFuncLambdas R pool sid fallback_span si sc.template
             when pool.getNode sc_tbl is .table td.
                 ks = pool.getArgs td.keys
                 vs = pool.getArgs td.vals
@@ -332,13 +554,16 @@ private synthesizeNewtypeMembers = fun
                             orig_s = local fallback_span
                             sel_s = local fallback_span
                             is_fn = local false
-                            when pool.getNode v is .func fd.
-                                mty <- fd.ty
+                            if pool.getNode v is .func fd.
+                                mty <- if repl_sl.len > 0. substIndexFrame pool fd.ty repl_sl else fd.ty
                                 is_fn <- true
                                 when fd.origin != 0, pool.getFuncOrigin fd.origin is val fo.
                                     when fo.source == sid.
                                         orig_s <- fo.span
                                         sel_s <- if not sp/isSentinelSpan fo.name_span. fo.name_span else fo.span
+                            else
+                                inst_v = if repl_sl.len > 0. substIndexFrame pool v repl_sl else v
+                                mty <- inferSynthTermTypeRec pool prelude_opt inst_v 0
                             when
                                 orig_s.start == fallback_span.start
                                 orig_s.end == fallback_span.end
@@ -368,6 +593,7 @@ private synthesizeIfaceMembers = fun
     R: Region
     pool: ptr $Rp (tir/TermPool $Rd)
     interner: ptr $Ri (/mem/StringInterner Rd)
+    prelude_opt: opt ptr $Rpr (pre/Prelude Rd)
     sid: ids/SourceId
     si: ptr $Rsi (sidx/SemanticIndex Rd)
     ifd: tm/IfaceData
@@ -375,8 +601,9 @@ private synthesizeIfaceMembers = fun
     body_spans: ptr $Rbs (/mem/HashMap R (ptr Rd slice U8) SpanPair)
     scope_spans: ptr $Rss (/mem/HashMap R (ptr Rd slice U8) SpanPair)
 -> () with [
-    /mem/Read Rp
+    /mem/ReadWrite Rp
     /mem/Read Ri
+    /mem/Read Rpr
     /mem/Read Rbs
     /mem/Read Rss
     /mem/Read R
@@ -417,19 +644,26 @@ private synthesizeIfaceMembers = fun
                     mty = local ids/TermId.invalid
                     orig_s = local fallback_span
                     sel_s = local fallback_span
-                    when pool.getNode v is .func fd.
+                    if pool.getNode v is .func fd.
                         mty <- fd.ty
                         when fd.origin != 0, pool.getFuncOrigin fd.origin is val fo.
                             when fo.source == sid.
                                 orig_s <- fo.span
                                 sel_s <- if not sp/isSentinelSpan fo.name_span. fo.name_span else fo.span
+                    else
+                        mty <- inferSynthTermTypeRec pool prelude_opt v 0
                     when orig_s.start == fallback_span.start and orig_s.end == fallback_span.end.
                         when scope_spans.get (interner.get kname) is val spair.
                             orig_s <- spair.origin
                             sel_s <- spair.sel
+                    mkind : sidx/DefKind = match sidx/classifyValueKind pool mty.
+                        .function => .interface_member
+                        .type_def => .type_def
+                        .module => .module
+                        _ => .associate
                     did = si.addDef sidx/Def{
                         .name = kname
-                        .kind = .interface_member
+                        .kind = mkind
                         .origin = sp/SourceSpan{ .source = sid, .span = orig_s }
                         .selection_origin = sp/SourceSpan{ .source = sid, .span = sel_s }
                         .term = v
@@ -444,12 +678,14 @@ public synthesizeOwnSidxFromIrAndAst = fun
     R: Region
     pool: ptr $Rp (tir/TermPool R)
     interner: ptr $Ri (/mem/StringInterner R)
+    prelude_opt: opt ptr $Rpr (pre/Prelude R)
     mod: ptr $Rm (irmod/IrModule R)
     sf: ptr $Rsf (sp/SourceFile R)
     tree: ptr $Rt (ast/AstTree R)
 -> ptr R (sidx/SemanticIndex R) with [
-    /mem/Read Rp
+    /mem/ReadWrite Rp
     /mem/Read Ri
+    /mem/Read Rpr
     /mem/Read Rm
     /mem/Read Rsf
     /mem/Read Rt
@@ -477,7 +713,7 @@ public synthesizeOwnSidxFromIrAndAst = fun
         it = items[ii]
         _ = si.registerModuleItem pool sid it
 
-        inner_term = unwrapTermFuncLambdas pool sid it.span si it.term
+        inner_term = unwrapTermFuncLambdas R pool sid it.span si it.term
         rhs_opt = findMatchingTopDefRhs tree it.span it.name_span
         body_spans.clear ()
         scope_spans.clear ()
@@ -499,12 +735,13 @@ public synthesizeOwnSidxFromIrAndAst = fun
                         collectTableEntrySpans R tree src_bytes bt_aid @body_spans
 
         if sidx/newtypeIdOf pool inner_term is val nt_id.
-            synthesizeNewtypeMembers R pool interner sid si nt_id it.span @body_spans @scope_spans
+            synthesizeNewtypeMembers R pool interner prelude_opt sid si nt_id inner_term it.span @body_spans @scope_spans
         else if inner_term.isValid (), pool.getNode inner_term is .iface iidx.
-            synthesizeIfaceMembers R pool interner sid si (pool.getIface iidx) it.span @body_spans @scope_spans
+            synthesizeIfaceMembers R pool interner prelude_opt sid si (pool.getIface iidx) it.span @body_spans @scope_spans
         else
             no_nt : opt ids/NewtypeId = null
-            synthesizeStructOrEnumBody R pool interner sid si inner_term it.span @body_spans no_nt
+            no_repls = /mem/emptySlice R ids/TermId
+            synthesizeStructOrEnumBody R pool interner sid si inner_term it.span @body_spans no_nt no_repls
 
         ii <- ii + 1
 
