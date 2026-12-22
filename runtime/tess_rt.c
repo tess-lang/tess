@@ -2794,20 +2794,38 @@ TESS_RT_API void tess_rt_set_args(int argc, char** argv) {
 #endif
 }
 
+static uint32_t tess_rt_files_lock = 0u;
+
+static inline void tess_rt_files_acquire(void) {
+    while (tess_rt_atomic_xchg_u32(&tess_rt_files_lock, 1u, 1u) != 0u) {}
+}
+
+static inline void tess_rt_files_release(void) {
+    tess_rt_atomic_store_u32(&tess_rt_files_lock, 0u, 2u);
+}
+
 static TESS_UNUSED uint32_t tess_rt_file_alloc(FILE* fp, uint8_t mode) {
+    tess_rt_files_acquire();
     for (uint32_t i = 0u; i < tess_rt_files_cap; i++) {
         if (tess_rt_files[i] == NULL) {
             tess_rt_files[i] = fp;
             tess_rt_file_modes[i] = mode;
+            tess_rt_files_release();
             return i + 1u;
         }
     }
     uint32_t new_cap = tess_rt_files_cap == 0u ? 64u : tess_rt_files_cap * 2u;
     FILE** new_files = (FILE**)realloc(tess_rt_files, (size_t)new_cap * sizeof(FILE*));
-    if (!new_files) return 0u;
+    if (!new_files) {
+        tess_rt_files_release();
+        return 0u;
+    }
     tess_rt_files = new_files;
     uint8_t* new_modes = (uint8_t*)realloc(tess_rt_file_modes, (size_t)new_cap * sizeof(uint8_t));
-    if (!new_modes) return 0u;
+    if (!new_modes) {
+        tess_rt_files_release();
+        return 0u;
+    }
     tess_rt_file_modes = new_modes;
     for (uint32_t i = tess_rt_files_cap; i < new_cap; i++) {
         tess_rt_files[i] = NULL;
@@ -2817,6 +2835,7 @@ static TESS_UNUSED uint32_t tess_rt_file_alloc(FILE* fp, uint8_t mode) {
     tess_rt_files_cap = new_cap;
     tess_rt_files[idx] = fp;
     tess_rt_file_modes[idx] = mode;
+    tess_rt_files_release();
     return idx + 1u;
 }
 
@@ -3327,12 +3346,13 @@ TESS_RT_API int32_t tess_rt_fs_open_write(const uint8_t* path_ptr, size_t path_l
 
 TESS_RT_API int32_t tess_rt_fs_read(uint32_t handle, uint8_t* dst_ptr, size_t dst_len, void* out_count) {
     size_t n = 0u;
-    if (handle == 0u || handle > tess_rt_files_cap) {
-        if (out_count) memcpy(out_count, &n, sizeof(n));
-        return 1;
+    tess_rt_files_acquire();
+    FILE* fp = NULL;
+    if (handle != 0u && handle <= tess_rt_files_cap && tess_rt_file_modes[handle - 1u] == 1u) {
+        fp = tess_rt_files[handle - 1u];
     }
-    FILE* fp = tess_rt_files[handle - 1u];
-    if (!fp || tess_rt_file_modes[handle - 1u] != 1u) {
+    tess_rt_files_release();
+    if (!fp) {
         if (out_count) memcpy(out_count, &n, sizeof(n));
         return 1;
     }
@@ -3351,12 +3371,13 @@ TESS_RT_API int32_t tess_rt_fs_read(uint32_t handle, uint8_t* dst_ptr, size_t ds
 
 TESS_RT_API int32_t tess_rt_fs_write(uint32_t handle, const uint8_t* data_ptr, size_t data_len, void* out_count) {
     size_t n = 0u;
-    if (handle == 0u || handle > tess_rt_files_cap) {
-        if (out_count) memcpy(out_count, &n, sizeof(n));
-        return 1;
+    tess_rt_files_acquire();
+    FILE* fp = NULL;
+    if (handle != 0u && handle <= tess_rt_files_cap && tess_rt_file_modes[handle - 1u] == 2u) {
+        fp = tess_rt_files[handle - 1u];
     }
-    FILE* fp = tess_rt_files[handle - 1u];
-    if (!fp || tess_rt_file_modes[handle - 1u] != 2u) {
+    tess_rt_files_release();
+    if (!fp) {
         if (out_count) memcpy(out_count, &n, sizeof(n));
         return 1;
     }
@@ -3374,12 +3395,18 @@ TESS_RT_API int32_t tess_rt_fs_write(uint32_t handle, const uint8_t* data_ptr, s
 }
 
 TESS_RT_API void tess_rt_fs_close(uint32_t handle) {
-    if (handle == 0u || handle > tess_rt_files_cap) return;
-    FILE* fp = tess_rt_files[handle - 1u];
+    tess_rt_files_acquire();
+    FILE* fp = NULL;
+    if (handle != 0u && handle <= tess_rt_files_cap) {
+        fp = tess_rt_files[handle - 1u];
+        if (fp) {
+            tess_rt_files[handle - 1u] = NULL;
+            tess_rt_file_modes[handle - 1u] = 0u;
+        }
+    }
+    tess_rt_files_release();
     if (fp) {
         fclose(fp);
-        tess_rt_files[handle - 1u] = NULL;
-        tess_rt_file_modes[handle - 1u] = 0u;
     }
 }
 
