@@ -62,10 +62,10 @@ Manage versions with `tessup`:
 
 ```bash
 tessup install latest        # Install latest release (single `bin/tess` + `base/`)
-tessup install 0.4.0         # Install a specific release version
-tessup default 0.4.0         # Switch default toolchain
+tessup install 0.5.0         # Install a specific release version
+tessup default 0.5.0         # Switch default toolchain
 tessup show                  # Show active toolchain and installed versions
-tess +0.4.0 version          # Run a one-off command with a specific toolchain
+tess +0.5.0 version          # Run a one-off command with a specific toolchain
 ```
 
 ### Bootstrapping from Source
