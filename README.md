@@ -27,7 +27,7 @@ sumSlice = fun items: ptr $R slice I32 -> I32
             i <- i + 1
         (State I32).get ()
 
-public main = fun () -> () with /ctrl/BuiltinEffects.
+public main = fun -> () with /ctrl/BuiltinEffects.
     scores: array 3 I32 = local [10, 20, 12]
     total = local I32 0
     defer /io/stdout.println "done"
