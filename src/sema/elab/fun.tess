@@ -218,6 +218,7 @@ private isParamGroupApp = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), r: ids/I
         a0 = ctx/childAt c r 0
         match (ctx/nodeAt c a0).kind.
             .decl _ => true
+            .def _ => true
             .splat_prefix _ => true
             .erase _ => true
             .infer _ => true
@@ -228,6 +229,13 @@ public parseParamSpecMode = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: i
         nd = ctx/nodeAt c aid
         cfg = local iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
         match nd.kind.
+            .def pair => do
+                when is_type_sig.
+                    ctx/fail c nd.span "default parameter values are only supported on function definitions, not function types"
+                sub = local parseParamSpecMode c pair.lhs is_type_sig
+                sub.default_ast <- pair.rhs
+                sub.span <- nd.span
+                return sub
             .erase inner => do
                 sub = local parseParamSpecMode c inner is_type_sig
                 sub.config.stage <- .compilation
@@ -307,7 +315,7 @@ private hetListHasParamDecl = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), r: i
         i = local USize 0
         while i < USize r.len.
             match (ctx/nodeAt c (ctx/childAt c r i)).kind.
-                .decl _ | .infer _ | .erase _ | .splat_prefix _ => return true
+                .decl _ | .def _ | .infer _ | .erase _ | .splat_prefix _ => return true
                 _ => ()
             i <- i + 1
         false
@@ -396,7 +404,7 @@ public collectParamsMode = fun
 
         spec = parseParamSpecMode c item is_type_sig
         split_done = local false
-        when spec.ty_ast is val tt.
+        when spec.default_ast == null, spec.ty_ast is val tt.
             when (ctx/nodeAt c tt).kind is .app tr.
                 when tr.len >= 2.
                     t0 = ctx/childAt c tr 0
@@ -1878,6 +1886,139 @@ public elabFunType = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstI
         ctx/checkResolvedHoles c saved_holes "cannot infer '_' hole in function type (use '$Name' for an implicit parameter)"
         ctx/pureRes c final_pi ty_v
 
+private validateParamDefaults = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    cp_kind: ast/CallableKind
+    ps: ptr $Rp slice ctx/ParamSpec
+    has_expected_pi: Bool
+-> Bool with [/mem/Read Rp, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    has_any_default = local false
+    has_any_splat = local false
+    seen_explicit_default = local false
+    first_def_span = local sp/span_sentinel
+    i = local USize 0
+    while i < ps.len.
+        param = ps[i]
+        if param.default_ast != null.
+            when cp_kind == .pattern.
+                ctx/fail c param.span "pattern extractors cannot declare default parameter values"
+            when param.config.implicity == .implicit.
+                ctx/fail c param.span "implicit parameter cannot have a default value"
+            when param.is_splat.
+                ctx/fail c param.span "cannot combine default parameter values with variadic '...' parameter"
+            when param.ty_ast == null and not has_expected_pi.
+                ctx/fail c param.span "parameter with default value requires a type annotation"
+            unless has_any_default. first_def_span <- param.span
+            has_any_default <- true
+            seen_explicit_default <- true
+        else if param.is_splat.
+            has_any_splat <- true
+        else when param.config.implicity == .explicit and seen_explicit_default.
+            ctx/fail c param.span "non-default parameter cannot follow a parameter with a default value"
+        i <- i + 1
+    when has_any_default and has_any_splat.
+        ctx/fail c first_def_span "cannot combine default parameter values with variadic '...' parameter"
+    has_any_default
+
+private elabParamDefaultTerm = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    def_ast: ids/AstId
+    param_ty: ids/TermId
+    bind_lvl: U32
+-> ids/TermId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    def_span = ctx/spanOf c def_ast
+    def_res = ctx/checkExpr c def_ast param_ty
+    when ctx/hasRuntimeEffect c def_res.effects.
+        ctx/failWithTerm c def_span "default parameter value cannot have runtime effects " def_res.effects ""
+    z_def = c.tc.deepZonk def_res.term
+    when ctx/termContainsRuntimeVar c z_def.
+        ctx/fail c def_span "default parameter value cannot reference runtime parameters or local variables"
+    tc/closeBinder c.tc z_def bind_lvl
+
+public seedFunctionDefaults = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId -> ids/TermId
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        nd = ctx/nodeAt c aid
+        cp = match nd.kind.
+            .callable cpl => cpl
+            _ => return (ctx/poolPtr c).term_empty_map
+        p = ctx/poolPtr c
+        params = local (/mem/ArrayList Re ctx/ParamSpec).empty
+        defer params.deinit ()
+        collectParams c cp.params @params
+        ps = params.slice ()
+        unless validateParamDefaults c cp.kind ps false.
+            return p.term_empty_map
+
+        ty_v = p.builtinTerm .ty
+        meta_lvl = c.depth
+        saved_b = c.bindings.len ()
+        defer c.bindings.truncate (/instr/castWrap U32 saved_b)
+        saved_scope_range = c.current_scope_range
+        c.current_scope_range <- nd.span
+        defer (c.current_scope_range <- saved_scope_range)
+        saved_inst = c.sem_env.active_instances
+        saved_fl = c.instance_scope_floor
+        c.instance_scope_floor <- (p.arraySlice saved_inst).len
+        defer do
+            c.sem_env.active_instances <- saved_inst
+            c.instance_scope_floor <- saved_fl
+        bind_lvl = c.depth
+        c.depth <- c.depth + 1
+        defer (c.depth <- c.depth - 1)
+        prev_ct = c.in_comptime
+        c.in_comptime <- true
+        defer (c.in_comptime <- prev_ct)
+
+        pb = local makePiBuilder c
+        defer deinitPiBuilder @pb
+        hoisted_con = local (/mem/ArrayList Re ids/TermId).empty
+        defer hoisted_con.deinit ()
+        imp_metas = local (/mem/ArrayList Re ids/TermId).empty
+        defer imp_metas.deinit ()
+        slot_counter = local U32 0
+        defaults_map = local p.term_empty_map
+
+        i = local USize 0
+        while i < ps.len.
+            param = ps[i]
+            param_ty = local (match param.ty_ast.
+                val t => if param.is_splat.
+                    elabVariadicParamPackType c t bind_lvl @slot_counter @pb @hoisted_con
+                else
+                    elabParamTypeWithInlineBinders c t ty_v bind_lvl @slot_counter @pb @hoisted_con
+                null => do
+                    km = c.tc.freshMeta meta_lvl ty_v
+                    when param.config.implicity == .implicit. imp_metas.append km
+                    km)
+            if param.is_splat.
+                param_ty <- bapp1 c .variadic param_ty
+            else when ctx/isUnsizedType c param_ty and not ctx/isContType c param_ty.
+                ctx/failWithTerm c param.span "function parameter cannot have unsized type " param_ty ""
+            pcfg = local param.config
+            when
+                pcfg.stage == .runtime
+                paramTypeIsComptimeOnly c param_ty param.is_splat
+            .
+                pcfg.stage <- .compilation
+            piAddInput c @pb pcfg param.name param.has_name (tc/closeBinder c.tc param_ty bind_lvl)
+            sl : U32 = slot_counter
+            slot_counter <- slot_counter + 1
+            when param.default_ast is val def_ast.
+                closed_def = elabParamDefaultTerm c def_ast param_ty bind_lvl
+                defaults_map <- p.mapPut defaults_map (p.makeInt (I256 sl)) closed_def
+            rigid = c.tc.freshRigid bind_lvl sl param_ty
+            when param.has_name.
+                ctx/bindStaged c param.name rigid param_ty pcfg.stage
+            i <- i + 1
+
+        ims = imp_metas.slice ()
+        min_lvl = if bind_lvl < meta_lvl. bind_lvl else meta_lvl
+        mi = local USize 0
+        while mi < ims.len.
+            tc/finalizeMetas c.tc ims[mi] min_lvl
+            mi <- mi + 1
+        if ims.len > 0. c.tc.deepZonk defaults_map else defaults_map
+
 public seedFunctionSignature = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId -> ids/TermId
     with [...(ctx/ElabEffects Rd Rdb Re Rx)].
         nd = ctx/nodeAt c aid
@@ -1921,6 +2062,7 @@ public seedFunctionSignature = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid
         slot_counter = local U32 0
 
         ps = params.slice ()
+        _ = validateParamDefaults c cp.kind ps false
         i = local USize 0
         while i < ps.len.
             param = ps[i]
@@ -2206,6 +2348,7 @@ public elabFunction = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/Ast
         defer params.deinit ()
         collectParams c cp.params @params
         ps = params.slice ()
+        _ = validateParamDefaults c cp.kind ps (expected_pi != null)
 
         has_inline = local false
         ii = local USize 0
@@ -2313,6 +2456,7 @@ public elabFunction = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/Ast
         cont_param_rigids = local (/mem/ArrayList Re ids/TermId).empty
         defer cont_param_rigids.deinit ()
         slot_counter = local U32 0
+        defaults_map = local p.term_empty_map
 
         prev_ct = c.in_comptime
         c.in_comptime <- true
@@ -2427,6 +2571,9 @@ public elabFunction = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/Ast
             piAddInput c @pb param_cfg param.name param.has_name (tc/closeBinder c.tc param_ty bind_lvl)
             sl : U32 = slot_counter
             slot_counter <- slot_counter + 1
+            when param.default_ast is val def_ast.
+                closed_def = elabParamDefaultTerm c def_ast param_ty bind_lvl
+                defaults_map <- p.mapPut defaults_map (p.makeInt (I256 sl)) closed_def
             rigid = c.tc.freshRigid bind_lvl sl param_ty
             rigid_sems.append (c.tc.sem_pool.makeRigid bind_lvl sl)
             when ctx/isContType c param_ty. cont_param_rigids.append rigid
@@ -2780,6 +2927,7 @@ public elabFunction = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/Ast
             mi <- mi + 1
         final_pi = if ims.len > 0. c.tc.deepZonk fin.ty else fin.ty
         final_body = if ims.len > 0. c.tc.deepZonk closed_body else closed_body
+        final_defaults = if ims.len > 0. c.tc.deepZonk defaults_map else defaults_map
 
         when prev_ct.
             bs = c.bindings.slice ()
@@ -2790,7 +2938,7 @@ public elabFunction = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/Ast
                     when p.getNode b.term is .variable vd.
                         when
                             vd.scope == .level
-                            p.hasVariable final_body b.term or p.hasVariable final_pi b.term
+                            p.hasVariable final_body b.term or p.hasVariable final_pi b.term or p.hasVariable final_defaults b.term
                         .
                             ctx/fail c nd.span "cannot capture runtime variable in a compile-time function expression"
                 bi <- bi + 1
@@ -2815,7 +2963,7 @@ public elabFunction = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/Ast
             .name_span = nd.span
             .name = fn_name_hint
         }
-        func_t = p.makeFuncWithOrigin final_pi final_body fin.debug_names orig_id
+        func_t = p.makeFuncWithDefaultsAndOrigin final_pi final_body fin.debug_names final_defaults orig_id
         ctx/pureRes c func_t final_pi
 
 ;;; Elaborate a synthesized zero-argument thunk (`fun. <elab_body>`) against an optional expected Pi type.
