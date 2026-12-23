@@ -14,6 +14,8 @@ sidx = ../semantic_index
 ctx = ~/sema/elab/ctx
 fun_e = ~/sema/elab/fun
 traits = ~/sema/elab/traits
+expr_e = ~/sema/elab/expr
+mem_e = ~/sema/elab/mem
 
 private bapp1 = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), b: iop/Builtin, a0: ids/TermId -> ids/TermId
     with [
@@ -1727,12 +1729,263 @@ private HandledUserEff = fun Re: Region -> Type.
         .first_span: sp/Span = sp/span_sentinel
     }
 
+private isNativeWhereArm = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    arm_aid: ids/AstId
+-> Bool with [/mem/Read Rd, /mem/Read Rdb, /mem/Read Re, /mem/Read Rx].
+    match (ctx/nodeAt c arm_aid).kind.
+        .arm _ => true
+        .iface_like il => il.kind == .instance_def
+        _ => false
+
+private PiRunnerInfo = struct {
+    .explicit_arity: USize = 0
+    .last_is_zero_arg_fun: Bool = false
+    .returns_body_result: Bool = false
+}
+
+private inspectPiRunner = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    pi_env: sem/Env
+    pi_tid: ids/TermId
+-> PiRunnerInfo with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    pi_d = match p.getNode pi_tid.
+        .pi pd => pd
+        _ => return PiRunnerInfo{}
+    ins = p.getArgs pi_d.inputs
+    in_tys = p.getArgs pi_d.input_types
+
+    exp_cnt = local USize 0
+    last_exp_ty = local ids/TermId.invalid
+    i = local USize 0
+    while i < ins.len.
+        is_exp = match p.asVar ins[i].
+            val vd => not vd.has_config or vd.implicity == .explicit
+            null => true
+        when is_exp.
+            exp_cnt <- exp_cnt + 1
+            last_exp_ty <- in_tys[i]
+        i <- i + 1
+
+    when exp_cnt == 0 or not last_exp_ty.isValid ().
+        return PiRunnerInfo{}
+
+    last_pi_opt : opt tm/PiData = match p.getNode last_exp_ty.
+        .pi lpd => lpd
+        _ => do
+            ;; Normalize only when closed so open binder indices in `last_exp_ty` stay intact.
+            fl = p.getFlags last_exp_ty
+            if fl.index == 0.
+                match p.getNode (tc/whnf c.tc pi_env c.depth last_exp_ty).
+                    .pi lpd => lpd
+                    _ => null
+            else null
+
+    lpd = last_pi_opt orelse return PiRunnerInfo{ .explicit_arity = exp_cnt }
+    l_ins = p.getArgs lpd.inputs
+    l_exp = local USize 0
+    li = local USize 0
+    while li < l_ins.len.
+        is_exp = match p.asVar l_ins[li].
+            val vd => not vd.has_config or vd.implicity == .explicit
+            null => true
+        when is_exp. l_exp <- l_exp + 1
+        li <- li + 1
+    when l_exp != 0.
+        return PiRunnerInfo{ .explicit_arity = exp_cnt }
+
+    returns_body = local false
+    when p.asVar pi_d.result is val rv and p.asVar lpd.result is val lrv.
+        when
+            rv.scope == .index
+            lrv.scope == .index
+            rv.level == 0
+            lrv.level == 1
+            rv.slot == lrv.slot
+        .
+            when USize rv.slot < ins.len.
+                when p.asVar ins[USize rv.slot] is val pvd.
+                    when pvd.has_config and pvd.implicity == .implicit.
+                        returns_body <- true
+
+    PiRunnerInfo{
+        .explicit_arity = exp_cnt
+        .last_is_zero_arg_fun = true
+        .returns_body_result = returns_body
+    }
+
+private invokeWhereRunner = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    arm_span: sp/Span
+    callee_term: ids/TermId
+    pi_env: sem/Env
+    pi_tid: ids/TermId
+    base_eff: ids/TermId
+    prepended: opt ctx/ElabResult
+    extra_args: ptr Rd slice ids/AstId
+    body_aid: ids/AstId
+    arms: ptr Rd slice ids/AstId
+    next_start: USize
+    expected: opt ids/TermId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    rinfo = inspectPiRunner c pi_env pi_tid
+    pass_exp : opt ids/TermId = if rinfo.returns_body_result.
+        match expected.
+            val exp => if ctx/isConcreteExpectedVal c exp. exp else null
+            null => null
+    else null
+
+    res = expr_e/applyPiWithTrailingThunk c span callee_term pi_env pi_tid base_eff prepended extra_args fun c2, exp_in_ty.
+        exp_sem = tc/forceSem c2.tc c2.sem_env c2.depth (tc/eval c2.tc c2.sem_env c2.depth exp_in_ty)
+        epcl = tc/asPiSem c2.tc exp_sem orelse
+            ctx/fail c2 arm_span "handler in 'where' must accept a zero-argument 'fun -> ...' body"
+        ep = fun_e/ExpectedPi{ .env = epcl.env, .pi_term = epcl.term }
+        fun_e/elabZeroArgThunk c2 span ep pass_exp fun c3, exp_ret.
+            elabWhereSlice c3 span body_aid arms next_start exp_ret
+
+    when expected is val exp and pass_exp == null.
+        st = tc/constrain c.tc c.sem_env c.depth res.ty exp
+        when st != .ok. ctx/failUnify c span st exp res.ty
+        return ctx/ElabResult{
+            .term = res.term
+            .ty = tc/whnf c.tc c.sem_env c.depth exp
+            .effects = res.effects
+        }
+    res
+
+private isInstanceValOrTy = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    val_t: ids/TermId
+    ty: ids/TermId
+-> Bool with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    when p.getNode val_t is .inst _. return true
+    nt = tc/whnf c.tc c.sem_env c.depth ty
+    when nt == p.builtinTerm .instance_kind. return true
+    match p.getNode nt.
+        .app ap => match p.getNode (ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth ap.callee)).
+            .iface iidx => (p.getIface iidx).kind == .constraint
+            _ => false
+        _ => false
+
+private elabWhereHandlerArm = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    arm_aid: ids/AstId
+    body_aid: ids/AstId
+    arms: ptr Rd slice ids/AstId
+    next_start: USize
+    expected: opt ids/TermId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    t = ctx/astTree c
+    arm_nd = ctx/nodeAt c arm_aid
+    arm_span = arm_nd.span
+    empty_ast = t.childSlice ids/empty_range
+
+    ;; Bare method reference on a receiver (e.g. `renderer.runTextShaper`, `vfs.runRead`, `ui_ctx.runUi`)
+    when arm_nd.kind is .member_select ms.
+        when (ctx/nodeAt c ms.rhs).kind is .name.
+            when mem_e/resolveMethodCallTarget c ms.lhs (ctx/nameFromAst c ms.rhs) (ctx/spanOf c ms.rhs) is val mt.
+                rinfo = inspectPiRunner c mt.pi_env mt.pi_term
+                when rinfo.explicit_arity == 2 and rinfo.last_is_zero_arg_fun.
+                    return invokeWhereRunner c span arm_span mt.method_term mt.pi_env mt.pi_term mt.acc_eff mt.recv empty_ast body_aid arms next_start expected
+
+    ;; Partial method call (`stream.runOut 'Log`, `ui_ctx.runFrame @frame_inp`) or partial function call (`sc/withStyleSheet sheet`)
+    when arm_nd.kind is .app arng and arng.len >= 2.
+        ops = t.childSlice arng
+        n_supplied = ops.len - 1
+        tried_val_method = local false
+        when (ctx/nodeAt c ops[0]).kind is .member_select ms.
+            when (ctx/nodeAt c ms.rhs).kind is .name.
+                when mem_e/resolveMethodCallTarget c ms.lhs (ctx/nameFromAst c ms.rhs) (ctx/spanOf c ms.rhs) is val mt.
+                    tried_val_method <- true
+                    rinfo = inspectPiRunner c mt.pi_env mt.pi_term
+                    when rinfo.explicit_arity == 1 + n_supplied + 1 and rinfo.last_is_zero_arg_fun.
+                        return invokeWhereRunner c span arm_span mt.method_term mt.pi_env mt.pi_term mt.acc_eff mt.recv ops[1 ..< ops.len] body_aid arms next_start expected
+        unless tried_val_method.
+            cal_opt = local (opt ctx/ElabResult) null
+            dg/suppressDiags Rd fun.
+                cal_opt <- (ctx/inferExpr c ops[0]) catch null
+            when cal_opt is val cal_res.
+                cal_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth cal_res.ty)
+                when tc/asPiSem c.tc cal_sem is val pcl.
+                    rinfo = inspectPiRunner c pcl.env pcl.term
+                    when rinfo.explicit_arity == n_supplied + 1 and rinfo.last_is_zero_arg_fun.
+                        return invokeWhereRunner c span arm_span cal_res.term pcl.env pcl.term cal_res.effects null ops[1 ..< ops.len] body_aid arms next_start expected
+
+    ;; Complete value: Instance, direct runner function (`/thread/onMainThread`), or `.run`-method handler value (`/c/c_allocator`, `/time/host_clock`, `step_clock`, ...)
+    h_res = ctx/inferExpr c arm_aid
+    val_t = ctx/resolveLocalValue c (tc/whnfFull c.tc c.sem_env c.depth (c.tc.deepZonk h_res.term))
+    h_ty = tc/whnf c.tc c.sem_env c.depth h_res.ty
+
+    when isInstanceValOrTy c val_t h_ty.
+        is_bad_val = val_t == p.term_undef or val_t == p.opTerm .trap or (match p.asOpApp val_t. val oa => oa.op == .trap; null => false)
+        when is_bad_val.
+            ctx/fail c arm_span "instance value in 'where' did not evaluate to a valid instance"
+        saved_instances = c.sem_env.active_instances
+        saved_floor = c.instance_scope_floor
+        c.instance_scope_floor <- (p.arraySlice saved_instances).len
+        defer do
+            c.sem_env.active_instances <- saved_instances
+            c.instance_scope_floor <- saved_floor
+        traits/activateInstanceChecked c arm_span val_t
+        inner = elabWhereSlice c span body_aid arms next_start expected
+        inst_arr = local (array _ ids/TermId) [val_t]
+        wrapped = oapp2 c .with_instances inner.term (p.makeArray inst_arr[0 ..< 1])
+        return ctx/ElabResult{
+            .term = wrapped
+            .ty = inner.ty
+            .effects = p.rowUnion h_res.effects inner.effects
+        }
+
+    h_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth h_ty)
+    when tc/asPiSem c.tc h_sem is val pcl.
+        rinfo = inspectPiRunner c pcl.env pcl.term
+        when rinfo.explicit_arity == 1 and rinfo.last_is_zero_arg_fun.
+            return invokeWhereRunner c span arm_span h_res.term pcl.env pcl.term h_res.effects null empty_ast body_aid arms next_start expected
+
+    when mem_e/resolveMethodCallTarget c arm_aid (c.db.intern "run") arm_span is val run_mt.
+        rinfo = inspectPiRunner c run_mt.pi_env run_mt.pi_term
+        when rinfo.explicit_arity == 2 and rinfo.last_is_zero_arg_fun.
+            return invokeWhereRunner c span arm_span run_mt.method_term run_mt.pi_env run_mt.pi_term run_mt.acc_eff run_mt.recv empty_ast body_aid arms next_start expected
+        ctx/fail c arm_span "'.run' method on handler value in 'where' must take a single zero-argument 'fun -> ...' body"
+
+    ctx/failWithTerm c arm_span "expected an effect arm ('Eff.op => ...'), an 'instance', a handler value with a '.run' method, or a runner function in 'where', got " h_ty ""
+
+private elabWhereSlice = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    body_aid: ids/AstId
+    arms: ptr Rd slice ids/AstId
+    start: USize
+    expected: opt ids/TermId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    when start >= arms.len.
+        return match expected.
+            val exp => ctx/checkExpr c body_aid exp
+            null => ctx/inferValue c body_aid
+
+    if isNativeWhereArm c arms[start].
+        end_run = local start + 1
+        while end_run < arms.len and isNativeWhereArm c arms[end_run].
+            end_run <- end_run + 1
+        end_i: USize = end_run
+        if end_i == arms.len.
+            elabWhereNativeWithBody c span body_aid arms[start ..< end_i] expected fun c2. ctx/inferValue c2 body_aid
+        else
+            elabWhereNativeWithBody c span body_aid arms[start ..< end_i] expected fun c2. elabWhereSlice c2 span body_aid arms end_i null
+    else
+        elabWhereHandlerArm c span arms[start] body_aid arms (start + 1) expected
+
 public elabWhere = fun
     c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
     aid: ids/AstId
     expected: opt ids/TermId
 -> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    p = ctx/poolPtr c
     t = ctx/astTree c
     nd = ctx/nodeAt c aid
     wp = match nd.kind.
@@ -1741,6 +1994,28 @@ public elabWhere = fun
     arms = t.childSlice wp.arms
     when arms.len == 0.
         ctx/fail c nd.span "'where' requires a body and at least one handler"
+
+    all_native = local true
+    ni = local USize 0
+    while ni < arms.len.
+        unless isNativeWhereArm c arms[ni].
+            all_native <- false
+            break
+        ni <- ni + 1
+    when all_native.
+        return elabWhereNativeWithBody c nd.span wp.body arms expected fun c2. ctx/inferValue c2 wp.body
+    elabWhereSlice c nd.span wp.body arms 0 expected
+
+private elabWhereNativeWithBody = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    body_aid: ids/AstId
+    arms: ptr Rd slice ids/AstId
+    expected: opt ids/TermId
+    elab_body: fun ptr Rx (ctx/ElabCtx Rd Rdb Re Rx) -> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)]
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    t = ctx/astTree c
 
     handlers = local p.term_empty_table
     handler_effects = local p.term_empty_row
@@ -1765,7 +2040,7 @@ public elabWhere = fun
                 handlers <- p.tablePut handlers ires.ty ires.term catch ctx/fail c and_nd.span "duplicate instance in 'where'"
         ai0 <- ai0 + 1
 
-    body_res = ctx/inferValue c wp.body
+    body_res = elab_body c
     block_result_ty = local expected orelse body_res.ty
     has_return_handler = local false
     has_resumptive_arm = local false
@@ -2710,7 +2985,7 @@ public elabWhere = fun
     if expected is val exp.
         when not has_return_handler and body_res.ty != p.builtinTerm .never.
             st = tc/constrain c.tc c.sem_env c.depth body_res.ty exp
-            when st != .ok. ctx/failUnify c (ctx/spanOf c wp.body) st exp body_res.ty
+            when st != .ok. ctx/failUnify c (ctx/spanOf c body_aid) st exp body_res.ty
         block_result_ty <- exp
     else when resume_ret_meta_val is val rmv.
         cur_blk = tc/finalizeMetas c.tc block_result_ty c.depth
@@ -2724,9 +2999,9 @@ public elabWhere = fun
             block_result_ty <- body_res.ty
 
     when has_resumptive_arm.
-        ctx/checkPayloadSizeCeiling c nd.span block_result_ty "resumptive 'where' result"
+        ctx/checkPayloadSizeCeiling c span block_result_ty "resumptive 'where' result"
         when not c.in_comptime and ctx/typeContainsRuntimeClosure c block_result_ty.
-            ctx/failWithTerm c nd.span "non-escaping stack-allocated closure cannot escape resumptive 'where' block in type " block_result_ty ""
+            ctx/failWithTerm c span "non-escaping stack-allocated closure cannot escape resumptive 'where' block in type " block_result_ty ""
 
     body_after_extra = p.rowDiffElems body_res.effects extra_discharged
     discharged = dischargeContext c body_after_extra handlers

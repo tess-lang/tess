@@ -1309,9 +1309,130 @@ private lookupInterfaceMethodForReceiver = fun
         ti <- ti + 1
     null
 
+public MethodCallTarget = struct {
+    .method_term: ids/TermId = ids/TermId.invalid
+    .pi_env: sem/Env = sem/Env{}
+    .pi_term: ids/TermId = ids/TermId.invalid
+    .recv: ctx/ElabResult = ctx/ElabResult{}
+    .acc_eff: ids/TermId = ids/TermId.invalid
+}
+
+public resolveMethodCallTarget = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    recv_aid: ids/AstId
+    method_name: ids/NameId
+    method_span: sp/Span
+-> opt MethodCallTarget with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    raw_recv = ctx/inferExpr c recv_aid
+    raw_recv_ty = tc/whnf c.tc c.sem_env c.depth raw_recv.ty
+    when raw_recv_ty == p.builtinTerm .ty or raw_recv_ty == p.builtinTerm .module_kind. return null
+
+    recv_place = ctx/asPlaceType c raw_recv_ty
+    eff_recv_ty = match recv_place.
+        val pt => tc/whnf c.tc c.sem_env c.depth pt.elem_ty
+        null => raw_recv_ty
+
+    recv_is_ptr = local false
+    recv_ptr_reg = local (opt ids/TermId) null
+    inner_ty = local eff_recv_ty
+    when p.asBuiltinApp eff_recv_ty is val ba.
+        when ba.builtin == .ptr and ba.args.len == 3.
+            recv_is_ptr <- true
+            recv_ptr_reg <- ba.args[0]
+            inner_ty <- tc/whnf c.tc c.sem_env c.depth ba.args[2]
+
+    method_term = local ids/TermId.invalid
+    method_ty = local ids/TermId.invalid
+    resolved_member_def_id = local (opt sidx/DefId) null
+    if lookupNewtypeScopeMemberInfo c inner_ty method_name is val nt_member.
+        ;; `/gpu/Shader` comptime reflection helpers (`bindingType`, `hasBinding`, `hasStage`) do not take `self`;
+        ;; let `inferApp` -> `inferMemberSelect` resolve them directly without prepending the shader value.
+        when tc/gpuShaderBlobType p (ctx/internerPtr c) inner_ty != null.
+            return null
+        when nt_member.nt_id is val nt_id.
+            ctx/checkNewtypeMemberVisibility c method_span nt_id method_name
+        method_term <- nt_member.term
+        method_ty <- if nt_member.ty.isValid (). nt_member.ty else tc/typeof c.tc c.sem_env c.depth nt_member.term
+        when c.sidx is val si.
+            when nt_member.nt_id is val nt_id.
+                resolved_member_def_id <- ctx/lookupOrImportNewtypeMember c si nt_id method_name
+    else if lookupInterfaceMethodForReceiver c recv_aid eff_recv_ty recv_is_ptr inner_ty method_name is val im.
+        method_term <- im.term
+        method_ty <- im.ty
+        when c.sidx is val si.
+            if im.def_id is val did.
+                resolved_member_def_id <- did
+            else when im.iface_id is val iface_id.
+                resolved_member_def_id <- ctx/lookupOrImportIfaceMember c si iface_id method_name
+    else
+        return null
+
+    mp_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth method_ty)
+    pcl = tc/asPiSem c.tc mp_sem orelse return null
+    pi_d = match p.getNode pcl.term. .pi pd => pd; _ => return null
+
+    when c.sidx is val si.
+        when resolved_member_def_id is val did.
+            si.addRef (ctx/originOf c method_span) did false
+    ins = p.getArgs pi_d.inputs
+    in_tys = p.getArgs pi_d.input_types
+
+    first_exp = local (opt USize) null
+    fi = local USize 0
+    while fi < ins.len.
+        vd = p.asVar ins[fi] orelse unreachable
+        imp = if vd.has_config. vd.implicity else .explicit
+        when imp == .explicit.
+            first_exp <- fi
+            break
+        fi <- fi + 1
+    fe_idx = first_exp orelse return null
+
+    raw_fty = in_tys[fe_idx]
+    expects_place = match p.asBuiltinApp raw_fty. val b => b.builtin == .place; null => false
+    expects_ptr = match p.asBuiltinApp raw_fty. val b => b.builtin == .ptr; null => false
+
+    adj_term = local raw_recv.term
+    adj_ty = local ctx/resolveLocalValue c raw_recv_ty
+    acc_eff = local raw_recv.effects
+
+    if expects_place and recv_place != null.
+        ()
+    else if expects_ptr and not recv_is_ptr.
+        pl_opt = local (opt ctx/PlaceInfo) null
+        dg/suppressDiags Rd fun.
+            pl_opt <- (resolvePlaceWithWrite c recv_aid false) catch null
+        pl = pl_opt orelse ctx/fail c (ctx/spanOf c recv_aid) "method requires a pointer receiver, but target is not addressable (use 'local')"
+        pattrs = buildPlacePtrAttrs c pl
+        pty = bapp3 c .ptr pl.region pattrs pl.ty
+        adj_term <- oapp2 c .addr pty pl.term
+        adj_ty <- pty
+        acc_eff <- p.rowUnion acc_eff pl.effects
+    else
+        rr = if recv_place != null. ctx/readPlaceResult c (ctx/spanOf c recv_aid) raw_recv else raw_recv
+        adj_term <- rr.term
+        adj_ty <- ctx/resolveLocalValue c eff_recv_ty
+        acc_eff <- rr.effects
+        when not expects_ptr and recv_is_ptr.
+            when ctx/isUnsizedType c inner_ty.
+                ctx/failWithTerm c (ctx/spanOf c recv_aid) "cannot auto-dereference pointer to unsized type " inner_ty " for method receiver"
+            reg = recv_ptr_reg orelse unreachable
+            unless c.tc.isConstantRegion (tc/whnf c.tc c.sem_env c.depth reg).
+                acc_eff <- p.rowPutElem acc_eff ((ctx/preludePtr c).makeReadEffect p reg)
+            adj_term <- oapp1 c .deref rr.term
+            adj_ty <- inner_ty
+
+    MethodCallTarget{
+        .method_term = method_term
+        .pi_env = pcl.env
+        .pi_term = pcl.term
+        .recv = ctx/ElabResult{ .term = adj_term, .ty = adj_ty, .effects = p.term_empty_row }
+        .acc_eff = acc_eff
+    }
+
 public tryElabMethodCall = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId -> opt ctx/ElabResult
     with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-        p = ctx/poolPtr c
         nd = ctx/nodeAt c aid
         arng = match nd.kind.
             .app r => r
@@ -1323,104 +1444,5 @@ public tryElabMethodCall = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: id
             _ => return null
         unless (ctx/nodeAt c ms.rhs).kind is .name. return null
         method_name = ctx/nameFromAst c ms.rhs
-
-        raw_recv = ctx/inferExpr c ms.lhs
-        raw_recv_ty = tc/whnf c.tc c.sem_env c.depth raw_recv.ty
-        when raw_recv_ty == p.builtinTerm .ty or raw_recv_ty == p.builtinTerm .module_kind. return null
-
-        recv_place = ctx/asPlaceType c raw_recv_ty
-        eff_recv_ty = match recv_place.
-            val pt => tc/whnf c.tc c.sem_env c.depth pt.elem_ty
-            null => raw_recv_ty
-
-        recv_is_ptr = local false
-        recv_ptr_reg = local (opt ids/TermId) null
-        inner_ty = local eff_recv_ty
-        when p.asBuiltinApp eff_recv_ty is val ba.
-            when ba.builtin == .ptr and ba.args.len == 3.
-                recv_is_ptr <- true
-                recv_ptr_reg <- ba.args[0]
-                inner_ty <- tc/whnf c.tc c.sem_env c.depth ba.args[2]
-
-        method_term = local ids/TermId.invalid
-        method_ty = local ids/TermId.invalid
-        resolved_member_def_id = local (opt sidx/DefId) null
-        if lookupNewtypeScopeMemberInfo c inner_ty method_name is val nt_member.
-            ;; `/gpu/Shader` comptime reflection helpers (`bindingType`, `hasBinding`, `hasStage`) do not take `self`;
-            ;; let `inferApp` -> `inferMemberSelect` resolve them directly without prepending the shader value.
-            when tc/gpuShaderBlobType p (ctx/internerPtr c) inner_ty != null.
-                return null
-            when nt_member.nt_id is val nt_id.
-                ctx/checkNewtypeMemberVisibility c (ctx/spanOf c ms.rhs) nt_id method_name
-            method_term <- nt_member.term
-            method_ty <- if nt_member.ty.isValid (). nt_member.ty else tc/typeof c.tc c.sem_env c.depth nt_member.term
-            when c.sidx is val si.
-                when nt_member.nt_id is val nt_id.
-                    resolved_member_def_id <- ctx/lookupOrImportNewtypeMember c si nt_id method_name
-        else if lookupInterfaceMethodForReceiver c ms.lhs eff_recv_ty recv_is_ptr inner_ty method_name is val im.
-            method_term <- im.term
-            method_ty <- im.ty
-            when c.sidx is val si.
-                if im.def_id is val did.
-                    resolved_member_def_id <- did
-                else when im.iface_id is val iface_id.
-                    resolved_member_def_id <- ctx/lookupOrImportIfaceMember c si iface_id method_name
-        else
-            return null
-
-        mp_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth method_ty)
-        pcl = tc/asPiSem c.tc mp_sem orelse return null
-        pi_d = match p.getNode pcl.term. .pi pd => pd; _ => return null
-
-        when c.sidx is val si.
-            when resolved_member_def_id is val did.
-                si.addRef (ctx/originOf c (ctx/spanOf c ms.rhs)) did false
-        ins = p.getArgs pi_d.inputs
-        in_tys = p.getArgs pi_d.input_types
-
-        first_exp = local (opt USize) null
-        fi = local USize 0
-        while fi < ins.len.
-            vd = p.asVar ins[fi] orelse unreachable
-            imp = if vd.has_config. vd.implicity else .explicit
-            when imp == .explicit.
-                first_exp <- fi
-                break
-            fi <- fi + 1
-        fe_idx = first_exp orelse return null
-
-        raw_fty = in_tys[fe_idx]
-        expects_place = match p.asBuiltinApp raw_fty. val b => b.builtin == .place; null => false
-        expects_ptr = match p.asBuiltinApp raw_fty. val b => b.builtin == .ptr; null => false
-
-        adj_term = local raw_recv.term
-        adj_ty = local ctx/resolveLocalValue c raw_recv_ty
-        acc_eff = local raw_recv.effects
-
-        if expects_place and recv_place != null.
-            ()
-        else if expects_ptr and not recv_is_ptr.
-            pl_opt = local (opt ctx/PlaceInfo) null
-            dg/suppressDiags Rd fun.
-                pl_opt <- (resolvePlaceWithWrite c ms.lhs false) catch null
-            pl = pl_opt orelse ctx/fail c (ctx/spanOf c ms.lhs) "method requires a pointer receiver, but target is not addressable (use 'local')"
-            pattrs = buildPlacePtrAttrs c pl
-            pty = bapp3 c .ptr pl.region pattrs pl.ty
-            adj_term <- oapp2 c .addr pty pl.term
-            adj_ty <- pty
-            acc_eff <- p.rowUnion acc_eff pl.effects
-        else
-            rr = if recv_place != null. ctx/readPlaceResult c (ctx/spanOf c ms.lhs) raw_recv else raw_recv
-            adj_term <- rr.term
-            adj_ty <- ctx/resolveLocalValue c eff_recv_ty
-            acc_eff <- rr.effects
-            when not expects_ptr and recv_is_ptr.
-                when ctx/isUnsizedType c inner_ty.
-                    ctx/failWithTerm c (ctx/spanOf c ms.lhs) "cannot auto-dereference pointer to unsized type " inner_ty " for method receiver"
-                reg = recv_ptr_reg orelse unreachable
-                unless c.tc.isConstantRegion (tc/whnf c.tc c.sem_env c.depth reg).
-                    acc_eff <- p.rowPutElem acc_eff ((ctx/preludePtr c).makeReadEffect p reg)
-                adj_term <- oapp1 c .deref rr.term
-                adj_ty <- inner_ty
-
-        expr_e/applyWithPrependedArg c nd.span method_term pcl.env pcl.term acc_eff ctx/ElabResult{ .term = adj_term, .ty = adj_ty, .effects = p.term_empty_row } ops[1 ..< ops.len]
+        mt = resolveMethodCallTarget c ms.lhs method_name (ctx/spanOf c ms.rhs) orelse return null
+        expr_e/applyWithPrependedArg c nd.span mt.method_term mt.pi_env mt.pi_term mt.acc_eff mt.recv ops[1 ..< ops.len]

@@ -2818,6 +2818,265 @@ public elabFunction = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/Ast
         func_t = p.makeFuncWithOrigin final_pi final_body fin.debug_names orig_id
         ctx/pureRes c func_t final_pi
 
+;;; Elaborate a synthesized zero-argument thunk (`fun. <elab_body>`) against an optional expected Pi type.
+;;; Used by `where` handler values to wrap the remaining `where` arms and body without mutating `AstTree`.
+public elabZeroArgThunk = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    expected_pi: opt ExpectedPi
+    outer_expected_ret: opt ids/TermId
+    elab_body: fun ptr Rx (ctx/ElabCtx Rd Rdb Re Rx), opt ids/TermId -> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)]
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    ty_v = p.builtinTerm .ty
+
+    saved_b = c.bindings.len ()
+    defer c.bindings.truncate (/instr/castWrap U32 saved_b)
+    saved_meta_count = c.tc.slots.len ()
+    saved_trail_len = c.tc.slot_trail.len ()
+    saved_scope_range = c.current_scope_range
+    c.current_scope_range <- span
+    defer (c.current_scope_range <- saved_scope_range)
+    saved_ptc = c.pending_type_ctor
+    saved_ctor_pool = c.ctor_args_pool.len ()
+    c.pending_type_ctor <- null
+    defer do
+        c.pending_type_ctor <- saved_ptc
+        c.ctor_args_pool.truncate (/instr/castWrap U32 saved_ctor_pool)
+
+    saved_inst = c.sem_env.active_instances
+    saved_fl = c.instance_scope_floor
+    c.instance_scope_floor <- (p.arraySlice saved_inst).len
+    defer do
+        c.sem_env.active_instances <- saved_inst
+        c.instance_scope_floor <- saved_fl
+
+    saved_frame = c.current_frame_region
+    saved_ofr_len = c.outer_frame_regions.len ()
+    when saved_frame is val fr. c.outer_frame_regions.append fr
+    c.current_frame_region <- null
+    defer do
+        c.current_frame_region <- saved_frame
+        c.outer_frame_regions.truncate saved_ofr_len
+
+    saved_ret = c.current_ret_ty
+    defer (c.current_ret_ty <- saved_ret)
+
+    saved_loop_len = c.loop_stack.len ()
+    saved_loops_copy = local (/mem/ArrayList Re ctx/LoopCtx).empty
+    defer saved_loops_copy.deinit ()
+    when saved_loop_len > 0.
+        saved_loops_copy.appendSlice (c.loop_stack.slice ())
+        c.loop_stack.clear ()
+    defer do
+        c.loop_stack.clear ()
+        when saved_loops_copy.len () > 0.
+            c.loop_stack.appendSlice (saved_loops_copy.slice ()) catch ()
+
+    bind_lvl = c.depth
+    c.depth <- c.depth + 1
+    defer (c.depth <- c.depth - 1)
+
+    pb = local makePiBuilder c
+    defer deinitPiBuilder @pb
+
+    prev_ct = c.in_comptime
+    defer (c.in_comptime <- prev_ct)
+
+    active_ctx = local p.term_empty_row
+    witness_slot = local U32 1000
+    saved_fn_ctx = c.active_fn_ctx
+    defer (c.active_fn_ctx <- saved_fn_ctx)
+
+    expected_ret = local (opt ids/TermId) null
+    expected_ctx = local (opt ids/TermId) null
+    when expected_pi is val exp.
+        epd = match p.getNode exp.pi_term.
+            .pi d => d
+            _ => ctx/fail c span "expected zero-argument function type for 'where' handler body"
+        when epd.inputs.len != 0.
+            ctx/fail c span "handler in 'where' must accept a zero-argument 'fun -> ...' body (use 'using x = ...' for callbacks with parameters)"
+        empty_rigs = local (array 1 ids/SemId) [ids/SemId.invalid]
+        full_env = c.tc.sem_pool.pushFrame exp.env empty_rigs[0 ..< 0]
+        exp_ret_ty = tc/quote c.tc full_env (bind_lvl + 1) (tc/eval c.tc full_env (bind_lvl + 1) epd.result)
+        expected_ret <- exp_ret_ty
+        ec = tc/quoteRow c.tc full_env (bind_lvl + 1) epd.context
+        expected_ctx <- ec
+        pushConstraintWitnesses c ec bind_lvl @witness_slot
+        c.active_fn_ctx <- if saved_fn_ctx.isValid (). p.rowUnion saved_fn_ctx ec else ec
+
+    when outer_expected_ret is val oret.
+        when expected_ret is val er.
+            st = tc/unify c.tc c.sem_env (bind_lvl + 1) er oret
+            when st != .ok. ctx/failUnify c span st oret er
+        expected_ret <- oret
+
+    returns_ct = match expected_ret.
+        val er => ctx/isComptimeOnlyType c er
+        null => false
+    c.in_comptime <- returns_ct
+
+    saved_body_holes = c.hole_metas.len ()
+    defer c.hole_metas.truncate saved_body_holes
+
+    ret_slot_ty = expected_ret orelse c.tc.freshMeta (bind_lvl + 1) ty_v
+    c.current_ret_ty <- ret_slot_ty
+
+    body_res = do
+        raw_res = elab_body c expected_ret
+        when expected_ret == null.
+            st = tc/constrain c.tc c.sem_env (bind_lvl + 1) raw_res.ty ret_slot_ty
+            when st != .ok. ctx/failUnify c span st ret_slot_ty raw_res.ty
+        raw_res
+
+    body_effects = local body_res.effects
+    ctx/checkResolvedHoles c saved_body_holes "cannot infer '_' hole in 'where' handler body"
+    final_ret_ty = match expected_ret.
+        val er => er
+        null => if body_res.ty == p.builtinTerm .never.
+            tc/finalizeMetas c.tc ret_slot_ty (bind_lvl + 1)
+        else body_res.ty
+
+    when c.current_frame_region is val lreg.
+        body_effects <- ctx/dischargeLocalRegionEffects c body_effects lreg
+        ctx/checkFrameRegionNoEscape c span lreg final_ret_ty body_effects saved_meta_count saved_trail_len
+
+    when ctx/typeContainsCont c final_ret_ty.
+        ctx/failWithTerm c span "function cannot return one-shot continuation " final_ret_ty ""
+
+    inf_returns_ct = returns_ct or ctx/isComptimeOnlyType c final_ret_ty
+    when inf_returns_ct.
+        ctx/checkComptimeEffects c span body_effects
+
+    pb.result <- tc/closeBinder c.tc final_ret_ty bind_lvl
+
+    deferred_cap_tys = local (/mem/ArrayList Re ids/TermId).empty
+    defer deferred_cap_tys.deinit ()
+    when c.scoped_regions.len () > 0.
+        zbody = c.tc.deepZonk body_res.term
+        zret = c.tc.deepZonk final_ret_ty
+        srs = c.scoped_regions.slice ()
+        bs = c.bindings.slice ()
+        si = local USize 0
+        while si < srs.len.
+            sr = srs[si]
+            caps = local false
+            bi = local USize 0
+            while bi < saved_b.
+                b = bs[bi]
+                when p.getNode b.term is .variable bvd.
+                    when bvd.scope == .level and p.hasVariable zbody b.term.
+                        when b.storage_region is val sreg.
+                            when p.hasVariable sreg sr.skolem.
+                                caps <- true
+                                break
+                        z_bty = c.tc.deepZonk b.ty
+                        when p.hasVariable z_bty sr.skolem.
+                            caps <- true
+                            break
+                        when tc/hasUnsolvedMeta c.tc z_bty.
+                            deferred_cap_tys.append b.ty
+                bi <- bi + 1
+            when caps.
+                in_sig = p.hasVariable zret sr.skolem or p.hasVariable (c.tc.deepZonk body_effects) sr.skolem
+                unless in_sig.
+                    prl = ctx/preludePtr c
+                    rargs = local (array _ ids/TermId) [sr.skolem]
+                    body_effects <- p.rowPutElem body_effects (p.makeApp prl.read_iface rargs[0 ..< 1])
+            si <- si + 1
+
+    final_effects = local ids/TermId.invalid
+    if expected_ctx is val exp_c.
+        combined = p.rowUnion body_effects active_ctx
+        solved_tail = local false
+        when p.getNode exp_c is .row erd.
+            when p.getNode erd.tails is .set etr.
+                ets = p.getArgs etr
+                when ets.len == 1 and c.tc.ownMetaVar ets[0] != null.
+                    sole_tail = ets[0]
+                    body_flat = tc/quoteRow c.tc c.sem_env (bind_lvl + 1) combined
+                    exp_flat = tc/quoteRow c.tc c.sem_env (bind_lvl + 1) exp_c
+                    rem_elems = local p.term_empty_set
+                    when p.getNode body_flat is .row bfrd.
+                        rem_elems <- bfrd.elements
+                    when p.getNode exp_flat is .row efrd.
+                        rem_elems <- p.setDiff rem_elems efrd.elements
+                    stripped_tails = local p.term_empty_set
+                    when p.getNode body_flat is .row bfrd.
+                        stripped_tails <- p.setDiff bfrd.tails (p.setPut p.term_empty_set sole_tail)
+                    solve_row = p.makeRow rem_elems stripped_tails
+                    closed_solve = tc/closeBinder c.tc solve_row bind_lvl
+                    st_s = tc/solveMeta c.tc c.sem_env (bind_lvl + 1) sole_tail (c.tc.sem_pool.push (.val closed_solve))
+                    when st_s != .ok.
+                        ctx/failUnify c span st_s exp_c solve_row
+                    rem_elems_v : ids/TermId = rem_elems
+                    full_elems = match p.getNode exp_flat.
+                        .row efrd => p.setUnion rem_elems_v efrd.elements
+                        _ => rem_elems_v
+                    final_effects <- p.makeRow full_elems stripped_tails
+                    solved_tail <- true
+        unless solved_tail.
+            st = tc/checkRowSubsumes c.tc c.sem_env (bind_lvl + 1) combined exp_c
+            when st != .ok.
+                reportRowSubsumptionFailure c span combined exp_c bind_lvl true
+            final_effects <- exp_c
+    else
+        final_effects <- p.rowUnion body_effects active_ctx
+
+    fe_quoted = tc/quoteRow c.tc c.sem_env (bind_lvl + 1) final_effects
+    when p.getNode fe_quoted is .row ferd.
+        fes = p.setSlice ferd.elements
+        fei = local USize 0
+        while fei < fes.len.
+            when c.tc.isConstantWriteEffect (tc/whnf c.tc c.sem_env (bind_lvl + 1) fes[fei]).
+                ctx/failWithTerm c span "illegal write effect on immutable 'Constant region in " final_effects ""
+            fei <- fei + 1
+
+    when not inf_returns_ct and not c.in_comptime.
+        when ctx/typeContainsRuntimeClosure c final_ret_ty.
+            ctx/failWithTerm c span "non-escaping stack-allocated closure cannot escape via function return type " final_ret_ty ""
+
+    piAddQualifiers c @pb (tc/closeBinder c.tc final_effects bind_lvl)
+    fin = piFinalize c @pb
+    closed_body = tc/closeBinder c.tc body_res.term bind_lvl
+
+    when prev_ct.
+        bs = c.bindings.slice ()
+        bi = local USize 0
+        while bi < saved_b.
+            b = bs[bi]
+            when b.stage == .runtime.
+                when p.getNode b.term is .variable vd.
+                    when
+                        vd.scope == .level
+                        p.hasVariable closed_body b.term or p.hasVariable fin.ty b.term
+                    .
+                        ctx/fail c span "cannot capture runtime variable in a compile-time function expression"
+            bi <- bi + 1
+
+    when deferred_cap_tys.len () > 0 and c.scoped_regions.len () > 0.
+        cap_start = c.cap_tys_pool.len ()
+        c.cap_tys_pool.appendSlice (deferred_cap_tys.slice ())
+        cap_rng = ids/makeRange cap_start (deferred_cap_tys.len ())
+        si = local USize 0
+        while si < c.scoped_regions.len ().
+            c.pending_caps.append ctx/PendingClosureCap{
+                .region_idx = /instr/castWrap U32 si
+                .span = span
+                .closure_ty = fin.ty
+                .cap_tys = cap_rng
+            }
+            si <- si + 1
+
+    orig_id = p.registerFuncOrigin tm/FuncOrigin{
+        .source = c.source_id
+        .span = span
+        .name_span = span
+        .name = tm/invalid_name
+    }
+    func_t = p.makeFuncWithOrigin fin.ty closed_body fin.debug_names orig_id
+    ctx/pureRes c func_t fin.ty
+
 private tryElabFunctionalConstraintElem = fun
     c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
     oid: ids/AstId
