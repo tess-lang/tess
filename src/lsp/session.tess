@@ -20,6 +20,8 @@ pare = ~/driver/par_elab
 pos = ~/lsp/position
 proto = ~/lsp/protocol
 ds = ~/lsp/doc_store
+lrules = ~/lint/rules
+leng = ~/lint/engine
 
 ;;; Maximum estimated heap footprint per `ProjectSession` before resetting it cleanly (256 MiB).
 public max_arena_bytes : USize = 256 * 1024 * 1024
@@ -99,6 +101,8 @@ private cloneDiagnostic = fun
         .range = src.range
         .severity = src.severity
         .code = src.code
+        .code_str = src.code_str
+        .is_unnecessary = src.is_unnecessary
         .source_const = src.source_const
     }
     unwind defer out.deinit ()
@@ -473,6 +477,7 @@ public Config = fun R: Region -> Type.
         .has_vendor_dir: Bool = false
         .dep_overrides: /mem/ArrayList R (proj/DepOverride R) = (/mem/ArrayList R (proj/DepOverride R)).empty
         .frontend_only: Bool = false
+        .lint_enabled: Bool = true
         .mir_on_open: Bool = false
         .mir_on_save: Bool = true
         .ir_cache_enabled: Bool = false
@@ -637,6 +642,39 @@ public ProjectSession = fun R: Region -> Type.
         exceedsMemoryCap = fun self: ptr $R2 Self -> Bool with [/mem/Read R2, /mem/Read R].
             self.db.approxMemoryBytes () > max_arena_bytes
 
+public CachedLintFix = fun R: Region -> Type.
+    newtype struct {
+        .title: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .is_safe: Bool = true
+        .edits: /mem/ArrayList R (proto/TextEdit R) = (/mem/ArrayList R (proto/TextEdit R)).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                self.title.deinit ()
+                es = self.edits.slice ()
+                i = local USize 0
+                while i < es.len.
+                    es[i].deinit ()
+                    i <- i + 1
+                self.edits.deinit ()
+
+public CachedLintAction = fun R: Region -> Type.
+    newtype struct {
+        .rule_name: str 'Constant = ""
+        .range: pos/Range = pos/Range{}
+        .diag: proto/Diagnostic R = (proto/Diagnostic R){}
+        .fixes: /mem/ArrayList R (CachedLintFix R) = (/mem/ArrayList R (CachedLintFix R)).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
+                self.diag.deinit ()
+                fs = self.fixes.slice ()
+                i = local USize 0
+                while i < fs.len.
+                    fs[i].deinit ()
+                    i <- i + 1
+                self.fixes.deinit ()
+
 public CachedSnapshot = fun R: Region -> Type.
     newtype struct {
         .uri: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
@@ -650,6 +688,7 @@ public CachedSnapshot = fun R: Region -> Type.
         .sidx: sidx/SemanticIndex R = (sidx/SemanticIndex R).empty
         .deps: /mem/ArrayList R ids/NameId = (/mem/ArrayList R ids/NameId).empty
         .frontend_diags: /mem/ArrayList R (proto/Diagnostic R) = (/mem/ArrayList R (proto/Diagnostic R)).empty
+        .lint_actions: /mem/ArrayList R (CachedLintAction R) = (/mem/ArrayList R (CachedLintAction R)).empty
     } with
         deinit = fun self: ptr $R2 Self -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R].
@@ -657,6 +696,12 @@ public CachedSnapshot = fun R: Region -> Type.
                 self.sidx.deinit ()
                 self.deps.deinit ()
                 deinitDiagnostics @self.frontend_diags
+                las = self.lint_actions.slice ()
+                li = local USize 0
+                while li < las.len.
+                    las[li].deinit ()
+                    li <- li + 1
+                self.lint_actions.deinit ()
 
         uriSlice = fun self: ptr $R2 Self -> str R with [/mem/Read R2, /mem/Read R].
             self.uri.slice ()
@@ -2442,6 +2487,84 @@ public SessionManager = fun R: Region -> Type.
                     dlist.push .fail 0 sp/SourceSpan{ .source = sid, .span = sp/span_sentinel } (elab_fallback.slice ())
                 self.appendConvertedDiags sess config docs (doc.uriSlice ()) @resolved sid @dlist encoding @snap.frontend_diags
 
+                ;; Run live lint pass and cache structured quick-fixes in `snap.lint_actions`
+                when config.lint_enabled and not is_comptime_doc.
+                    l_ast_opt : opt ptr R (~/text/ast/AstTree R) = dg/suppressDiags R fun.
+                        (sess.db.getOrParseAst sid) catch null
+                    when l_ast_opt is val l_ast.
+                        lcfg = local lrules/LintConfig.defaults ()
+                        when resolved.manifest is val pm.
+                            _ = lcfg.applyManifest pm
+                        l_sf = sess.db.sourcePtr sid
+                        findings_opt : opt (/mem/ArrayList R (lrules/LintFinding R)) = do
+                            if cached_mod_ptr is val cmp.
+                                leng/lintSource R @sess.db sid l_ast @snap.sidx cmp @lcfg
+                            else if ir_mod_opt is val im_val.
+                                do
+                                    im_copy = local im_val
+                                    leng/lintSource R @sess.db sid l_ast @snap.sidx @im_copy @lcfg
+                            else
+                                do
+                                    no_im : opt ptr R (irmod/IrModule R) = null
+                                    leng/lintSource R @sess.db sid l_ast @snap.sidx no_im @lcfg
+                        where
+                            /ctrl/Unwind e => do
+                                when isAllocError e. unwind e
+                                null
+                        when findings_opt is val f_val.
+                            f_list = local f_val
+                            defer lrules/deinitFindings @f_list
+                            fsl = f_list.slice ()
+                            lfi = local USize 0
+                            while lfi < fsl.len.
+                                fnd = @fsl[lfi]
+                                meta = lrules/ruleMeta fnd.rule
+                                lrange = pos/sourceSpanToLspRange l_sf fnd.span encoding
+                                lsev : U8 = match fnd.level.
+                                    .deny => proto/sev_error
+                                    .warn => proto/sev_warning
+                                    .info => proto/sev_info
+                                    .allow => proto/sev_hint
+                                ldiag = local (proto/Diagnostic R){
+                                    .range = lrange
+                                    .severity = lsev
+                                    .code_str = meta.name
+                                    .is_unnecessary = meta.is_unnecessary
+                                    .source_const = "tess-lint"
+                                }
+                                unwind defer ldiag.deinit ()
+                                ldiag.message.appendSlice (fnd.message.slice ())
+                                snap.frontend_diags.append (cloneDiagnostic R @ldiag)
+
+                                cla = local (CachedLintAction R){
+                                    .rule_name = meta.name
+                                    .range = lrange
+                                    .diag = ldiag
+                                }
+                                unwind defer cla.deinit ()
+                                fxs = fnd.fixes.slice ()
+                                fxi = local USize 0
+                                while fxi < fxs.len.
+                                    clf = local (CachedLintFix R){
+                                        .is_safe = fxs[fxi].is_safe
+                                    }
+                                    unwind defer clf.deinit ()
+                                    clf.title.appendSlice (fxs[fxi].title.slice ())
+                                    eds = fxs[fxi].edits.slice ()
+                                    edi = local USize 0
+                                    while edi < eds.len.
+                                        te = local (proto/TextEdit R){
+                                            .range = pos/sourceSpanToLspRange l_sf eds[edi].span encoding
+                                        }
+                                        unwind defer te.deinit ()
+                                        te.new_text.appendSlice (eds[edi].new_text.slice ())
+                                        clf.edits.append te
+                                        edi <- edi + 1
+                                    cla.fixes.append clf
+                                    fxi <- fxi + 1
+                                snap.lint_actions.append cla
+                                lfi <- lfi + 1
+
                 ;; Store/update CachedSnapshot even if elaboration had partial errors
                 self.storeSnapshot snap
                 snap_owned <- false
@@ -2867,7 +2990,7 @@ test session_own_defs_only_mir_fast_path_and_early_cutoff = fun -> () with [
         defer mfs.deinit ()
         mfs.putFile "/chain/a.tess" "public Vec2 = newtype struct {\n    .x: I32 = 0\n    .y: I32 = 0\n} with\n    sum = fun self: Self -> I32. self.x + self.y\n" 10
         mfs.putFile "/chain/b.tess" "a = ~/a\npublic makeVec = fun n: I32 -> a/Vec2. a/Vec2{ .x = n, .y = n }\n" 10
-        mfs.putFile "/chain/c.tess" "b = ~/b\npublic total = fun () -> I32.\n    v = b/makeVec 3\n    v.sum () + v.x\n" 10
+        mfs.putFile "/chain/c.tess" "b = ~/b\npublic total = fun -> I32.\n    v = b/makeVec 3\n    v.sum () + v.x\n" 10
 
         mfs.runRead fun.
             mfs.runWrite fun.
@@ -2882,7 +3005,7 @@ test session_own_defs_only_mir_fast_path_and_early_cutoff = fun -> () with [
                 docs = local (ds/DocumentStore 'C).init ()
                 defer docs.deinit ()
                 b_src = "a = ~/a\npublic makeVec = fun n: I32 -> a/Vec2. a/Vec2{ .x = n, .y = n }\n"
-                c_src = "b = ~/b\npublic total = fun () -> I32.\n    v = b/makeVec 3\n    v.sum () + v.x\n"
+                c_src = "b = ~/b\npublic total = fun -> I32.\n    v = b/makeVec 3\n    v.sum () + v.x\n"
                 b_doc = docs.open "file:///chain/b.tess" 1 b_src
                 c_doc = docs.open "file:///chain/c.tess" 1 c_src
 
@@ -2933,7 +3056,7 @@ test session_own_defs_only_mir_fast_path_and_early_cutoff = fun -> () with [
                 chg_type = local [
                     (ds/ContentChange 'Constant){
                         .range = null
-                        .text = "a = ~/a\npublic makeVec = fun n: I32 -> I32. n\n"
+                        .text = "public makeVec = fun n: I32 -> I32. n\n"
                     }
                 ]
                 docs.change "file:///chain/b.tess" 3 chg_type[0 ..< 1] .utf16

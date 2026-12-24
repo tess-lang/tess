@@ -1,0 +1,193 @@
+;;; Safe non-overlapping byte-span auto-fix applicator for `tess lint --fix`.
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+lex = ~/text/lexer
+psr = ~/text/parser
+rules = ~/lint/rules
+
+private PendingEdit = struct {
+    .start: USize = 0
+    .end: USize = 0
+    .fix_finding_idx: USize = 0
+    .fix_edit_idx: USize = 0
+}
+
+private editLess = fun a: PendingEdit, b: PendingEdit -> Bool.
+    if a.start != b.start. a.start < b.start
+    else a.end < b.end
+
+private sortPendingEdits = fun xs: ptr $Rx (/mem/ArrayList $R PendingEdit) -> ()
+    with [/mem/Read Rx, /mem/ReadWrite R].
+        sl = xs.slice ()
+        i = local USize 1
+        while i < sl.len.
+            j = local i
+            while j > 0 and editLess sl[j] sl[j - 1].
+                tmp = sl[j - 1]
+                sl[j - 1] <- sl[j]
+                sl[j] <- tmp
+                j <- j - 1
+            i <- i + 1
+
+;;; Result of applying one round of safe quick-fixes to a source buffer.
+public FixPassResult = fun R: Region -> Type.
+    newtype struct {
+        .changed: Bool = false
+        .applied_fixes: USize = 0
+        .rewritten: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.rewritten.deinit ()
+
+;;; Validates that `bytes` still lexes and parses without errors before committing a rewrite.
+private parsesCleanly = fun R: Region, bytes: str $Rs -> Bool
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        sf_opt : opt (sp/SourceFile R) = (sp/SourceFile R).init "<fix-check>" bytes catch null
+        sf_v = sf_opt orelse return false
+        sf = local sf_v
+        defer sf.deinit ()
+
+        dlist = local (dg/DiagList R).empty
+        defer dlist.deinit ()
+        ok = local true
+        dg/collectDiags R (@dlist) fun.
+            do
+                stream = local lex/scanSource R (ids/SourceId 0) @sf
+                defer stream.deinit ()
+                tree = local psr/parseTokenStream R (ids/SourceId 0) @sf @stream
+                defer tree.deinit ()
+            where
+                /ctrl/Unwind _ => do
+                    ok <- false
+        ok and not dlist.hasErrors ()
+
+;;; Applies all non-overlapping safe primary quick-fixes from `findings` to `source_bytes`.
+;;; Rejects the rewrite cleanly if the resulting source fails lex/parse verification.
+public applySafeFixesOnce = fun
+    R: Region
+    source_bytes: str $Rs
+    findings: ptr $Rf slice (rules/LintFinding $Rfl)
+-> FixPassResult R with [
+    /mem/Read Rs
+    /mem/Read Rf
+    /mem/Read Rfl
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    res = local (FixPassResult R){}
+    unwind defer res.deinit ()
+
+    ;; Collect candidate edits from each finding's primary safe fix (preserving all-or-nothing per fix)
+    accepted = local (/mem/ArrayList R PendingEdit).empty
+    defer accepted.deinit ()
+
+    applied = local USize 0
+    fi = local USize 0
+    while fi < findings.len.
+        f = @findings[fi]
+        when f.level != .allow and f.fixes.len () > 0.
+            fxs = f.fixes.slice ()
+            ;; Pick first safe fix for this finding
+            primary_idx = local (opt USize) null
+            k = local USize 0
+            while k < fxs.len.
+                when fxs[k].is_safe and fxs[k].edits.len () > 0.
+                    primary_idx <- k
+                    break
+                k <- k + 1
+            when primary_idx is val pk.
+                eds = fxs[pk].edits.slice ()
+                ;; Verify all edits of this fix are in-bounds and disjoint from already accepted edits
+                all_ok = local true
+                ei = local USize 0
+                while ei < eds.len.
+                    spn = eds[ei].span
+                    when sp/isSentinelSpan spn or USize spn.end > source_bytes.len or spn.start > spn.end.
+                        all_ok <- false
+                        break
+                    es = USize spn.start
+                    ee = USize spn.end
+                    ;; Check against already-accepted edits
+                    acc_sl = accepted.slice ()
+                    ai = local USize 0
+                    while ai < acc_sl.len.
+                        ae = acc_sl[ai]
+                        overlaps = if es == ee and ae.start == ae.end.
+                            es == ae.start
+                        else
+                            es < ae.end and ae.start < ee
+                        when overlaps.
+                            all_ok <- false
+                            break
+                        ai <- ai + 1
+                    unless all_ok. break
+                    ;; Check against sibling edits in the same fix
+                    ej = local USize 0
+                    while ej < ei.
+                        sib = eds[ej].span
+                        ss = USize sib.start
+                        se = USize sib.end
+                        overlaps = if es == ee and ss == se.
+                            es == ss
+                        else
+                            es < se and ss < ee
+                        when overlaps.
+                            all_ok <- false
+                            break
+                        ej <- ej + 1
+                    unless all_ok. break
+                    ei <- ei + 1
+
+                when all_ok.
+                    ei <- 0
+                    while ei < eds.len.
+                        accepted.append PendingEdit{
+                            .start = USize eds[ei].span.start
+                            .end = USize eds[ei].span.end
+                            .fix_finding_idx = fi
+                            .fix_edit_idx = (pk bshl 16) bor ei
+                        }
+                        ei <- ei + 1
+                    applied <- applied + 1
+        fi <- fi + 1
+
+    when applied == 0. return res
+
+    sortPendingEdits @accepted
+
+    ;; Stitch rewritten source buffer
+    out_buf = local (/mem/ArrayList R U8).empty
+    unwind defer out_buf.deinit ()
+    out_buf.ensureCapacity source_bytes.len
+
+    cursor = local USize 0
+    acc_sl = accepted.slice ()
+    ai = local USize 0
+    while ai < acc_sl.len.
+        pe = acc_sl[ai]
+        when pe.start > cursor.
+            out_buf.appendSlice source_bytes[cursor ..< pe.start]
+        pk = pe.fix_edit_idx bshr 16
+        ei = pe.fix_edit_idx band 0xFFFF
+        fxs = findings[pe.fix_finding_idx].fixes.slice ()
+        eds = fxs[pk].edits.slice ()
+        repl = eds[ei].new_text.slice ()
+        when repl.len > 0.
+            out_buf.appendSlice repl
+        cursor <- pe.end
+        ai <- ai + 1
+    when cursor < source_bytes.len.
+        out_buf.appendSlice source_bytes[cursor ..< source_bytes.len]
+
+    ;; Guard against accidental invalid syntax before accepting rewrite
+    unless parsesCleanly R (out_buf.slice ()).
+        out_buf.deinit ()
+        return res
+
+    res.changed <- not /str/eql source_bytes (out_buf.slice ())
+    res.applied_fixes <- applied
+    res.rewritten <- out_buf
+    res

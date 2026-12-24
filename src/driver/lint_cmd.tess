@@ -1,0 +1,549 @@
+;;; `tess lint` CLI subcommand implementation (file discovery, manifest + CLI config,
+;;; shared `CompilerDb` elaboration, `--fix` auto-apply, and diagnostic rendering).
+
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+tgt = ~/core/target
+db = ~/core/db
+proj = ~/core/project
+ast = ~/text/ast
+tm = ~/ir/term
+irmod = ~/ir/module
+sidx = ~/sema/semantic_index
+elab = ~/sema/elab/elab
+cli = ~/driver/cli
+pkg = ~/driver/pkg
+cache = ~/driver/cache
+irc = ~/driver/ir_cache
+pare = ~/driver/par_elab
+parb = ~/driver/par_backend
+rules = ~/lint/rules
+eng = ~/lint/engine
+lfix = ~/lint/fix
+
+private OwnedStr = fun R: Region -> Type.
+    /mem/ArrayList R U8
+
+private resolveAbsPath = fun R: Region, path: str $Rp -> /mem/ArrayList R U8
+    with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+        rp_opt : opt str R = (/fs/realpath R path) catch null
+        when rp_opt is val rp.
+            defer /mem/free rp
+            return proj/normalizePath R rp
+        cwd_opt : opt str R = (/fs/cwd R) catch null
+        when cwd_opt is val cwd_p.
+            defer /mem/free cwd_p
+            return proj/resolveJoin R cwd_p path
+        proj/normalizePath R path
+
+private isIgnoredDirName = fun name: str $Rs -> Bool with [/mem/Read Rs].
+    when name.len == 0 or name[0] == U8 '.'. return true
+    /str/eql name "tess-out"
+        or /str/eql name "deps"
+        or /str/eql name "vendor"
+        or /str/eql name "node_modules"
+        or /str/eql name "target"
+
+private collectLintPath = fun
+    R: Region
+    path: str $Rp
+    explicit_file: Bool
+    out: ptr $Ro (/mem/ArrayList R (OwnedStr R))
+-> () with [
+    /mem/Read Rp
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    st_opt : opt /fs/FileStat = (/fs/stat R path) catch null
+    if st_opt is val st, st.kind == .directory.
+        packed_opt : opt str R = (/fs/readDirPacked R path) catch null
+        when packed_opt is val packed.
+            defer when packed.len > 0. /mem/free packed
+            it = local /fs/dirIter packed
+            while true.
+                name = it.next () orelse break
+                unless isIgnoredDirName name.
+                    child = local proj/resolveJoin R path name
+                    defer child.deinit ()
+                    cpath = child.slice ()
+                    cst_opt : opt /fs/FileStat = (/fs/stat R cpath) catch null
+                    when cst_opt is val cst.
+                        if cst.kind == .directory.
+                            collectLintPath R cpath false out
+                        else when
+                            cst.kind == .file
+                            /str/endsWith cpath ".tess"
+                            not proj/isDataFilePath cpath
+                        .
+                            owned = local (/mem/ArrayList R U8).empty
+                            owned.appendSlice cpath
+                            out.append owned
+    else
+        when explicit_file or not proj/isDataFilePath path.
+            owned = local (/mem/ArrayList R U8).empty
+            owned.appendSlice path
+            out.append owned
+
+private strLess = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
+    n = /math/min a.len b.len
+    i = local USize 0
+    while i < n.
+        when a[i] != b[i]. return a[i] < b[i]
+        i <- i + 1
+    a.len < b.len
+
+private sortOwnedStrs = fun xs: ptr $Rx (/mem/ArrayList $R (OwnedStr R)) -> ()
+    with [/mem/Read Rx, /mem/ReadWrite R].
+        sl = xs.slice ()
+        i = local USize 1
+        while i < sl.len.
+            j = local i
+            while j > 0 and strLess (sl[j].slice ()) (sl[j - 1].slice ()).
+                tmp = sl[j - 1]
+                sl[j - 1] <- sl[j]
+                sl[j] <- tmp
+                j <- j - 1
+            i <- i + 1
+
+private padSpaces = fun col_width: USize, used: USize -> () with [/host/Interop].
+    when used >= col_width.
+        /io/stdout.writeAll "  "
+        return
+    rem = col_width - used
+    i = local USize 0
+    while i < rem.
+        /io/stdout.writeAll " "
+        i <- i + 1
+
+private printRuleList = fun -> () with [/host/Interop].
+    /io/stdout.writeAll "RULE                        GROUP        DEFAULT  FIX  DESCRIPTION\n"
+    i = local USize 0
+    while i < rules/rule_count.
+        m = rules/all_rules[i]
+        /io/stdout.writeAll m.name
+        padSpaces 28 m.name.len
+        gname = rules/groupName m.group
+        /io/stdout.writeAll gname
+        padSpaces 13 gname.len
+        lname = rules/levelName m.default_level
+        /io/stdout.writeAll lname
+        padSpaces 9 lname.len
+        fix_s = if m.has_fix. "yes" else "-"
+        /io/stdout.writeAll fix_s
+        padSpaces 5 fix_s.len
+        /io/stdout.writeAll m.summary
+        /io/stdout.writeAll "\n"
+        i <- i + 1
+
+private cliLevelFromU8 = fun v: U8 -> rules/LintLevel.
+    match v.
+        0 => .allow
+        1 => .info
+        2 => .warn
+        _ => .deny
+
+private lintSingleFile = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb R)
+    fpath: str $Rp
+    cfg: ptr $Rc rules/LintConfig
+    pkg_root_opt: opt str R
+    std_root_opt: opt str R
+    ir_cache: ptr $Ric (irc/IrCacheCtx R)
+    compile_jobs: USize
+    cache_into_db: Bool
+    compiler_diags: ptr $Rcd (dg/DiagList R)
+    out_findings: ptr $Rof (/mem/ArrayList R (rules/LintFinding R))
+-> opt ids/SourceId with [
+    /mem/Read Rp
+    /mem/Read Rc
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Ric
+    /mem/ReadWrite Rcd
+    /mem/ReadWrite Rof
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/ReadWrite 'C
+    /fs/FsRead R
+    /fs/FsWrite R
+    db/SourceLoader R
+    /host/Interop
+    /ctrl/Err
+].
+    sid = match cdb.loadSourceResult fpath.
+        .ok s => s
+        .err le => do
+            buf = local (/mem/ArrayList R U8).empty
+            defer buf.deinit ()
+            dg/formatSourceLoadError "source file" fpath le true @buf
+            compiler_diags.push .fail 0 sp/SourceSpan{} (buf.slice ())
+            return null
+
+    ;; Parse AST
+    ast_opt = local (opt ptr R (ast/AstTree R)) null
+    dg/collectDiags R compiler_diags fun.
+        do
+            ast_opt <- cdb.getOrParseAst sid
+        where
+            /ctrl/Unwind _ => ()
+    ast_ptr = ast_opt orelse return sid
+
+    ;; Skip semantic elaboration on declarative data files (`package.tess`, `*.data.tess`, etc.)
+    when proj/isDataFilePath fpath.
+        no_si : opt ptr R (sidx/SemanticIndex R) = null
+        no_im : opt ptr R (irmod/IrModule R) = null
+        fs = local eng/lintSource R cdb sid ast_ptr no_si no_im cfg
+        fsl = fs.slice ()
+        fi = local USize 0
+        while fi < fsl.len.
+            out_findings.append fsl[fi]
+            fsl[fi] <- (rules/LintFinding R){}
+            fi <- fi + 1
+        fs.deinit ()
+        return sid
+
+    ;; Derive canonical module path for `../` imports and package visibility
+    mod_path_id = local tm/invalid_name
+    when proj/deriveModulePath R fpath pkg_root_opt std_root_opt is val mp_v.
+        mp = local mp_v
+        defer mp.deinit ()
+        mod_path_id <- cdb.intern (mp.slice ())
+
+    ;; Preload transitive dependencies from `.tess-cache/ir/` (and parallelize cold deps)
+    when ir_cache.enabled or compile_jobs > 1.
+        dg/collectDiags R compiler_diags fun.
+            no_stats : opt ptr R pare/ElabStats = null
+            (pare/preloadDependenciesForLsp R cdb compiler_diags sid mod_path_id cdb.package_name true ir_cache compile_jobs no_stats) catch ()
+
+    ;; Elaborate with `SemanticIndex` and error recovery
+    si = /mem/create R (sidx/SemanticIndex R)
+    si.* <- (sidx/SemanticIndex R).empty
+    defer do
+        si.deinit ()
+        /mem/destroy si
+    mod_deps = local (/mem/ArrayList R ids/NameId).empty
+    defer mod_deps.deinit ()
+    ir_opt = local (opt (irmod/IrModule R)) null
+    defer when ir_opt is val im.
+        iml = local im
+        iml.deinit ()
+
+    dg/collectDiags R compiler_diags fun.
+        do
+            im = elab/elaborateSourceIndexed R cdb sid mod_path_id cdb.package_name true si true @mod_deps
+            ir_opt <- im
+        where
+            /ctrl/Unwind _ => ()
+
+    ;; Run modular lint engine using the elaborated `SemanticIndex` & `IrModule`,
+    ;; then optionally cache this module into `cdb` so later files importing it reuse it immediately.
+    fs = local (if ir_opt is val im_val.
+        do
+            im_view = local im_val
+            ir_opt <- null
+            keep_cached = local false
+            defer unless keep_cached. im_view.deinit ()
+            res_fs = eng/lintSource R cdb sid ast_ptr si @im_view cfg
+            when cache_into_db and mod_path_id != tm/invalid_name and not im_view.has_errors.
+                cached_si = /mem/create R (sidx/SemanticIndex R)
+                cached_si.* <- (sidx/SemanticIndex R).empty
+                csi_owned = local true
+                defer when csi_owned.
+                    cached_si.deinit ()
+                    /mem/destroy cached_si
+                cached_si.importDefsFrom si
+                cached_si.stripNonOwnDefs @cdb.pool sid mod_path_id
+                _ = cdb.storeLoadedModuleWithMeta mod_path_id im_view cached_si (mod_deps.slice ())
+                csi_owned <- false
+                keep_cached <- true
+            res_fs
+        else
+            do
+                no_im : opt ptr R (irmod/IrModule R) = null
+                eng/lintSource R cdb sid ast_ptr si no_im cfg)
+    fsl = fs.slice ()
+    fi = local USize 0
+    while fi < fsl.len.
+        out_findings.append fsl[fi]
+        fsl[fi] <- (rules/LintFinding R){}
+        fi <- fi + 1
+    fs.deinit ()
+    sid
+
+;;; Executes `tess lint [options] [paths...]` and returns CLI exit code (`0`, `1`, or `2`).
+public cmdLint = fun
+    R: Region
+    opts: ptr $Ro (cli/CliOpts R)
+    stdlib_root: opt str R
+    compiler_version: str 'Constant
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/ReadWrite 'C
+    /fs/FsRead R
+    /fs/FsWrite R
+    /host/Interop
+].
+    when opts.lint_list_rules.
+        printRuleList ()
+        return I32 0
+
+    rc = (db/runDiskLoader R fun.
+        ;; Discover optional `package.tess` manifest
+        has_man = local false
+        man = local (proj/Manifest R){}
+        defer when has_man. man.deinit ()
+
+        unless opts.no_manifest.
+            m_dlist = local (dg/DiagList R).empty
+            defer m_dlist.deinit ()
+            dg/collectDiags R (@m_dlist) fun.
+                mp_opt : opt (/mem/ArrayList R U8) =
+                    if opts.manifest_flag is val mf. resolveAbsPath R mf
+                    else
+                        cwd_opt : opt str R = (/fs/cwd R) catch null
+                        if cwd_opt is val cp.
+                            do
+                                defer /mem/free cp
+                                (proj/discover R cp) catch null
+                        else
+                            (proj/discover R ".") catch null
+                when mp_opt is val mp_v.
+                    mp = local mp_v
+                    defer mp.deinit ()
+                    m_opt : opt (proj/Manifest R) = (pkg/loadManifestOffline R (mp.slice ()) opts stdlib_root) catch null
+                    when m_opt is val m_v.
+                        man <- m_v
+                        has_man <- true
+            when m_dlist.hasErrors ().
+                no_sf : opt ptr R (sp/SourceFile R) = null
+                _ = dg/renderDiagListWithOpts R @m_dlist "manifest" no_sf render_opts true
+                return I32 1
+
+        ;; Build effective `LintConfig`: defaults -> `package.tess` `.lint` -> CLI `-A`/`-W`/`-D`
+        lcfg = local rules/LintConfig.defaults ()
+        when has_man.
+            when lcfg.applyManifest @man is val bad_key.
+                msg = local (/mem/ArrayList R U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "unknown lint rule or group '"
+                msg.appendSlice bad_key
+                msg.appendSlice "' in `package.tess` `.lint`"
+                dg/renderPlainErrorWithOpts "lint" (msg.slice ()) render_opts
+                return I32 2
+
+        ovs = opts.lint_overrides.slice ()
+        oi = local USize 0
+        while oi < ovs.len.
+            lv = cliLevelFromU8 ovs[oi].level
+            unless lcfg.applyTarget ovs[oi].target lv.
+                msg = local (/mem/ArrayList R U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "unknown lint rule or group '"
+                msg.appendSlice ovs[oi].target
+                msg.appendSlice "' (run `tess lint --list-rules` to list valid names)"
+                dg/renderPlainErrorWithOpts "lint" (msg.slice ()) render_opts
+                return I32 2
+            oi <- oi + 1
+
+        ;; Collect target `.tess` files
+        files = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer do
+            fsl = files.slice ()
+            fi = local USize 0
+            while fi < fsl.len.
+                fsl[fi].deinit ()
+                fi <- fi + 1
+            files.deinit ()
+
+        tpaths = opts.test_paths.slice ()
+        if tpaths.len > 0.
+            pi = local USize 0
+            while pi < tpaths.len.
+                abs_p = local resolveAbsPath R tpaths[pi]
+                defer abs_p.deinit ()
+                collectLintPath R (abs_p.slice ()) true @files
+                pi <- pi + 1
+        else if has_man.
+            collectLintPath R (man.src_dir.slice ()) false @files
+            tdir = local proj/resolveJoin R (man.root_dir.slice ()) "test"
+            defer tdir.deinit ()
+            when /fs/exists R (tdir.slice ()).
+                collectLintPath R (tdir.slice ()) false @files
+        else
+            dg/renderPlainErrorWithOpts "cli" "no files provided and no `package.tess` found" render_opts
+            return I32 2
+
+        sortOwnedStrs @files
+
+        ;; Resolve target and initialize shared `CompilerDb`
+        eff_target = local opts.explicit_target orelse tgt/hostNative ()
+        when opts.explicit_target == null and has_man and man.has_target.
+            when tgt/parseTarget (man.target.slice ()) is val mt.
+                eff_target <- mt
+        resolved_target = tgt/resolveHostTarget eff_target
+
+        cdb = local (db/CompilerDb R).init resolved_target
+        defer cdb.deinit ()
+        when has_man.
+            man.applyToDb @cdb
+        when opts.package_root_flag is val pr.
+            apr = local resolveAbsPath R pr
+            defer apr.deinit ()
+            cdb.setPackageRoot (apr.slice ())
+        when opts.package_name_flag is val pn.
+            cdb.setPackageName pn
+        when stdlib_root is val sr.
+            cdb.setStdlibRoot sr
+
+        pkg_root_opt : opt str R = if cdb.has_package_root. cdb.packageRootSlice () else null
+        std_root_opt : opt str R = if cdb.has_stdlib_root. cdb.stdlibRootSlice () else null
+
+        compile_jobs = parb/resolveCompileJobs opts.test_jobs
+        compiler_fp = local cache/compilerFingerprint R compiler_version
+        defer compiler_fp.deinit ()
+        ir_cache_dir = local (/mem/ArrayList R U8).empty
+        defer ir_cache_dir.deinit ()
+        has_ir_cache_dir = local false
+        unless opts.no_cache.
+            cd_opt = if has_man. cache/resolveCacheDir R @man
+                else do
+                    no_m : opt ptr R (proj/Manifest R) = null
+                    cache/resolveCacheDir R no_m
+            when cd_opt is val cd.
+                ir_cache_dir <- cd
+                has_ir_cache_dir <- true
+        ir_fp_opt : opt str R = if compiler_fp.len () > 0. compiler_fp.slice () else null
+        ir_cache = local (if has_ir_cache_dir.
+            (irc/IrCacheCtx R).init (ir_cache_dir.slice ()) compiler_version ir_fp_opt @cdb true
+        else
+            (irc/IrCacheCtx R).disabled)
+        defer ir_cache.deinit ()
+        defer when ir_cache.wrote_any and has_ir_cache_dir.
+            cache/pruneCacheDir R (ir_cache_dir.slice ()) catch ()
+
+        total_errors = local USize 0
+        total_warnings = local USize 0
+        total_infos = local USize 0
+        total_fixed = local USize 0
+        fixed_files = local USize 0
+
+        want_fix = opts.lint_fix or opts.lint_fix_dry_run
+
+        fsl = files.slice ()
+        fi = local USize 0
+        while fi < fsl.len.
+            fpath = fsl[fi].slice ()
+
+            ;; Optional multi-pass safe auto-fix loop (up to 4 passes for cascading rewrites)
+            when want_fix.
+                orig_opt : opt str R = (/fs/readFile R fpath) catch null
+                when orig_opt is val orig_bytes.
+                    cur_buf = local (/mem/ArrayList R U8).empty
+                    defer cur_buf.deinit ()
+                    cur_buf.appendSlice orig_bytes
+                    /mem/free orig_bytes
+
+                    file_changed = local false
+                    pass = local USize 0
+                    while pass < 4.
+                        p_diags = local (dg/DiagList R).empty
+                        defer p_diags.deinit ()
+                        p_findings = local (/mem/ArrayList R (rules/LintFinding R)).empty
+                        defer rules/deinitFindings @p_findings
+
+                        ;; Sync current in-memory text into `cdb` so cascading passes see prior edits
+                        sid_opt : opt ids/SourceId = (cdb.updateSource fpath (cur_buf.slice ())) catch null
+                        when sid_opt == null. break
+                        _ = lintSingleFile R @cdb fpath @lcfg pkg_root_opt std_root_opt @ir_cache compile_jobs false @p_diags @p_findings
+
+                        fres = local lfix/applySafeFixesOnce R (cur_buf.slice ()) (p_findings.slice ())
+                        defer fres.deinit ()
+                        unless fres.changed. break
+                        cur_buf.clear ()
+                        cur_buf.appendSlice (fres.rewritten.slice ())
+                        total_fixed <- total_fixed + fres.applied_fixes
+                        file_changed <- true
+                        pass <- pass + 1
+
+                    when file_changed.
+                        fixed_files <- fixed_files + 1
+                        if opts.lint_fix.
+                            (/fs/writeBytes R fpath (cur_buf.slice ())) catch do
+                                dg/renderPlainErrorWithOpts "io" "failed to write fixed source file" render_opts
+                                return I32 2
+                            _ = (cdb.updateSource fpath (cur_buf.slice ())) catch null
+                        else
+                            ;; Dry run: keep rewritten text in `cdb` for final report? No, restore original!
+                            orig_disk : opt str R = (/fs/readFile R fpath) catch null
+                            when orig_disk is val od.
+                                _ = (cdb.updateSource fpath od) catch null
+                                /mem/free od
+
+            comp_diags = local (dg/DiagList R).empty
+            defer comp_diags.deinit ()
+            findings = local (/mem/ArrayList R (rules/LintFinding R)).empty
+            defer rules/deinitFindings @findings
+
+            sid_opt = lintSingleFile R @cdb fpath @lcfg pkg_root_opt std_root_opt @ir_cache compile_jobs true @comp_diags @findings
+            maybe_sf : opt ptr R (sp/SourceFile R) = match sid_opt.
+                val s => cdb.sourcePtr s
+                null => null
+
+            ;; Render any compiler errors for this file first
+            when comp_diags.len () > 0.
+                csum = dg/renderDiagListWithOpts R @comp_diags "elaboration" maybe_sf render_opts false
+                total_errors <- total_errors + csum.errors + csum.suppressed_errors
+                total_warnings <- total_warnings + csum.warnings
+
+            ;; Convert lint findings into `DiagList` and render via shared renderer
+            when findings.len () > 0.
+                lint_diags = local (dg/DiagList R).empty
+                defer lint_diags.deinit ()
+                fnd_sl = findings.slice ()
+                ki = local USize 0
+                while ki < fnd_sl.len.
+                    f = @fnd_sl[ki]
+                    meta = rules/ruleMeta f.rule
+                    sev = rules/levelToDiagSeverity f.level
+                    when f.level == .info. total_infos <- total_infos + 1
+                    loc = sp/SourceSpan{
+                        .source = sid_opt orelse ids/SourceId.invalid
+                        .span = f.span
+                    }
+                    lint_diags.pushWithCodeStr sev 0 meta.name loc (f.message.slice ())
+                    ki <- ki + 1
+                lsum = dg/renderDiagListWithOpts R @lint_diags "lint" maybe_sf render_opts false
+                total_errors <- total_errors + lsum.errors + lsum.suppressed_errors
+                total_warnings <- total_warnings + lsum.warnings
+
+            fi <- fi + 1
+
+        when render_opts.format == .json.
+            dg/renderJsonSummary (total_errors == 0) total_errors total_warnings
+
+        when
+            want_fix
+            total_fixed > 0
+            render_opts.format == .human
+            not render_opts.quiet
+        .
+            if opts.lint_fix.
+                /io/stderr.writeAll "Fixed "
+            else
+                /io/stderr.writeAll "Would fix "
+            /io/stderr.writeUInt (U64 total_fixed)
+            /io/stderr.writeAll " issue(s) across "
+            /io/stderr.writeUInt (U64 fixed_files)
+            /io/stderr.writeAll " file(s).\n"
+
+        if total_errors > 0. I32 1 else I32 0) catch do
+            dg/renderPlainErrorWithOpts "lint" "out of memory" render_opts
+            return I32 1
+    rc

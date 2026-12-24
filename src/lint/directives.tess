@@ -1,0 +1,329 @@
+;;; Source comment directive parser (`;; tess-lint:` and `;;! tess-lint:`) and scope resolver.
+
+ids = ~/core/ids
+sp = ~/core/span
+tk = ~/text/token
+ast = ~/text/ast
+rules = ~/lint/rules
+
+private DirectiveTargetKind = enum [/attr/backing U8] {
+    .all = 0
+    .group = 1
+    .rule = 2
+}
+
+private DirectiveEntry = struct {
+    .is_file: Bool = false
+    .level: rules/LintLevel = .allow
+    .target_kind: DirectiveTargetKind = .all
+    .group: rules/LintGroup = .style
+    .rule: rules/LintRuleId = .redundant_parens
+    .scope_start: U32 = 0
+    .scope_end: U32 = 0
+    .target_line: U32 = 0
+    .is_line_scoped: Bool = false
+}
+
+;;; Parsed file-level and item/line-level lint directives for a single source file.
+public DirectiveTable = fun R: Region -> Type.
+    newtype struct {
+        .entries: /mem/ArrayList R DirectiveEntry = (/mem/ArrayList R DirectiveEntry).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.entries.deinit ()
+
+        ;;; Computes the effective `LintLevel` for `rule` at `span` given `base_level`.
+        effectiveLevel = fun
+            self: ptr $R2 Self
+            sf: ptr $Rsf (sp/SourceFile $Rs)
+            rule: rules/LintRuleId
+            base_level: rules/LintLevel
+            span: sp/Span
+        -> rules/LintLevel with [/mem/Read R2, /mem/Read R, /mem/Read Rsf, /mem/Read Rs].
+            level = local base_level
+            meta = rules/ruleMeta rule
+            es = self.entries.slice ()
+            ;; Pass 1: file-level `;;! tess-lint:` directives in order
+            i = local USize 0
+            while i < es.len.
+                e = es[i]
+                when e.is_file and entryMatchesRule e rule meta.group.
+                    level <- e.level
+                i <- i + 1
+
+            when sp/isSentinelSpan span. return level
+            diag_line = (sf.lookupPos span.start).line
+
+            ;; Pass 2: scoped `;; tess-lint:` directives (node-span and trailing-line) in order
+            i <- 0
+            while i < es.len.
+                e = es[i]
+                when not e.is_file and entryMatchesRule e rule meta.group.
+                    applies = if e.is_line_scoped.
+                        diag_line == e.target_line
+                    else
+                        span.start >= e.scope_start and span.start <= e.scope_end
+                    when applies.
+                        level <- e.level
+                i <- i + 1
+            level
+
+private entryMatchesRule = fun e: DirectiveEntry, rule: rules/LintRuleId, group: rules/LintGroup -> Bool.
+    match e.target_kind.
+        .all => true
+        .group => e.group == group
+        .rule => e.rule == rule
+
+private trimSpaces = fun s: str $Rs -> str Rs with [/mem/Read Rs].
+    a = local USize 0
+    b = local s.len
+    while a < b and (s[a] == U8 ' ' or s[a] == U8 '\t' or s[a] == U8 '\r' or s[a] == U8 '\n').
+        a <- a + 1
+    while
+        b > a
+        s[b - 1] == U8 ' ' or s[b - 1] == U8 '\t' or s[b - 1] == U8 '\r' or s[b - 1] == U8 '\n'
+    .
+        b <- b - 1
+    s[a ..< b]
+
+;;; Returns `true` if the source line containing `span.start` has any non-space byte before `span.start`.
+private isTrailingCommentOnCodeLine = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    span: sp/Span
+-> Bool with [/mem/Read Rsf, /mem/Read Rs].
+    text = sf.contentSlice ()
+    pos = sf.lookupPos span.start
+    when USize pos.line >= sf.lineCount (). return false
+    linfo = sf.lineAt (USize pos.line)
+    i = local USize linfo.start
+    end_i = /math/min (USize span.start) text.len
+    while i < end_i.
+        ch = text[i]
+        when ch != U8 ' ' and ch != U8 '\t'. return true
+        i <- i + 1
+    false
+
+;;; Finds the next non-comment, non-blank code line at or after `start_line`.
+private findNextCodeLine = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    start_line: U32
+-> opt U32 with [/mem/Read Rsf, /mem/Read Rs].
+    text = sf.contentSlice ()
+    lc = sf.lineCount ()
+    li = local USize start_line
+    while li < lc.
+        linfo = sf.lineAt li
+        p = local USize linfo.start
+        end_p = /math/min (USize linfo.end) text.len
+        while
+            p < end_p
+            text[p] == U8 ' ' or text[p] == U8 '\t' or text[p] == U8 '\r' or text[p] == U8 '\n'
+        .
+            p <- p + 1
+        when p < end_p.
+            ;; Skip stacked `;;` / `;;;` comments between directive and target item/statement
+            unless p + 1 < end_p and text[p] == U8 ';' and text[p + 1] == U8 ';'.
+                return /instr/castWrap U32 li
+        li <- li + 1
+    null
+
+;;; Finds the widest AST node whose span starts on `target_line`, so a directive placed above
+;;; a declaration, function, or block scopes over the entire construct.
+private findOutermostNodeOnLine = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    tree: ptr $Ra (ast/AstTree $Rt)
+    target_line: U32
+-> opt sp/Span with [/mem/Read Rsf, /mem/Read Rs, /mem/Read Ra, /mem/Read Rt].
+    n = tree.nodes.len ()
+    best = local sp/span_sentinel
+    best_len = local U32 0
+    found = local false
+    i = local USize 0
+    while i < n.
+        nd = tree.nodeAt (ids/AstId.fromUSize i)
+        unless sp/isSentinelSpan nd.span.
+            pos = sf.lookupPos nd.span.start
+            when pos.line == target_line.
+                slen = if nd.span.end >= nd.span.start. nd.span.end - nd.span.start else U32 0
+                when not found or slen >= best_len.
+                    best <- nd.span
+                    best_len <- slen
+                    found <- true
+        i <- i + 1
+    if found. best else null
+
+private pushUnknownDirective = fun
+    R: Region
+    span: sp/Span
+    detail: str $Rd
+    findings_out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [/mem/Read Rd, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    f = (rules/LintFinding R).make .unknown_lint_directive span detail
+    findings_out.append f
+
+;;; Parses a single comment lexeme if it begins with `;; tess-lint:` or `;;! tess-lint:`.
+private parseCommentDirective = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    tree: ptr $Ra (ast/AstTree $Rt)
+    span: sp/Span
+    table: ptr $Rtbl (DirectiveTable R)
+    findings_out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rs
+    /mem/Read Ra
+    /mem/Read Rt
+    /mem/ReadWrite Rtbl
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when sp/isSentinelSpan span. return
+    raw = sp/sliceSpan (sf.contentSlice ()) span
+    when raw.len < 13. return
+
+    is_file = local false
+    body = local raw
+    if /str/startsWith raw ";;!".
+        rest = trimSpaces raw[3 ..< raw.len]
+        unless /str/startsWith rest "tess-lint:". return
+        is_file <- true
+        body <- trimSpaces rest[10 ..< rest.len]
+    else if /str/startsWith raw ";;" and not /str/startsWith raw ";;;".
+        rest = trimSpaces raw[2 ..< raw.len]
+        unless /str/startsWith rest "tess-lint:". return
+        is_file <- false
+        body <- trimSpaces rest[10 ..< rest.len]
+    else
+        return
+
+    ;; Strip optional `-- rationale` suffix
+    when /str/indexOf body "--" is val dash_idx.
+        body <- trimSpaces body[0 ..< dash_idx]
+
+    ;; Parse `<level>(<target1>, <target2>, ...)`
+    lp = /str/indexOfByte body (U8 '(') orelse do
+        pushUnknownDirective R span "malformed `tess-lint` directive; expected `<allow|info|warn|deny>(<rule_or_group>, ...)`" findings_out
+        return
+    rp = /str/indexOfByte body (U8 ')') orelse do
+        pushUnknownDirective R span "malformed `tess-lint` directive; missing closing `)`" findings_out
+        return
+    when rp <= lp + 1.
+        pushUnknownDirective R span "empty target list in `tess-lint` directive" findings_out
+        return
+
+    lvl_str = trimSpaces body[0 ..< lp]
+    lvl = rules/parseLevel lvl_str orelse do
+        pushUnknownDirective R span "unknown lint level in `tess-lint` directive (expected `allow`, `info`, `warn`, or `deny`)" findings_out
+        return
+
+    ;; Determine scope for non-file directives
+    scope_start = local U32 0
+    scope_end = local U32 0
+    target_line = local U32 0
+    is_line_scoped = local false
+
+    unless is_file.
+        cpos = sf.lookupPos span.start
+        if isTrailingCommentOnCodeLine sf span.
+            target_line <- cpos.line
+            is_line_scoped <- true
+        else
+            next_line_opt = findNextCodeLine sf (cpos.line + 1)
+            match next_line_opt.
+                val nl => do
+                    target_line <- nl
+                    match findOutermostNodeOnLine sf tree nl.
+                        val nsp => do
+                            scope_start <- nsp.start
+                            scope_end <- nsp.end
+                            is_line_scoped <- false
+                        null => do
+                            is_line_scoped <- true
+                null => do
+                    target_line <- cpos.line
+                    is_line_scoped <- true
+
+    ;; Parse comma-separated targets inside `(...)`
+    inner = body[(lp + 1) ..< rp]
+    pos = local USize 0
+    while pos <= inner.len.
+        seg_start : USize = pos
+        while pos < inner.len and inner[pos] != U8 ','.
+            pos <- pos + 1
+        tok = trimSpaces inner[seg_start ..< pos]
+        when tok.len > 0.
+            if /str/eql tok "all".
+                table.entries.append DirectiveEntry{
+                    .is_file = is_file
+                    .level = lvl
+                    .target_kind = .all
+                    .scope_start = scope_start
+                    .scope_end = scope_end
+                    .target_line = target_line
+                    .is_line_scoped = is_line_scoped
+                }
+            else if rules/findGroupByName tok is val grp.
+                table.entries.append DirectiveEntry{
+                    .is_file = is_file
+                    .level = lvl
+                    .target_kind = .group
+                    .group = grp
+                    .scope_start = scope_start
+                    .scope_end = scope_end
+                    .target_line = target_line
+                    .is_line_scoped = is_line_scoped
+                }
+            else if rules/findRuleByName tok is val rid.
+                table.entries.append DirectiveEntry{
+                    .is_file = is_file
+                    .level = lvl
+                    .target_kind = .rule
+                    .rule = rid
+                    .scope_start = scope_start
+                    .scope_end = scope_end
+                    .target_line = target_line
+                    .is_line_scoped = is_line_scoped
+                }
+            else
+                msg = local (/mem/ArrayList R U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "unknown lint rule or group '"
+                msg.appendSlice tok
+                msg.appendSlice "' in `tess-lint` directive"
+                pushUnknownDirective R span (msg.slice ()) findings_out
+        pos <- pos + 1
+
+;;; Scans all comments in `stream` trivia to construct a `DirectiveTable`.
+public parseDirectives = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    stream: ptr $Rst (tk/TokenStream $Rt)
+    tree: ptr $Ra (ast/AstTree $RaR)
+    findings_out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> DirectiveTable R with [
+    /mem/Read Rsf
+    /mem/Read Rs
+    /mem/Read Rst
+    /mem/Read Rt
+    /mem/Read Ra
+    /mem/Read RaR
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    tbl = local (DirectiveTable R).empty
+    unwind defer tbl.deinit ()
+
+    triv = stream.triviaSlice ()
+    i = local USize 0
+    while i < triv.len.
+        when triv[i].id.tag == .comment.
+            parseCommentDirective R sf tree triv[i].span @tbl findings_out
+        i <- i + 1
+    tbl

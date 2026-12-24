@@ -139,6 +139,44 @@ private extractFrontendOnlyFromJson = fun
         when extractFrontendOnlyFromJson jdoc lsp_obj is val b. return b
     null
 
+private extractLintEnableFromJson = fun
+    jdoc: ptr $RDocPtr (/json/Document $RDoc)
+    node_id: /json/NodeId
+-> opt Bool with [/mem/Read RDocPtr, /mem/Read RDoc].
+    when (jdoc.kind node_id catch .null) != .object. return null
+    when (jdoc.getField node_id "lintEnable" catch null) is val v.
+        when (jdoc.asBool v catch null) is val b. return b
+    when (jdoc.getField node_id "lint" catch null) is val lint_node.
+        if (jdoc.kind lint_node catch .null) == .object.
+            when (jdoc.getField lint_node "enable" catch null) is val ev.
+                when (jdoc.asBool ev catch null) is val b. return b
+        else when (jdoc.asBool lint_node catch null) is val b.
+            return b
+    when (jdoc.getField node_id "tess" catch null) is val tess_obj.
+        when (jdoc.kind tess_obj catch .null) == .object.
+            when (jdoc.getField tess_obj "lsp" catch null) is val lsp_obj.
+                when extractLintEnableFromJson jdoc lsp_obj is val b. return b
+            when extractLintEnableFromJson jdoc tess_obj is val b. return b
+    when (jdoc.getField node_id "lsp" catch null) is val lsp_obj.
+        when extractLintEnableFromJson jdoc lsp_obj is val b. return b
+    null
+
+private posLessEq = fun a: pos/Position, b: pos/Position -> Bool.
+    a.line < b.line or (a.line == b.line and a.character <= b.character)
+
+private rangesOverlap = fun a: pos/Range, b: pos/Range -> Bool.
+    posLessEq a.start b.end and posLessEq b.start a.end
+
+private deinitCodeActions = fun
+    xs: ptr $Rl (/mem/ArrayList $R (proto/CodeAction R))
+-> () with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+    sl = xs.slice ()
+    i = local USize 0
+    while i < sl.len.
+        sl[i].deinit ()
+        i <- i + 1
+    xs.deinit ()
+
 ;;; Atomic single-write JSON-RPC framing helpers (guarantees 1 `writeAll` per message).
 private sendResponseRaw = fun
     id: ptr $RIdPtr (rpc/RequestId $RId)
@@ -664,6 +702,10 @@ public Server = fun R: Region -> Type.
                         self.handleFormatting id_opt @jdoc params_opt
                         return
 
+                    when /str/eql method "textDocument/codeAction".
+                        self.handleCodeAction id_opt @jdoc params_opt
+                        return
+
                     when /str/eql method "textDocument/hover".
                         self.handleHover id_opt @jdoc params_opt
                         return
@@ -791,6 +833,8 @@ public Server = fun R: Region -> Type.
                             self.sessions.setOwnedStdlibRoot sr
                         when extractFrontendOnlyFromJson jdoc init_opts is val fo.
                             self.config.frontend_only <- fo
+                        when extractLintEnableFromJson jdoc init_opts is val le.
+                            self.config.lint_enabled <- le
 
                 when id_opt is val id_ptr.
                     out = local (/mem/ArrayList R U8).empty
@@ -1185,10 +1229,13 @@ public Server = fun R: Region -> Type.
                     has_prev_eff <- true
 
                 prev_fe = self.config.frontend_only
+                prev_lint = self.config.lint_enabled
                 when extractStdlibRootFromJson jdoc settings is val sr.
                     self.sessions.setOwnedStdlibRoot sr
                 when extractFrontendOnlyFromJson jdoc settings is val fo.
                     self.config.frontend_only <- fo
+                when extractLintEnableFromJson jdoc settings is val le.
+                    self.config.lint_enabled <- le
 
                 next_eff_opt = self.sessions.effectiveStdlibRoot @self.config
                 next_eff = local (/mem/ArrayList R U8).empty
@@ -1202,7 +1249,8 @@ public Server = fun R: Region -> Type.
 
                 stdlib_changed = has_prev_eff != has_next_eff or (has_prev_eff and not /str/eql (prev_eff.slice ()) (next_eff.slice ()))
                 fe_changed = prev_fe != self.config.frontend_only
-                when stdlib_changed or fe_changed.
+                lint_changed = prev_lint != self.config.lint_enabled
+                when stdlib_changed or fe_changed or lint_changed.
                     self.sessions.clearAll ()
                     self.reanalyzeAllOpenDocs ()
         handleDidChangeWatchedFiles = fun
@@ -2522,6 +2570,151 @@ public Server = fun R: Region -> Type.
                 out = local (/mem/ArrayList R U8).empty
                 defer out.deinit ()
                 proto/writeInlayHintsJson @out (hints.slice ())
+                sendResponseRaw id (out.slice ())
+
+        handleCodeAction = fun
+            self: ptr $R2 Self
+            id_opt: opt ptr $RIdPtr (rpc/RequestId $RId)
+            jdoc: ptr $RDocPtr (/json/Document $RDoc)
+            params_opt: opt /json/NodeId
+        -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /mem/ReadWrite 'C
+                /fs/FsRead R
+                /fs/FsWrite R
+                /host/Interop
+                /mem/Read RIdPtr
+                /mem/Read RId
+                /mem/Read RDocPtr
+                /mem/Read RDoc
+                /ctrl/Err
+                /io/Out 'Lsp
+            ].
+                id = id_opt orelse return
+                pv = params_opt orelse do
+                    sendResponseRaw id "[]"
+                    return
+                tdr = proto/parseTextDocumentRange jdoc pv orelse do
+                    sendResponseRaw id "[]"
+                    return
+                doc = self.docs.get tdr.uri orelse do
+                    sendResponseRaw id "[]"
+                    return
+                snap = self.sessions.getOrBuildSnapshot @self.config @self.docs doc self.encoding orelse do
+                    sendResponseRaw id "[]"
+                    return
+
+                actions = local (/mem/ArrayList R (proto/CodeAction R)).empty
+                defer deinitCodeActions @actions
+
+                doc_text = doc.textSlice ()
+                las = snap.lint_actions.slice ()
+                li = local USize 0
+                while li < las.len.
+                    la = @las[li]
+                    when rangesOverlap la.range tdr.range.
+                        ;; Primary structured quick-fixes from the lint finding
+                        fxs = la.fixes.slice ()
+                        fxi = local USize 0
+                        while fxi < fxs.len.
+                            ca = local (proto/CodeAction R){
+                                .kind = "quickfix"
+                                .is_preferred = fxi == 0 and fxs[fxi].is_safe
+                            }
+                            unwind defer ca.deinit ()
+                            ca.title.appendSlice (fxs[fxi].title.slice ())
+
+                            ;; Attach matching diagnostic
+                            dcopy = local (proto/Diagnostic R){
+                                .range = la.diag.range
+                                .severity = la.diag.severity
+                                .code = la.diag.code
+                                .code_str = la.diag.code_str
+                                .is_unnecessary = la.diag.is_unnecessary
+                                .source_const = la.diag.source_const
+                            }
+                            unwind defer dcopy.deinit ()
+                            dcopy.message.appendSlice (la.diag.message.slice ())
+                            ca.diagnostics.append dcopy
+
+                            we_ent = local (proto/WorkspaceEditEntry R){}
+                            unwind defer we_ent.deinit ()
+                            we_ent.uri.appendSlice (doc.uriSlice ())
+                            eds = fxs[fxi].edits.slice ()
+                            ei = local USize 0
+                            while ei < eds.len.
+                                te = local (proto/TextEdit R){ .range = eds[ei].range }
+                                unwind defer te.deinit ()
+                                te.new_text.appendSlice (eds[ei].new_text.slice ())
+                                we_ent.edits.append te
+                                ei <- ei + 1
+                            ca.edit.entries.append we_ent
+                            actions.append ca
+                            fxi <- fxi + 1
+
+                        ;; Secondary quick-fix: insert `;; tess-lint: allow(<rule>)` above the finding's line
+                        when la.rule_name.len > 0.
+                            sup_ca = local (proto/CodeAction R){
+                                .kind = "quickfix"
+                                .is_preferred = false
+                            }
+                            unwind defer sup_ca.deinit ()
+                            sup_ca.title.appendSlice "Allow `"
+                            sup_ca.title.appendSlice la.rule_name
+                            sup_ca.title.appendSlice "` with comment directive"
+
+                            dcopy2 = local (proto/Diagnostic R){
+                                .range = la.diag.range
+                                .severity = la.diag.severity
+                                .code = la.diag.code
+                                .code_str = la.diag.code_str
+                                .is_unnecessary = la.diag.is_unnecessary
+                                .source_const = la.diag.source_const
+                            }
+                            unwind defer dcopy2.deinit ()
+                            dcopy2.message.appendSlice (la.diag.message.slice ())
+                            sup_ca.diagnostics.append dcopy2
+
+                            ;; Measure leading spaces on `la.range.start.line` to match indentation
+                            indent_len = local USize 0
+                            cur_line = local U32 0
+                            byte_i = local USize 0
+                            while byte_i < doc_text.len and cur_line < la.range.start.line.
+                                when doc_text[byte_i] == U8 '\n'. cur_line <- cur_line + 1
+                                byte_i <- byte_i + 1
+                            while
+                                byte_i + indent_len < doc_text.len
+                                doc_text[byte_i + indent_len] == U8 ' '
+                            .
+                                indent_len <- indent_len + 1
+
+                            ins_pos = pos/Position{ .line = la.range.start.line, .character = 0 }
+                            sup_te = local (proto/TextEdit R){
+                                .range = pos/Range{ .start = ins_pos, .end = ins_pos }
+                            }
+                            unwind defer sup_te.deinit ()
+                            ii = local USize 0
+                            while ii < indent_len.
+                                sup_te.new_text.append (U8 ' ')
+                                ii <- ii + 1
+                            sup_te.new_text.appendSlice ";; tess-lint: allow("
+                            sup_te.new_text.appendSlice la.rule_name
+                            sup_te.new_text.appendSlice ")\n"
+
+                            sup_ent = local (proto/WorkspaceEditEntry R){}
+                            unwind defer sup_ent.deinit ()
+                            sup_ent.uri.appendSlice (doc.uriSlice ())
+                            sup_ent.edits.append sup_te
+                            sup_ca.edit.entries.append sup_ent
+                            actions.append sup_ca
+                    li <- li + 1
+
+                out = local (/mem/ArrayList R U8).empty
+                defer out.deinit ()
+                proto/writeCodeActionsJson @out (actions.slice ())
                 sendResponseRaw id (out.slice ())
 
 private StdioQueueItem = newtype struct {

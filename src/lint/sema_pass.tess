@@ -1,0 +1,965 @@
+;;; Semantic, effect/region hygiene, and layout-aware performance lint pass.
+
+ids = ~/core/ids
+sp = ~/core/span
+db = ~/core/db
+ast = ~/text/ast
+tm = ~/ir/term
+tir = ~/ir/intern
+irmod = ~/ir/module
+pr = ~/ir/pretty
+sidx = ~/sema/semantic_index
+rules = ~/lint/rules
+synp = ~/lint/syntax_pass
+
+private spanText = fun sf: ptr $Rsf (sp/SourceFile $Rs), span: sp/Span -> str Rs
+    with [/mem/Read Rsf, /mem/Read Rs].
+        cs = sf.contentSlice ()
+        when sp/isSentinelSpan span. return cs[0 ..< 0]
+        sp/sliceSpan cs span
+
+private isUnderscorePrefixed = fun name: str $Rs -> Bool with [/mem/Read Rs].
+    name.len > 0 and name[0] == U8 '_'
+
+private isTypeBool = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        ty.isValid () and ty == pool.builtinTerm .bool_ty
+
+private isTypeNever = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        ty.isValid () and ty == pool.builtinTerm .never
+
+private isTypeModule = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        ty.isValid () and ty == pool.builtinTerm .module_kind
+
+private alignUp = fun n: U64, a: U64 -> U64.
+    when a <= 1. return n
+    (n + a - 1) / a * a
+
+private SimpleLayout = struct {
+    .size: U64 = 0
+    .align: U64 = 1
+}
+
+;;; Read-only closed byte-size estimator for `large_value_param` (never mutates `TermPool`).
+private estimateClosedTypeLayout = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    ptr_bytes: U64
+    ty: ids/TermId
+    depth: U32
+-> opt SimpleLayout with [/mem/Read Rp, /mem/Read Rd].
+    when depth > 12 or not ty.isValid (). return null
+    match pool.getNode ty.
+        .builtin b => match b.
+            .unit | .never => SimpleLayout{ .size = 0, .align = 1 }
+            .bool_ty => SimpleLayout{ .size = 1, .align = 1 }
+            _ => null
+        .newtype_val idx => do
+            nt = pool.getNewtype idx
+            ;; Only estimate concrete non-generic newtypes whose body has no open type args
+            when nt.type_args.len > 0. return null
+            bt = pool.getNewtypeBody nt.id orelse return null
+            if bt.struct_fields.isValid () and bt.struct_fields != pool.term_undef.
+                estimateTableStructLayout pool ptr_bytes bt.struct_fields (depth + 1)
+            else
+                estimateClosedTypeLayout pool ptr_bytes bt.template (depth + 1)
+        _ => match pool.asBuiltinApp ty.
+            val ba => match ba.builtin.
+                .bit_int => do
+                    when ba.args.len != 2. return null
+                    bits = pool.asInt ba.args[1] orelse return null
+                    when bits <= 0 or bits > 256. return null
+                    bytes = (U64 (/instr/castWrap U32 bits) + 7) / 8
+                    al = if bytes <= 1. U64 1 else if bytes <= 2. U64 2 else if bytes <= 4. U64 4 else if bytes <= 8. U64 8 else U64 16
+                    SimpleLayout{ .size = alignUp bytes al, .align = al }
+                .bit_float => do
+                    when ba.args.len != 1. return null
+                    bits = pool.asInt ba.args[0] orelse return null
+                    when bits <= 0 or bits > 128. return null
+                    bytes = (U64 (/instr/castWrap U32 bits) + 7) / 8
+                    al = if bytes <= 2. U64 2 else if bytes <= 4. U64 4 else if bytes <= 8. U64 8 else U64 16
+                    SimpleLayout{ .size = bytes, .align = al }
+                .ptr => do
+                    when ba.args.len != 3. return null
+                    is_fat = match pool.asBuiltinApp ba.args[2].
+                        val pba => pba.builtin == .slice
+                        null => false
+                    SimpleLayout{ .size = if is_fat. ptr_bytes * 2 else ptr_bytes, .align = ptr_bytes }
+                .array | .vec => do
+                    when ba.args.len != 3. return null
+                    cnt_i = pool.asInt ba.args[0] orelse return null
+                    when cnt_i < 0 or cnt_i > 1_000_000. return null
+                    el = estimateClosedTypeLayout pool ptr_bytes ba.args[2] (depth + 1) orelse return null
+                    stride = alignUp el.size el.align
+                    SimpleLayout{ .size = stride * U64 (/instr/castWrap U32 cnt_i), .align = el.align }
+                .struct_ty => do
+                    when ba.args.len < 2. return null
+                    estimateTableStructLayout pool ptr_bytes ba.args[1] (depth + 1)
+                .union_ty => do
+                    when ba.args.len < 2. return null
+                    td = match pool.getNode ba.args[1].
+                        .table x => x
+                        _ => return null
+                    when td.splice_count != 0. return null
+                    vs = pool.getArgs td.vals
+                    max_sz = local U64 0
+                    max_al = local U64 1
+                    i = local USize 0
+                    while i < vs.len.
+                        vl = estimateClosedTypeLayout pool ptr_bytes vs[i] (depth + 1) orelse return null
+                        when vl.size > max_sz. max_sz <- vl.size
+                        when vl.align > max_al. max_al <- vl.align
+                        i <- i + 1
+                    SimpleLayout{ .size = alignUp max_sz max_al, .align = max_al }
+                .enum_ty => SimpleLayout{ .size = 1, .align = 1 }
+                .optional => do
+                    when ba.args.len != 1. return null
+                    el = estimateClosedTypeLayout pool ptr_bytes ba.args[0] (depth + 1) orelse return null
+                    SimpleLayout{ .size = alignUp (el.size + 1) el.align, .align = el.align }
+                _ => null
+            null => null
+
+private estimateTableStructLayout = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    ptr_bytes: U64
+    tbl: ids/TermId
+    depth: U32
+-> opt SimpleLayout with [/mem/Read Rp, /mem/Read Rd].
+    td = match pool.getNode tbl.
+        .table x => x
+        _ => return null
+    when td.splice_count != 0. return null
+    vs = pool.getArgs td.vals
+    off = local U64 0
+    max_al = local U64 1
+    i = local USize 0
+    while i < vs.len.
+        fl = estimateClosedTypeLayout pool ptr_bytes vs[i] (depth + 1) orelse return null
+        when fl.align > max_al. max_al <- fl.align
+        off <- alignUp off fl.align + fl.size
+        i <- i + 1
+    SimpleLayout{ .size = alignUp off max_al, .align = max_al }
+
+private isSizedSliceOrArrayType = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty.isValid (). return false
+        match pool.asBuiltinApp ty.
+            val ba => match ba.builtin.
+                .array => true
+                .place => ba.args.len >= 2 and isSizedSliceOrArrayType pool ba.args[1]
+                .ptr => ba.args.len == 3 and match pool.asBuiltinApp ba.args[2].
+                    val pba => pba.builtin == .slice or pba.builtin == .array
+                    null => false
+                _ => false
+            null => false
+
+private isEmptyEffectRow = fun pool: ptr $Rp (tir/TermPool $Rd), row: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless row.isValid (). return false
+        when row == pool.term_empty_row. return true
+        match pool.getNode row.
+            .row rd => do
+                es = pool.setSlice rd.elements
+                ts = pool.setSlice rd.tails
+                es.len == 0 and ts.len == 0
+            _ => false
+
+private isAstDiverging = fun tree: ptr $Ra (ast/AstTree $Rt), aid: ids/AstId -> Bool
+    with [/mem/Read Ra, /mem/Read Rt].
+        nd = tree.nodeAt aid
+        match nd.kind.
+            .return_expr _ | .unwind_expr _ | .jump_expr _ | .trap | .unreachable_expr => true
+            _ => false
+
+;;; Finds whether `span` is inside a function body that mentions `/comptime/targetOs`,
+;;; `/comptime/targetArch`, `/comptime/noLibc`, or `unreachable`/`trap` (comptime conditional effects).
+private spanHasTargetOrTrap = fun sf: ptr $Rsf (sp/SourceFile $Rs), span: sp/Span -> Bool
+    with [/mem/Read Rsf, /mem/Read Rs].
+        txt = spanText sf span
+        /str/contains txt "/comptime/target"
+            or /str/contains txt "/comptime/noLibc"
+            or /str/contains txt "/comptime/enable"
+            or /str/contains txt "unreachable"
+            or /str/contains txt "trap"
+
+;;; Checks whether a top-level item name is an external import/export in `ir_mod`.
+private isExternalOrExportedItem = fun
+    ir_mod: opt ptr $Rm (irmod/IrModule $Rd)
+    name_id: ids/NameId
+-> Bool with [/mem/Read Rm, /mem/Read Rd].
+    mod = ir_mod orelse return false
+    it = mod.getItem name_id orelse return false
+    it.external_spec != null or it.export_spec != null
+
+;;; Finds a `local ` keyword span inside a binding origin `x = local ...` for safe removal.
+private findLocalKeywordSpan = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    origin: sp/Span
+-> opt sp/Span with [/mem/Read Rsf, /mem/Read Rs].
+    when sp/isSentinelSpan origin. return null
+    raw = spanText sf origin
+    eq_idx = /str/indexOfByte raw (U8 '=') orelse return null
+    i = local eq_idx + 1
+    while i < raw.len and (raw[i] == U8 ' ' or raw[i] == U8 '\t').
+        i <- i + 1
+    unless /str/startsWith raw[i ..< raw.len] "local". return null
+    after = i + 5
+    when after >= raw.len. return null
+    when raw[after] != U8 ' ' and raw[after] != U8 '\t'. return null
+    end_sp = local after
+    while end_sp < raw.len and (raw[end_sp] == U8 ' ' or raw[end_sp] == U8 '\t').
+        end_sp <- end_sp + 1
+    sp/Span{
+        .start = origin.start + /instr/castWrap U32 i
+        .end = origin.start + /instr/castWrap U32 end_sp
+    }
+
+;;; Finds the `:'Label ` prefix span for removing an unused scoped region label.
+private findRegionLabelPrefixSpan = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    origin: sp/Span
+-> opt sp/Span with [/mem/Read Rsf, /mem/Read Rs].
+    when sp/isSentinelSpan origin. return null
+    text = sf.contentSlice ()
+    when USize origin.end > text.len. return null
+    e = local USize origin.end
+    while e < text.len and (text[e] == U8 ' ' or text[e] == U8 '\t').
+        e <- e + 1
+    sp/Span{ .start = origin.start, .end = /instr/castWrap U32 e }
+
+;;; Returns `true` if `origin` looks like a concrete `fun` parameter (not inside a `fun -> T` type or `external` decl).
+private isInsideConcreteFnDef = fun
+    tree: ptr $Ra (ast/AstTree $Rt)
+    param_span: sp/Span
+-> Bool with [/mem/Read Ra, /mem/Read Rt].
+    when sp/isSentinelSpan param_span. return false
+    n = tree.nodes.len ()
+    best_body = local false
+    best_len = local U32 0xFFFFFFFF
+    found = local false
+    i = local USize 0
+    while i < n.
+        nd = tree.nodeAt (ids/AstId.fromUSize i)
+        match nd.kind.
+            .callable cp => when
+                not sp/isSentinelSpan nd.span
+                param_span.start >= nd.span.start
+                param_span.end <= nd.span.end
+            .
+                slen = nd.span.end - nd.span.start
+                when slen <= best_len.
+                    best_len <- slen
+                    best_body <- cp.kind == .function and cp.body != null
+                    found <- true
+            _ => ()
+        i <- i + 1
+    found and best_body
+
+;;; Single-pass reference-count lints (`unused_import`, `unused_binding`, `unused_param`,
+;;; `unnecessary_local`, `unused_region_label`, `large_value_param`).
+private runDefAndRefLints = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    ir_mod: opt ptr $Rm (irmod/IrModule Rd)
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    defs = si.defs.slice ()
+    refs = si.refs.slice ()
+    n = defs.len
+    when n == 0. return
+
+    read_cnt = local (/mem/ArrayList R U32).empty
+    defer read_cnt.deinit ()
+    write_cnt = local (/mem/ArrayList R U32).empty
+    defer write_cnt.deinit ()
+    place_cnt = local (/mem/ArrayList R U32).empty
+    defer place_cnt.deinit ()
+    read_cnt.resizeFill n 0
+    write_cnt.resizeFill n 0
+    place_cnt.resizeFill n 0
+
+    r_sl = read_cnt.slice ()
+    w_sl = write_cnt.slice ()
+    p_sl = place_cnt.slice ()
+
+    ri = local USize 0
+    while ri < refs.len.
+        rf = refs[ri]
+        did = USize rf.def_id
+        when did < n.
+            if rf.is_write.
+                w_sl[did] <- w_sl[did] + 1
+            else
+                r_sl[did] <- r_sl[did] + 1
+            when rf.is_place_use.
+                p_sl[did] <- p_sl[did] + 1
+        ri <- ri + 1
+
+    ;; Pre-create a lightweight `TypeChecker` only if we have runtime params to check for `large_value_param`
+    has_errors = match ir_mod.
+        val m => m.has_errors
+        null => false
+
+    di = local USize 0
+    while di < n.
+        d = defs[di]
+        src = if d.selection_origin.source.isValid (). d.selection_origin.source else d.origin.source
+        when d.is_builtin or src != sid or d.name == tm/invalid_name.
+            di <- di + 1
+            continue
+
+        name = cdb.nameSlice d.name
+        sel_sp = d.selection_origin.span
+        total_refs = r_sl[di] + w_sl[di]
+
+        ;; `unused_region_label`
+        when d.kind == .region_label.
+            when
+                total_refs == 0
+                not d.is_implicitly_used
+                not sp/isSentinelSpan d.origin.span
+            .
+                msg = local (/mem/ArrayList R U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "scoped region label '"
+                msg.appendSlice name
+                msg.appendSlice "' is never used"
+                f = local (rules/LintFinding R).make .unused_region_label d.origin.span (msg.slice ())
+                unwind defer f.deinit ()
+                when findRegionLabelPrefixSpan sf d.origin.span is val del_sp.
+                    fix = local (rules/LintFix R).initTitle "Remove unused region label" true
+                    unwind defer fix.deinit ()
+                    fix.addEdit del_sp ""
+                    f.addFix fix
+                out.append f
+            di <- di + 1
+            continue
+
+        when isUnderscorePrefixed name or sp/isSentinelSpan sel_sp.
+            di <- di + 1
+            continue
+
+        ;; `unused_import`: non-public top-level module alias binding with zero refs
+        is_top_level = sp/isSentinelSpan d.scope_range
+        when is_top_level, d.kind == .module or isTypeModule @cdb.pool d.ty.
+            is_priv_or_default = match d.visibility.
+                val v => v == .private or v == .protected
+                null => true
+            when is_priv_or_default and total_refs == 0 and not has_errors.
+                msg = local (/mem/ArrayList R U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "unused module import '"
+                msg.appendSlice name
+                msg.append (U8 '\'')
+                f = local (rules/LintFinding R).make .unused_import sel_sp (msg.slice ())
+                unwind defer f.deinit ()
+                del_sp = synp/expandFullLineSpan sf d.origin.span
+                fix = local (rules/LintFix R).initTitle "Remove unused import" true
+                unwind defer fix.deinit ()
+                fix.addEdit del_sp ""
+                f.addFix fix
+                out.append f
+            di <- di + 1
+            continue
+
+        ;; `unused_param` + `large_value_param`
+        when d.kind == .parameter.
+            when
+                total_refs == 0
+                not d.is_impl_param
+                d.stage == .runtime
+                not has_errors
+                not /str/eql name "self"
+                isInsideConcreteFnDef tree sel_sp
+            .
+                msg = local (/mem/ArrayList R U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "unused parameter '"
+                msg.appendSlice name
+                msg.appendSlice "' (prefix with `_` to silence)"
+                f = local (rules/LintFinding R).make .unused_param sel_sp (msg.slice ())
+                unwind defer f.deinit ()
+                fix = local (rules/LintFix R).initTitle "Prefix parameter with `_`" true
+                unwind defer fix.deinit ()
+                fix.addEdit sp/Span{ .start = sel_sp.start, .end = sel_sp.start } "_"
+                f.addFix fix
+                out.append f
+
+            ;; `large_value_param`: concrete runtime by-value parameter > 64 bytes
+            when
+                d.stage == .runtime
+                not d.is_impl_param
+                d.ty.isValid ()
+                not has_errors
+                isInsideConcreteFnDef tree sel_sp
+            .
+                ;; Skip `ptr`, `Place`, `Type`, comptime, and polymorphic/variable types
+                is_ptr_or_place = match cdb.pool.asBuiltinApp d.ty.
+                    val ba => ba.builtin == .ptr or ba.builtin == .place
+                    null => false
+                unless is_ptr_or_place.
+                    ptr_bytes = U64 cdb.target.layout.ptr_bits / 8
+                    when estimateClosedTypeLayout @cdb.pool ptr_bytes d.ty 0 is val lv.
+                        when lv.size > 64.
+                            msg = local (/mem/ArrayList R U8).empty
+                            defer msg.deinit ()
+                            msg.appendSlice "parameter '"
+                            msg.appendSlice name
+                            msg.appendSlice "' is passed by value ("
+                            nbuf = local [U8 0] ** 24
+                            ns = /str/formatUInt (@nbuf)[0 ..< 24] lv.size catch unreachable
+                            msg.appendSlice ns
+                            msg.appendSlice " bytes); consider passing `ptr $R ...`"
+                            f = (rules/LintFinding R).make .large_value_param d.origin.span (msg.slice ())
+                            out.append f
+            di <- di + 1
+            continue
+
+        ;; `unused_binding`: local variables or private module items (excluding `main`, `test`, `external`)
+        is_private_item = is_top_level and match d.visibility.
+            val v => v == .private
+            null => false
+        is_local_var = not is_top_level and (d.kind == .variable or d.kind == .function or d.kind == .type_def)
+        when
+            (is_local_var or is_private_item)
+            total_refs == 0
+            not has_errors
+            not /str/eql name "main"
+            not isExternalOrExportedItem ir_mod d.name
+        .
+            msg = local (/mem/ArrayList R U8).empty
+            defer msg.deinit ()
+            if is_private_item.
+                msg.appendSlice "unused private declaration '"
+            else
+                msg.appendSlice "unused binding '"
+            msg.appendSlice name
+            msg.append (U8 '\'')
+            f = local (rules/LintFinding R).make .unused_binding sel_sp (msg.slice ())
+            unwind defer f.deinit ()
+            unless is_private_item.
+                fix = local (rules/LintFix R).initTitle "Prefix binding with `_`" true
+                unwind defer fix.deinit ()
+                fix.addEdit sp/Span{ .start = sel_sp.start, .end = sel_sp.start } "_"
+                f.addFix fix
+            out.append f
+
+        ;; `unnecessary_local`: `local` storage binding never mutated, address-taken, or place-aliased
+        when
+            is_local_var
+            d.mutability == .local_mut
+            r_sl[di] > 0
+            w_sl[di] == 0
+            p_sl[di] == 0
+            not has_errors
+        .
+            when findLocalKeywordSpan sf d.origin.span is val lkw_sp.
+                msg = local (/mem/ArrayList R U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "mutable `local` binding '"
+                msg.appendSlice name
+                msg.appendSlice "' is never mutated or addressed; use an immutable binding"
+                f = local (rules/LintFinding R).make .unnecessary_local lkw_sp (msg.slice ())
+                unwind defer f.deinit ()
+                fix = local (rules/LintFix R).initTitle "Remove unnecessary `local`" true
+                unwind defer fix.deinit ()
+                fix.addEdit lkw_sp ""
+                f.addFix fix
+                out.append f
+
+        di <- di + 1
+
+;;; Returns `true` if `elem` is a memory effect (`/mem/Read R` or `/mem/Write R`) matching `iface_term`.
+private matchMemEffect = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    elem: ids/TermId
+    iface_term: ids/TermId
+-> opt ids/TermId with [/mem/Read Rp, /mem/Read Rd].
+    match pool.getNode elem.
+        .app ap => do
+            when ap.callee == iface_term and ap.args.len == 1.
+                return (pool.getArgs ap.args)[0]
+            null
+        _ => null
+
+;;; Checks whether `elem` is a compiler attribute (`Attr`) or interface constraint (not a runtime effect).
+private isNonRuntimeRowItem = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    elem: ids/TermId
+-> Bool with [/mem/Read Rp, /mem/Read Rd].
+    when pool.asBuiltinApp elem is val ba, ba.builtin == .attr. return true
+    match pool.getNode elem.
+        .app ap => match pool.getNode ap.callee.
+            .iface iidx => (pool.getIface iidx).kind == .constraint
+            _ => true
+        .iface iidx => (pool.getIface iidx).kind == .constraint
+        .variable _ => true
+        _ => true
+
+;;; Checks whether `needle` appears in `haystack_set`.
+private setContainsTerm = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    set_tid: ids/TermId
+    needle: ids/TermId
+-> Bool with [/mem/Read Rp, /mem/Read Rd].
+    es = pool.setSlice set_tid
+    i = local USize 0
+    while i < es.len.
+        when es[i] == needle. return true
+        i <- i + 1
+    false
+
+;;; Checks declared vs inferred function effect rows (`broad_read_write`, `unused_effect`).
+private runEffectHygieneLints = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    has_errors: Bool
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Rsi
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when has_errors or not cdb.has_prelude. return
+    pool = @cdb.pool
+    read_if = cdb.prelude.read_iface
+    write_if = cdb.prelude.write_iface
+
+    fns = si.fn_effects.slice ()
+    reported_broad_regions = local (/mem/ArrayList R ids/TermId).empty
+    defer reported_broad_regions.deinit ()
+    fi = local USize 0
+    while fi < fns.len.
+        fe = fns[fi]
+        wtxt = spanText sf fe.with_span
+        skip_fn = fe.is_impl_method
+            or not fe.declared_row.isValid ()
+            or not fe.inferred_row.isValid ()
+            or sp/isSentinelSpan fe.with_span
+            or wtxt.len == 0
+            or wtxt[0] != U8 '['
+            or spanHasTargetOrTrap sf fe.fn_span
+        when skip_fn.
+            fi <- fi + 1
+            continue
+
+        decl_rd = match pool.getNode fe.declared_row.
+            .row r => r
+            _ => do
+                fi <- fi + 1
+                continue
+        inf_rd = match pool.getNode fe.inferred_row.
+            .row r => r
+            _ => do
+                fi <- fi + 1
+                continue
+
+        ;; Skip functions with open row tails (`...Rest`) in either declared or inferred rows
+        when (pool.setSlice decl_rd.tails).len > 0 or (pool.setSlice inf_rd.tails).len > 0.
+            fi <- fi + 1
+            continue
+
+        decl_elems = pool.setSlice decl_rd.elements
+        reported_broad_regions.clear ()
+        has_rw_text = /str/contains wtxt "/mem/ReadWrite"
+
+        ei = local USize 0
+        while ei < decl_elems.len.
+            elem = decl_elems[ei]
+            when isNonRuntimeRowItem pool elem.
+                ei <- ei + 1
+                continue
+
+            unless setContainsTerm pool inf_rd.elements elem.
+                ;; Distinguish `broad_read_write` (Write R unused while Read R is used) from `unused_effect`
+                if matchMemEffect pool elem write_if is val w_reg.
+                    read_used = local false
+                    inf_es = pool.setSlice inf_rd.elements
+                    ii = local USize 0
+                    while ii < inf_es.len.
+                        when matchMemEffect pool inf_es[ii] read_if is val r_reg, r_reg == w_reg.
+                            read_used <- true
+                            break
+                        ii <- ii + 1
+                    if read_used.
+                        ;; Avoid duplicating per region
+                        seen = local false
+                        rbs = reported_broad_regions.slice ()
+                        ri = local USize 0
+                        while ri < rbs.len.
+                            when rbs[ri] == w_reg.
+                                seen <- true
+                                break
+                            ri <- ri + 1
+                        unless seen.
+                            reported_broad_regions.append w_reg
+                            f = local (rules/LintFinding R).make .broad_read_write fe.with_span "function declares write access on a region that its body only reads; narrow to `/mem/Read`"
+                            unwind defer f.deinit ()
+                            ;; Offer safe auto-fix if `/mem/ReadWrite` appears literally once in `with_span`
+                            when /str/indexOf wtxt "/mem/ReadWrite" is val rw_idx.
+                                ;; Verify it's the sole `/mem/ReadWrite` occurrence so the fix is unambiguous
+                                tail_after = wtxt[(rw_idx + 14) ..< wtxt.len]
+                                when /str/indexOf tail_after "/mem/ReadWrite" == null.
+                                    rw_sp = sp/Span{
+                                        .start = fe.with_span.start + /instr/castWrap U32 rw_idx
+                                        .end = fe.with_span.start + /instr/castWrap U32 (rw_idx + 14)
+                                    }
+                                    fix = local (rules/LintFix R).initTitle "Narrow `/mem/ReadWrite` to `/mem/Read`" true
+                                    unwind defer fix.deinit ()
+                                    fix.addEdit rw_sp "/mem/Read"
+                                    f.addFix fix
+                            out.append f
+                    else
+                        eff_s = local (/mem/ArrayList R U8).empty
+                        defer eff_s.deinit ()
+                        pr/formatTerm pool @cdb.interner elem pr/default_config @eff_s
+                        msg = local (/mem/ArrayList R U8).empty
+                        defer msg.deinit ()
+                        msg.appendSlice "declared effect `"
+                        msg.appendSlice (eff_s.slice ())
+                        msg.appendSlice "` is never performed by function body"
+                        f = (rules/LintFinding R).make .unused_effect fe.with_span (msg.slice ())
+                        out.append f
+                else if matchMemEffect pool elem read_if is val r_reg, has_rw_text.
+                    ;; Idiomatic write-only functions often declare `/mem/ReadWrite R`; skip `unused_effect` on `Read R` when `Write R` is performed
+                    write_used = local false
+                    inf_es = pool.setSlice inf_rd.elements
+                    ii = local USize 0
+                    while ii < inf_es.len.
+                        when matchMemEffect pool inf_es[ii] write_if is val w_reg2, w_reg2 == r_reg.
+                            write_used <- true
+                            break
+                        ii <- ii + 1
+                    unless write_used.
+                        eff_s = local (/mem/ArrayList R U8).empty
+                        defer eff_s.deinit ()
+                        pr/formatTerm pool @cdb.interner elem pr/default_config @eff_s
+                        msg = local (/mem/ArrayList R U8).empty
+                        defer msg.deinit ()
+                        msg.appendSlice "declared effect `"
+                        msg.appendSlice (eff_s.slice ())
+                        msg.appendSlice "` is never performed by function body"
+                        f = (rules/LintFinding R).make .unused_effect fe.with_span (msg.slice ())
+                        out.append f
+                else
+                    eff_s = local (/mem/ArrayList R U8).empty
+                    defer eff_s.deinit ()
+                    pr/formatTerm pool @cdb.interner elem pr/default_config @eff_s
+                    msg = local (/mem/ArrayList R U8).empty
+                    defer msg.deinit ()
+                    msg.appendSlice "declared effect `"
+                    msg.appendSlice (eff_s.slice ())
+                    msg.appendSlice "` is never performed by function body"
+                    f = (rules/LintFinding R).make .unused_effect fe.with_span (msg.slice ())
+                    out.append f
+            ei <- ei + 1
+        fi <- fi + 1
+
+;;; Checks whether `aid` is the integer literal `0`.
+private isZeroIntAst = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    tree: ptr $Ra (ast/AstTree $Rt)
+    aid: ids/AstId
+-> Bool with [/mem/Read Rsf, /mem/Read Rs, /mem/Read Ra, /mem/Read Rt].
+    nd = tree.nodeAt aid
+    nd.kind is .integer and /str/eql (spanText sf nd.span) "0"
+
+;;; Walks AST using `SemanticIndex.exprs` for type-aware semantic lints:
+;;; `bool_comparison`, `unreachable_code`, `redundant_unsafe_erase`, `redundant_slice_range`, `redundant_numeric_cast`.
+private walkSemaAst = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    aid: ids/AstId
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    pool = @cdb.pool
+    nd = tree.nodeAt aid
+
+    match nd.kind.
+        ;; `unreachable_code`: block statements after an unconditional diverging statement
+        .block r => do
+            cs = tree.childSlice r
+            i = local USize 0
+            while i < cs.len.
+                stmt_aid = cs[i]
+                walkSemaAst R cdb sid sf tree si stmt_aid out
+                when i + 1 < cs.len.
+                    stmt_nd = tree.nodeAt stmt_aid
+                    is_div = local isAstDiverging tree stmt_aid
+                    unless is_div or sp/isSentinelSpan stmt_nd.span.
+                        when si.findExprExact sid stmt_nd.span is val et, isTypeNever pool et.ty.
+                            is_div <- true
+                    when is_div.
+                        next_nd = tree.nodeAt cs[i + 1]
+                        last_nd = tree.nodeAt cs[cs.len - 1]
+                        unr_sp = sp/mergeSpan next_nd.span last_nd.span
+                        f = (rules/LintFinding R).make .unreachable_code unr_sp "unreachable statement(s) after diverging expression"
+                        out.append f
+                        break
+                i <- i + 1
+            return
+
+        ;; `bool_comparison`: `x == true` / `x == false` / `x != true` / `x != false` where `x : Bool`
+        .binary_op bp => do
+            when bp.op == .eq or bp.op == .ne.
+                lnd = tree.nodeAt bp.lhs
+                rnd = tree.nodeAt bp.rhs
+                lhs_is_bool_lit = lnd.kind is .bool_true or lnd.kind is .bool_false
+                rhs_is_bool_lit = rnd.kind is .bool_true or rnd.kind is .bool_false
+                when lhs_is_bool_lit != rhs_is_bool_lit.
+                    expr_aid = if rhs_is_bool_lit. bp.lhs else bp.rhs
+                    lit_is_true = if rhs_is_bool_lit. rnd.kind is .bool_true else lnd.kind is .bool_true
+                    expr_nd = tree.nodeAt expr_aid
+                    when si.findExprExact sid expr_nd.span is val et, isTypeBool pool et.ty.
+                        want_neg = (bp.op == .eq and not lit_is_true) or (bp.op == .ne and lit_is_true)
+                        expr_src = spanText sf expr_nd.span
+                        repl = local (/mem/ArrayList R U8).empty
+                        defer repl.deinit ()
+                        when want_neg. repl.appendSlice "not "
+                        repl.appendSlice expr_src
+                        f = local (rules/LintFinding R).make .bool_comparison nd.span "redundant comparison with boolean literal"
+                        unwind defer f.deinit ()
+                        fix = local (rules/LintFix R).initTitle "Simplify boolean comparison" true
+                        unwind defer fix.deinit ()
+                        fix.addEdit nd.span (repl.slice ())
+                        f.addFix fix
+                        out.append f
+            walkSemaAst R cdb sid sf tree si bp.lhs out
+            walkSemaAst R cdb sid sf tree si bp.rhs out
+            return
+
+        ;; `redundant_slice_range`: `xs[0 ..< xs.len]` -> `xs[..]` (for sized arrays/slices, never buffers)
+        .sub_select pp => do
+            idx_nd = tree.nodeAt pp.rhs
+            when idx_nd.kind is .binary_op bp, bp.op == .exclusive, isZeroIntAst sf tree bp.lhs.
+                hi_nd = tree.nodeAt bp.rhs
+                when hi_nd.kind is .member_select ms.
+                    len_nd = tree.nodeAt ms.rhs
+                    when
+                        len_nd.kind is .name
+                        /str/eql (spanText sf len_nd.span) "len"
+                        synp/astStructurallyEqual sf tree pp.lhs ms.lhs 0
+                    .
+                        base_nd = tree.nodeAt pp.lhs
+                        when
+                            si.findExprExact sid base_nd.span is val et
+                            isSizedSliceOrArrayType pool et.ty
+                        .
+                            f = local (rules/LintFinding R).make .redundant_slice_range nd.span "full-range slice `xs[0 ..< xs.len]` can be written as `xs[..]`"
+                            unwind defer f.deinit ()
+                            fix = local (rules/LintFix R).initTitle "Replace with `[..]`" true
+                            unwind defer fix.deinit ()
+                            fix.addEdit idx_nd.span ".."
+                            f.addFix fix
+                            out.append f
+            walkSemaAst R cdb sid sf tree si pp.lhs out
+            walkSemaAst R cdb sid sf tree si pp.rhs out
+            return
+
+        ;; `redundant_unsafe_erase` and `redundant_numeric_cast`
+        .app r => do
+            cs = tree.childSlice r
+            when cs.len == 2 and synp/isRootPath2 sf tree cs[0] "unsafe" "eraseAction".
+                arg_nd = tree.nodeAt cs[1]
+                when si.findExprExact sid arg_nd.span is val et, isEmptyEffectRow pool et.effects.
+                    f = local (rules/LintFinding R).make .redundant_unsafe_erase nd.span "`/unsafe/eraseAction` applied to a pure expression with no effects"
+                    unwind defer f.deinit ()
+                    arg_src = spanText sf arg_nd.span
+                    fix = local (rules/LintFix R).initTitle "Remove redundant `/unsafe/eraseAction`" true
+                    unwind defer fix.deinit ()
+                    fix.addEdit nd.span arg_src
+                    f.addFix fix
+                    out.append f
+
+            is_cast_call = cs.len == 3 and (
+                synp/isRootPath2 sf tree cs[0] "instr" "castWrap"
+                    or synp/isRootPath2 sf tree cs[0] "instr" "castSat"
+                    or synp/isRootPath2 sf tree cs[0] "refl" "convert"
+            )
+            when is_cast_call.
+                val_nd = tree.nodeAt cs[2]
+                when
+                    si.findExprExact sid nd.span is val outer_et
+                    si.findExprExact sid val_nd.span is val inner_et
+                    outer_et.ty.isValid ()
+                    outer_et.ty == inner_et.ty
+                .
+                    ;; Only flag fixed-width `bit_int` / `bit_float` exact identity casts
+                    is_num = match pool.asBuiltinApp outer_et.ty.
+                        val ba => ba.builtin == .bit_int or ba.builtin == .bit_float
+                        null => false
+                    when is_num.
+                        f = local (rules/LintFinding R).make .redundant_numeric_cast nd.span "cast targets the exact numeric type the expression already has"
+                        unwind defer f.deinit ()
+                        val_src = spanText sf val_nd.span
+                        fix = local (rules/LintFix R).initTitle "Remove redundant cast" true
+                        unwind defer fix.deinit ()
+                        fix.addEdit nd.span val_src
+                        f.addFix fix
+                        out.append f
+
+            ci = local USize 0
+            while ci < cs.len.
+                walkSemaAst R cdb sid sf tree si cs[ci] out
+                ci <- ci + 1
+            return
+
+        .if_expr ip => do
+            walkSemaAst R cdb sid sf tree si ip.cond out
+            walkSemaAst R cdb sid sf tree si ip.then_body out
+            walkSemaAst R cdb sid sf tree si ip.else_body out
+            return
+
+        .guard_expr gp => do
+            walkSemaAst R cdb sid sf tree si gp.cond out
+            walkSemaAst R cdb sid sf tree si gp.body out
+            return
+
+        .while_expr wp => do
+            walkSemaAst R cdb sid sf tree si wp.cond out
+            walkSemaAst R cdb sid sf tree si wp.body out
+            when wp.else_body is val eb. walkSemaAst R cdb sid sf tree si eb out
+            return
+
+        .loop_expr lp => do
+            walkSemaAst R cdb sid sf tree si lp.body out
+            when lp.until_cond is val uc. walkSemaAst R cdb sid sf tree si uc out
+            when lp.else_body is val eb. walkSemaAst R cdb sid sf tree si eb out
+            return
+
+        .match_expr mp => do
+            walkSemaAst R cdb sid sf tree si mp.scrutinee out
+            walkSemaAst R cdb sid sf tree si mp.body out
+            return
+
+        .where_expr wp => do
+            walkSemaAst R cdb sid sf tree si wp.body out
+            arms = tree.childSlice wp.arms
+            ai = local USize 0
+            while ai < arms.len.
+                walkSemaAst R cdb sid sf tree si arms[ai] out
+                ai <- ai + 1
+            return
+
+        .defer_expr df => do
+            when df.filter is val flt. walkSemaAst R cdb sid sf tree si flt out
+            walkSemaAst R cdb sid sf tree si df.body out
+            return
+
+        .label_expr lp => do
+            when lp.body is val b. walkSemaAst R cdb sid sf tree si b out
+            return
+
+        .jump_expr jp => do
+            cs = tree.childSlice jp.args
+            i = local USize 0
+            while i < cs.len.
+                walkSemaAst R cdb sid sf tree si cs[i] out
+                i <- i + 1
+            return
+
+        .callable cp => do
+            when cp.body is val b. walkSemaAst R cdb sid sf tree si b out
+            return
+
+        .iface_like il => do
+            walkSemaAst R cdb sid sf tree si il.body out
+            return
+
+        .newtype_expr nt => do
+            when nt.with_decls is val wd. walkSemaAst R cdb sid sf tree si wd out
+            return
+
+        .shader_expr sh => do
+            when sh.body.isValid (). walkSemaAst R cdb sid sf tree si sh.body out
+            return
+
+        .symbol x | .enumerant x | .infer x | .erase x | .use_expr x | .public_vis x | .private_vis x | .protected_vis x | .test_vis x | .local_expr x | .shared_expr x | .impl_expr x | .val_expr x | .unwrap_expr x | .deref_expr x | .addr_expr x | .select_expr x | .splat_prefix x | .splat_postfix x =>
+            walkSemaAst R cdb sid sf tree si x out
+
+        .unary_op up => walkSemaAst R cdb sid sf tree si up.operand out
+
+        .decl pp | .def pp | .assign pp | .arm pp | .pat_or pp | .type_inter pp | .is_expr pp | .in_expr pp | .catch_expr pp | .orelse_expr pp | .path_select pp | .member_select pp => do
+            walkSemaAst R cdb sid sf tree si pp.lhs out
+            walkSemaAst R cdb sid sf tree si pp.rhs out
+
+        .het_list r | .hom_list r | .table r | .external r | .return_expr r | .unwind_expr r => do
+            cs = tree.childSlice r
+            i = local USize 0
+            while i < cs.len.
+                walkSemaAst R cdb sid sf tree si cs[i] out
+                i <- i + 1
+
+        _ => ()
+
+;;; Runs the complete semantic, effect/region hygiene, and performance lint pass.
+public runSemaPass = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    ir_mod: opt ptr $Rm (irmod/IrModule Rd)
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    has_errors = match ir_mod.
+        val m => m.has_errors
+        null => false
+
+    runDefAndRefLints R cdb sid sf tree si ir_mod out
+    runEffectHygieneLints R cdb sf si has_errors out
+
+    rc = tree.rootCount ()
+    ri = local USize 0
+    while ri < rc.
+        walkSemaAst R cdb sid sf tree si (tree.rootAt ri) out
+        ri <- ri + 1
