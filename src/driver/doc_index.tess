@@ -1,0 +1,849 @@
+;;; Bridge converting elaborated Core IR signatures (`TermPool`) into canonical `doc-index.json` ASTs.
+
+ids = ~/core/ids
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+pr = ~/ir/pretty
+pre = ~/sema/prelude
+sch = ~/search/schema
+
+private max_conv_vars : USize = 64
+
+private BinderEntry = struct {
+    .scope: iop/VarScope = .index
+    .level: U32 = 0
+    .slot: U32 = 0
+    .var_id: U16 = 0
+    .kind: sch/VarKind = .ty
+    .name: sch/StrSpan = sch/StrSpan{}
+}
+
+;;; Tracks De Bruijn binder -> canonical 0-based `var_id` mapping while converting one signature.
+private BinderCtx = fun R: Region -> Type.
+    newtype struct {
+        .binders: /mem/ArrayList R BinderEntry = (/mem/ArrayList R BinderEntry).empty
+        .pi_depth: U32 = 0
+        .self_node: sch/NodeId = sch/NodeId.invalid
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.binders.deinit ()
+
+        lookup = fun self: ptr $R2 Self, scope: iop/VarScope, abs_level: U32, slot: U32 -> opt BinderEntry
+            with [/mem/Read R2, /mem/Read R].
+                bs = self.binders.slice ()
+                i = local USize 0
+                while i < bs.len.
+                    b = bs[i]
+                    when b.scope == scope and b.level == abs_level and b.slot == slot.
+                        return b
+                    i <- i + 1
+                null
+
+        intern = fun
+            self: ptr $R2 Self
+            scope: iop/VarScope
+            abs_level: U32
+            slot: U32
+            kind: sch/VarKind
+            name: sch/StrSpan
+        -> BinderEntry with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            when self.lookup scope abs_level slot is val ex. return ex
+            vid = /instr/castWrap U16 (self.binders.len ())
+            ent = BinderEntry{
+                .scope = scope
+                .level = abs_level
+                .slot = slot
+                .var_id = vid
+                .kind = kind
+                .name = name
+            }
+            when self.binders.len () < max_conv_vars.
+                self.binders.append ent
+            ent
+
+private classifyVarKind = fun pool: ptr $Rp (tir/TermPool $Rd), ty_term: ids/TermId -> sch/VarKind
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty_term.isValid (). return .any
+        match pool.getNode ty_term.
+            .builtin b => match b.
+                .region => .region
+                .row => .row
+                .ty => .ty
+                _ => .any
+            _ => do
+                when pool.asBuiltinApp ty_term is val ba.
+                    when ba.builtin == .bit_int or ba.builtin == .range_int. return .nat
+                .any
+
+private isComptimeParamType = fun pool: ptr $Rp (tir/TermPool $Rd), ty_term: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        unless ty_term.isValid (). return false
+        match pool.getNode ty_term.
+            .builtin b => match b.
+                .ty | .region | .row | .attr | .effect_kind | .interface_kind | .constraint | .instance_kind | .handler | .module_kind | .table => true
+                _ => false
+            _ => do
+                when pool.asBuiltinApp ty_term is val ba.
+                    when ba.builtin == .pack or ba.builtin == .place. return true
+                false
+
+private lookupDebugName = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    debug_names: opt ids/TermId
+    slot: U32
+-> opt str Rd with [/mem/Read Rp, /mem/Read Ri, /mem/Read Rd].
+    dmap = debug_names orelse return null
+    when not dmap.isValid () or dmap == pool.term_empty_map. return null
+    when pool.getNode dmap is .map rng.
+        kvs = pool.getKvs rng
+        i = local USize 0
+        while i < kvs.len.
+            when pool.getNode kvs[i].key is .variable kv, kv.slot == slot.
+                when pool.asIdent kvs[i].val is val nm.
+                    return interner.get nm
+            i <- i + 1
+    null
+
+private hasDefaultForSlot = fun
+    pool: ptr $Rp (tir/TermPool $Rd)
+    defaults: opt ids/TermId
+    slot: U32
+-> Bool with [/mem/Read Rp, /mem/Read Rd].
+    dmap = defaults orelse return false
+    when not dmap.isValid () or dmap == pool.term_empty_map. return false
+    when pool.getNode dmap is .map rng.
+        kvs = pool.getKvs rng
+        i = local USize 0
+        while i < kvs.len.
+            when pool.asInt kvs[i].key is val iv, iv == I256 slot.
+                return true
+            when pool.getNode kvs[i].key is .variable kv, kv.slot == slot.
+                return true
+            i <- i + 1
+    false
+
+private builtinKindName = fun b: iop/Builtin -> opt str 'Constant.
+    match b.
+        .ty => "Type"
+        .region => "Region"
+        .constraint => "Constraint"
+        .interface_kind => "Interface"
+        .instance_kind => "Instance"
+        .effect_kind => "Effect"
+        .handler => "Handler"
+        .attr => "Attr"
+        .row => "Row"
+        .table => "Table"
+        .module_kind => "Module"
+        .alignment => "Alignment"
+        .layout => "Layout"
+        .source => "Source"
+        .diagnostic => "Diagnostic"
+        .any => "Any"
+        .pack => "Pack"
+        .symbol => "Symbol"
+        .enumerant => "Enumerant"
+        _ => null
+
+;;; Normalize an origin module path (which may be a file path or `/mod` path) and short name
+;;; into a clean canonical qualified path when possible.
+private buildCanonicalPath = fun
+    R: Region
+    arena: ptr $Ra (sch/TypeArena R)
+    mod_path: str $Rm
+    short_name: str $Rn
+-> sch/StrSpan with [
+    /mem/ReadWrite Ra
+    /mem/Read Rm
+    /mem/Read Rn
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when short_name.len == 0. return sch/StrSpan{}
+    ;; Prefer explicit canonical Base effect/interface path if known
+    when mod_path.len == 0 or not /str/startsWith mod_path "/".
+        when sch/canonicalShortEffectPath short_name is val cp.
+            return arena.internStr cp
+        return sch/StrSpan{}
+    buf = local (/mem/ArrayList R U8).empty
+    defer buf.deinit ()
+    buf.appendSlice mod_path
+    when buf.len () > 0 and buf[buf.len () - 1] != '/'.
+        buf.append (U8 '/')
+    buf.appendSlice short_name
+    arena.internStr (buf.slice ())
+
+private resolveIfaceNames = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    name_map: opt ptr $Rn (pr/NameMap $Rm)
+    arena: ptr $Ra (sch/TypeArena R)
+    iface_term: ids/TermId
+    ifc: tm/IfaceData
+-> struct { .name: sch/StrSpan, .full_path: sch/StrSpan, .is_constraint: Bool } with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    is_cst = ifc.kind != .effect_kind
+    ;; Check `NameMap` first (captures canonical Prelude paths like `/mem/Read`, `/ctrl/Unwind`)
+    when name_map is val nm.
+        when nm.getLit iface_term is val lit.
+            sn = sch/shortNameOfPath lit
+            fp = if /str/startsWith lit "/". arena.internStr lit else buildCanonicalPath R arena "" sn
+            return { .name = arena.internStr sn, .full_path = fp, .is_constraint = is_cst }
+        when nm.get iface_term is val nid.
+            s = interner.get nid
+            sn = sch/shortNameOfPath s
+            fp = if /str/startsWith s "/". arena.internStr s else buildCanonicalPath R arena "" sn
+            return { .name = arena.internStr sn, .full_path = fp, .is_constraint = is_cst }
+
+    raw_nm = if ifc.name != tm/invalid_name. interner.get ifc.name else /mem/emptySlice Rd U8
+    sn = sch/shortNameOfPath raw_nm
+    mod_s = match pool.getIfaceOrigin ifc.id.
+        val orig => if orig.mod_path != tm/invalid_name. interner.get orig.mod_path else /mem/emptySlice Rd U8
+        null => /mem/emptySlice Rd U8
+    fp = buildCanonicalPath R arena mod_s sn
+    { .name = arena.internStr sn, .full_path = fp, .is_constraint = is_cst }
+
+private resolveNewtypeNames = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    name_map: opt ptr $Rn (pr/NameMap $Rm)
+    arena: ptr $Ra (sch/TypeArena R)
+    nt_term: ids/TermId
+    nt: tm/NewtypeData
+-> struct { .name: sch/StrSpan, .full_path: sch/StrSpan } with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when name_map is val nm.
+        when nm.getLit nt_term is val lit.
+            sn = sch/shortNameOfPath lit
+            fp = if /str/startsWith lit "/". arena.internStr lit else sch/StrSpan{}
+            return { .name = arena.internStr sn, .full_path = fp }
+        when nm.get nt_term is val nid.
+            s = interner.get nid
+            sn = sch/shortNameOfPath s
+            fp = if /str/startsWith s "/". arena.internStr s else sch/StrSpan{}
+            return { .name = arena.internStr sn, .full_path = fp }
+
+    raw_nm = if nt.name != tm/invalid_name. interner.get nt.name else /mem/emptySlice Rd U8
+    sn = sch/shortNameOfPath raw_nm
+    mod_s = match pool.getNewtypeOrigin nt.id.
+        val orig => if orig.mod_path != tm/invalid_name. interner.get orig.mod_path else /mem/emptySlice Rd U8
+        null => /mem/emptySlice Rd U8
+    fp = buildCanonicalPath R arena mod_s sn
+    { .name = arena.internStr sn, .full_path = fp }
+
+private collectRowEffects = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    name_map: opt ptr $Rn (pr/NameMap $Rm)
+    arena: ptr $Ra (sch/TypeArena R)
+    bctx: ptr $Rb (BinderCtx R)
+    row_term: ids/TermId
+    out_effs: ptr $Ro (/mem/ArrayList R sch/EffectInfo)
+    has_tail: ptr $Rt Bool
+    tail_var: ptr $Rtv U16
+    depth: U32
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rtv
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when not row_term.isValid () or depth > 16. return
+    match pool.getNode row_term.
+        .row rd => do
+            when pool.getNode rd.elements is .set rng.
+                els = pool.getArgs rng
+                i = local USize 0
+                while i < els.len.
+                    addSingleEffectTerm R pool interner name_map arena bctx els[i] out_effs has_tail tail_var (depth + 1)
+                    i <- i + 1
+            when pool.getNode rd.tails is .set trng.
+                ts = pool.getArgs trng
+                ti = local USize 0
+                while ti < ts.len.
+                    has_tail.* <- true
+                    ;; Record row tail variable ID if bound
+                    when pool.getNode ts[ti] is .variable v.
+                        abs_lvl = if
+                            v.scope == .index
+                            bctx.pi_depth > v.level
+                        .
+                            bctx.pi_depth - 1 - v.level else v.level
+                        when bctx.lookup v.scope abs_lvl v.slot is val be.
+                            tail_var.* <- be.var_id
+                    ti <- ti + 1
+        .set rng => do
+            els = pool.getArgs rng
+            i = local USize 0
+            while i < els.len.
+                addSingleEffectTerm R pool interner name_map arena bctx els[i] out_effs has_tail tail_var (depth + 1)
+                i <- i + 1
+        .variable v => do
+            has_tail.* <- true
+            abs_lvl = if
+                v.scope == .index
+                bctx.pi_depth > v.level
+            .
+                bctx.pi_depth - 1 - v.level else v.level
+            when bctx.lookup v.scope abs_lvl v.slot is val be.
+                tail_var.* <- be.var_id
+        _ => ()
+
+private addSingleEffectTerm = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    name_map: opt ptr $Rn (pr/NameMap $Rm)
+    arena: ptr $Ra (sch/TypeArena R)
+    bctx: ptr $Rb (BinderCtx R)
+    eff_term: ids/TermId
+    out_effs: ptr $Ro (/mem/ArrayList R sch/EffectInfo)
+    has_tail: ptr $Rt Bool
+    tail_var: ptr $Rtv U16
+    depth: U32
+-> () with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rtv
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when not eff_term.isValid () or depth > 16. return
+    ;; Skip compile-time `/attr/...` tags inside rows (not runtime/capability effects)
+    when pool.asBuiltinApp eff_term is val ba, ba.builtin == .attr.
+        return
+    match pool.getNode eff_term.
+        .row _ => collectRowEffects R pool interner name_map arena bctx eff_term out_effs has_tail tail_var (depth + 1)
+        .iface idx => do
+            ifc = pool.getIface idx
+            rn = resolveIfaceNames R pool interner name_map arena eff_term ifc
+            out_effs.append sch/EffectInfo{
+                .kind = if rn.is_constraint. .constraint else .effect
+                .name = rn.name
+                .full_path = rn.full_path
+                .args = sch/SpanRange{}
+            }
+        .app ad => do
+            match pool.getNode ad.callee.
+                .iface idx => do
+                    ifc = pool.getIface idx
+                    rn = resolveIfaceNames R pool interner name_map arena ad.callee ifc
+                    args = pool.getArgs ad.args
+                    abuf = local (/mem/ArrayList R sch/NodeId).empty
+                    defer abuf.deinit ()
+                    ai = local USize 0
+                    while ai < args.len.
+                        abuf.append (convertCoreTermRec R pool interner name_map arena bctx args[ai] null null (depth + 1))
+                        ai <- ai + 1
+                    out_effs.append sch/EffectInfo{
+                        .kind = if rn.is_constraint. .constraint else .effect
+                        .name = rn.name
+                        .full_path = rn.full_path
+                        .args = arena.pushArgs (abuf.slice ())
+                    }
+                _ => do
+                    ;; Fallback named application in row (e.g. unreduced effect constructor)
+                    when name_map is val nm.
+                        lit_opt = nm.getLit ad.callee
+                        nid_opt = nm.get ad.callee
+                        when lit_opt != null or nid_opt != null.
+                            s_name = local sch/StrSpan{}
+                            s_path = local sch/StrSpan{}
+                            if lit_opt is val lit.
+                                sn = sch/shortNameOfPath lit
+                                s_name <- arena.internStr sn
+                                s_path <- if /str/startsWith lit "/". arena.internStr lit else buildCanonicalPath R arena "" sn
+                            else when nid_opt is val nid.
+                                rs = interner.get nid
+                                sn = sch/shortNameOfPath rs
+                                s_name <- arena.internStr sn
+                                s_path <- if /str/startsWith rs "/". arena.internStr rs else buildCanonicalPath R arena "" sn
+                            args = pool.getArgs ad.args
+                            abuf = local (/mem/ArrayList R sch/NodeId).empty
+                            defer abuf.deinit ()
+                            ai = local USize 0
+                            while ai < args.len.
+                                abuf.append (convertCoreTermRec R pool interner name_map arena bctx args[ai] null null (depth + 1))
+                                ai <- ai + 1
+                            out_effs.append sch/EffectInfo{
+                                .kind = .effect
+                                .name = s_name
+                                .full_path = s_path
+                                .args = arena.pushArgs (abuf.slice ())
+                            }
+        _ => ()
+
+private convertCoreTermRec = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    name_map: opt ptr $Rn (pr/NameMap $Rm)
+    arena: ptr $Ra (sch/TypeArena R)
+    bctx: ptr $Rb (BinderCtx R)
+    term: ids/TermId
+    debug_names: opt ids/TermId
+    defaults: opt ids/TermId
+    depth: U32
+-> sch/NodeId with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when not term.isValid () or depth > 20.
+        return arena.addNode .wildcard
+
+    ;; Builtin applications (`ptr`, `slice`, `bit_int`, `array`, `vec`, `optional`, `cont`, `pattern`, etc.)
+    when pool.asBuiltinApp term is val ba.
+        args = ba.args
+        match ba.builtin.
+            .bit_int => when args.len >= 2.
+                signed = pool.asBool args[0] orelse false
+                is_size = args.len >= 3 and (pool.asBool args[2] orelse false)
+                bits : U16 = if is_size. 64
+                    else match pool.asInt args[1].
+                        val bv => /instr/castWrap U16 bv
+                        null => 32
+                return arena.addNode. .int_ty { .signed = signed, .bits = bits, .is_size = is_size }
+            .bit_float => when args.len == 1.
+                bits : U16 = match pool.asInt args[0].
+                    val bv => /instr/castWrap U16 bv
+                    null => 32
+                return arena.addNode. .float_ty { .bits = bits }
+            .range_int => when args.len == 2.
+                when pool.asInt args[0] is val lo, pool.asInt args[1] is val hi.
+                    when lo == hi.
+                        return arena.addNode. .lit_int (/instr/castWrap I64 lo)
+                    return arena.addNode. .int_ty { .signed = lo < 0, .bits = 0, .is_size = false }
+                return arena.addNode. .int_ty { .signed = true, .bits = 0, .is_size = false }
+            .range_float => return arena.addNode. .float_ty { .bits = 0 }
+            .symbol => when args.len == 1, pool.asIdent args[0] is val nm.
+                s = interner.get nm
+                buf = local (/mem/ArrayList R U8).empty
+                defer buf.deinit ()
+                buf.append (U8 '\'')
+                buf.appendSlice s
+                return arena.addNode. .region_const (arena.internStr (buf.slice ()))
+            .enumerant => when args.len == 1, pool.asIdent args[0] is val nm.
+                s = interner.get nm
+                buf = local (/mem/ArrayList R U8).empty
+                defer buf.deinit ()
+                buf.append (U8 '.')
+                buf.appendSlice s
+                return arena.addNode. .lit_sym (arena.internStr (buf.slice ()))
+            .ptr => when args.len == 3.
+                reg = convertCoreTermRec R pool interner name_map arena bctx args[0] null null (depth + 1)
+                pt = convertCoreTermRec R pool interner name_map arena bctx args[2] null null (depth + 1)
+                return arena.addNode. .ptr_ty { .region = reg, .pointee = pt }
+            .place => when args.len == 2.
+                reg = convertCoreTermRec R pool interner name_map arena bctx args[0] null null (depth + 1)
+                inn = convertCoreTermRec R pool interner name_map arena bctx args[1] null null (depth + 1)
+                return arena.addNode. .place_ty { .region = reg, .inner = inn }
+            .slice => when args.len == 2.
+                el = convertCoreTermRec R pool interner name_map arena bctx args[1] null null (depth + 1)
+                return arena.addNode. .slice_ty el
+            .buffer => when args.len == 2.
+                el = convertCoreTermRec R pool interner name_map arena bctx args[1] null null (depth + 1)
+                return arena.addNode. .buffer_ty el
+            .array => when args.len == 3.
+                ln = convertCoreTermRec R pool interner name_map arena bctx args[0] null null (depth + 1)
+                el = convertCoreTermRec R pool interner name_map arena bctx args[2] null null (depth + 1)
+                return arena.addNode. .array_ty { .len = ln, .elem = el }
+            .vec => when args.len == 3.
+                ln = convertCoreTermRec R pool interner name_map arena bctx args[0] null null (depth + 1)
+                el = convertCoreTermRec R pool interner name_map arena bctx args[2] null null (depth + 1)
+                return arena.addNode. .vec_ty { .len = ln, .elem = el }
+            .optional => when args.len == 1.
+                inn = convertCoreTermRec R pool interner name_map arena bctx args[0] null null (depth + 1)
+                return arena.addNode. .opt_ty inn
+            .cont => when args.len == 2.
+                rep = convertCoreTermRec R pool interner name_map arena bctx args[0] null null (depth + 1)
+                res = convertCoreTermRec R pool interner name_map arena bctx args[1] null null (depth + 1)
+                return arena.addNode. .cont_ty { .reply = rep, .result = res }
+            .pattern => when args.len == 3.
+                in_t = convertCoreTermRec R pool interner name_map arena bctx args[0] null null (depth + 1)
+                out_t = convertCoreTermRec R pool interner name_map arena bctx args[1] null null (depth + 1)
+                ebuf = local (/mem/ArrayList R sch/EffectInfo).empty
+                defer ebuf.deinit ()
+                ht = local false
+                tv = local U16 0xFFFF
+                collectRowEffects R pool interner name_map arena bctx args[2] @ebuf @ht @tv (depth + 1)
+                return arena.addNode. .patt_ty {
+                    .in_ty = in_t
+                    .out_ty = out_t
+                    .effs = arena.pushEffs (ebuf.slice ())
+                }
+            .variadic => when args.len == 1.
+                return convertCoreTermRec R pool interner name_map arena bctx args[0] null null (depth + 1)
+            .type_union => when args.len == 1, pool.getNode args[0] is .array rng.
+                xs = pool.getArgs rng
+                es = local (/mem/ArrayList R sch/NodeId).empty
+                defer es.deinit ()
+                i = local USize 0
+                while i < xs.len.
+                    es.append (convertCoreTermRec R pool interner name_map arena bctx xs[i] null null (depth + 1))
+                    i <- i + 1
+                return arena.addNode. .type_union (arena.pushArgs (es.slice ()))
+            .type_inter => when args.len == 1, pool.getNode args[0] is .array rng.
+                xs = pool.getArgs rng
+                es = local (/mem/ArrayList R sch/NodeId).empty
+                defer es.deinit ()
+                i = local USize 0
+                while i < xs.len.
+                    es.append (convertCoreTermRec R pool interner name_map arena bctx xs[i] null null (depth + 1))
+                    i <- i + 1
+                return arena.addNode. .type_inter (arena.pushArgs (es.slice ()))
+            .struct_ty => when args.len >= 2, pool.getNode args[1] is .table td.
+                ks = pool.getArgs td.keys
+                vs = pool.getArgs td.vals
+                ;; Detect tuple structs (integer keys `0, 1, ...`)
+                all_int = local ks.len > 0
+                ki = local USize 0
+                while ki < ks.len.
+                    when pool.asInt ks[ki] == null.
+                        all_int <- false
+                        break
+                    ki <- ki + 1
+                when all_int.
+                    es = local (/mem/ArrayList R sch/NodeId).empty
+                    defer es.deinit ()
+                    vi = local USize 0
+                    while vi < vs.len.
+                        es.append (convertCoreTermRec R pool interner name_map arena bctx vs[vi] null null (depth + 1))
+                        vi <- vi + 1
+                    return arena.addNode. .tuple_ty (arena.pushArgs (es.slice ()))
+                return arena.addNode. .named { .name = arena.internStr "struct", .full_path = sch/StrSpan{}, .args = sch/SpanRange{} }
+            .union_ty => return arena.addNode. .named { .name = arena.internStr "union", .full_path = sch/StrSpan{}, .args = sch/SpanRange{} }
+            .enum_ty => return arena.addNode. .named { .name = arena.internStr "enum", .full_path = sch/StrSpan{}, .args = sch/SpanRange{} }
+            _ => ()
+
+    match pool.getNode term.
+        .builtin b => match b.
+            .unit => arena.addNode .unit
+            .bool_ty => arena.addNode .bool_ty
+            .never => arena.addNode .never
+            .opaque_ty => arena.addNode .opaque_ty
+            .image2d => arena.addNode. .named { .name = arena.internStr "Image2D", .full_path = arena.internStr "/gpu/Image2D", .args = sch/SpanRange{} }
+            .sampler => arena.addNode. .named { .name = arena.internStr "Sampler", .full_path = arena.internStr "/gpu/Sampler", .args = sch/SpanRange{} }
+            _ => match builtinKindName b.
+                val kn => arena.addNode. .kind (arena.internStr kn)
+                null => arena.addNode .wildcard
+        .int_val idx => do
+            iv = pool.getInt idx
+            arena.addNode. .lit_int (/instr/castWrap I64 iv)
+        .variable v => do
+            ;; Substitute enclosing `Self` variable when indexing `newtype` methods or `interface` members
+            when bctx.self_node.isValid () and v.scope == .level and v.level == 0 and v.slot == 0.
+                return bctx.self_node
+            abs_lvl = if
+                v.scope == .index
+                bctx.pi_depth > v.level
+            .
+                bctx.pi_depth - 1 - v.level else v.level
+            be = bctx.intern v.scope abs_lvl v.slot .any sch/StrSpan{}
+            arena.addNode. .var { .id = be.var_id, .kind = be.kind, .name = be.name }
+        .newtype_val idx => do
+            nt = pool.getNewtype idx
+            rn = resolveNewtypeNames R pool interner name_map arena term nt
+            targs = pool.getArgs nt.type_args
+            abuf = local (/mem/ArrayList R sch/NodeId).empty
+            defer abuf.deinit ()
+            i = local USize 0
+            while i < targs.len.
+                abuf.append (convertCoreTermRec R pool interner name_map arena bctx targs[i] null null (depth + 1))
+                i <- i + 1
+            arena.addNode. .named {
+                .name = rn.name
+                .full_path = rn.full_path
+                .args = arena.pushArgs (abuf.slice ())
+            }
+        .iface idx => do
+            ifc = pool.getIface idx
+            rn = resolveIfaceNames R pool interner name_map arena term ifc
+            arena.addNode. .named {
+                .name = rn.name
+                .full_path = rn.full_path
+                .args = sch/SpanRange{}
+            }
+        .app ad => do
+            ;; Generic nominal type constructor application (e.g. `Utf8Iter R`, `ArrayList R T`, `Result E T`)
+            abuf = local (/mem/ArrayList R sch/NodeId).empty
+            defer abuf.deinit ()
+            args = pool.getArgs ad.args
+            ai = local USize 0
+            while ai < args.len.
+                abuf.append (convertCoreTermRec R pool interner name_map arena bctx args[ai] null null (depth + 1))
+                ai <- ai + 1
+            args_rng = arena.pushArgs (abuf.slice ())
+
+            ;; Check if callee is a `func` returning a `newtype_val` or `iface`
+            match pool.getNode ad.callee.
+                .func fd => match pool.getNode fd.body.
+                    .newtype_val nidx => do
+                        nt = pool.getNewtype nidx
+                        rn = resolveNewtypeNames R pool interner name_map arena fd.body nt
+                        return arena.addNode. .named { .name = rn.name, .full_path = rn.full_path, .args = args_rng }
+                    .iface iidx => do
+                        ifc = pool.getIface iidx
+                        rn = resolveIfaceNames R pool interner name_map arena fd.body ifc
+                        return arena.addNode. .named { .name = rn.name, .full_path = rn.full_path, .args = args_rng }
+                    _ => ()
+                .iface iidx => do
+                    ifc = pool.getIface iidx
+                    rn = resolveIfaceNames R pool interner name_map arena ad.callee ifc
+                    return arena.addNode. .named { .name = rn.name, .full_path = rn.full_path, .args = args_rng }
+                _ => ()
+
+            ;; Fall back to `NameMap` lookup for the callee (covers type aliases like `OwnedStr R`, `Result E T`, etc.)
+            when name_map is val nm.
+                when nm.getLit ad.callee is val lit.
+                    sn = sch/shortNameOfPath lit
+                    fp = if /str/startsWith lit "/". arena.internStr lit else sch/StrSpan{}
+                    return arena.addNode. .named { .name = arena.internStr sn, .full_path = fp, .args = args_rng }
+                when nm.get ad.callee is val nid.
+                    s = interner.get nid
+                    sn = sch/shortNameOfPath s
+                    fp = if /str/startsWith s "/". arena.internStr s else sch/StrSpan{}
+                    return arena.addNode. .named { .name = arena.internStr sn, .full_path = fp, .args = args_rng }
+            arena.addNode .wildcard
+        .pi pd => do
+            in_vars = pool.getArgs pd.inputs
+            in_tys = pool.getArgs pd.input_types
+            this_lvl = bctx.pi_depth
+            bctx.pi_depth <- this_lvl + 1
+
+            ;; First pass: register all parameter binders in `bctx` at `this_lvl`
+            pbuf = local (/mem/ArrayList R sch/ParamInfo).empty
+            defer pbuf.deinit ()
+            i = local USize 0
+            while i < in_tys.len.
+                pty_term = in_tys[i]
+                is_imp = local false
+                is_ct = local isComptimeParamType pool pty_term
+                slot = local /instr/castWrap U32 i
+                when i < in_vars.len, pool.getNode in_vars[i] is .variable iv.
+                    is_imp <- iv.implicity == .implicit
+                    when iv.stage == .compilation. is_ct <- true
+                    slot <- iv.slot
+                pnm_s = lookupDebugName pool interner debug_names slot orelse /mem/emptySlice Rd U8
+                pnm_sp = arena.internStr pnm_s
+                vk = classifyVarKind pool pty_term
+                ;; Register binder for dependent references in later params, return type, and effects
+                when is_ct or is_imp.
+                    _ = bctx.intern .index this_lvl slot vk pnm_sp
+                is_var = match pool.asBuiltinApp pty_term.
+                    val pba => pba.builtin == .variadic
+                    null => false
+                has_def = hasDefaultForSlot pool defaults slot
+                pty_node = convertCoreTermRec R pool interner name_map arena bctx pty_term null null (depth + 1)
+                pbuf.append sch/ParamInfo{
+                    .name = pnm_sp
+                    .ty = pty_node
+                    .is_implicit = is_imp
+                    .is_comptime = is_ct
+                    .has_default = has_def
+                    .is_variadic = is_var
+                }
+                i <- i + 1
+
+            ret_node = convertCoreTermRec R pool interner name_map arena bctx pd.result null null (depth + 1)
+            ebuf = local (/mem/ArrayList R sch/EffectInfo).empty
+            defer ebuf.deinit ()
+            has_tail = local false
+            tail_var = local U16 0xFFFF
+            collectRowEffects R pool interner name_map arena bctx pd.context @ebuf @has_tail @tail_var (depth + 1)
+
+            bctx.pi_depth <- this_lvl
+
+            vbuf = local (/mem/ArrayList R sch/VarInfo).empty
+            defer vbuf.deinit ()
+            bs = bctx.binders.slice ()
+            bi = local USize 0
+            while bi < bs.len.
+                vbuf.append sch/VarInfo{ .id = bs[bi].var_id, .kind = bs[bi].kind, .name = bs[bi].name }
+                bi <- bi + 1
+
+            arena.addNode. .fn_ty {
+                .vars = arena.pushVars (vbuf.slice ())
+                .params = arena.pushParams (pbuf.slice ())
+                .ret = ret_node
+                .effs = arena.pushEffs (ebuf.slice ())
+                .has_row_tail = has_tail
+                .row_tail_var = tail_var
+            }
+        _ => do
+            when name_map is val nm.
+                when nm.getLit term is val lit.
+                    sn = sch/shortNameOfPath lit
+                    fp = if /str/startsWith lit "/". arena.internStr lit else sch/StrSpan{}
+                    return arena.addNode. .named { .name = arena.internStr sn, .full_path = fp, .args = sch/SpanRange{} }
+                when nm.get term is val nid.
+                    s = interner.get nid
+                    sn = sch/shortNameOfPath s
+                    fp = if /str/startsWith s "/". arena.internStr s else sch/StrSpan{}
+                    return arena.addNode. .named { .name = arena.internStr sn, .full_path = fp, .args = sch/SpanRange{} }
+            arena.addNode .wildcard
+
+;;; Convert a Core IR type `TermId` into a canonical `sch/NodeId` inside `arena`.
+public convertCoreType = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    name_map: opt ptr $Rn (pr/NameMap $Rm)
+    arena: ptr $Ra (sch/TypeArena R)
+    ty_term: ids/TermId
+    debug_names: opt ids/TermId
+    defaults: opt ids/TermId
+-> sch/NodeId with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    bctx = local (BinderCtx R).empty
+    defer bctx.deinit ()
+    convertCoreTermRec R pool interner name_map arena @bctx ty_term debug_names defaults 0
+
+;;; Convert a `newtype` method or `interface`/`effect` member signature, substituting `Self`
+;;; with the parent nominal type applied to fresh polymorphic type arguments.
+public convertMemberType = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    interner: ptr $Ri (/mem/StringInterner Rd)
+    name_map: opt ptr $Rn (pr/NameMap $Rm)
+    arena: ptr $Ra (sch/TypeArena R)
+    parent_name: str $Rpn
+    parent_mod: str $Rpm
+    parent_arity: USize
+    member_ty_term: ids/TermId
+    debug_names: opt ids/TermId
+    defaults: opt ids/TermId
+-> sch/NodeId with [
+    /mem/Read Rp
+    /mem/Read Ri
+    /mem/Read Rd
+    /mem/Read Rn
+    /mem/Read Rm
+    /mem/Read Rpn
+    /mem/Read Rpm
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    bctx = local (BinderCtx R).empty
+    defer bctx.deinit ()
+
+    ;; Pre-bind parent type parameters (`R`, `T`, ...) at level 1 so member bodies referencing
+    ;; outer newtype/interface parameters correlate cleanly with `Self`'s arguments.
+    pargs = local (/mem/ArrayList R sch/NodeId).empty
+    defer pargs.deinit ()
+    pi = local USize 0
+    while pi < parent_arity and pi < 8.
+        be = bctx.intern .level 1 (/instr/castWrap U32 pi) .any sch/StrSpan{}
+        pargs.append (arena.addNode. .var { .id = be.var_id, .kind = be.kind, .name = be.name })
+        pi <- pi + 1
+
+    fp = buildCanonicalPath R arena parent_mod parent_name
+    bctx.self_node <- arena.addNode. .named {
+        .name = arena.internStr parent_name
+        .full_path = fp
+        .args = arena.pushArgs (pargs.slice ())
+    }
+    convertCoreTermRec R pool interner name_map arena @bctx member_ty_term debug_names defaults 0
+
+;;; Build a canonical `.named` type node for a nominal type, effect, or interface declaration
+;;; (so standalone queries like `ArrayList $R $T` or `UiContext $R` match it directly).
+public makeNominalDeclType = fun
+    R: Region
+    pool: ptr $Rp (tir/TermPool $Rd)
+    arena: ptr $Ra (sch/TypeArena R)
+    mod_path: str $Rm
+    name: str $Rn
+    ty_term: ids/TermId
+-> sch/NodeId with [
+    /mem/Read Rp
+    /mem/Read Rd
+    /mem/Read Rm
+    /mem/Read Rn
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    args = local (/mem/ArrayList R sch/NodeId).empty
+    defer args.deinit ()
+    when ty_term.isValid (), pool.getNode ty_term is .pi pd.
+        in_tys = pool.getArgs pd.input_types
+        i = local USize 0
+        while i < in_tys.len and i < 8.
+            vk = classifyVarKind pool in_tys[i]
+            args.append (arena.addNode. .var { .id = /instr/castWrap U16 i, .kind = vk, .name = sch/StrSpan{} })
+            i <- i + 1
+    fp = buildCanonicalPath R arena mod_path name
+    arena.addNode. .named {
+        .name = arena.internStr name
+        .full_path = fp
+        .args = arena.pushArgs (args.slice ())
+    }
+
+;;; Count the generic type parameter arity of a `newtype` or `interface` declaration from its type term.
+public declTypeArity = fun pool: ptr $Rp (tir/TermPool $Rd), ty_term: ids/TermId -> USize
+    with [/mem/Read Rp, /mem/Read Rd].
+        when ty_term.isValid (), pool.getNode ty_term is .pi pd.
+            return (pool.getArgs pd.input_types).len
+        USize 0

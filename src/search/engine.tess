@@ -1,0 +1,393 @@
+;;; Top-level `duckducktess` search engine combining filters, structural unification, and fuzzy ranking.
+
+sch = ~/search/schema
+qry = ~/search/query
+uni = ~/search/unify
+fuz = ~/search/fuzzy
+
+;;; Options controlling a single `SearchEngine.search` invocation.
+public SearchOptions = struct {
+    .pkg_filter: str 'Constant = ""
+    .kind_filter: opt sch/EntryKind = null
+    .limit: USize = 50
+}
+
+;;; Classification of how a hit matched the query.
+public MatchReason = enum [/attr/backing U8] {
+    .name = 0
+    .doc = 1
+    .type_only = 2
+    .effect_only = 3
+    .type_and_effect = 4
+    .hybrid = 5
+    .filter_only = 6
+}
+
+;;; Convert a `MatchReason` to its canonical display/JSON label.
+public matchReasonName = fun r: MatchReason -> str 'Constant.
+    match r.
+        .name => "name"
+        .doc => "doc"
+        .type_only => "type"
+        .effect_only => "effect"
+        .type_and_effect => "type+effect"
+        .hybrid => "hybrid"
+        .filter_only => "filter"
+
+;;; Single ranked search result referencing an entry index inside `SearchIndex`.
+public SearchHit = struct {
+    .entry_idx: U32 = 0
+    .score: I32 = 0
+    .reason: MatchReason = .name
+}
+
+;;; Complete search response carrying matched hits, total match count, and detected query mode.
+public SearchResult = fun R: Region -> Type.
+    newtype struct {
+        .mode: qry/QueryMode = .empty
+        .total_matches: USize = 0
+        .hits: /mem/ArrayList R SearchHit = (/mem/ArrayList R SearchHit).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.hits.deinit ()
+
+        hitsSlice = fun self: ptr $R2 Self -> ptr R slice SearchHit
+            with [/mem/Read R2].
+                self.hits.slice ()
+
+private eqlIgnoreCase = fun a: str $Ra, b: str $Rb -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when /str/toLower a[i] != /str/toLower b[i]. return false
+            i <- i + 1
+        true
+
+private containsIgnoreCase = fun hay: str $Rh, needle: str $Rn -> Bool
+    with [/mem/Read Rh, /mem/Read Rn].
+        when needle.len == 0. return true
+        when needle.len > hay.len. return false
+        lim = hay.len - needle.len
+        i = local USize 0
+        while i <= lim.
+            ok = local true
+            j = local USize 0
+            while j < needle.len.
+                when /str/toLower hay[i + j] != /str/toLower needle[j].
+                    ok <- false
+                    break
+                j <- j + 1
+            when ok. return true
+            i <- i + 1
+        false
+
+private entryPassesFilters = fun
+    idx: ptr $Ri (sch/SearchIndex $R)
+    e: ptr $Re sch/SearchEntry
+    pkg_a: str $Rpa
+    pkg_b: str $Rpb
+    mod_f: str $Rm
+    kind_f: opt sch/EntryKind
+-> Bool with [/mem/Read Ri, /mem/Read R, /mem/Read Re, /mem/Read Rpa, /mem/Read Rpb, /mem/Read Rm].
+    when pkg_a.len > 0 and not eqlIgnoreCase (idx.strOf e.pkg) pkg_a. return false
+    when pkg_b.len > 0 and not eqlIgnoreCase (idx.strOf e.pkg) pkg_b. return false
+    when kind_f is val kf, e.kind != kf. return false
+    when mod_f.len > 0 and not containsIgnoreCase (idx.strOf e.module) mod_f. return false
+    true
+
+private hitBetterThan = fun
+    idx: ptr $Ri (sch/SearchIndex $R)
+    a: SearchHit
+    b: SearchHit
+-> Bool with [/mem/Read Ri, /mem/Read R].
+    when a.score != b.score. return a.score > b.score
+    es = idx.entriesSlice ()
+    ea = es[USize a.entry_idx]
+    eb = es[USize b.entry_idx]
+    ;; Prefer `base` slightly on exact tie, then shorter symbol name, then lexicographic order
+    cmp_n = /str/cmp (idx.strOf ea.name) (idx.strOf eb.name)
+    when cmp_n != 0. return cmp_n < 0
+    /str/cmp (idx.strOf ea.module) (idx.strOf eb.module) < 0
+
+;;; Execute a query against a loaded `SearchIndex`, returning top-`limit` ranked hits.
+public searchIndex = fun
+    R: Region
+    idx: ptr $Ri (sch/SearchIndex $Ridx)
+    raw_query: str $Rq
+    pkg_override: str $Rp
+    kind_override: opt sch/EntryKind
+    limit: USize
+-> SearchResult R with [
+    /mem/Read Ri
+    /mem/Read Ridx
+    /mem/Read Rq
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    pq = local qry/parseQuery R raw_query
+    defer pq.deinit ()
+
+    res = local (SearchResult R){ .mode = pq.mode }
+    unwind defer res.deinit ()
+
+    eff_kind = if kind_override != null. kind_override else pq.kind_filter
+    q_pkg = pq.strOf pq.pkg_filter
+    q_mod = pq.strOf pq.mod_filter
+    q_name = pq.strOf pq.name_query
+    q_raw = pq.strOf pq.raw_text
+
+    has_any_filter = pkg_override.len > 0 or q_pkg.len > 0 or q_mod.len > 0 or eff_kind != null
+    when pq.mode == .empty and not has_any_filter.
+        return res
+
+    es = idx.entriesSlice ()
+    cand = local (/mem/ArrayList R SearchHit).empty
+    defer cand.deinit ()
+
+    i = local USize 0
+    while i < es.len.
+        e = es[i]
+        when entryPassesFilters idx @es[i] pkg_override q_pkg q_mod eff_kind.
+            enm = idx.strOf e.name
+            epar = idx.strOf e.parent
+            emod = idx.strOf e.module
+            esig = idx.strOf e.sig
+            esum = idx.strOf e.summary
+
+            match pq.mode.
+                .empty => do
+                    ;; Filter-only listing (e.g. `pkg:base kind:effect`)
+                    cand.append SearchHit{
+                        .entry_idx = /instr/castWrap U32 i
+                        .score = 100
+                        .reason = .filter_only
+                    }
+                .name_only => do
+                    tr = fuz/scoreEntryText q_name enm epar emod esig esum
+                    when tr.score > 0.
+                        cand.append SearchHit{
+                            .entry_idx = /instr/castWrap U32 i
+                            .score = tr.score
+                            .reason = if tr.matched_name. .name else .doc
+                        }
+                .effect_only => do
+                    when uni/matchEntryType @idx.arena e @pq is val cost.
+                        sc = 3000 - cost * 15
+                        cand.append SearchHit{
+                            .entry_idx = /instr/castWrap U32 i
+                            .score = if sc > 10. sc else 10
+                            .reason = .effect_only
+                        }
+                .type_sig => do
+                    if uni/matchEntryType @idx.arena e @pq is val cost.
+                        sc = 4000 - cost * 15
+                        rsn : MatchReason = if pq.has_effects. .type_and_effect else .type_only
+                        cand.append SearchHit{
+                            .entry_idx = /instr/castWrap U32 i
+                            .score = if sc > 20. sc else 20
+                            .reason = rsn
+                        }
+                    else when not pq.has_effects and not /str/contains q_raw "->".
+                        ;; For standalone capitalized terms like `ArrayList`, also allow direct name matches
+                        tr = fuz/scoreEntryText q_raw enm epar emod esig esum
+                        when tr.score > 0 and tr.matched_name.
+                            cand.append SearchHit{
+                                .entry_idx = /instr/castWrap U32 i
+                                .score = tr.score
+                                .reason = .name
+                            }
+                .hybrid => do
+                    tr = fuz/scoreEntryText q_name enm epar emod esig esum
+                    when tr.score > 0, uni/matchEntryType @idx.arena e @pq is val cost.
+                        sc = tr.score + (3500 - cost * 15)
+                        cand.append SearchHit{
+                            .entry_idx = /instr/castWrap U32 i
+                            .score = if sc > 20. sc else 20
+                            .reason = .hybrid
+                        }
+        i <- i + 1
+
+    res.total_matches <- cand.len ()
+    when cand.len () == 0. return res
+
+    ;; Partial selection / sort for top-`limit` hits (O(N * min(N, limit)) with zero extra allocations)
+    sl = cand.slice ()
+    k_lim = if limit == 0 or limit > sl.len. sl.len else limit
+    si = local USize 0
+    while si < k_lim.
+        best_j = local si
+        sj = local si + 1
+        while sj < sl.len.
+            when hitBetterThan idx sl[sj] sl[best_j].
+                best_j <- sj
+            sj <- sj + 1
+        when best_j != si.
+            tmp = sl[si]
+            sl[si] <- sl[best_j]
+            sl[best_j] <- tmp
+        res.hits.append sl[si]
+        si <- si + 1
+    res
+
+;;; Compute the clickable documentation URL for an indexed entry (`base_url + page/ + #anchor`).
+public appendEntryUrl = fun
+    idx: ptr $Ri (sch/SearchIndex $Ridx)
+    e: ptr $Re sch/SearchEntry
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [
+    /mem/Read Ri
+    /mem/Read Ridx
+    /mem/Read Re
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    burl = idx.strOf e.base_url
+    page = idx.strOf e.page
+    anch = idx.strOf e.anchor
+    out.appendSlice burl
+    when burl.len > 0 and burl[burl.len - 1] != '/'.
+        out.append (U8 '/')
+    when page.len > 0 and not /str/eql page "index".
+        out.appendSlice page
+        out.append (U8 '/')
+    when anch.len > 0.
+        out.append (U8 '#')
+        out.appendSlice anch
+
+;;; Serialize a `SearchResult` into a machine-readable JSON payload for CLI `--json` and `duckducktess.wasm`.
+public formatResultJson = fun
+    idx: ptr $Ri (sch/SearchIndex $Ridx)
+    res: ptr $Rr (SearchResult $Rres)
+    query: str $Rq
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [
+    /mem/Read Ri
+    /mem/Read Ridx
+    /mem/Read Rr
+    /mem/Read Rres
+    /mem/Read Rq
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    mode_s : str 'Constant = match res.mode.
+        .empty => "empty"
+        .name_only => "name"
+        .effect_only => "effect"
+        .type_sig => "type"
+        .hybrid => "hybrid"
+
+    out.appendSlice "{\"query\":"
+    /json/writeStringBuf out query
+    out.appendSlice ",\"mode\":\""
+    out.appendSlice mode_s
+    out.appendSlice "\",\"total\":"
+    /json/writeUIntBuf out (U64 res.total_matches)
+    out.appendSlice ",\"indexed\":"
+    /json/writeUIntBuf out (U64 (idx.entryCount ()))
+    out.appendSlice ",\"hits\":["
+
+    es = idx.entriesSlice ()
+    hs = res.hitsSlice ()
+    url_buf = local (/mem/ArrayList R U8).empty
+    defer url_buf.deinit ()
+
+    i = local USize 0
+    while i < hs.len.
+        when i > 0. out.append (U8 ',')
+        h = hs[i]
+        e = es[USize h.entry_idx]
+        url_buf.clear ()
+        appendEntryUrl idx @es[USize h.entry_idx] @url_buf
+
+        out.appendSlice "{\"pkg\":"
+        /json/writeStringBuf out (idx.strOf e.pkg)
+        out.appendSlice ",\"module\":"
+        /json/writeStringBuf out (idx.strOf e.module)
+        out.appendSlice ",\"name\":"
+        /json/writeStringBuf out (idx.strOf e.name)
+        epar = idx.strOf e.parent
+        when epar.len > 0.
+            out.appendSlice ",\"parent\":"
+            /json/writeStringBuf out epar
+        out.appendSlice ",\"kind\":\""
+        out.appendSlice (sch/entryKindName e.kind)
+        out.appendSlice "\",\"sig\":"
+        /json/writeStringBuf out (idx.strOf e.sig)
+        out.appendSlice ",\"summary\":"
+        /json/writeStringBuf out (idx.strOf e.summary)
+        out.appendSlice ",\"url\":"
+        /json/writeStringBuf out (url_buf.slice ())
+        out.appendSlice ",\"reason\":\""
+        out.appendSlice (matchReasonName h.reason)
+        out.appendSlice "\",\"score\":"
+        /json/writeIntBuf out (I64 h.score)
+        out.append (U8 '}')
+        i <- i + 1
+
+    out.appendSlice "]}\n"
+
+;;; Format a `SearchResult` as readable terminal output for `tess search`.
+public formatResultHuman = fun
+    idx: ptr $Ri (sch/SearchIndex $Ridx)
+    res: ptr $Rr (SearchResult $Rres)
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [
+    /mem/Read Ri
+    /mem/Read Ridx
+    /mem/Read Rr
+    /mem/Read Rres
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    hs = res.hitsSlice ()
+    when hs.len == 0.
+        out.appendSlice "No matches found.\n"
+        return
+    es = idx.entriesSlice ()
+    i = local USize 0
+    while i < hs.len.
+        h = hs[i]
+        e = es[USize h.entry_idx]
+        out.append (U8 '[')
+        out.appendSlice (idx.strOf e.pkg)
+        out.appendSlice " · "
+        out.appendSlice (sch/entryKindName e.kind)
+        out.appendSlice "] "
+        out.appendSlice (idx.strOf e.module)
+        epar = idx.strOf e.parent
+        if epar.len > 0.
+            out.append (U8 '/')
+            out.appendSlice epar
+            out.append (U8 '.')
+        else
+            out.append (U8 '/')
+        out.appendSlice (idx.strOf e.name)
+        out.append (U8 '\n')
+        sig = idx.strOf e.sig
+        when sig.len > 0.
+            out.appendSlice "    "
+            out.appendSlice sig
+            out.append (U8 '\n')
+        sum = idx.strOf e.summary
+        when sum.len > 0.
+            out.appendSlice "    "
+            out.appendSlice sum
+            out.append (U8 '\n')
+        i <- i + 1
+    when res.total_matches > hs.len.
+        out.appendSlice "... showing "
+        /json/writeUIntBuf out (U64 hs.len)
+        out.appendSlice " of "
+        /json/writeUIntBuf out (U64 res.total_matches)
+        out.appendSlice " matches\n"

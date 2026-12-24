@@ -1,0 +1,239 @@
+;;; CLI entrypoint for `tess search` (local `duckducktess` query & index merger).
+
+dg = ~/core/diag
+proj = ~/core/project
+cli = ~/driver/cli
+sch = ~/search/schema
+eng = ~/search/engine
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private deinitOwnedList = fun xs: ptr $Rx (/mem/ArrayList $R (OwnedStr R)) -> ()
+    with [/mem/ReadWrite Rx, /mem/ReadWrite R, /mem/Alloc R].
+        sl = xs.slice ()
+        i = local USize 0
+        while i < sl.len.
+            sl[i].deinit ()
+            i <- i + 1
+        xs.deinit ()
+
+private collectIndexFilesRec = fun
+    R: Region
+    dir: str $Rd
+    depth: U32
+    out: ptr $Ro (/mem/ArrayList R (OwnedStr R))
+-> () with [
+    /mem/Read Rd
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    when depth > 4. return
+    st_opt : opt /fs/FileStat = (/fs/stat R dir) catch null
+    st = st_opt orelse return
+    when st.kind != .directory. return
+    packed_opt : opt str R = (/fs/readDirPacked R dir) catch null
+    packed = packed_opt orelse return
+    defer when packed.len > 0. /mem/free packed
+    it = local /fs/dirIter packed
+    loop do
+        name = it.next () orelse break
+        when name.len > 0 and not /str/eql name "." and not /str/eql name ".." and name[0] != '.'.
+            child = local proj/resolveJoin R dir name
+            defer child.deinit ()
+            cst_opt : opt /fs/FileStat = (/fs/stat R (child.slice ())) catch null
+            when cst_opt is val cst.
+                if cst.kind == .file and /str/eql name "doc-index.json".
+                    s = local (OwnedStr R).empty
+                    unwind defer s.deinit ()
+                    s.appendSlice (child.slice ())
+                    out.append s
+                else when cst.kind == .directory.
+                    collectIndexFilesRec R (child.slice ()) (depth + 1) out
+
+private sortOwnedStrs = fun xs: ptr $Rx (/mem/ArrayList $R (OwnedStr R)) -> ()
+    with [/mem/ReadWrite Rx, /mem/ReadWrite R].
+        sl = xs.slice ()
+        i = local USize 1
+        while i < sl.len.
+            j = local i
+            while j > 0 and /str/cmp (sl[j].slice ()) (sl[j - 1].slice ()) < 0.
+                tmp = sl[j - 1]
+                sl[j - 1] <- sl[j]
+                sl[j] <- tmp
+                j <- j - 1
+            i <- i + 1
+
+private discoverDefaultIndexes = fun
+    R: Region
+    stdlib_dir: opt str R
+    out: ptr $Ro (/mem/ArrayList R (OwnedStr R))
+-> () with [
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /ctrl/Err
+].
+    ;; 1. Local `./doc-index.json` or `./docs/**/doc-index.json`
+    when /fs/exists R "doc-index.json".
+        s = local (OwnedStr R).empty
+        unwind defer s.deinit ()
+        s.appendSlice "doc-index.json"
+        out.append s
+    collectIndexFilesRec R "docs" 0 out
+    when out.len () > 0.
+        sortOwnedStrs out
+        return
+    ;; 2. Workspace sibling `../docs/**/doc-index.json` or `<stdlib_dir>/../docs/**/doc-index.json`
+    collectIndexFilesRec R "../docs" 0 out
+    when out.len () == 0, stdlib_dir is val sd.
+        sib = local proj/resolveJoin R sd "../docs"
+        defer sib.deinit ()
+        collectIndexFilesRec R (sib.slice ()) 0 out
+    sortOwnedStrs out
+
+private loadIndexFiles = fun
+    R: Region
+    paths: ptr $Rp slice (OwnedStr R)
+    idx: ptr $Ri (sch/SearchIndex R)
+    render_opts: dg/RenderOptions
+-> Bool with [
+    /mem/Read Rp
+    /mem/ReadWrite Ri
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /host/Interop
+    /ctrl/Err
+].
+    i = local USize 0
+    while i < paths.len.
+        p = paths[i].slice ()
+        raw_opt : opt str R = (/fs/readFile R p) catch null
+        raw = raw_opt orelse do
+            msg = local (OwnedStr R).empty
+            defer msg.deinit ()
+            msg.appendSlice "cannot read search index: "
+            msg.appendSlice p
+            dg/renderPlainErrorWithOpts "search" (msg.slice ()) render_opts
+            return false
+        defer when raw.len > 0. /mem/free raw
+        ok = local true
+        (_ = idx.loadJson raw) catch do
+            msg = local (OwnedStr R).empty
+            defer msg.deinit ()
+            msg.appendSlice "invalid doc-index.json: "
+            msg.appendSlice p
+            dg/renderPlainErrorWithOpts "search" (msg.slice ()) render_opts
+            ok <- false
+        unless ok. return false
+        i <- i + 1
+    true
+
+;;; Entrypoint for `tess search [options] <query>` and `tess search --merge-index <out> <in...>`.
+public cmdSearch = fun
+    opts: ptr $Ro (cli/CliOpts $R)
+    stdlib_dir: opt str R
+    render_opts: dg/RenderOptions
+-> I32 with [
+    /mem/Read Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    /fs/FsWrite R
+    /host/Interop
+    /ctrl/Err
+].
+    ;; Mode 1: Merge one or more `doc-index.json` files into a unified search database
+    when opts.search_merge_out is val merge_out.
+        inputs = local (/mem/ArrayList R (OwnedStr R)).empty
+        defer deinitOwnedList @inputs
+        i_flags = opts.search_indexes.slice ()
+        ii = local USize 0
+        while ii < i_flags.len.
+            s = local (OwnedStr R).empty
+            unwind defer s.deinit ()
+            s.appendSlice i_flags[ii]
+            inputs.append s
+            ii <- ii + 1
+        pos_args = opts.test_paths.slice ()
+        pi = local USize 0
+        while pi < pos_args.len.
+            s = local (OwnedStr R).empty
+            unwind defer s.deinit ()
+            s.appendSlice pos_args[pi]
+            inputs.append s
+            pi <- pi + 1
+        when inputs.len () == 0.
+            dg/renderPlainErrorWithOpts "search" "`--merge-index` requires at least one input `doc-index.json` path" render_opts
+            return I32 2
+        idx = local (sch/SearchIndex R).empty
+        defer idx.deinit ()
+        unless loadIndexFiles R (inputs.slice ()) @idx render_opts.
+            return I32 1
+        out_json = local (OwnedStr R).empty
+        defer out_json.deinit ()
+        idx.writeJson "" "" @out_json
+        /fs/writeBytes R merge_out (out_json.slice ())
+        return I32 0
+
+    ;; Mode 2: Query execution
+    q_buf = local (OwnedStr R).empty
+    defer q_buf.deinit ()
+    pos_args = opts.test_paths.slice ()
+    qi = local USize 0
+    while qi < pos_args.len.
+        when qi > 0. q_buf.append (U8 ' ')
+        q_buf.appendSlice pos_args[qi]
+        qi <- qi + 1
+
+    kind_ov = local (opt sch/EntryKind) null
+    when opts.search_kind is val ks.
+        k = sch/parseEntryKind ks orelse do
+            dg/renderPlainErrorWithOpts "search" "unknown `--kind` filter (expected `fn`, `method`, `type`, `effect`, `iface`, `op`, or `const`)" render_opts
+            return I32 2
+        kind_ov <- k
+    pkg_ov : str 'Constant = opts.search_pkg orelse ""
+
+    when q_buf.len () == 0 and pkg_ov.len == 0 and kind_ov == null.
+        dg/renderPlainErrorWithOpts "search" "missing query (usage: `tess search <query>` or `tess search --pkg base --kind effect`)" render_opts
+        return I32 2
+
+    index_paths = local (/mem/ArrayList R (OwnedStr R)).empty
+    defer deinitOwnedList @index_paths
+    explicit = opts.search_indexes.slice ()
+    if explicit.len > 0.
+        ei = local USize 0
+        while ei < explicit.len.
+            s = local (OwnedStr R).empty
+            unwind defer s.deinit ()
+            s.appendSlice explicit[ei]
+            index_paths.append s
+            ei <- ei + 1
+    else
+        discoverDefaultIndexes R stdlib_dir @index_paths
+
+    when index_paths.len () == 0.
+        dg/renderPlainErrorWithOpts "search" "no `doc-index.json` files found (pass `--index <path>` or run `tess doc` first)" render_opts
+        return I32 2
+
+    idx = local (sch/SearchIndex R).empty
+    defer idx.deinit ()
+    unless loadIndexFiles R (index_paths.slice ()) @idx render_opts.
+        return I32 1
+
+    limit : USize = if opts.search_limit > 0. USize opts.search_limit else USize 25
+    res = local eng/searchIndex R @idx (q_buf.slice ()) pkg_ov kind_ov limit
+    defer res.deinit ()
+
+    out = local (OwnedStr R).empty
+    defer out.deinit ()
+    if opts.search_json.
+        eng/formatResultJson @idx @res (q_buf.slice ()) @out
+    else
+        eng/formatResultHuman @idx @res @out
+    /io/stdout.writeAll (out.slice ())
+    I32 0
