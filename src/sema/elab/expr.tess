@@ -696,11 +696,26 @@ private tryParseRecDef = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), stmt_aid:
                 null
             _ => null
 
+private BlockDiscardMode = enum [/attr/backing U8] {
+    .none = 0
+    .stmt_discard = 1
+    .unit_tail = 2
+}
+
 public elabBlockStmts = fun
     c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
     span: sp/Span
     stmts: ptr $Rs slice ids/AstId
     expected: opt ids/TermId
+-> ctx/ElabResult with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    elabBlockStmtsEx c span stmts expected .none
+
+private elabBlockStmtsEx = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    stmts: ptr $Rs slice ids/AstId
+    expected: opt ids/TermId
+    discard_mode: BlockDiscardMode
 -> ctx/ElabResult with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
     keep_place = c.preserve_block_place
@@ -718,9 +733,12 @@ public elabBlockStmts = fun
             .def _ | .defer_expr _ | .erase _ | .use_expr _ => true
             _ => false
         unless is_special.
-            return match expected.
-                val exp => ctx/checkExpr c stmts[0] exp
-                null => ctx/inferExpr c stmts[0]
+            return match discard_mode.
+                .stmt_discard => ctx/elabDiscardedStmt c stmts[0]
+                .unit_tail => ctx/elabUnitTail c stmts[0]
+                .none => match expected.
+                    val exp => ctx/checkExpr c stmts[0] exp
+                    null => ctx/inferExpr c stmts[0]
 
     saved_bindings = c.bindings.len ()
     saved_scope_range = c.current_scope_range
@@ -781,7 +799,7 @@ public elabBlockStmts = fun
         is_last = idx + 1 == stmts.len
 
         when stmt_nd.kind is .defer_expr _.
-            rest_res = elabBlockStmts c span stmts[idx + 1 ..< stmts.len] expected
+            rest_res = elabBlockStmtsEx c span stmts[idx + 1 ..< stmts.len] expected discard_mode
             wrapped = ctx/wrapWithDefer c stmt_aid rest_res
             acc_effects <- p.rowUnion acc_effects wrapped.effects
             last_res <- wrapped
@@ -1053,11 +1071,19 @@ public elabBlockStmts = fun
                 when il.kind == .instance_def.
                     ctx/fail c stmt_nd.span "unnamed 'instance' statement has no effect in a block; bind it to a name and activate via 'use' or 'where'"
 
-        stmt_res = if is_last and block_expected != null. do
-            checked_last <- true
-            ctx/checkExpr c stmt_aid (block_expected orelse unreachable)
+        stmt_res = if is_last.
+            match discard_mode.
+                .stmt_discard => ctx/elabDiscardedStmt c stmt_aid
+                .unit_tail => do
+                    checked_last <- true
+                    ctx/elabUnitTail c stmt_aid
+                .none => if block_expected != null. do
+                    checked_last <- true
+                    ctx/checkExpr c stmt_aid (block_expected orelse unreachable)
+                else
+                    ctx/inferExpr c stmt_aid
         else
-            ctx/inferExpr c stmt_aid
+            ctx/elabDiscardedStmt c stmt_aid
         acc_effects <- p.rowUnion acc_effects stmt_res.effects
 
         if is_last.
@@ -1155,7 +1181,19 @@ public elabBlock = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId,
             .block r => r
             _ => ctx/fail c nd.span "expected block"
         stmts = (ctx/astTree c).childSlice rng
-        elabBlockStmts c nd.span stmts expected
+        elabBlockStmtsEx c nd.span stmts expected .none
+
+public elabBlockDiscarded = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, strict_unit_tail: Bool -> ctx/ElabResult
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        nd = ctx/nodeAt c aid
+        rng = match nd.kind.
+            .block r => r
+            _ => ctx/fail c nd.span "expected block"
+        stmts = (ctx/astTree c).childSlice rng
+        if strict_unit_tail.
+            elabBlockStmtsEx c nd.span stmts ((ctx/poolPtr c).builtinTerm .unit) .unit_tail
+        else
+            elabBlockStmtsEx c nd.span stmts null .stmt_discard
 
 public isSpecialIntrinsicPath = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, ns_name: str 'Constant, leaf_name: str 'Constant -> Bool
     with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
@@ -2135,6 +2173,8 @@ private applyPiCore = fun
     trailing_thunk: opt (fun ptr Rx (ctx/ElabCtx Rd Rdb Re Rx), ids/TermId -> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)])
 -> ctx/ElabResult with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
+    was_discard_call = c.discard_call_result
+    c.discard_call_result <- false
     pi_d = match p.getNode pi_tid.
         .pi pd => pd
         _ => ctx/fail c span "expected function type in application"
@@ -2365,6 +2405,27 @@ private applyPiCore = fun
             else if arg_idx < exp_slice.len.
                 a_aid = exp_slice[arg_idx]
                 arg_idx <- arg_idx + 1
+                ;; In discarded / `-> ()` call position, pre-unify an unsolved callback return meta `?O`
+                ;; matching the callee's own return type (`body: fun -> $O -> O`, as in `using`) with `()`
+                ;; so the callback body elaborates with unit-tail discard.
+                when
+                    was_discard_call
+                    (ctx/nodeAt c a_aid).kind is .callable cp
+                    cp.kind == .function
+                .
+                    when p.getNode exp_in_ty is .pi cb_pi.
+                        cb_res_meta = c.tc.zonk cb_pi.result
+                        when c.tc.ownMetaSlot cb_res_meta is val mslot.
+                            when
+                                p.asVar pi_d.result is val rv
+                                rv.scope == .index
+                                rv.level == 0
+                                USize rv.slot < full_args.len ()
+                            .
+                                ret_inst = c.tc.zonk full_args[USize rv.slot]
+                                when c.tc.ownMetaSlot ret_inst == mslot.
+                                    _ = tc/unify c.tc c.sem_env c.depth cb_res_meta (p.builtinTerm .unit)
+                                    exp_in_ty <- c.tc.deepZonk exp_in_ty
                 prev_ct = c.in_comptime
                 when is_ct_p. c.in_comptime <- true
                 defer c.in_comptime <- prev_ct
@@ -3150,6 +3211,8 @@ public inferAppSlice = fun
     ops: ptr $Rs slice ids/AstId
 -> ctx/ElabResult with [/mem/Read Rs, ...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
+    was_discard_call = c.discard_call_result
+    c.discard_call_result <- false
     when ops.len < 2. ctx/fail c span "application requires a callee and at least one argument"
 
     ;; Probe intrinsic symbol aliases at most once per call site (only if direct `/ns/leaf` syntax did not match)
@@ -3610,7 +3673,11 @@ public inferAppSlice = fun
     when full_aid is val faid.
         when (ctx/nodeAt c ops[0]).kind is .member_select _.
             when ctx/elabEffectOpCall c faid is val eres. return eres
-        when ctx/tryElabMethodCall c faid is val mres. return mres
+        c.discard_call_result <- was_discard_call
+        mres_opt = do
+            defer c.discard_call_result <- false
+            ctx/tryElabMethodCall c faid
+        when mres_opt is val mres. return mres
 
     callee_res = ctx/inferExpr c ops[0]
     callee_val = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth callee_res.term)
@@ -3732,6 +3799,8 @@ public inferAppSlice = fun
                                 ctx/fail c span "conversion intrinsic requires an explicit destination type or an expected type from context"
                 ctx/failWithTerm c (ctx/spanOf c ops[0]) "cannot apply non-function of type " callee_res.ty ""
 
+    c.discard_call_result <- was_discard_call
+    defer c.discard_call_result <- false
     applyPi c span callee_res.term pi_cl.env pi_cl.term callee_effs null ops[1 ..< ops.len]
 
 public inferApp = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId -> ctx/ElabResult
@@ -5564,6 +5633,125 @@ public elabSubSelect = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/As
         when tryElabIndexDispatch c aid true is val idx_res. return idx_res
 
         raw_target = ctx/inferExpr c pr.lhs
+
+        ;; full-range slicing shorthand: `target[..]`
+        when (ctx/nodeAt c pr.rhs).kind is .range_full.
+            unless c.in_comptime.
+                when ctx/asPlaceType c raw_target.ty is val pt.
+                    elem_unw = ctx/unwrapStructType c pt.elem_ty
+                    when p.asBuiltinApp elem_unw is val ab, ab.builtin == .array, ab.args.len == 3.
+                        el = ab.args[2]
+                        aattrs = tc/whnf c.tc c.sem_env c.depth ab.args[1]
+                        pattrs = local p.term_empty_row
+                        when lyt/getAttr p (ctx/internerPtr c) aattrs "align" is val raw_al.
+                            al_val = tc/whnf c.tc c.sem_env c.depth raw_al
+                            omit_al = match lyt/resolveAlignAttr p (ctx/internerPtr c) al_val.
+                                val cal => match lyt/computeTypeLayout c.tc c.sem_env c.depth pt.elem_ty.
+                                    val l => cal == l.align
+                                    null => false
+                                null => false
+                            unless omit_al.
+                                pattrs <- p.rowPutElem pattrs (ctx/makeAttrTerm c (c.db.intern "align") al_val)
+                        sattrs = local p.term_empty_row
+                        when lyt/getAttr p (ctx/internerPtr c) aattrs "sentinel" is val sv.
+                            sattrs <- p.rowPutElem sattrs (ctx/makeAttrTerm c (c.db.intern "sentinel") sv)
+                        pty = bapp3 c .ptr pt.region pattrs pt.elem_ty
+                        ptr_term = oapp2 c .addr pty raw_target.term
+                        rng_term = oapp2 c .range_excl (p.makeInt 0) ab.args[0]
+                        rty = bapp3 c .ptr pt.region pattrs (bapp2 c .slice sattrs el)
+                        return ctx/ElabResult{ .term = oapp3 c .slice_range rty ptr_term rng_term, .ty = rty, .effects = raw_target.effects }
+                when ctx/asPlaceType c raw_target.ty == null.
+                    lhs_nd = ctx/nodeAt c pr.lhs
+                    is_place_cand = match lhs_nd.kind.
+                        .member_select _ | .sub_select _ | .deref_expr _ => true
+                        _ => false
+                    when is_place_cand.
+                        elem_unw = ctx/unwrapStructType c raw_target.ty
+                        when
+                            p.asBuiltinApp elem_unw is val ab
+                            ab.builtin == .array
+                            ab.args.len == 3
+                        .
+                            el = ab.args[2]
+                            aattrs = tc/whnf c.tc c.sem_env c.depth ab.args[1]
+                            snap = c.tc.saveSlots ()
+                            place_opt = local (opt ctx/PlaceInfo) null
+                            dg/suppressDiags Rd fun.
+                                place_opt <- (ctx/resolvePlace c pr.lhs false) catch null
+                            if place_opt is val pl, pl.bit_host == null.
+                                pattrs = local p.term_empty_row
+                                when pl.align_val is val raw_al.
+                                    al_val = tc/whnf c.tc c.sem_env c.depth raw_al
+                                    omit_al = match lyt/resolveAlignAttr p (ctx/internerPtr c) al_val.
+                                        val cal => match lyt/computeTypeLayout c.tc c.sem_env c.depth pl.ty.
+                                            val l => cal == l.align
+                                            null => false
+                                        null => false
+                                    unless omit_al.
+                                        pattrs <- p.rowPutElem pattrs (ctx/makeAttrTerm c (c.db.intern "align") al_val)
+                                sattrs = local p.term_empty_row
+                                when lyt/getAttr p (ctx/internerPtr c) aattrs "sentinel" is val sv.
+                                    sattrs <- p.rowPutElem sattrs (ctx/makeAttrTerm c (c.db.intern "sentinel") sv)
+                                pty = bapp3 c .ptr pl.region pattrs pl.ty
+                                ptr_term = oapp2 c .addr pty pl.term
+                                rng_term = oapp2 c .range_excl (p.makeInt 0) ab.args[0]
+                                rty = bapp3 c .ptr pl.region pattrs (bapp2 c .slice sattrs el)
+                                return ctx/ElabResult{ .term = oapp3 c .slice_range rty ptr_term rng_term, .ty = rty, .effects = pl.effects }
+                            else
+                                c.tc.restoreSlots snap
+            target = ctx/readPlaceResult c (ctx/spanOf c pr.lhs) raw_target
+            target_ty = ctx/unwrapStructType c target.ty
+            when p.asBuiltinApp target_ty is val tb.
+                match tb.builtin.
+                    .ptr => when tb.args.len == 3.
+                        reg = tb.args[0]
+                        pattrs = tb.args[1]
+                        inner = ctx/unwrapStructType c tb.args[2]
+                        when p.asBuiltinApp inner is val ib.
+                            match ib.builtin.
+                                .slice => when ib.args.len == 2.
+                                    return target
+                                .buffer => when ib.args.len == 2.
+                                    ctx/fail c nd.span "cannot take full slice '[..]' of unknown-length buffer (provide explicit bounds 'lo ..< hi')"
+                                .array => when ib.args.len == 3.
+                                    el = ib.args[2]
+                                    aattrs = tc/whnf c.tc c.sem_env c.depth ib.args[1]
+                                    sattrs = local p.term_empty_row
+                                    when lyt/getAttr p (ctx/internerPtr c) aattrs "sentinel" is val sv.
+                                        sattrs <- p.rowPutElem sattrs (ctx/makeAttrTerm c (c.db.intern "sentinel") sv)
+                                    rng_term = oapp2 c .range_excl (p.makeInt 0) ib.args[0]
+                                    rty = bapp3 c .ptr reg pattrs (bapp2 c .slice sattrs el)
+                                    return ctx/ElabResult{ .term = oapp3 c .slice_range rty target.term rng_term, .ty = rty, .effects = target.effects }
+                                _ => ()
+                    .array => when tb.args.len == 3.
+                        el = tb.args[2]
+                        aattrs = tc/whnf c.tc c.sem_env c.depth tb.args[1]
+                        has_sent = lyt/getAttr p (ctx/internerPtr c) aattrs "sentinel" != null
+                        when not has_sent and not ctx/hasRuntimeEffect c target.effects.
+                            zt = c.tc.deepZonk target.term
+                            unless ctx/termContainsRuntimeVar c zt.
+                                norm_v = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth zt)
+                                norm_arr = if
+                                    p.asOpApp norm_v is val oa
+                                    oa.op == .construct
+                                    oa.args.len == 2
+                                .
+                                    tc/whnf c.tc c.sem_env c.depth oa.args[1]
+                                else norm_v
+                                when
+                                    p.getNode norm_arr is .array _
+                                    not ctx/termContainsRuntimeVar c norm_arr
+                                .
+                                    creg = bapp1 c .symbol (p.makeIdent (c.db.intern "Constant"))
+                                    rty = bapp3 c .ptr creg p.term_empty_row (bapp2 c .slice p.term_empty_row el)
+                                    return ctx/ElabResult{ .term = oapp2 c .const_array_slice el norm_arr, .ty = rty, .effects = target.effects }
+                        reg = ctx/ensureFrameRegion c
+                        rng_term = oapp2 c .range_excl (p.makeInt 0) tb.args[0]
+                        rty = bapp3 c .ptr reg p.term_empty_row (bapp2 c .slice p.term_empty_row el)
+                        return ctx/ElabResult{ .term = oapp3 c .slice_range rty target.term rng_term, .ty = rty, .effects = target.effects }
+                    _ => ()
+            ctx/failWithTerm c nd.span "cannot take full slice '[..]' of value of type " target_ty ""
+
         index = ctx/inferValue c pr.rhs
         index_ty = tc/whnf c.tc c.sem_env c.depth index.ty
 
@@ -5810,6 +5998,14 @@ private computeBranchType = fun
 
 public elabIf = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, expected: opt ids/TermId -> ctx/ElabResult
     with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        elabIfCore c aid expected false false
+
+public elabIfDiscarded = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, strict_unit_tail: Bool -> ctx/ElabResult
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+        elabIfCore c aid null true strict_unit_tail
+
+private elabIfCore = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, expected: opt ids/TermId, discard_result: Bool, strict_unit_tail: Bool -> ctx/ElabResult
+    with [...(ctx/ElabEffects Rd Rdb Re Rx)].
         p = ctx/poolPtr c
         nd = ctx/nodeAt c aid
         ip = match nd.kind.
@@ -5833,8 +6029,8 @@ public elabIf = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, ex
             extractChainCondFacts c chain (@chain_cf)
             cv_chain = tc/whnf c.tc c.sem_env c.depth chain.plain_term
             cond_is_ct_bool = not chain.has_bindings and p.asBool cv_chain != null
-            chain_else_needs = push_exp == null and not expect_place and ctx/treeNeedsExpected c ip.else_body
-            chain_then_needs = push_exp == null and not expect_place and not chain.has_bindings and ctx/treeNeedsExpected c ip.then_body
+            chain_else_needs = not discard_result and push_exp == null and not expect_place and ctx/treeNeedsExpected c ip.else_body
+            chain_then_needs = not discard_result and push_exp == null and not expect_place and not chain.has_bindings and ctx/treeNeedsExpected c ip.then_body
             then_res = local ctx/ElabResult{}
             else_res = local ctx/ElabResult{}
             wrapped_then = local (opt ids/TermId) null
@@ -5875,10 +6071,14 @@ public elabIf = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, ex
                         t_scope.deinit ()
                     ref/enterPathScope c (@chain_cf.on_true) (@t_scope)
                     then_exp = ref/refineOptExpected c push_exp (@chain_cf.on_true)
-                    match then_exp.
+                    if discard_result.
+                        if strict_unit_tail. ctx/elabUnitTail c ip.then_body else ctx/elabDiscardedStmt c ip.then_body
+                    else match then_exp.
                         val exp => ctx/checkExpr c ip.then_body exp
                         null => ctx/inferExpr c ip.then_body
-                then_res <- if not expect_place and not c.in_comptime and not cond_is_ct_bool.
+                then_res <- if discard_result.
+                    ctx/discardResultToUnit c (ctx/spanOf c ip.then_body) then_raw strict_unit_tail
+                else if not expect_place and not c.in_comptime and not cond_is_ct_bool.
                     ctx/readPlaceResult c (ctx/spanOf c ip.then_body) then_raw
                 else
                     then_raw
@@ -5899,15 +6099,25 @@ public elabIf = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, ex
                         e_scope.deinit ()
                     ref/enterPathScope c (@chain_cf.on_false) (@e_scope)
                     else_exp = ref/refineOptExpected c else_hint (@chain_cf.on_false)
-                    match else_exp.
+                    if discard_result.
+                        if strict_unit_tail. ctx/elabUnitTail c ip.else_body else ctx/elabDiscardedStmt c ip.else_body
+                    else match else_exp.
                         val exp => ctx/checkExpr c ip.else_body exp
                         null => ctx/inferExpr c ip.else_body
-                else_res <- if not expect_place and not c.in_comptime and not cond_is_ct_bool.
+                else_res <- if discard_result.
+                    ctx/discardResultToUnit c (ctx/spanOf c ip.else_body) else_raw strict_unit_tail
+                else if not expect_place and not c.in_comptime and not cond_is_ct_bool.
                     ctx/readPlaceResult c (ctx/spanOf c ip.else_body) else_raw
                 else
                     else_raw
 
-            branch_ty = computeBranchType c nd.span (ctx/spanOf c ip.then_body) (ctx/spanOf c ip.else_body) then_res.ty else_res.ty expected is_unsolved_meta
+            branch_ty = if discard_result.
+                if then_res.ty == p.builtinTerm .never and else_res.ty == p.builtinTerm .never.
+                    p.builtinTerm .never
+                else
+                    p.builtinTerm .unit
+            else
+                computeBranchType c nd.span (ctx/spanOf c ip.then_body) (ctx/spanOf c ip.else_body) then_res.ty else_res.ty expected is_unsolved_meta
             acc_eff = p.rowUnion (p.rowUnion chain.effects then_res.effects) else_res.effects
 
             when wrapped_then is val wf.
@@ -5940,8 +6150,8 @@ public elabIf = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, ex
         ref/extractCondFacts c cond.term (@cond_cf)
 
         cond_is_ct = p.asBool cond_val != null
-        then_needs = push_exp == null and not expect_place and ctx/treeNeedsExpected c ip.then_body
-        else_needs = push_exp == null and not expect_place and ctx/treeNeedsExpected c ip.else_body
+        then_needs = not discard_result and push_exp == null and not expect_place and ctx/treeNeedsExpected c ip.then_body
+        else_needs = not discard_result and push_exp == null and not expect_place and ctx/treeNeedsExpected c ip.else_body
         then_res = local ctx/ElabResult{}
         else_res = local ctx/ElabResult{}
 
@@ -5982,10 +6192,14 @@ public elabIf = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, ex
                     t_scope.deinit ()
                 ref/enterPathScope c (@cond_cf.on_true) (@t_scope)
                 then_exp = ref/refineOptExpected c push_exp (@cond_cf.on_true)
-                match then_exp.
+                if discard_result.
+                    if strict_unit_tail. ctx/elabUnitTail c ip.then_body else ctx/elabDiscardedStmt c ip.then_body
+                else match then_exp.
                     val exp => ctx/checkExpr c ip.then_body exp
                     null => ctx/inferExpr c ip.then_body
-            then_res <- if not expect_place and not c.in_comptime and not cond_is_ct.
+            then_res <- if discard_result.
+                ctx/discardResultToUnit c (ctx/spanOf c ip.then_body) then_raw strict_unit_tail
+            else if not expect_place and not c.in_comptime and not cond_is_ct.
                 ctx/readPlaceResult c (ctx/spanOf c ip.then_body) then_raw
             else
                 then_raw
@@ -6003,15 +6217,25 @@ public elabIf = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId, ex
                     e_scope.deinit ()
                 ref/enterPathScope c (@cond_cf.on_false) (@e_scope)
                 else_exp = ref/refineOptExpected c else_hint (@cond_cf.on_false)
-                match else_exp.
+                if discard_result.
+                    if strict_unit_tail. ctx/elabUnitTail c ip.else_body else ctx/elabDiscardedStmt c ip.else_body
+                else match else_exp.
                     val exp => ctx/checkExpr c ip.else_body exp
                     null => ctx/inferExpr c ip.else_body
-            else_res <- if not expect_place and not c.in_comptime and not cond_is_ct.
+            else_res <- if discard_result.
+                ctx/discardResultToUnit c (ctx/spanOf c ip.else_body) else_raw strict_unit_tail
+            else if not expect_place and not c.in_comptime and not cond_is_ct.
                 ctx/readPlaceResult c (ctx/spanOf c ip.else_body) else_raw
             else
                 else_raw
 
-        branch_ty = computeBranchType c nd.span (ctx/spanOf c ip.then_body) (ctx/spanOf c ip.else_body) then_res.ty else_res.ty expected is_unsolved_meta
+        branch_ty = if discard_result.
+            if then_res.ty == p.builtinTerm .never and else_res.ty == p.builtinTerm .never.
+                p.builtinTerm .never
+            else
+                p.builtinTerm .unit
+        else
+            computeBranchType c nd.span (ctx/spanOf c ip.then_body) (ctx/spanOf c ip.else_body) then_res.ty else_res.ty expected is_unsolved_meta
         acc_eff = p.rowUnion (p.rowUnion cond.effects then_res.effects) else_res.effects
 
         when p.asBool cond_val is val bv.
@@ -6054,7 +6278,7 @@ public elabGuard = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId 
                     ref/leavePathScope c (@g_scope)
                     g_scope.deinit ()
                 ref/enterPathScope c (@chain_cf.on_true) (@g_scope)
-                ctx/inferExpr c gp.body
+                ctx/elabDiscardedStmt c gp.body
             acc_eff = p.rowUnion chain.effects body.effects
             when chain.has_bindings.
                 wf = wrapPatChain c chain body.term unit_v
@@ -6098,7 +6322,7 @@ public elabGuard = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), aid: ids/AstId 
                 ref/leavePathScope c (@g_scope)
                 g_scope.deinit ()
             ref/enterPathScope c (if run_when_true. @cond_cf.on_true else @cond_cf.on_false) (@g_scope)
-            ctx/inferExpr c gp.body
+            ctx/elabDiscardedStmt c gp.body
         acc_eff = p.rowUnion cond.effects body.effects
 
         when p.asBool cv is val bv.

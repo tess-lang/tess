@@ -1,0 +1,537 @@
+;;; MIR GPU Pass: Stage interface struct scalarization
+;;;
+;;; Rewrites `'Input` and `'Output` struct-typed `MirGlobal`s into per-field scalar/vector/array
+;;; `MirGlobal`s with resolved sequential SPIR-V `Location`s, `Flat`, `NoPerspective`, and `BuiltIn`
+;;; metadata so every SPIR-V 1.6, Vulkan 1.3, WebGPU (`naga` -> WGSL), and WebGL2 (`naga` -> GLSL ES 300)
+;;; consumer receives plain per-location interface variables.
+
+ids = ~/core/ids
+sp = ~/core/span
+tm = ~/ir/term
+mids = ../ids
+mty = ../types
+minst = ../inst
+mmod = ../module
+optu = ~/mir/opt/util
+
+private ScalarLeaf = struct {
+    .byte_offset: U32 = 0
+    .ty: mids/MirTypeId = mids/MirTypeId.invalid
+    .leaf_gid: mids/GlobalId = mids/GlobalId.invalid
+}
+
+private ScalarPlan = struct {
+    .leaves_start: U32 = 0
+    .leaves_len: U32 = 0
+}
+
+private GlobalRef = struct {
+    .global: mids/GlobalId = mids/GlobalId.invalid
+    .offset: U32 = 0
+}
+
+;;; Return the number of SPIR-V `Location` slots consumed by a non-builtin stage interface type.
+public locationSlotsForType = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    tid: mids/MirTypeId
+-> U32 with [/mem/Read Rmod, /mem/Read Rm].
+    entry = m.getType tid
+    when mty/entryIsZeroSized entry. return 0
+    match entry.kind.
+        .array_ty a => do
+            elem_slots = locationSlotsForType m a.elem
+            /instr/castWrap U32 a.len * elem_slots
+        .vec_ty v => do
+            ee = m.getType v.elem
+            if ee.layout.size_bits >= 64 and v.len >= 3. 2 else 1
+        .struct_ty st => do
+            fs = m.types.getStructFields st.fields
+            sum = local U32 0
+            fi = local USize 0
+            while fi < fs.len.
+                is_bi = match fs[fi].gpu_io.
+                    val gio => gio.builtin != null
+                    null => false
+                unless is_bi.
+                    sum <- sum + locationSlotsForType m fs[fi].ty
+                fi <- fi + 1
+            sum
+        _ => 1
+
+private flattenStructGlobal = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    root_g: mmod/MirGlobal
+    root_gm: mmod/GpuGlobalMeta
+    cur_ty: mids/MirTypeId
+    base_byte_off: U32
+    next_loc: ptr $Rl U32
+    inherit_flat: Bool
+    inherit_no_persp: Bool
+    out_leaves: ptr $Ro (/mem/ArrayList Re ScalarLeaf)
+-> () with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Rl
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    st = match (m.getType cur_ty).kind.
+        .struct_ty s => s
+        _ => return
+    fs = m.types.getStructFields st.fields
+    fi = local USize 0
+    while fi < fs.len.
+        fld = fs[fi]
+        fe = m.getType fld.ty
+        unless mty/entryIsZeroSized fe.
+            fld_off = base_byte_off + /instr/castWrap U32 (fld.bit_offset / 8)
+            fld_flat = local inherit_flat
+            fld_np = local inherit_no_persp
+            fld_loc = local (opt U32) null
+            fld_bi = local (opt mmod/GpuBuiltin) null
+            when fld.gpu_io is val gio.
+                when gio.flat. fld_flat <- true
+                when gio.no_perspective. fld_np <- true
+                when gio.location is val l. fld_loc <- l
+                when gio.builtin is val b. fld_bi <- b
+
+            if fe.kind is .struct_ty _ and fld_bi == null.
+                ;; Nested struct: optional explicit field location sets the starting cursor for its leaves.
+                when fld_loc is val l. next_loc.* <- l
+                flattenStructGlobal Re m root_g root_gm fld.ty fld_off next_loc fld_flat fld_np out_leaves
+            else
+                resolved_loc = local (opt U32) null
+                when fld_bi == null.
+                    loc_v = fld_loc orelse next_loc.*
+                    resolved_loc <- loc_v
+                    next_loc.* <- loc_v + locationSlotsForType m fld.ty
+                leaf_name = if fld.name != tm/invalid_name. fld.name else root_g.name
+                leaf_gid = m.addGlobal mmod/MirGlobal{
+                    .name = leaf_name
+                    .visibility = root_g.visibility
+                    .ty = fld.ty
+                    .memory = root_g.memory
+                    .mutable = root_g.mutable
+                    .storage = .wasm_global
+                    .init = .undef
+                    .gpu = mmod/GpuGlobalMeta{
+                        .storage_class = root_gm.storage_class
+                        .set = null
+                        .binding = null
+                        .location = resolved_loc
+                        .builtin = fld_bi
+                        .flat = fld_flat
+                        .no_perspective = fld_np
+                        .non_writable = root_gm.non_writable
+                    }
+                    .span = root_g.span
+                }
+                out_leaves.append ScalarLeaf{
+                    .byte_offset = fld_off
+                    .ty = fld.ty
+                    .leaf_gid = leaf_gid
+                }
+        fi <- fi + 1
+
+private findLeafAt = fun
+    leaves: ptr $Rl slice ScalarLeaf
+    byte_off: U32
+    ty: mids/MirTypeId
+-> opt mids/GlobalId with [/mem/Read Rl].
+    i = local USize 0
+    while i < leaves.len.
+        when leaves[i].byte_offset == byte_off and leaves[i].ty == ty.
+            return leaves[i].leaf_gid
+        i <- i + 1
+    null
+
+private canMatchSubValue = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    leaves: ptr $Rl slice ScalarLeaf
+    byte_off: U32
+    ty: mids/MirTypeId
+-> Bool with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Rl].
+    entry = m.getType ty
+    when mty/entryIsZeroSized entry. return true
+    match entry.kind.
+        .struct_ty st => do
+            when st.kind != .standard. return false
+            fs = m.types.getStructFields st.fields
+            fi = local USize 0
+            while fi < fs.len.
+                fld_off = byte_off + /instr/castWrap U32 (fs[fi].bit_offset / 8)
+                unless canMatchSubValue m leaves fld_off fs[fi].ty. return false
+                fi <- fi + 1
+            true
+        _ => findLeafAt leaves byte_off ty != null
+
+private emitZeroSizedVal = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    ty: mids/MirTypeId
+    span: sp/Span
+    expanded: ptr $Rx (/mem/ArrayList Re mids/InstId)
+-> mids/InstId with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Rx
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    entry = m.getType ty
+    op : minst/MirOp = match entry.kind.
+        .struct_ty _ => .make_struct ids/empty_range
+        _ => .const_unit
+    nid = mids/InstId.fromUSize (body.insts.len ())
+    body.insts.append minst/MirInst{ .ty = ty, .span = span, .op = op }
+    expanded.append nid
+    nid
+
+private emitLoadSubValue = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    leaves: ptr $Rl slice ScalarLeaf
+    byte_off: U32
+    ty: mids/MirTypeId
+    span: sp/Span
+    expanded: ptr $Rx (/mem/ArrayList Re mids/InstId)
+-> mids/InstId with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/Read Rl
+    /mem/ReadWrite Rx
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    entry = m.getType ty
+    when mty/entryIsZeroSized entry.
+        return emitZeroSizedVal Re m body ty span expanded
+    match entry.kind.
+        .struct_ty st => do
+            fs = m.types.getStructFields st.fields
+            fids = local (/mem/ArrayList Re mids/InstId).empty
+            defer fids.deinit ()
+            fi = local USize 0
+            while fi < fs.len.
+                fld_off = byte_off + /instr/castWrap U32 (fs[fi].bit_offset / 8)
+                fid = emitLoadSubValue Re m body leaves fld_off fs[fi].ty span expanded
+                fids.append fid
+                fi <- fi + 1
+            frng = body.inst_args.appendSlice (fids.slice ())
+            nid = mids/InstId.fromUSize (body.insts.len ())
+            body.insts.append minst/MirInst{ .ty = ty, .span = span, .op = .make_struct frng }
+            expanded.append nid
+            nid
+        _ => do
+            lgid = findLeafAt leaves byte_off ty orelse unreachable
+            nid = mids/InstId.fromUSize (body.insts.len ())
+            body.insts.append minst/MirInst{ .ty = ty, .span = span, .op = .global_get lgid }
+            expanded.append nid
+            nid
+
+private emitLoadSubValueInto = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    leaves: ptr $Rl slice ScalarLeaf
+    target_iid: mids/InstId
+    byte_off: U32
+    ty: mids/MirTypeId
+    span: sp/Span
+    expanded: ptr $Rx (/mem/ArrayList Re mids/InstId)
+-> () with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/Read Rl
+    /mem/ReadWrite Rx
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    idx = target_iid.toUSize ()
+    entry = m.getType ty
+    when mty/entryIsZeroSized entry.
+        ins = body.insts.slice ()
+        ins[idx].op <- match entry.kind. .struct_ty _ => .make_struct ids/empty_range; _ => .const_unit
+        expanded.append target_iid
+        return
+    match entry.kind.
+        .struct_ty st => do
+            fs = m.types.getStructFields st.fields
+            fids = local (/mem/ArrayList Re mids/InstId).empty
+            defer fids.deinit ()
+            fi = local USize 0
+            while fi < fs.len.
+                fld_off = byte_off + /instr/castWrap U32 (fs[fi].bit_offset / 8)
+                fid = emitLoadSubValue Re m body leaves fld_off fs[fi].ty span expanded
+                fids.append fid
+                fi <- fi + 1
+            frng = body.inst_args.appendSlice (fids.slice ())
+            ins = body.insts.slice ()
+            ins[idx].op <- .make_struct frng
+            expanded.append target_iid
+        _ => do
+            lgid = findLeafAt leaves byte_off ty orelse unreachable
+            ins = body.insts.slice ()
+            ins[idx].op <- .global_get lgid
+            expanded.append target_iid
+
+private emitStoreSubValue = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    leaves: ptr $Rl slice ScalarLeaf
+    byte_off: U32
+    ty: mids/MirTypeId
+    val_id: mids/InstId
+    span: sp/Span
+    expanded: ptr $Rx (/mem/ArrayList Re mids/InstId)
+-> () with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/Read Rl
+    /mem/ReadWrite Rx
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    entry = m.getType ty
+    when mty/entryIsZeroSized entry. return
+    match entry.kind.
+        .struct_ty st => do
+            fs = m.types.getStructFields st.fields
+            fi = local USize 0
+            while fi < fs.len.
+                unless mty/entryIsZeroSized (m.getType fs[fi].ty).
+                    ex_id = mids/InstId.fromUSize (body.insts.len ())
+                    body.insts.append minst/MirInst{
+                        .ty = fs[fi].ty
+                        .span = span
+                        .op = .extract_field minst/ExtractFieldData{
+                            .agg = val_id
+                            .field_idx = /instr/castWrap U32 fi
+                        }
+                    }
+                    expanded.append ex_id
+                    fld_off = byte_off + /instr/castWrap U32 (fs[fi].bit_offset / 8)
+                    emitStoreSubValue Re m body leaves fld_off fs[fi].ty ex_id span expanded
+                fi <- fi + 1
+        _ => do
+            lgid = findLeafAt leaves byte_off ty orelse unreachable
+            sid = mids/InstId.fromUSize (body.insts.len ())
+            body.insts.append minst/MirInst{
+                .ty = m.unit_ty
+                .span = span
+                .op = .global_set minst/GlobalSetData{
+                    .global = lgid
+                    .val = val_id
+                }
+            }
+            expanded.append sid
+
+private rewriteFunc = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    plans: ptr $Rp slice opt ScalarPlan
+    all_leaves: ptr $Rl slice ScalarLeaf
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/Read Rp
+    /mem/Read Rl
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n_insts = body.insts.len ()
+    when n_insts == 0. return false
+
+    ;; Track pointer provenance rooted at `.global_addr` of a scalarized stage-interface struct.
+    g_refs_buf = local (/mem/ArrayList Re opt GlobalRef).empty
+    defer g_refs_buf.deinit ()
+    i0 = local USize 0
+    while i0 < n_insts.
+        g_refs_buf.append null
+        i0 <- i0 + 1
+
+    g_refs = g_refs_buf.slice ()
+    orig_insts = body.insts.slice ()
+    has_any = local false
+    i1 = local USize 0
+    while i1 < n_insts.
+        match orig_insts[i1].op.
+            .global_get gid => when gid.toUSize () < plans.len and plans[gid.toUSize ()] != null.
+                has_any <- true
+            .global_set gs => when
+                gs.global.toUSize () < plans.len
+                plans[gs.global.toUSize ()] != null
+            .
+                has_any <- true
+            .global_addr gid => when gid.toUSize () < plans.len and plans[gid.toUSize ()] != null.
+                g_refs[i1] <- GlobalRef{ .global = gid, .offset = 0 }
+                has_any <- true
+            .ptr_offset po => when po.base.toUSize () < i1.
+                when g_refs[po.base.toUSize ()] is val gr.
+                    sum64 = U64 gr.offset + U64 po.byte_offset
+                    when sum64 <= 0xFFFFFFFF.
+                        g_refs[i1] <- GlobalRef{ .global = gr.global, .offset = /instr/castWrap U32 sum64 }
+            .cast cd => when cd.kind == .bitcast and cd.val.toUSize () < i1.
+                when g_refs[cd.val.toUSize ()] is val gr.
+                    g_refs[i1] <- gr
+            _ => ()
+        i1 <- i1 + 1
+
+    unless has_any. return false
+
+    n_regs = body.regions.len ()
+    expanded = local (/mem/ArrayList Re mids/InstId).empty
+    defer expanded.deinit ()
+    any_rewritten = local false
+
+    ri = local USize 0
+    while ri < n_regs.
+        reg = body.regions[ri]
+        rxs = body.getRegionInsts reg
+        reg_changed = local false
+        expanded.clear ()
+
+        j = local USize 0
+        while j < rxs.len.
+            iid = rxs[j]
+            idx = iid.toUSize ()
+            inst = body.insts[idx]
+            handled = local false
+
+            match inst.op.
+                .global_get gid => when gid.toUSize () < plans.len, plans[gid.toUSize ()] is val pl.
+                    leaves = all_leaves[USize pl.leaves_start ..< USize pl.leaves_start + USize pl.leaves_len]
+                    when canMatchSubValue m leaves 0 inst.ty.
+                        handled <- true
+                        reg_changed <- true
+                        emitLoadSubValueInto Re m body leaves iid 0 inst.ty inst.span @expanded
+                .global_set gs => when
+                    gs.global.toUSize () < plans.len
+                    plans[gs.global.toUSize ()] is val pl
+                .
+                    leaves = all_leaves[USize pl.leaves_start ..< USize pl.leaves_start + USize pl.leaves_len]
+                    val_ty = body.insts[gs.val.toUSize ()].ty
+                    when canMatchSubValue m leaves 0 val_ty.
+                        handled <- true
+                        reg_changed <- true
+                        emitStoreSubValue Re m body leaves 0 val_ty gs.val inst.span @expanded
+                        ins = body.insts.slice ()
+                        ins[idx].op <- .const_unit
+                        expanded.append iid
+                .load ld => when
+                    ld.ptr_val.toUSize () < g_refs.len
+                    g_refs[ld.ptr_val.toUSize ()] is val gr
+                .
+                    when plans[gr.global.toUSize ()] is val pl.
+                        leaves = all_leaves[USize pl.leaves_start ..< USize pl.leaves_start + USize pl.leaves_len]
+                        when canMatchSubValue m leaves gr.offset inst.ty.
+                            handled <- true
+                            reg_changed <- true
+                            emitLoadSubValueInto Re m body leaves iid gr.offset inst.ty inst.span @expanded
+                .store st_op => when
+                    st_op.ptr_val.toUSize () < g_refs.len
+                    g_refs[st_op.ptr_val.toUSize ()] is val gr
+                .
+                    when plans[gr.global.toUSize ()] is val pl.
+                        leaves = all_leaves[USize pl.leaves_start ..< USize pl.leaves_start + USize pl.leaves_len]
+                        val_ty = body.insts[st_op.val.toUSize ()].ty
+                        when canMatchSubValue m leaves gr.offset val_ty.
+                            handled <- true
+                            reg_changed <- true
+                            emitStoreSubValue Re m body leaves gr.offset val_ty st_op.val inst.span @expanded
+                            ins = body.insts.slice ()
+                            ins[idx].op <- .const_unit
+                            expanded.append iid
+                _ => ()
+
+            unless handled.
+                expanded.append iid
+            j <- j + 1
+
+        when reg_changed.
+            any_rewritten <- true
+            nrng = body.region_insts.appendSlice (expanded.slice ())
+            rs = body.regions.slice ()
+            rs[ri].insts <- nrng
+        ri <- ri + 1
+
+    unless any_rewritten. return false
+
+    new_body = optu/compactBody Re body null null
+    optu/replaceBody body new_body
+    true
+
+;;; Scalarize all struct-typed `'Input`/`'Output` GPU globals in `m` into per-field globals.
+public runModule = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    orig_ng = m.globals.len ()
+    when orig_ng == 0. return false
+
+    plans_buf = local (/mem/ArrayList Re opt ScalarPlan).empty
+    defer plans_buf.deinit ()
+    all_leaves = local (/mem/ArrayList Re ScalarLeaf).empty
+    defer all_leaves.deinit ()
+
+    any_plan = local false
+    gi = local USize 0
+    while gi < orig_ng.
+        g = m.globals[gi]
+        planned = local (opt ScalarPlan) null
+        when g.gpu is val gm, gm.storage_class == .input or gm.storage_class == .output.
+            when (m.getType g.ty).kind is .struct_ty st, st.kind == .standard.
+                start_l = all_leaves.len ()
+                next_loc = local gm.location orelse U32 0
+                flattenStructGlobal Re m g gm g.ty 0 @next_loc gm.flat gm.no_perspective @all_leaves
+                planned <- ScalarPlan{
+                    .leaves_start = /instr/castWrap U32 start_l
+                    .leaves_len = /instr/castWrap U32 (all_leaves.len () - start_l)
+                }
+                any_plan <- true
+        plans_buf.append planned
+        gi <- gi + 1
+
+    unless any_plan. return false
+
+    plans = plans_buf.slice ()
+    leaves_sl = all_leaves.slice ()
+    any_changed = local false
+    nf = m.functions.len ()
+    fi = local USize 0
+    while fi < nf.
+        when m.functions[fi].defined_body is val bp.
+            when rewriteFunc Re m bp plans leaves_sl.
+                any_changed <- true
+        fi <- fi + 1
+    any_changed
