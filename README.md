@@ -32,7 +32,7 @@ public main = fun -> () with /ctrl/BuiltinEffects.
     total = local I32 0
     defer /io/stdout.println "done"
 
-    sum = do sumSlice scores[0 ..< 3] where
+    sum = do sumSlice scores[..] where
         (State I32).get () => total
         (State I32).put v => total <- v
 
@@ -40,7 +40,7 @@ public main = fun -> () with /ctrl/BuiltinEffects.
     /io/stdout.printlnVal sum
 ```
 
-Notice there are no lifetime annotations cluttering call sites (`$R` is bound inline on `ptr $R slice I32` and inferred from `scores[0 ..< 3]`), no heap allocations, and `where` handles `(State I32)` in place while `defer` still runs on every exit path.
+Notice there are no lifetime annotations cluttering call sites (`$R` is bound inline on `ptr $R slice I32` and inferred from `scores[..]`), no heap allocations, and `where` handles `(State I32)` in place while `defer` still runs on every exit path.
 
 ---
 
@@ -62,15 +62,15 @@ Manage versions with `tessup`:
 
 ```bash
 tessup install latest        # Install latest release (single `bin/tess` + `base/`)
-tessup install 0.5.0         # Install a specific release version
-tessup default 0.5.0         # Switch default toolchain
+tessup install 0.6.0         # Install a specific release version
+tessup default 0.6.0         # Switch default toolchain
 tessup show                  # Show active toolchain and installed versions
-tess +0.5.0 version          # Run a one-off command with a specific toolchain
+tess +0.6.0 version          # Run a one-off command with a specific toolchain
 ```
 
 ### Bootstrapping from Source
 
-Tess is 100% self-hosted, including its build system (`build/main.tess`) and [`tessup`](https://github.com/tess-lang/tessup). Cold-bootstrapping from a fresh checkout requires only a C11 compiler (`cc`, `gcc`, or `clang`), `ar`, and `xz` to unpack the portable C11 Stage 0 seed in [`stage0`](https://github.com/tess-lang/stage0):
+Tess is 100% self-hosted, including its build system (`build/main.tess`) and [`tessup`](https://github.com/tess-lang/tessup). Cold-bootstrapping from a fresh checkout requires only a C11 compiler (`cc`, `gcc`, or `clang`) and `xz` to unpack the portable C11 Stage 0 seed in [`stage0`](https://github.com/tess-lang/stage0):
 
 ```bash
 # Clone `tess` and `stage0` side by side
@@ -199,15 +199,17 @@ host/js/                # JavaScript multi-memory Wasm guest host runtime (`tess
 ```
 
 Related repositories in [`github.com/tess-lang`](https://github.com/tess-lang):
-- [`tess-lang/base`](https://github.com/tess-lang/base) — Official freestanding and host-layered Tess Base Library (`/*` modules + binary UCD tables)
-- [`tess-lang/mica`](https://github.com/tess-lang/mica) — Standalone `x86_64` & `aarch64` single-source-of-truth encode/decode/disassemble libraries (`libmica_x64`, `libmica_a64`)
-- [`tess-lang/granite`](https://github.com/tess-lang/granite) — Standalone freestanding SSA compiler backend & native object emitter (`libgranite`, ELF64/Mach-O 64/COFF-PE64)
-- [`tess-lang/tessup`](https://github.com/tess-lang/tessup) — Self-hosted `tessup` toolchain manager and `install.sh` / `install.ps1` installers
-- [`tess-lang/docs`](https://github.com/tess-lang/docs) — Guided walkthrough (`walkthrough.md`), quick reference (`reference.md`), build guide (`build-guide.md`), base library API (`base/`), Grout docs & API (`grout/`), and language specification (`spec.md`)
-- [`tess-lang/grout`](https://github.com/tess-lang/grout) — First-party portable Layer 2 App Kit (multi-world ECS, two-tier mod orchestrator, `.tesspack` asset server, hot reload + `/refl` migration, `/grout/gfx`, vendored GLFW 3.4 `/grout/window`, and WebGPU host demo)
-- [`tess-lang/stage0`](https://github.com/tess-lang/stage0) — Portable C11 Stage 0 bootstrap seed (`tess0.c.xz`)
-- [`tess-lang/tess-lang.dev`](https://github.com/tess-lang/tess-lang.dev) — Browser Playground (`tess.wasm` + `naga.wasm`) and `tess-lang.dev` static site generator
-- [`tess-lang/vscode-tess`](https://github.com/tess-lang/vscode-tess) — VS Code syntax highlighting & LSP extension
+- [`tess-lang/base`](https://github.com/tess-lang/base): Official freestanding and host-layered Tess Base Library (`/*` modules + binary UCD tables)
+- [`tess-lang/mica`](https://github.com/tess-lang/mica): Standalone `x86_64` & `aarch64` single-source-of-truth encode/decode/disassemble libraries (`libmica_x64`, `libmica_a64`)
+- [`tess-lang/granite`](https://github.com/tess-lang/granite): Standalone freestanding SSA compiler backend & native object emitter (`libgranite`, ELF64/Mach-O 64/COFF-PE64)
+- [`tess-lang/slate`](https://github.com/tess-lang/slate): Standalone freestanding (`base/`-only) immediate-mode UI framework with BiDi/OpenType shaping and pure-Tess font rasterization
+- [`tess-lang/grout`](https://github.com/tess-lang/grout): First-party portable Layer 2 App Kit (multi-world ECS, two-tier mod orchestrator, `.tesspack` asset server, hot reload + `/refl` migration, `/grout/gfx`, `/grout/ui`, vendored GLFW 3.4 `/grout/window`, and WebGPU host demo)
+- [`tess-lang/mosaic`](https://github.com/tess-lang/mosaic): Bindless Vulkan 1.3 + Wasmtime + ECS game engine with five-axis live hot reload
+- [`tess-lang/tessup`](https://github.com/tess-lang/tessup): Self-hosted `tessup` toolchain manager and `install.sh` / `install.ps1` installers
+- [`tess-lang/docs`](https://github.com/tess-lang/docs): Guided walkthrough, quick reference, C/Zig/Rust migration guides, build guide, API references, and language specification
+- [`tess-lang/stage0`](https://github.com/tess-lang/stage0): Portable C11 Stage 0 bootstrap seed (`tess0.c.xz`)
+- [`tess-lang/tess-lang.dev`](https://github.com/tess-lang/tess-lang.dev): Browser Playground (`tess.wasm` + `naga.wasm`), DuckDuckTess search, and `tess-lang.dev` static site generator
+- [`tess-lang/vscode-tess`](https://github.com/tess-lang/vscode-tess): VS Code syntax highlighting, LSP, and DAP debugger extension
 
 ---
 
@@ -223,11 +225,9 @@ Related repositories in [`github.com/tess-lang`](https://github.com/tess-lang):
 
 ---
 
-## Contributing & AI Policy
+## Contributing
 
-Tess is a personal project with no release cadence or support schedule; bug reports, ideas, and human-authored contributions are welcome.
-
-This repository contains [AI:W](https://0rwx.com/) level content. See [AI Usage](https://tess-lang.dev/ai-usage/) for the full disclosure. Agent-authored PRs and bot/agent co-authored commits will not be accepted; contributors must stand behind their work under their own handle and email.
+Tess is a personal project with no fixed release cadence or support schedule. Bug reports, ideas, and human-authored contributions are welcome; contributors must stand behind their work under their own handle and email (no bot or agent-authored PRs).
 
 ---
 
