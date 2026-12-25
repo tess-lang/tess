@@ -1,6 +1,9 @@
 ;;; MIR Pass 4: Multi-memory-aware local load/store forwarding & dead-store elimination
 
+arena = ~/core/arena
+iop = ~/ir/op
 mids = ../ids
+mty = ../types
 minst = ../inst
 mmod = ../module
 optu = ~/mir/opt/util
@@ -700,3 +703,674 @@ public runFn = fun
     new_body = optu/compactBody Re body (keep_buf.slice ()) (subst_buf.slice ())
     optu/replaceBody body new_body
     true
+
+private sinkIndexedElemAlign = fun base_al: iop/Alignment, stride_bytes: U64 -> iop/Alignment.
+    when stride_bytes == 0. return base_al
+    base_b = base_al.toByteUnits ()
+    low_bit = stride_bytes band (/instr/subWrap U64 0 stride_bytes)
+    eff = if low_bit < base_b. low_bit else base_b
+    iop/Alignment.fromByteUnits eff orelse iop/Alignment.one
+
+private isProvablyValidAlignedPtr = fun
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    ptr_id: mids/InstId
+    req_align: U64
+-> Bool with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Rb].
+    cur = local ptr_id
+    acc_off = local U64 0
+    depth = local USize 0
+    while depth < 16.
+        match body.insts[cur.toUSize ()].op.
+            .slot_addr sid => do
+                slot_align = body.stack_slots[sid.toUSize ()].layout.align.toByteUnits ()
+                return req_align <= 1 or (slot_align >= req_align and acc_off % req_align == 0)
+            .global_addr gid => do
+                g_align = (m.getType (m.getGlobal gid).ty).layout.align.toByteUnits ()
+                return req_align <= 1 or (g_align >= req_align and acc_off % req_align == 0)
+            .cast c => if c.kind == .bitcast. cur <- c.val else return false
+            .ptr_offset po => do
+                acc_off <- acc_off + U64 po.byte_offset
+                cur <- po.base
+            .ptr_index pi => do
+                when req_align > 1 and U64 pi.elem_stride_bytes % req_align != 0. return false
+                cur <- pi.base
+            _ => return false
+        depth <- depth + 1
+    false
+
+private SinkActive = struct {
+    .ld_id: mids/InstId = mids/InstId.invalid
+    .ld_mem: mids/MemoryId = mids/MemoryId.fromUSize 0
+    .ld_align: iop/Alignment = iop/Alignment.one
+    .provably_valid: Bool = false
+    .safe_trap_covered: Bool = false
+    .def_depth: U32 = 0
+    .def_loop_depth: U32 = 0
+    .exited_before_use: Bool = false
+    .killed: Bool = false
+    .uses_seen: U32 = 0
+}
+
+private killActiveMem = fun
+    active: ptr $Ra (/mem/ArrayList $Re SinkActive)
+    total_uses: ptr $Ru slice U32
+    mem: opt mids/MemoryId
+-> () with [/mem/Read Ra, /mem/ReadWrite Re, /mem/Read Ru].
+    asl = active.slice ()
+    ai = local USize 0
+    while ai < asl.len.
+        li = asl[ai].ld_id.toUSize ()
+        when asl[ai].uses_seen < total_uses[li].
+            match mem.
+                val mm => when asl[ai].ld_mem == mm. asl[ai].killed <- true
+                null => asl[ai].killed <- true
+        ai <- ai + 1
+
+private markActiveExited = fun
+    active: ptr $Ra (/mem/ArrayList $Re SinkActive)
+    total_uses: ptr $Ru slice U32
+-> () with [/mem/Read Ra, /mem/ReadWrite Re, /mem/Read Ru].
+    asl = active.slice ()
+    ai = local USize 0
+    while ai < asl.len.
+        li = asl[ai].ld_id.toUSize ()
+        when asl[ai].uses_seen < total_uses[li].
+            asl[ai].exited_before_use <- true
+        ai <- ai + 1
+
+private analyzeSinkRegion = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    is_cand: ptr $Rc slice Bool
+    alias_load: ptr $Ral slice opt mids/InstId
+    total_uses: ptr $Ru slice U32
+    approved: ptr $Rap slice Bool
+    active: ptr $Ra (/mem/ArrayList Re SinkActive)
+    rid: mids/RegionId
+    depth: U32
+    loop_depth: U32
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/Read Rc
+    /mem/Read Ral
+    /mem/Read Ru
+    /mem/ReadWrite Rap
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    insts = body.insts.slice ()
+    start_len = active.len ()
+    rxs = body.getRegionInsts body.regions[rid.toUSize ()]
+    k = local USize 0
+    while k < rxs.len.
+        iid = rxs[k]
+        idx = iid.toUSize ()
+        inst = insts[idx]
+
+        match inst.op.
+            .extract_field ef => do
+                when alias_load[ef.agg.toUSize ()] is val ld_id.
+                    agg_idx = ld_id.toUSize ()
+                    when is_cand[agg_idx].
+                        asl = active.slice ()
+                        ai = local USize 0
+                        while ai < asl.len.
+                            when asl[ai].ld_id == ld_id.
+                                when loop_depth > asl[ai].def_loop_depth.
+                                    asl[ai].killed <- true
+                                when
+                                    not asl[ai].killed
+                                    depth == asl[ai].def_depth
+                                    not asl[ai].exited_before_use
+                                .
+                                    when (m.getType insts[agg_idx].ty).kind is .struct_ty st.
+                                        fs = m.types.getStructFields st.fields
+                                        byte_off = fs[USize ef.field_idx].bit_offset / 8
+                                        eff_al = if byte_off == 0. asl[ai].ld_align else sinkIndexedElemAlign asl[ai].ld_align byte_off
+                                        when eff_al.toByteUnits () >= asl[ai].ld_align.toByteUnits ().
+                                            asl[ai].safe_trap_covered <- true
+                                asl[ai].uses_seen <- asl[ai].uses_seen + 1
+                                break
+                            ai <- ai + 1
+            .extract_elem ee => do
+                when alias_load[ee.agg.toUSize ()] is val ld_id.
+                    agg_idx = ld_id.toUSize ()
+                    when is_cand[agg_idx].
+                        asl = active.slice ()
+                        ai = local USize 0
+                        while ai < asl.len.
+                            when asl[ai].ld_id == ld_id.
+                                when loop_depth > asl[ai].def_loop_depth.
+                                    asl[ai].killed <- true
+                                when
+                                    not asl[ai].killed
+                                    depth == asl[ai].def_depth
+                                    not asl[ai].exited_before_use
+                                .
+                                    when (m.getType insts[agg_idx].ty).kind is .array_ty arr.
+                                        is_zero = match insts[ee.index.toUSize ()].op. .const_i64 ci => ci == 0; _ => false
+                                        eff_al = if is_zero. asl[ai].ld_align else sinkIndexedElemAlign asl[ai].ld_align arr.stride_bytes
+                                        when eff_al.toByteUnits () >= asl[ai].ld_align.toByteUnits ().
+                                            asl[ai].safe_trap_covered <- true
+                                asl[ai].uses_seen <- asl[ai].uses_seen + 1
+                                break
+                            ai <- ai + 1
+            .load ld => when is_cand[idx].
+                pv = isProvablyValidAlignedPtr m body ld.ptr_val (ld.alignment.toByteUnits ())
+                active.append SinkActive{
+                    .ld_id = iid
+                    .ld_mem = ld.memory
+                    .ld_align = ld.alignment
+                    .provably_valid = pv
+                    .safe_trap_covered = pv
+                    .def_depth = depth
+                    .def_loop_depth = loop_depth
+                    .exited_before_use = false
+                    .killed = false
+                    .uses_seen = 0
+                }
+            .store st => killActiveMem active total_uses st.memory
+            .store_bits sb => killActiveMem active total_uses sb.memory
+            .mem_copy mc => killActiveMem active total_uses mc.dst_memory
+            .mem_fill mf => killActiveMem active total_uses mf.memory
+            .global_set gs => unless isEvSlotGlobal m gs.global.
+                killActiveMem active total_uses (m.getGlobal gs.global).memory
+            .call_direct _ | .call_closure _ | .call_indirect _ | .effect_suspend _ | .cont_resume _ | .cont_resume_throw _ | .wasm_memory_grow _ | .atomic_load _ | .atomic_store _ | .atomic_xchg _ | .atomic_cas _ | .atomic_rmw _ | .atomic_fence _ | .inline_asm _ | .gpu_barrier _ => do
+                killActiveMem active total_uses null
+                markActiveExited active total_uses
+            .ret _ | .throw _ | .throw_ref _ | .br _ | .br_if _ => markActiveExited active total_uses
+            .block b => do
+                analyzeSinkRegion Re m body is_cand alias_load total_uses approved active b.body (depth + 1) loop_depth
+            .loop_expr l => do
+                analyzeSinkRegion Re m body is_cand alias_load total_uses approved active l.body (depth + 1) (loop_depth + 1)
+                markActiveExited active total_uses
+            .try_table tt => do
+                analyzeSinkRegion Re m body is_cand alias_load total_uses approved active tt.body (depth + 1) loop_depth
+                markActiveExited active total_uses
+            .if_expr ie => do
+                n_act = active.len ()
+                saved_killed = local (/mem/ArrayList Re Bool).empty
+                defer saved_killed.deinit ()
+                branch_killed = local (/mem/ArrayList Re Bool).empty
+                defer branch_killed.deinit ()
+                ai0 = local USize 0
+                while ai0 < n_act.
+                    kv = active[ai0].killed
+                    saved_killed.append kv
+                    branch_killed.append kv
+                    ai0 <- ai0 + 1
+                analyzeSinkRegion Re m body is_cand alias_load total_uses approved active ie.then_region (depth + 1) loop_depth
+                bk = branch_killed.slice ()
+                sk = saved_killed.slice ()
+                ai1 = local USize 0
+                while ai1 < n_act.
+                    when active[ai1].killed. bk[ai1] <- true
+                    (active.slice ())[ai1].killed <- sk[ai1]
+                    ai1 <- ai1 + 1
+                when ie.else_region is val er.
+                    analyzeSinkRegion Re m body is_cand alias_load total_uses approved active er (depth + 1) loop_depth
+                ai2 = local USize 0
+                while ai2 < n_act.
+                    when bk[ai2]. (active.slice ())[ai2].killed <- true
+                    ai2 <- ai2 + 1
+            .switch_int sw => do
+                n_act = active.len ()
+                saved_killed = local (/mem/ArrayList Re Bool).empty
+                defer saved_killed.deinit ()
+                branch_killed = local (/mem/ArrayList Re Bool).empty
+                defer branch_killed.deinit ()
+                ai0 = local USize 0
+                while ai0 < n_act.
+                    kv = active[ai0].killed
+                    saved_killed.append kv
+                    branch_killed.append kv
+                    ai0 <- ai0 + 1
+                bk = branch_killed.slice ()
+                sk = saved_killed.slice ()
+                cs = body.getSwitchCases sw.cases
+                ci = local USize 0
+                while ci < cs.len.
+                    analyzeSinkRegion Re m body is_cand alias_load total_uses approved active cs[ci].body (depth + 1) loop_depth
+                    ai1 = local USize 0
+                    while ai1 < n_act.
+                        when active[ai1].killed. bk[ai1] <- true
+                        (active.slice ())[ai1].killed <- sk[ai1]
+                        ai1 <- ai1 + 1
+                    ci <- ci + 1
+                analyzeSinkRegion Re m body is_cand alias_load total_uses approved active sw.default_region (depth + 1) loop_depth
+                ai2 = local USize 0
+                while ai2 < n_act.
+                    when bk[ai2]. (active.slice ())[ai2].killed <- true
+                    ai2 <- ai2 + 1
+            _ => ()
+        k <- k + 1
+
+    ;; Finalize candidates defined in this region before popping them off `active`.
+    asl_end = active.slice ()
+    fi = local start_len
+    while fi < asl_end.len.
+        c = asl_end[fi]
+        li = c.ld_id.toUSize ()
+        safe_ok = m.safety != .safe or c.provably_valid or c.safe_trap_covered
+        when not c.killed and c.uses_seen == total_uses[li] and safe_ok.
+            approved[li] <- true
+        fi <- fi + 1
+    active.truncate start_len
+
+private sinkAggregateLoadProjectionsOnce = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    num_params: USize
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n = body.insts.len ()
+    when n == 0. return false
+    orig_insts = body.insts.slice ()
+
+    is_cand_buf = local (/mem/ArrayList Re Bool).empty
+    defer is_cand_buf.deinit ()
+    non_sink_buf = local (/mem/ArrayList Re Bool).empty
+    defer non_sink_buf.deinit ()
+    uses_buf = local (/mem/ArrayList Re U32).empty
+    defer uses_buf.deinit ()
+    approved_buf = local (/mem/ArrayList Re Bool).empty
+    defer approved_buf.deinit ()
+    alias_load_buf = local (/mem/ArrayList Re opt mids/InstId).empty
+    defer alias_load_buf.deinit ()
+    inst_reg_buf = local (/mem/ArrayList Re U32).empty
+    defer inst_reg_buf.deinit ()
+    is_cand_buf.ensureCapacity n
+    non_sink_buf.ensureCapacity n
+    uses_buf.ensureCapacity n
+    approved_buf.ensureCapacity n
+    alias_load_buf.ensureCapacity n
+    inst_reg_buf.ensureCapacity n
+
+    any_cand = local false
+    i0 = local USize 0
+    while i0 < n.
+        cand = local false
+        when orig_insts[i0].op is .load ld.
+            ty = orig_insts[i0].ty
+            is_agg = match (m.getType ty).kind.
+                .struct_ty st => st.kind == .standard
+                .array_ty arr => arr.stride_bytes <= 0xFFFFFFFF
+                _ => false
+            when is_agg.
+                ptr_ty = orig_insts[ld.ptr_val.toUSize ()].ty
+                when (m.getType ptr_ty).kind is .ptr_ty pt, pt.pointee == ty.
+                    cand <- true
+                    any_cand <- true
+        is_cand_buf.append cand
+        non_sink_buf.append false
+        uses_buf.append 0
+        approved_buf.append false
+        alias_load_buf.append (if cand. mids/InstId.fromUSize i0 else null)
+        inst_reg_buf.append 0xFFFFFFFF
+        i0 <- i0 + 1
+
+    unless any_cand. return false
+
+    is_cand = is_cand_buf.slice ()
+    non_sink = non_sink_buf.slice ()
+    total_uses = uses_buf.slice ()
+    approved = approved_buf.slice ()
+    alias_load = alias_load_buf.slice ()
+    inst_reg = inst_reg_buf.slice ()
+
+    ;; Record each instruction's owning region so single-write local aliases require same-region init.
+    regs = body.regions.slice ()
+    ri0 = local USize 0
+    while ri0 < regs.len.
+        rxs0 = body.getRegionInsts regs[ri0]
+        k0 = local USize 0
+        while k0 < rxs0.len.
+            inst_reg[rxs0[k0].toUSize ()] <- /instr/castWrap U32 ri0
+            k0 <- k0 + 1
+        ri0 <- ri0 + 1
+
+    ;; Identify single-write non-parameter locals initialized directly from a candidate `.load`.
+    nl = body.locals.len ()
+    loc_wc_buf = local (/mem/ArrayList Re U32).empty
+    defer loc_wc_buf.deinit ()
+    loc_val_buf = local (/mem/ArrayList Re opt mids/InstId).empty
+    defer loc_val_buf.deinit ()
+    loc_set_buf = local (/mem/ArrayList Re opt mids/InstId).empty
+    defer loc_set_buf.deinit ()
+    loc_wc_buf.ensureCapacity nl
+    loc_val_buf.ensureCapacity nl
+    loc_set_buf.ensureCapacity nl
+    li0 = local USize 0
+    while li0 < nl.
+        loc_wc_buf.append (if li0 < num_params. U32 2 else U32 0)
+        loc_val_buf.append null
+        loc_set_buf.append null
+        li0 <- li0 + 1
+    loc_wc = loc_wc_buf.slice ()
+    loc_val = loc_val_buf.slice ()
+    loc_set = loc_set_buf.slice ()
+    lbls = body.labels.slice ()
+    lbi0 = local USize 0
+    while lbi0 < lbls.len.
+        when lbls[lbi0].catch_payload_local is val l. loc_wc[l.toUSize ()] <- 2
+        when lbls[lbi0].catch_exn_local is val l. loc_wc[l.toUSize ()] <- 2
+        when lbls[lbi0].resume_cont_local is val l. loc_wc[l.toUSize ()] <- 2
+        lbi0 <- lbi0 + 1
+    il0 = local USize 0
+    while il0 < n.
+        when orig_insts[il0].op is .local_set ls.
+            lid = ls.local_id.toUSize ()
+            loc_wc[lid] <- loc_wc[lid] + 1
+            loc_val[lid] <- ls.val
+            loc_set[lid] <- mids/InstId.fromUSize il0
+        il0 <- il0 + 1
+    li1 = local USize 0
+    while li1 < nl.
+        if loc_wc[li1] == 1, loc_val[li1] is val lv, loc_set[li1] is val lsid.
+            lvi = lv.toUSize ()
+            unless
+                is_cand[lvi]
+                inst_reg[lsid.toUSize ()] == inst_reg[lvi]
+                inst_reg[lvi] != 0xFFFFFFFF
+            .
+                loc_val[li1] <- null
+        else
+            loc_val[li1] <- null
+        li1 <- li1 + 1
+    il1 = local USize 0
+    while il1 < n.
+        when orig_insts[il1].op is .local_get lid_v, loc_val[lid_v.toUSize ()] is val lv.
+            alias_load[il1] <- lv
+        il1 <- il1 + 1
+
+    ;; Region results are non-sinkable uses.
+    ri1 = local USize 0
+    while ri1 < regs.len.
+        when regs[ri1].result is val r, alias_load[r.toUSize ()] is val ld_id.
+            non_sink[ld_id.toUSize ()] <- true
+        ri1 <- ri1 + 1
+
+    ;; Count uses and reject any candidate with a non-extract_field / non-extract_elem use.
+    i1 = local USize 0
+    while i1 < n.
+        inst = orig_insts[i1]
+        match inst.op.
+            .local_set ls => do
+                is_pass_through = match loc_val[ls.local_id.toUSize ()].
+                    val lv => lv == ls.val
+                    null => false
+                unless is_pass_through.
+                    when alias_load[ls.val.toUSize ()] is val ld_id.
+                        non_sink[ld_id.toUSize ()] <- true
+            .extract_field ef => do
+                when alias_load[ef.agg.toUSize ()] is val ld_id.
+                    ai = ld_id.toUSize ()
+                    if
+                        is_cand[ai]
+                        match (m.getType orig_insts[ai].ty).kind. .struct_ty st => st.kind == .standard and USize ef.field_idx < (m.types.getStructFields st.fields).len; _ => false
+                    .
+                        total_uses[ai] <- total_uses[ai] + 1
+                    else
+                        non_sink[ai] <- true
+            .extract_elem ee => do
+                when alias_load[ee.index.toUSize ()] is val idx_ld.
+                    non_sink[idx_ld.toUSize ()] <- true
+                when alias_load[ee.agg.toUSize ()] is val ld_id.
+                    ai = ld_id.toUSize ()
+                    if
+                        is_cand[ai]
+                        ee.index != ee.agg
+                        match (m.getType orig_insts[ai].ty).kind. .array_ty _ => true; _ => false
+                    .
+                        total_uses[ai] <- total_uses[ai] + 1
+                    else
+                        non_sink[ai] <- true
+            _ => optu/visitOpInsts body inst.op (fun op_id.
+                when alias_load[op_id.toUSize ()] is val ld_id.
+                    non_sink[ld_id.toUSize ()] <- true)
+        i1 <- i1 + 1
+
+    has_live_cand = local false
+    i2 = local USize 0
+    while i2 < n.
+        when is_cand[i2].
+            if non_sink[i2] or total_uses[i2] == 0.
+                is_cand[i2] <- false
+            else
+                has_live_cand <- true
+        i2 <- i2 + 1
+    unless has_live_cand. return false
+
+    active = local (/mem/ArrayList Re SinkActive).empty
+    defer active.deinit ()
+    analyzeSinkRegion Re m body is_cand alias_load total_uses approved @active body.entry 0 0
+
+    any_approved = local false
+    i3 = local USize 0
+    while i3 < n.
+        when approved[i3].
+            any_approved <- true
+            break
+        i3 <- i3 + 1
+    unless any_approved. return false
+
+    ;; Snapshot original LoadData/types of approved loads before mutating `body.insts`.
+    saved_ld_buf = local (/mem/ArrayList Re minst/LoadData).empty
+    defer saved_ld_buf.deinit ()
+    saved_ty_buf = local (/mem/ArrayList Re mids/MirTypeId).empty
+    defer saved_ty_buf.deinit ()
+    saved_ld_buf.ensureCapacity n
+    saved_ty_buf.ensureCapacity n
+    i4 = local USize 0
+    while i4 < n.
+        ld_v = match orig_insts[i4].op.
+            .load ld => ld
+            _ => minst/LoadData{}
+        saved_ld_buf.append ld_v
+        saved_ty_buf.append orig_insts[i4].ty
+        i4 <- i4 + 1
+    saved_lds = saved_ld_buf.slice ()
+    saved_tys = saved_ty_buf.slice ()
+
+    ;; Rewrite approved loads (omitted), their single-write local aliases (omitted),
+    ;; and their extract_field/extract_elem consumers (ptr_offset/ptr_index + load).
+    n_regs = body.regions.len ()
+    expanded = local (/mem/ArrayList Re mids/InstId).empty
+    defer expanded.deinit ()
+
+    ri = local USize 0
+    while ri < n_regs.
+        reg = body.regions[ri]
+        rxs = body.getRegionInsts reg
+        reg_changed = local false
+        expanded.clear ()
+
+        j = local USize 0
+        while j < rxs.len.
+            iid = rxs[j]
+            idx = iid.toUSize ()
+            inst = body.insts[idx]
+            drop_inst = local false
+            when idx < n.
+                if approved[idx].
+                    drop_inst <- true
+                else if inst.op is .local_set ls, loc_val[ls.local_id.toUSize ()] is val lv, lv == ls.val, approved[lv.toUSize ()].
+                    drop_inst <- true
+                else when inst.op is .local_get _, alias_load[idx] is val ld_id, approved[ld_id.toUSize ()].
+                    drop_inst <- true
+
+            if drop_inst.
+                ins = body.insts.slice ()
+                ins[idx].op <- .const_unit
+                reg_changed <- true
+            else if inst.op is .extract_field ef, ef.agg.toUSize () < n, alias_load[ef.agg.toUSize ()] is val ld_id, approved[ld_id.toUSize ()].
+                agg_idx = ld_id.toUSize ()
+                ld = saved_lds[agg_idx]
+                agg_ty = saved_tys[agg_idx]
+                st = match (m.getType agg_ty).kind. .struct_ty s => s; _ => unreachable
+                fld = (m.types.getStructFields st.fields)[USize ef.field_idx]
+                byte_off = /instr/castWrap U32 (fld.bit_offset / 8)
+                eff_al = if byte_off == 0. ld.alignment else sinkIndexedElemAlign ld.alignment (U64 byte_off)
+                fnat = (m.getType fld.ty).layout.align
+                al_ov : opt iop/Alignment = if eff_al != fnat. eff_al else null
+                fptr_ty = m.types.internPtr mty/PtrType{
+                    .memory = ld.memory
+                    .pointee = fld.ty
+                    .align_override = al_ov
+                }
+                pid = mids/InstId.fromUSize (body.insts.len ())
+                body.insts.append minst/MirInst{
+                    .ty = fptr_ty
+                    .span = inst.span
+                    .op = .ptr_offset minst/PtrOffsetData{
+                        .base = ld.ptr_val
+                        .memory = ld.memory
+                        .byte_offset = byte_off
+                    }
+                }
+                expanded.append pid
+                ins = body.insts.slice ()
+                ins[idx].op <- .load minst/LoadData{
+                    .ptr_val = pid
+                    .memory = ld.memory
+                    .alignment = eff_al
+                }
+                expanded.append iid
+                reg_changed <- true
+            else if inst.op is .extract_elem ee, ee.agg.toUSize () < n, alias_load[ee.agg.toUSize ()] is val ld_id, approved[ld_id.toUSize ()].
+                agg_idx = ld_id.toUSize ()
+                ld = saved_lds[agg_idx]
+                agg_ty = saved_tys[agg_idx]
+                arr = match (m.getType agg_ty).kind. .array_ty a => a; _ => unreachable
+                is_zero = match body.insts[ee.index.toUSize ()].op. .const_i64 ci => ci == 0; _ => false
+                eff_al = if is_zero. ld.alignment else sinkIndexedElemAlign ld.alignment arr.stride_bytes
+                enat = (m.getType arr.elem).layout.align
+                al_ov : opt iop/Alignment = if eff_al != enat. eff_al else null
+                ep_ty = m.types.internPtr mty/PtrType{
+                    .memory = ld.memory
+                    .pointee = arr.elem
+                    .align_override = al_ov
+                }
+                pid = mids/InstId.fromUSize (body.insts.len ())
+                body.insts.append minst/MirInst{
+                    .ty = ep_ty
+                    .span = inst.span
+                    .op = .ptr_index minst/PtrIndexData{
+                        .base = ld.ptr_val
+                        .index = ee.index
+                        .memory = ld.memory
+                        .elem_stride_bytes = /instr/castWrap U32 arr.stride_bytes
+                    }
+                }
+                expanded.append pid
+                ins = body.insts.slice ()
+                ins[idx].op <- .load minst/LoadData{
+                    .ptr_val = pid
+                    .memory = ld.memory
+                    .alignment = eff_al
+                }
+                expanded.append iid
+                reg_changed <- true
+            else
+                expanded.append iid
+            j <- j + 1
+
+        when reg_changed.
+            nrng = body.region_insts.appendSlice (expanded.slice ())
+            rs = body.regions.slice ()
+            rs[ri].insts <- nrng
+        ri <- ri + 1
+
+    new_body = optu/compactBody Re body null null
+    optu/replaceBody body new_body
+    true
+
+;;; Sinks `.extract_field` / `.extract_elem` projections directly into aggregate `.load` pointers
+;;; when no aliasing memory writes intervene and `.safe` trap semantics are preserved.
+public sinkAggregateLoadProjectionsFn = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    body: ptr $Rb (mmod/MirDefinedBody Rm)
+    num_params: USize
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    any_changed = local false
+    round = local U32 0
+    while round < 6.
+        unless sinkAggregateLoadProjectionsOnce Re m body num_params. break
+        any_changed <- true
+        round <- round + 1
+    any_changed
+
+;;; Runs aggregate load-projection sinking across every defined function in `m`, optionally
+;;; appending changed function indices into `changed_out`.
+public sinkAggregateLoadProjectionsModuleChanged = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    changed_out: opt ptr $Ro (/mem/ArrayList $Roa USize)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Roa
+    /mem/Alloc Roa
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    nf = m.functions.len ()
+    when nf == 0. return false
+    any_changed = local false
+    :'SinkScratch do
+        sa = local (arena/SlabArena Re 'SinkScratch).empty
+        defer sa.deinit ()
+        fi = local USize 0
+        while fi < nf.
+            when m.functions[fi].defined_body is val bp.
+                num_params = USize m.functions[fi].sig.params.len
+                fn_ch = sa.run fun.
+                    sinkAggregateLoadProjectionsFn 'SinkScratch m bp num_params
+                sa.reset ()
+                when fn_ch.
+                    any_changed <- true
+                    when changed_out is val co.
+                        co.append fi
+            fi <- fi + 1
+    any_changed
+
+;;; Runs aggregate load-projection sinking across every defined function in `m`.
+public sinkAggregateLoadProjectionsModule = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    no_out : opt ptr Re (/mem/ArrayList Re USize) = null
+    sinkAggregateLoadProjectionsModuleChanged Re m no_out
