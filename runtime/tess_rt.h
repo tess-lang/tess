@@ -677,6 +677,26 @@ TESS_RT_API int32_t tess_rt_fd_read(int32_t fd, uint8_t* dst, size_t len, void* 
 TESS_RT_API int32_t tess_rt_fd_write(int32_t fd, const uint8_t* src, size_t len, void* out_count);
 TESS_RT_API void tess_rt_fd_close(int32_t fd);
 
+/* OS CSPRNG, Non-blocking Sockets, DNS & System Root Certificates */
+TESS_RT_API int32_t tess_rt_random_bytes(uint8_t* dst, size_t len);
+TESS_RT_API int32_t tess_rt_net_socket(uint8_t family, uint8_t kind);
+TESS_RT_API void tess_rt_net_close(int32_t fd);
+TESS_RT_API int32_t tess_rt_net_bind(int32_t fd, const void* addr);
+TESS_RT_API int32_t tess_rt_net_listen(int32_t fd, int32_t backlog);
+TESS_RT_API int32_t tess_rt_net_accept(int32_t fd, void* out_peer, void* out_fd);
+TESS_RT_API int32_t tess_rt_net_connect(int32_t fd, const void* addr);
+TESS_RT_API int32_t tess_rt_net_connect_status(int32_t fd);
+TESS_RT_API int32_t tess_rt_net_send(int32_t fd, const uint8_t* src, size_t len, void* out_n);
+TESS_RT_API int32_t tess_rt_net_recv(int32_t fd, uint8_t* dst, size_t len, void* out_n);
+TESS_RT_API int32_t tess_rt_net_sendto(int32_t fd, const uint8_t* src, size_t len, const void* addr, void* out_n);
+TESS_RT_API int32_t tess_rt_net_recvfrom(int32_t fd, uint8_t* dst, size_t len, void* out_peer, void* out_n);
+TESS_RT_API int32_t tess_rt_net_shutdown(int32_t fd, uint8_t how);
+TESS_RT_API int32_t tess_rt_net_local_addr(int32_t fd, void* out_addr);
+TESS_RT_API int32_t tess_rt_net_peer_addr(int32_t fd, void* out_addr);
+TESS_RT_API int32_t tess_rt_net_set_opt(int32_t fd, uint32_t opt, int32_t val);
+TESS_RT_API int32_t tess_rt_net_dns_resolve(const uint8_t* host_ptr, size_t host_len, void* out_addrs, uint32_t max_addrs, void* out_count);
+TESS_RT_API int32_t tess_rt_tls_system_roots(uint8_t* dst, size_t dst_cap, void* out_len);
+
 #ifdef TESS_RT_ENABLE_DL
 /* Dynamic Library Loading (`dlopen`/`dlsym`/`dlclose` on POSIX, `LoadLibraryA`/`GetProcAddress`/`FreeLibrary` on Windows) */
 TESS_RT_API void* tess_rt_dl_open(const uint8_t* path_ptr, size_t path_len);

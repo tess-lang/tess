@@ -18,12 +18,16 @@
 #if !defined(_WIN32)
 #include <dirent.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -5857,6 +5861,379 @@ TESS_RT_API void tess_rt_fd_close(int32_t fd) {
     ReleaseSRWLockExclusive(&tess_win_io_lock);
 #endif
 }
+
+/* =========================================================================
+ * OS CSPRNG, Non-blocking Sockets, DNS & System Root Certificates
+ * ========================================================================= */
+
+#if !defined(_WIN32)
+static int32_t tess_rt_net_map_errno(int err) {
+    switch (err) {
+        case 0: return 0;
+        case EAGAIN:
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+        case EWOULDBLOCK:
+#endif
+        case EINPROGRESS: return 1;
+        case ECONNREFUSED: return 2;
+        case ECONNRESET:
+        case EPIPE:
+        case ECONNABORTED: return 3;
+        case ETIMEDOUT: return 4;
+        case EADDRINUSE: return 5;
+        case EADDRNOTAVAIL: return 6;
+        case ENETUNREACH:
+        case EHOSTUNREACH: return 7;
+        case EINVAL:
+        case EAFNOSUPPORT: return 8;
+        default: return -1;
+    }
+}
+
+static socklen_t tess_rt_net_encode_sa(const void* raw_p, struct sockaddr_storage* ss) {
+    if (!raw_p) return 0;
+    const uint8_t* raw = (const uint8_t*)raw_p;
+    uint8_t fam = raw[0];
+    uint16_t port = (uint16_t)raw[2] | ((uint16_t)raw[3] << 8);
+    memset(ss, 0, sizeof(*ss));
+    if (fam == 4) {
+        struct sockaddr_in* s4 = (struct sockaddr_in*)ss;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons(port);
+        memcpy(&s4->sin_addr, raw + 4, 4);
+        return (socklen_t)sizeof(struct sockaddr_in);
+    } else if (fam == 6) {
+        struct sockaddr_in6* s6 = (struct sockaddr_in6*)ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons(port);
+        uint32_t scope_id = 0, flow = 0;
+        memcpy(&scope_id, raw + 20, 4);
+        memcpy(&flow, raw + 24, 4);
+        s6->sin6_flowinfo = htonl(flow);
+        memcpy(&s6->sin6_addr, raw + 4, 16);
+        s6->sin6_scope_id = scope_id;
+        return (socklen_t)sizeof(struct sockaddr_in6);
+    }
+    return 0;
+}
+
+static int32_t tess_rt_net_decode_sa(const struct sockaddr_storage* ss, socklen_t slen, void* raw_p) {
+    if (!raw_p) return 0;
+    uint8_t* raw = (uint8_t*)raw_p;
+    memset(raw, 0, 28);
+    if (slen < (socklen_t)sizeof(struct sockaddr_in)) return -1;
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in* s4 = (const struct sockaddr_in*)ss;
+        uint16_t port = ntohs(s4->sin_port);
+        raw[0] = 4;
+        raw[2] = (uint8_t)(port & 0xFF);
+        raw[3] = (uint8_t)(port >> 8);
+        memcpy(raw + 4, &s4->sin_addr, 4);
+        return 0;
+    } else if (ss->ss_family == AF_INET6 && slen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6* s6 = (const struct sockaddr_in6*)ss;
+        uint16_t port = ntohs(s6->sin6_port);
+        uint32_t scope_id = s6->sin6_scope_id;
+        uint32_t flow = ntohl(s6->sin6_flowinfo);
+        raw[0] = 6;
+        raw[2] = (uint8_t)(port & 0xFF);
+        raw[3] = (uint8_t)(port >> 8);
+        memcpy(raw + 4, &s6->sin6_addr, 16);
+        memcpy(raw + 20, &scope_id, 4);
+        memcpy(raw + 24, &flow, 4);
+        return 0;
+    }
+    return -1;
+}
+
+static void tess_rt_net_setup_fd(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int fdfl = fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+}
+
+TESS_RT_API int32_t tess_rt_random_bytes(uint8_t* dst, size_t len) {
+    if (len == 0) return 0;
+    if (!dst) return -1;
+#if defined(__APPLE__)
+    arc4random_buf(dst, len);
+    return 0;
+#elif defined(__linux__) && defined(SYS_getrandom)
+    size_t done = 0;
+    while (done < len) {
+        long r = syscall(SYS_getrandom, dst + done, len - done, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) break;
+        if (r <= 0) return -1;
+        done += (size_t)r;
+    }
+    if (done == len) return 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    while (done < len) {
+        ssize_t r = read(fd, dst + done, len - done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { close(fd); return -1; }
+        done += (size_t)r;
+    }
+    close(fd);
+    return 0;
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = read(fd, dst + done, len - done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { close(fd); return -1; }
+        done += (size_t)r;
+    }
+    close(fd);
+    return 0;
+#endif
+}
+
+TESS_RT_API int32_t tess_rt_net_socket(uint8_t family, uint8_t kind) {
+    int dom = (family == 4) ? AF_INET : (family == 6 ? AF_INET6 : -1);
+    int ty = (kind == 1) ? SOCK_STREAM : (kind == 2 ? SOCK_DGRAM : -1);
+    if (dom < 0 || ty < 0) return -1;
+    int fd = socket(dom, ty, 0);
+    if (fd < 0) return -1;
+    tess_rt_net_setup_fd(fd);
+    return (int32_t)fd;
+}
+
+TESS_RT_API void tess_rt_net_close(int32_t fd) {
+    if (fd >= 0) close(fd);
+}
+
+TESS_RT_API int32_t tess_rt_net_bind(int32_t fd, const void* addr) {
+    if (fd < 0) return 8;
+    struct sockaddr_storage ss;
+    socklen_t slen = tess_rt_net_encode_sa(addr, &ss);
+    if (slen == 0) return 8;
+    return bind(fd, (const struct sockaddr*)&ss, slen) < 0 ? tess_rt_net_map_errno(errno) : 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_listen(int32_t fd, int32_t backlog) {
+    if (fd < 0) return 8;
+    return listen(fd, backlog <= 0 ? 128 : backlog) < 0 ? tess_rt_net_map_errno(errno) : 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_accept(int32_t fd, void* out_peer, void* out_fd) {
+    if (out_fd) { int32_t neg = -1; memcpy(out_fd, &neg, 4); }
+    if (fd < 0) return 8;
+    struct sockaddr_storage ss;
+    socklen_t slen;
+    int cfd;
+    do {
+        slen = sizeof(ss);
+        cfd = accept(fd, (struct sockaddr*)&ss, &slen);
+    } while (cfd < 0 && errno == EINTR);
+    if (cfd < 0) return tess_rt_net_map_errno(errno);
+    tess_rt_net_setup_fd(cfd);
+    if (out_peer) (void)tess_rt_net_decode_sa(&ss, slen, out_peer);
+    if (out_fd) { int32_t v = (int32_t)cfd; memcpy(out_fd, &v, 4); }
+    return 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_connect(int32_t fd, const void* addr) {
+    if (fd < 0) return 8;
+    struct sockaddr_storage ss;
+    socklen_t slen = tess_rt_net_encode_sa(addr, &ss);
+    if (slen == 0) return 8;
+    int r;
+    do {
+        r = connect(fd, (const struct sockaddr*)&ss, slen);
+    } while (r < 0 && errno == EINTR);
+    return r < 0 ? tess_rt_net_map_errno(errno) : 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_connect_status(int32_t fd) {
+    if (fd < 0) return 8;
+    int err = 0;
+    socklen_t elen = sizeof(err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0) return tess_rt_net_map_errno(errno);
+    return tess_rt_net_map_errno(err);
+}
+
+TESS_RT_API int32_t tess_rt_net_send(int32_t fd, const uint8_t* src, size_t len, void* out_n) {
+    if (out_n) { size_t z = 0; memcpy(out_n, &z, sizeof(z)); }
+    if (fd < 0) return 8;
+    if (len == 0) return 0;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    ssize_t n;
+    do {
+        n = sendto(fd, src, len, flags, NULL, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return tess_rt_net_map_errno(errno);
+    if (out_n) { size_t u = (size_t)n; memcpy(out_n, &u, sizeof(u)); }
+    return 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_recv(int32_t fd, uint8_t* dst, size_t len, void* out_n) {
+    if (out_n) { size_t z = 0; memcpy(out_n, &z, sizeof(z)); }
+    if (fd < 0) return 8;
+    if (len == 0) return 0;
+    ssize_t n;
+    do {
+        n = recvfrom(fd, dst, len, 0, NULL, NULL);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return tess_rt_net_map_errno(errno);
+    if (out_n) { size_t u = (size_t)n; memcpy(out_n, &u, sizeof(u)); }
+    return 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_sendto(int32_t fd, const uint8_t* src, size_t len, const void* addr, void* out_n) {
+    if (out_n) { size_t z = 0; memcpy(out_n, &z, sizeof(z)); }
+    if (fd < 0) return 8;
+    struct sockaddr_storage ss;
+    socklen_t slen = tess_rt_net_encode_sa(addr, &ss);
+    if (slen == 0) return 8;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    ssize_t n;
+    do {
+        n = sendto(fd, src, len, flags, (const struct sockaddr*)&ss, slen);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return tess_rt_net_map_errno(errno);
+    if (out_n) { size_t u = (size_t)n; memcpy(out_n, &u, sizeof(u)); }
+    return 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_recvfrom(int32_t fd, uint8_t* dst, size_t len, void* out_peer, void* out_n) {
+    if (out_n) { size_t z = 0; memcpy(out_n, &z, sizeof(z)); }
+    if (fd < 0) return 8;
+    struct sockaddr_storage ss;
+    socklen_t slen;
+    ssize_t n;
+    do {
+        slen = sizeof(ss);
+        n = recvfrom(fd, dst, len, 0, (struct sockaddr*)&ss, &slen);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return tess_rt_net_map_errno(errno);
+    if (out_peer) (void)tess_rt_net_decode_sa(&ss, slen, out_peer);
+    if (out_n) { size_t u = (size_t)n; memcpy(out_n, &u, sizeof(u)); }
+    return 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_shutdown(int32_t fd, uint8_t how) {
+    if (fd < 0 || how > 2) return 8;
+    return shutdown(fd, (int)how) < 0 ? tess_rt_net_map_errno(errno) : 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_local_addr(int32_t fd, void* out_addr) {
+    if (fd < 0 || !out_addr) return 8;
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getsockname(fd, (struct sockaddr*)&ss, &slen) < 0) return tess_rt_net_map_errno(errno);
+    return tess_rt_net_decode_sa(&ss, slen, out_addr);
+}
+
+TESS_RT_API int32_t tess_rt_net_peer_addr(int32_t fd, void* out_addr) {
+    if (fd < 0 || !out_addr) return 8;
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getpeername(fd, (struct sockaddr*)&ss, &slen) < 0) return tess_rt_net_map_errno(errno);
+    return tess_rt_net_decode_sa(&ss, slen, out_addr);
+}
+
+TESS_RT_API int32_t tess_rt_net_set_opt(int32_t fd, uint32_t opt, int32_t val) {
+    if (fd < 0) return 8;
+    int lvl = 0, name = 0;
+    switch (opt) {
+        case 1: lvl = SOL_SOCKET; name = SO_REUSEADDR; break;
+        case 2: lvl = IPPROTO_TCP; name = TCP_NODELAY; break;
+        case 3: lvl = SOL_SOCKET; name = SO_KEEPALIVE; break;
+        case 4: lvl = SOL_SOCKET; name = SO_BROADCAST; break;
+        case 5: lvl = IPPROTO_IPV6; name = IPV6_V6ONLY; break;
+        case 6: lvl = SOL_SOCKET; name = SO_RCVBUF; break;
+        case 7: lvl = SOL_SOCKET; name = SO_SNDBUF; break;
+        case 8: lvl = IPPROTO_IP; name = IP_TTL; break;
+        default: return 8;
+    }
+    int v = (int)val;
+    return setsockopt(fd, lvl, name, &v, sizeof(v)) < 0 ? tess_rt_net_map_errno(errno) : 0;
+}
+
+TESS_RT_API int32_t tess_rt_net_dns_resolve(const uint8_t* host_ptr, size_t host_len, void* out_addrs, uint32_t max_addrs, void* out_count) {
+    if (out_count) { uint32_t z = 0; memcpy(out_count, &z, 4); }
+    if (!host_ptr || host_len == 0 || host_len >= 512 || !out_addrs || max_addrs == 0) return 8;
+    if (memchr(host_ptr, 0, host_len) != NULL) return 8;
+    char chost[512];
+    memcpy(chost, host_ptr, host_len);
+    chost[host_len] = '\0';
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(chost, NULL, &hints, &res) != 0 || !res) return -1;
+    uint32_t count = 0;
+    for (struct addrinfo* cur = res; cur && count < max_addrs; cur = cur->ai_next) {
+        if (!cur->ai_addr) continue;
+        if (cur->ai_family == AF_INET || cur->ai_family == AF_INET6) {
+            struct sockaddr_storage ss;
+            memset(&ss, 0, sizeof(ss));
+            if ((size_t)cur->ai_addrlen <= sizeof(ss)) {
+                memcpy(&ss, cur->ai_addr, (size_t)cur->ai_addrlen);
+                if (tess_rt_net_decode_sa(&ss, cur->ai_addrlen, ((uint8_t*)out_addrs) + (size_t)count * 28u) == 0) {
+                    count++;
+                }
+            }
+        }
+    }
+    freeaddrinfo(res);
+    if (out_count) memcpy(out_count, &count, 4);
+    return count > 0 ? 0 : -1;
+}
+
+TESS_RT_API int32_t tess_rt_tls_system_roots(uint8_t* dst, size_t dst_cap, void* out_len) {
+    (void)dst; (void)dst_cap;
+    if (out_len) { size_t z = 0; memcpy(out_len, &z, sizeof(z)); }
+    return -2;
+}
+#else
+/* Windows C11 fallback stubs (native backend uses pure-Tess `os_windows.tess` dynamic Winsock/BCrypt/Crypt32). */
+TESS_RT_API int32_t tess_rt_random_bytes(uint8_t* dst, size_t len) {
+    if (len == 0) return 0;
+    if (!dst) return -1;
+    HMODULE h = LoadLibraryA("bcrypt.dll");
+    if (!h) return -1;
+    typedef LONG (WINAPI *fn_t)(void*, uint8_t*, ULONG, ULONG);
+    fn_t f = (fn_t)(void*)GetProcAddress(h, "BCryptGenRandom");
+    int32_t rc = (f && f(NULL, dst, (ULONG)len, 2u) == 0) ? 0 : -1;
+    FreeLibrary(h);
+    return rc;
+}
+TESS_RT_API int32_t tess_rt_net_socket(uint8_t family, uint8_t kind) { (void)family; (void)kind; return -1; }
+TESS_RT_API void tess_rt_net_close(int32_t fd) { (void)fd; }
+TESS_RT_API int32_t tess_rt_net_bind(int32_t fd, const void* addr) { (void)fd; (void)addr; return -2; }
+TESS_RT_API int32_t tess_rt_net_listen(int32_t fd, int32_t backlog) { (void)fd; (void)backlog; return -2; }
+TESS_RT_API int32_t tess_rt_net_accept(int32_t fd, void* out_peer, void* out_fd) { (void)fd; (void)out_peer; (void)out_fd; return -2; }
+TESS_RT_API int32_t tess_rt_net_connect(int32_t fd, const void* addr) { (void)fd; (void)addr; return -2; }
+TESS_RT_API int32_t tess_rt_net_connect_status(int32_t fd) { (void)fd; return -2; }
+TESS_RT_API int32_t tess_rt_net_send(int32_t fd, const uint8_t* src, size_t len, void* out_n) { (void)fd; (void)src; (void)len; (void)out_n; return -2; }
+TESS_RT_API int32_t tess_rt_net_recv(int32_t fd, uint8_t* dst, size_t len, void* out_n) { (void)fd; (void)dst; (void)len; (void)out_n; return -2; }
+TESS_RT_API int32_t tess_rt_net_sendto(int32_t fd, const uint8_t* src, size_t len, const void* addr, void* out_n) { (void)fd; (void)src; (void)len; (void)addr; (void)out_n; return -2; }
+TESS_RT_API int32_t tess_rt_net_recvfrom(int32_t fd, uint8_t* dst, size_t len, void* out_peer, void* out_n) { (void)fd; (void)dst; (void)len; (void)out_peer; (void)out_n; return -2; }
+TESS_RT_API int32_t tess_rt_net_shutdown(int32_t fd, uint8_t how) { (void)fd; (void)how; return -2; }
+TESS_RT_API int32_t tess_rt_net_local_addr(int32_t fd, void* out_addr) { (void)fd; (void)out_addr; return -2; }
+TESS_RT_API int32_t tess_rt_net_peer_addr(int32_t fd, void* out_addr) { (void)fd; (void)out_addr; return -2; }
+TESS_RT_API int32_t tess_rt_net_set_opt(int32_t fd, uint32_t opt, int32_t val) { (void)fd; (void)opt; (void)val; return -2; }
+TESS_RT_API int32_t tess_rt_net_dns_resolve(const uint8_t* host_ptr, size_t host_len, void* out_addrs, uint32_t max_addrs, void* out_count) { (void)host_ptr; (void)host_len; (void)out_addrs; (void)max_addrs; (void)out_count; return -2; }
+TESS_RT_API int32_t tess_rt_tls_system_roots(uint8_t* dst, size_t dst_cap, void* out_len) { (void)dst; (void)dst_cap; (void)out_len; return -2; }
+#endif
 
 #ifdef TESS_RT_ENABLE_DL
 TESS_RT_TLS char tess_rt_dl_last_err[512];

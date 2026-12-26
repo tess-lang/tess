@@ -1,0 +1,245 @@
+;;; Tests for `/http` (URI, strict HTTP/1.1 codec, client/server, gzip, redirects, static serving)
+;;; and `/ws` (RFC 6455 framing, handshake, ping/pong, text/binary echo, close).
+
+private withTestHeap = fun
+    body: fun R: Region -> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err]
+-> () with [/mem/ReadWrite 'Shared, /host/Interop, /ctrl/Err].
+    if /comptime/targetArch == .wasm32.
+        wa = local /mem/WasmAllocator{}
+        wa.run fun. body 'Shared
+    else
+        (/mem/systemAllocator 'Shared).run fun. body 'Shared
+
+test http_uri_parsing_percent_codec_and_relative_resolve = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withTestHeap fun R.
+        u = local /http/parseUri "https://api.example.com:8443/v1/items?page=2#top"
+        /testing/expect. /str/eql u.scheme "https"
+        /testing/expect. /str/eql u.host "api.example.com"
+        /testing/expect. u.effectivePort () == 8443
+        /testing/expect. u.isTls ()
+        /testing/expect. /str/eql u.path "/v1/items"
+        /testing/expect. /str/eql u.query "page=2"
+        /testing/expect. /str/eql u.fragment "top"
+
+        u6 = local /http/parseUri "http://[::1]:8080/ws"
+        /testing/expect. u6.is_ipv6_literal
+        /testing/expect. /str/eql u6.host "::1"
+        /testing/expect. u6.effectivePort () == 8080
+        /testing/expect. not u.sameOrigin @u6
+
+        rel = local /http/resolveRelative R @u "/v2/other"
+        defer rel.deinit ()
+        /testing/expect. /str/eql (rel.slice ()) "https://api.example.com:8443/v2/other"
+
+        enc = local /http/percentEncode R "hello world/a+b"
+        defer enc.deinit ()
+        /testing/expect. /str/eql (enc.slice ()) "hello%20world%2Fa%2Bb"
+        dec = local /http/percentDecode R (enc.slice ())
+        defer dec.deinit ()
+        /testing/expect. /str/eql (dec.slice ()) "hello world/a+b"
+
+test http_codec_smuggling_and_chunked_defense = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withTestHeap fun R.
+        ;; Reject request smuggling (`Content-Length` + `Transfer-Encoding`).
+        smuggle_raw = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+        rh = local /http/codec/parseRequestHead R smuggle_raw
+        defer rh.deinit ()
+        smuggle_rejected = local false
+        do
+            _ = /http/codec/determineFraming (@rh.headers) true 200
+        where
+            /ctrl/Unwind _ => smuggle_rejected <- true
+        /testing/expect. smuggle_rejected
+
+        ;; Reject CRLF header injection.
+        hs = local (/http/Headers R).empty
+        defer hs.deinit ()
+        crlf_rejected = local false
+        do
+            hs.set "X-Test" "ok\r\nEvil: yes"
+        where
+            /ctrl/Unwind _ => crlf_rejected <- true
+        /testing/expect. crlf_rejected
+
+        ;; Decode RFC 9112 chunked body.
+        chunked_wire = "5\r\nHello\r\n7;ext=1\r\n, Tess!\r\n0\r\n\r\n"
+        out = local (/mem/ArrayList R U8).empty
+        defer out.deinit ()
+        /testing/expect. /http/codec/decodeChunkedFull chunked_wire @out 1024
+        /testing/expect. /str/eql (out.slice ()) "Hello, Tess!"
+
+        ;; Freestanding WebSocket RFC 6455 accept key & frame encoding check.
+        acc = local /ws/computeAcceptKey R "dGhlIHNhbXBsZSBub25jZQ=="
+        defer acc.deinit ()
+        /testing/expect. /str/eql (acc.slice ()) "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        fr = local /ws/encodeFrame R true .text true [0x37, 0xFA, 0x21, 0x3D] "Hello"
+        defer fr.deinit ()
+        /testing/expect. fr.len () == 11
+        /testing/expect. (fr.slice ())[0] == 0x81
+        /testing/expect. (fr.slice ())[1] == 0x85
+
+private HttpSrvArg = struct {
+    .listen_fd: I32
+    .rounds: U32
+}
+
+private runHttpTestServer = fun arg: HttpSrvArg -> () with /thread/ThreadEffects.
+    do
+        /net/hostNet 'C fun.
+            /crypto/hostRandom fun.
+                srv = local (/http/Server 'C){ .listener = (/net/TcpListener 'C){ .handle = /net/SocketHandle arg.listen_fd } }
+                r = local U32 0
+                while r < arg.rounds.
+                    srv.serveOne fun req, res.
+                        p = req.path ()
+                        if /str/eql p "/ping".
+                            res.sendJson 200 "{\"ok\":true}"
+                        else if /str/eql p "/gzip".
+                            gz = local /compress/deflateGzip 'C "compressed greeting from pure-Tess HTTP server"
+                            defer gz.deinit ()
+                            res.setHeader "Content-Encoding" "gzip"
+                            res.sendBytes 200 "text/plain" (gz.slice ())
+                        else if /str/eql p "/echo".
+                            res.sendBytes 200 "application/octet-stream" (req.body.slice ())
+                        else if /str/eql p "/redir".
+                            res.setHeader "Location" "/ping"
+                            res.sendText 302 "Found"
+                        else if /str/eql p "/ws".
+                            ws = local (/ws/WebSocket 'C).acceptUpgrade req res
+                            defer ws.deinit ()
+                            loop do
+                                m_opt = ws.recv ()
+                                m = local m_opt orelse break
+                                defer m.deinit ()
+                                when m.opcode == .close. break
+                                if m.opcode == .text.
+                                    ws.sendText (m.data ())
+                                else
+                                    ws.sendBinary (m.data ())
+                        else
+                            res.sendText 404 "not found"
+                    r <- r + 1
+    where
+        /mem/systemAllocator 'C
+        /ctrl/Unwind _ => ()
+
+test http_and_ws_live_client_server_roundtrip = fun -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    if /comptime/targetArch != .wasm32.
+        do
+            /net/hostNet 'C fun.
+                /net/hostDns fun.
+                    /crypto/hostRandom fun.
+                        srv = local (/http/Server 'C).bind (/net/SocketAddr.localhostV4 0)
+                        defer srv.close ()
+                        port = (srv.localAddr ()).port
+
+                        ;; Serve 6 connections: /ping, /gzip, /echo, /redir -> /ping (2 requests), /ws.
+                        th = local /thread/spawn HttpSrvArg{ .listen_fd = I32 srv.listener.handle, .rounds = 6 } runHttpTestServer
+
+                        client = local (/http/Client 'C).init ()
+                        defer client.deinit ()
+
+                        url_buf = local [U8 0] ** 128
+                        u_ping = /io/bufFmt url_buf[..] "http://127.0.0.1:{}/ping" port
+                        r1 = local client.get u_ping
+                        defer r1.deinit ()
+                        /testing/expect. r1.status == 200
+                        /testing/expect. /str/eql (r1.bodySlice ()) "{\"ok\":true}"
+
+                        u_gz = /io/bufFmt url_buf[..] "http://127.0.0.1:{}/gzip" port
+                        r2 = local client.get u_gz
+                        defer r2.deinit ()
+                        /testing/expect. r2.status == 200
+                        /testing/expect. /str/eql (r2.bodySlice ()) "compressed greeting from pure-Tess HTTP server"
+
+                        u_echo = /io/bufFmt url_buf[..] "http://127.0.0.1:{}/echo" port
+                        r3 = local client.post u_echo "text/plain" "hello-post-body"
+                        defer r3.deinit ()
+                        /testing/expect. r3.status == 200
+                        /testing/expect. /str/eql (r3.bodySlice ()) "hello-post-body"
+
+                        u_redir = /io/bufFmt url_buf[..] "http://127.0.0.1:{}/redir" port
+                        r4 = local client.get u_redir
+                        defer r4.deinit ()
+                        /testing/expect. r4.status == 200
+                        /testing/expect. /str/eql (r4.bodySlice ()) "{\"ok\":true}"
+
+                        ;; Live WebSocket client <-> server upgrade, text, binary, ping/pong, close.
+                        u_ws = /io/bufFmt url_buf[..] "ws://127.0.0.1:{}/ws" port
+                        ws = local (/ws/WebSocket 'C).connect @client u_ws
+                        defer ws.deinit ()
+                        ws.sendText "hello websocket!"
+                        m1 = local ws.recv () orelse /ctrl/fail 'TestFailed "expected WS text echo"
+                        defer m1.deinit ()
+                        /testing/expect. m1.opcode == .text
+                        /testing/expect. /str/eql (m1.data ()) "hello websocket!"
+
+                        ws.sendPing "hb"
+                        ws.sendBinary "bin\x00\xFFdata"
+                        m2 = local ws.recv () orelse /ctrl/fail 'TestFailed "expected WS binary echo"
+                        defer m2.deinit ()
+                        /testing/expect. m2.opcode == .binary
+                        /testing/expect. /mem/eql (m2.data ()) "bin\x00\xFFdata"
+                        ws.close 1000 "bye"
+
+                        _ = (th.join ()) catch ()
+
+                        ;; Exercise `getStream` and `serveStaticDir` (including path-traversal rejection).
+                        tmp_root = "/tmp/tess_http_static_test"
+                        /fs/mkdir 'C tmp_root
+                        defer _ = (/fs/removeTree 'C tmp_root) catch false
+                        /fs/writeFile "/tmp/tess_http_static_test/hello.txt" "streamed static payload"
+
+                        srv2 = local (/http/Server 'C).bind (/net/SocketAddr.localhostV4 0)
+                        defer srv2.close ()
+                        p2 = (srv2.localAddr ()).port
+
+                        runStatic = fun arg: HttpSrvArg -> () with /thread/ThreadEffects.
+                            do
+                                /net/hostNet 'C fun.
+                                    s = local (/http/Server 'C){ .listener = (/net/TcpListener 'C){ .handle = /net/SocketHandle arg.listen_fd } }
+                                    k = local U32 0
+                                    while k < arg.rounds.
+                                        s.serveOne fun req, res.
+                                            /http/serveStaticDir 'C "/tmp/tess_http_static_test" (req.path ()) res
+                                        k <- k + 1
+                            where
+                                /mem/systemAllocator 'C
+                                /fs/hostFsRead 'C
+                                /ctrl/Unwind _ => ()
+
+                        th2 = local /thread/spawn HttpSrvArg{ .listen_fd = I32 srv2.listener.handle, .rounds = 2 } runStatic
+                        u_file = /io/bufFmt url_buf[..] "http://127.0.0.1:{}/hello.txt" p2
+                        got = local (/mem/ArrayList 'C U8).empty
+                        defer got.deinit ()
+                        no_hdrs : opt ptr 'C (/http/Headers 'C) = null
+                        st = client.getStream u_file no_hdrs fun chunk.
+                            got.appendSlice chunk
+                        /testing/expect. st == 200
+                        /testing/expect. /str/eql (got.slice ()) "streamed static payload"
+
+                        u_trav = /io/bufFmt url_buf[..] "http://127.0.0.1:{}/../etc/passwd" p2
+                        r_trav = local client.get u_trav
+                        defer r_trav.deinit ()
+                        /testing/expect. r_trav.status == 403
+                        _ = (th2.join ()) catch ()
+        where
+            /mem/systemAllocator 'C
+            /fs/hostFsRead 'C
+            /fs/hostFsWrite 'C
+            /fs/hostFsWrite 'Constant
+            /time/host_wall_clock
+    else
+        ()
