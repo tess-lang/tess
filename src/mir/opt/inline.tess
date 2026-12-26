@@ -43,6 +43,7 @@ private CalleeSummary = struct {
     .raw_insts: USize = 0
     .frame_size_bytes: U32 = 0
     .has_loop: Bool = false
+    .is_leaf: Bool = false
     .has_agg_abi: Bool = false
     .can_unwind: Bool = false
     .param_imm_mask: U64 = 0
@@ -361,6 +362,101 @@ private paramIsImm = fun mask: U64, lid: USize, n_params: USize -> Bool.
     when lid >= n_params or lid >= 64. return false
     mask band ((U64 1) bshl (/instr/castWrap U64 lid)) != 0
 
+private isSsaLocal = fun mask: U64, lid: USize -> Bool.
+    when lid >= 64. return false
+    mask band ((U64 1) bshl (/instr/castWrap U64 lid)) != 0
+
+private isControlFlowExitOrBranch = fun op: minst/MirOp -> Bool.
+    match op.
+        .block _ | .loop_expr _ | .if_expr _ | .switch_int _ | .try_table _ | .br _ | .br_if _ | .ret _ => true
+        _ => false
+
+;;; Returns the first index `k` in `rid`'s instruction list from which execution unconditionally
+;;; reaches a terminating `.trap`, `.unreachable_hint`, `.throw`, or `.throw_ref`.
+;;; Returns `rxs.len` when the region does not end in a cold terminator, or `0` when the entire
+;;; region is an unconditional straight-line cold path.
+private coldTailStart = fun
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    rid: mids/RegionId
+-> USize with [/mem/Read Rb, /mem/Read Rm].
+    rxs = body.getRegionInsts body.regions[rid.toUSize ()]
+    when rxs.len == 0. return 0
+    is_cold_term = match body.insts[rxs[rxs.len - 1].toUSize ()].op.
+        .trap | .unreachable_hint | .throw _ | .throw_ref _ => true
+        _ => false
+    unless is_cold_term. return rxs.len
+    k = local rxs.len - 1
+    while k > 0.
+        k <- k - 1
+        when isControlFlowExitOrBranch body.insts[rxs[k].toUSize ()].op.
+            return k + 1
+    0
+
+private accumulateCalleeCost = fun
+    bp: ptr $Rb (mmod/MirDefinedBody $Rm)
+    rid: mids/RegionId
+    in_cold: Bool
+    depth: USize
+    n_params: USize
+    imm_mask: U64
+    ssa_local_mask: U64
+    ret_shape: RetShape
+    sole_ret: mids/InstId
+    hot_cost: ptr $Rh USize
+    cold_cost: ptr $Rc USize
+    has_hot_call: ptr $Rhc Bool
+-> () with [
+    /mem/Read Rb
+    /mem/Read Rm
+    /mem/ReadWrite Rh
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rhc
+].
+    when depth >= 64. return
+    rxs = bp.getRegionInsts bp.regions[rid.toUSize ()]
+    cold_start = if in_cold. USize 0 else coldTailStart bp rid
+    k = local USize 0
+    while k < rxs.len.
+        inst_cold = in_cold or k >= cold_start
+        ci = rxs[k].toUSize ()
+        op = bp.insts[ci].op
+        c : USize = match op.
+            .const_unit | .const_undef | .const_bool _ | .const_i64 _ | .const_f64 _ | .const_ref _ | .slot_addr _ | .ptr_offset _ => 0
+            .local_get lid => if paramIsImm imm_mask (lid.toUSize ()) n_params or isSsaLocal ssa_local_mask (lid.toUSize ()). 0 else 1
+            .local_set ls => if isSsaLocal ssa_local_mask (ls.local_id.toUSize ()). 0 else 1
+            .ret _ => if ret_shape == .trailing_ret and ci == sole_ret.toUSize (). 0 else 2
+            .block _ | .if_expr _ | .br _ | .br_if _ => 2
+            .switch_int sw => 2 + USize sw.cases.len
+            .loop_expr _ => 12
+            .call_direct _ | .call_closure _ | .call_indirect _ => do
+                unless inst_cold. has_hot_call.* <- true
+                4
+            .try_table _ => 4
+            _ => 1
+        if inst_cold.
+            cold_cost.* <- cold_cost.* + c
+        else
+            hot_cost.* <- hot_cost.* + c
+        match op.
+            .block b => accumulateCalleeCost bp b.body inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+            .loop_expr l => accumulateCalleeCost bp l.body inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+            .if_expr ie => do
+                then_cold = inst_cold or ie.hint == .unlikely
+                else_cold = inst_cold or ie.hint == .likely
+                accumulateCalleeCost bp ie.then_region then_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+                when ie.else_region is val er.
+                    accumulateCalleeCost bp er else_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+            .switch_int sw => do
+                cs = bp.getSwitchCases sw.cases
+                sci = local USize 0
+                while sci < cs.len.
+                    accumulateCalleeCost bp cs[sci].body inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+                    sci <- sci + 1
+                accumulateCalleeCost bp sw.default_region inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+            .try_table tt => accumulateCalleeCost bp tt.body inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+            _ => ()
+        k <- k + 1
+
 private analyzeCallee = fun
     m: ptr $Rmod (mmod/MirModule $Rm)
     fi: USize
@@ -375,6 +471,8 @@ private analyzeCallee = fun
 
     n_params = USize f.sig.params.len
     imm_mask = local U64 0
+    seen_write_mask = local U64 0
+    multi_write_mask = local U64 0
     pi0 = local USize 0
     while pi0 < n_params and pi0 < 64.
         imm_mask <- imm_mask bor ((U64 1) bshl (/instr/castWrap U64 pi0))
@@ -385,13 +483,22 @@ private analyzeCallee = fun
     while lbi < lbls.len.
         when lbls[lbi].catch_payload_local is val l.
             li = l.toUSize ()
-            when li < 64. imm_mask <- imm_mask band bnot (U64 1) bshl (/instr/castWrap U64 li)
+            when li < 64.
+                bit = (U64 1) bshl (/instr/castWrap U64 li)
+                imm_mask <- imm_mask band bnot bit
+                multi_write_mask <- multi_write_mask bor bit
         when lbls[lbi].catch_exn_local is val l.
             li = l.toUSize ()
-            when li < 64. imm_mask <- imm_mask band bnot (U64 1) bshl (/instr/castWrap U64 li)
+            when li < 64.
+                bit = (U64 1) bshl (/instr/castWrap U64 li)
+                imm_mask <- imm_mask band bnot bit
+                multi_write_mask <- multi_write_mask bor bit
         when lbls[lbi].resume_cont_local is val l.
             li = l.toUSize ()
-            when li < 64. imm_mask <- imm_mask band bnot (U64 1) bshl (/instr/castWrap U64 li)
+            when li < 64.
+                bit = (U64 1) bshl (/instr/castWrap U64 li)
+                imm_mask <- imm_mask band bnot bit
+                multi_write_mask <- multi_write_mask bor bit
         lbi <- lbi + 1
 
     insts = bp.insts.slice ()
@@ -406,13 +513,31 @@ private analyzeCallee = fun
             .call_direct cd => when cd.func.toUSize () == fi. return CalleeSummary{}
             .local_set ls => do
                 li = ls.local_id.toUSize ()
-                when li < 64. imm_mask <- imm_mask band bnot (U64 1) bshl (/instr/castWrap U64 li)
+                when li < 64.
+                    bit = (U64 1) bshl (/instr/castWrap U64 li)
+                    imm_mask <- imm_mask band bnot bit
+                    when seen_write_mask band bit != 0.
+                        multi_write_mask <- multi_write_mask bor bit
+                    seen_write_mask <- seen_write_mask bor bit
             .ret _ => do
                 ret_count <- ret_count + 1
                 sole_ret <- mids/InstId.fromUSize i
             .loop_expr _ => has_loop <- true
             _ => ()
         i <- i + 1
+
+    ssa_local_mask = local U64 0
+    locs = bp.locals.slice ()
+    li_s = local n_params
+    while li_s < locs.len and li_s < 64.
+        bit = (U64 1) bshl (/instr/castWrap U64 li_s)
+        when
+            seen_write_mask band bit != 0
+            multi_write_mask band bit == 0
+            not isAggAbiType m locs[li_s].ty
+        .
+            ssa_local_mask <- ssa_local_mask bor bit
+        li_s <- li_s + 1
 
     ret_shape : RetShape = if ret_count == 0.
         .no_ret
@@ -425,21 +550,11 @@ private analyzeCallee = fun
     else
         .early_ret
 
-    cost = local USize 0
-    ci = local USize 0
-    while ci < n.
-        op = insts[ci].op
-        c : USize = match op.
-            .const_unit | .const_undef | .const_bool _ | .const_i64 _ | .const_f64 _ | .const_ref _ | .slot_addr _ => 0
-            .local_get lid => if paramIsImm imm_mask (lid.toUSize ()) n_params. 0 else 1
-            .ret _ => if ret_shape == .trailing_ret and ci == sole_ret.toUSize (). 0 else 2
-            .block _ | .if_expr _ | .br _ | .br_if _ => 2
-            .switch_int sw => 2 + USize sw.cases.len
-            .loop_expr _ => 12
-            .call_direct _ | .call_closure _ | .call_indirect _ | .try_table _ => 4
-            _ => 1
-        cost <- cost + c
-        ci <- ci + 1
+    hot_cost = local USize 0
+    cold_cost = local USize 0
+    has_hot_call = local false
+    accumulateCalleeCost bp bp.entry false 0 n_params imm_mask ssa_local_mask ret_shape sole_ret @hot_cost @cold_cost @has_hot_call
+    cost = hot_cost + cold_cost / 4
 
     agg_abi = local isAggAbiType m f.sig.result
     unless agg_abi.
@@ -459,6 +574,7 @@ private analyzeCallee = fun
         .raw_insts = n
         .frame_size_bytes = bp.frame_size_bytes
         .has_loop = has_loop
+        .is_leaf = not has_hot_call
         .has_agg_abi = agg_abi
         .can_unwind = f.throws.len > 0
         .param_imm_mask = imm_mask
@@ -466,9 +582,19 @@ private analyzeCallee = fun
 
 private argIsConst = fun insts: ptr $Ri slice minst/MirInst, id: mids/InstId -> Bool
     with [/mem/Read Ri].
-        match insts[id.toUSize ()].op.
-            .const_bool _ | .const_i64 _ | .const_f64 _ | .const_ref _ | .opt_none | .opt_some _ => true
-            _ => false
+        cur = local id
+        guard = local USize 0
+        while guard < 4.
+            match insts[cur.toUSize ()].op.
+                .const_bool _ | .const_i64 _ | .const_f64 _ | .const_ref _ | .opt_none | .opt_some _ => return true
+                .make_slice ms => do
+                    cur <- ms.ptr_val
+                    guard <- guard + 1
+                .cast c => do
+                    cur <- c.val
+                    guard <- guard + 1
+                _ => return false
+        false
 
 private argIsSlotAddr = fun insts: ptr $Ri slice minst/MirInst, id: mids/InstId -> Bool
     with [/mem/Read Ri].
@@ -488,24 +614,6 @@ private argIsCallable = fun insts: ptr $Ri slice minst/MirInst, id: mids/InstId 
         match insts[id.toUSize ()].op.
             .make_closure _ | .func_ref _ => true
             _ => false
-
-private regionIsCold = fun
-    body: ptr $Rb (mmod/MirDefinedBody $Rm)
-    rid: mids/RegionId
--> Bool with [/mem/Read Rb, /mem/Read Rm].
-    rxs = body.getRegionInsts body.regions[rid.toUSize ()]
-    when rxs.len == 0. return false
-    match body.insts[rxs[rxs.len - 1].toUSize ()].op.
-        .trap | .unreachable_hint | .throw _ => true
-        .throw_ref _ => do
-            ;; `where`/`defer` cleanup wrappers place a hot `block { try_table ...; br $done }`
-            ;; before the cold `throw_ref` catch pad; do not mark the whole block cold.
-            i = local USize 0
-            while i < rxs.len.
-                when body.insts[rxs[i].toUSize ()].op is .block _. return false
-                i <- i + 1
-            true
-        _ => false
 
 private shouldInlineCallSite = fun
     m: ptr $Rmod (mmod/MirModule $Rm)
@@ -568,7 +676,12 @@ private shouldInlineCallSite = fun
     when tier == 0 and loop_depth == 0. return false
 
     thresh = local normal_base_threshold
-    when loop_depth > 0. thresh <- thresh + 32
+    if loop_depth >= 2.
+        thresh <- thresh + 48
+    else when loop_depth == 1.
+        thresh <- thresh + 32
+    when sum.is_leaf and not sum.has_loop and sum.frame_size_bytes <= 64.
+        thresh <- thresh + 12
     when sum.has_agg_abi. thresh <- thresh + 10
     when sum.can_unwind and callee_sites <= 4. thresh <- thresh + 8
 
@@ -582,6 +695,14 @@ private shouldInlineCallSite = fun
         else when argIsConst caller_insts a.
             thresh <- thresh + 8
         ai <- ai + 1
+
+    ;; Damp non-loop fan-out for medium multi-caller helpers so heavily shared functions
+    ;; inline inside hot loops without bloating top-level code or compile times.
+    when loop_depth == 0 and sum.effective_cost > 24.
+        if callee_sites >= 48.
+            thresh <- if thresh > 20. thresh - 20 else 0
+        else when callee_sites >= 16.
+            thresh <- if thresh > 12. thresh - 12 else 0
 
     ;; Avoid duplicating heavily-shared unwinding container methods (e.g. ArrayList.append) into non-loop sites
     when loop_depth == 0 and callee_sites >= 8 and sum.can_unwind and thresh > 20.
@@ -1049,7 +1170,7 @@ private walkCallerRegion = fun
     ri = rid.toUSize ()
     when ri >= orig_reg_limit. return
 
-    reg_cold = in_cold or regionIsCold body rid
+    cold_start = if in_cold. USize 0 else coldTailStart body rid
 
     ;; Copy current region instruction list since inlining may append to `body.region_insts`
     cur_rxs_copy = local (/mem/ArrayList Re mids/InstId).empty
@@ -1063,17 +1184,18 @@ private walkCallerRegion = fun
 
     k = local USize 0
     while k < rxs.len.
+        inst_cold = in_cold or k >= cold_start
         iid = rxs[k]
         idx = iid.toUSize ()
         op = body.insts[idx].op
 
         ;; Recurse into child regions of structured control flow first
         match op.
-            .block b => walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed b.body loop_depth reg_cold tier
-            .loop_expr l => walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed l.body (loop_depth + 1) reg_cold tier
+            .block b => walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed b.body loop_depth inst_cold tier
+            .loop_expr l => walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed l.body (loop_depth + 1) inst_cold tier
             .if_expr ie => do
-                then_cold = reg_cold or ie.hint == .unlikely
-                else_cold = reg_cold or ie.hint == .likely
+                then_cold = inst_cold or ie.hint == .unlikely
+                else_cold = inst_cold or ie.hint == .likely
                 walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed ie.then_region loop_depth then_cold tier
                 when ie.else_region is val er.
                     walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed er loop_depth else_cold tier
@@ -1088,10 +1210,10 @@ private walkCallerRegion = fun
                 cs_sl = cs_copy.slice ()
                 ci = local USize 0
                 while ci < cs_sl.len.
-                    walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed cs_sl[ci] loop_depth reg_cold tier
+                    walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed cs_sl[ci] loop_depth inst_cold tier
                     ci <- ci + 1
-                walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed sw.default_region loop_depth reg_cold tier
-            .try_table tt => walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed tt.body loop_depth reg_cold tier
+                walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed sw.default_region loop_depth inst_cold tier
+            .try_table tt => walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed tt.body loop_depth inst_cold tier
             _ => ()
 
         inlined_here = local false
@@ -1099,7 +1221,7 @@ private walkCallerRegion = fun
             when body.insts[idx].op is .call_direct cd.
                 c_idx = cd.func.toUSize ()
                 c_args = body.getInstArgs cd.args
-                when shouldInlineCallSite m (body.insts.slice ()) (subst.slice ()) caller_idx caller_is_rec (body.insts.len ()) caller_init_insts cd.func summaries[c_idx] call_site_count[c_idx] is_pinned[c_idx] c_args loop_depth reg_cold tier.
+                when shouldInlineCallSite m (body.insts.slice ()) (subst.slice ()) caller_idx caller_is_rec (body.insts.len ()) caller_init_insts cd.func summaries[c_idx] call_site_count[c_idx] is_pinned[c_idx] c_args loop_depth inst_cold tier.
                     inlineCallIntoList Re m body keep subst @new_rxs call_site_count m.functions[caller_idx].source_id iid cd.func summaries[c_idx]
                     inlined_here <- true
                     reg_changed <- true
