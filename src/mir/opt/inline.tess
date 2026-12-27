@@ -1,59 +1,5 @@
 ;;; MIR Pass 5: Closure / indirect-call devirtualization & bottom-up MIR inlining
 
-ids = ~/core/ids
-mids = ../ids
-minst = ../inst
-mmod = ../module
-mvis = ../visitor
-optu = ~/mir/opt/util
-eh_opt = ~/mir/opt/eh_opt
-const_fold = ~/mir/opt/const_fold
-sroa = ~/mir/opt/sroa
-mem_opt = ~/mir/opt/mem_opt
-ival = ~/mir/opt/interval
-dce = ~/mir/opt/dce
-
-private tiny_max_cost : USize = 12
-private tiny_max_insts : USize = 24
-private tiny_max_frame : U32 = 64
-private tiny_caller_ceiling : USize = 16384
-
-private single_caller_max_insts : USize = 400
-private closure_max_cost : USize = 120
-private closure_max_insts : USize = 256
-
-private normal_base_threshold : USize = 45
-private normal_max_insts : USize = 160
-private max_caller_insts : USize = 4096
-
-private cold_tiny_max_cost : USize = 8
-private rec_caller_max_callee_frame : U32 = 128
-
-private RetShape = enum [/attr/backing U8] {
-    .no_ret = 0
-    .trailing_ret = 1
-    .early_ret = 2
-}
-
-private CalleeSummary = struct {
-    .eligible: Bool = false
-    .ret_shape: RetShape = .early_ret
-    .trailing_ret_inst: mids/InstId = mids/InstId.invalid
-    .effective_cost: USize = 0
-    .raw_insts: USize = 0
-    .frame_size_bytes: U32 = 0
-    .has_loop: Bool = false
-    .is_leaf: Bool = false
-    .has_agg_abi: Bool = false
-    .can_unwind: Bool = false
-    .param_imm_mask: U64 = 0
-}
-
-private TarjanFrame = struct {
-    .u: USize = 0
-    .edge_idx: USize = 0
-}
-
 ;;; Shared per-function core local cleanup sequence (without path-sensitive interval analysis).
 public cleanupFnCore = fun
     Re: Region
@@ -71,11 +17,14 @@ public cleanupFnCore = fun
 ].
     eh_opt/runFn Re m body
     const_fold/runFn Re m body
+
     when sroa/runFn Re m body.
         _ = dce/runFnWithParams Re m body num_params
         _ = const_fold/runFn Re m body
+
     when mem_opt/runFn Re m body.
         _ = const_fold/runFn Re m body
+
     _ = dce/runFnWithParams Re m body num_params
 
 ;;; Runs path-sensitive interval analysis once on `body` and cleans up any folded checks/traps.
@@ -116,6 +65,474 @@ public cleanupFn = fun
     cleanupFnCore Re m body num_params
     cleanupFnInterval Re m body num_params
 
+;;; Devirtualizes direct `make_closure` and `func_ref` call sites within a single function (Crit #6)
+public devirtualizeFn = fun
+    Re: Region
+    body: ptr $Rb (mmod/MirDefinedBody $Rm)
+    num_params: USize
+-> Bool with [
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    n = body.insts.len ()
+
+    when n == 0. return false
+
+    nl = body.locals.len ()
+    wc_buf = local (/mem/ArrayList Re U32).empty
+    defer wc_buf.deinit ()
+
+    sv_buf = local (/mem/ArrayList Re opt mids/InstId).empty
+    defer sv_buf.deinit ()
+
+    si_buf = local (/mem/ArrayList Re opt mids/InstId).empty
+    defer si_buf.deinit ()
+
+    li = local USize 0
+
+    while li < nl.
+        wc_buf.append 0
+        sv_buf.append null
+        si_buf.append null
+        li <- li + 1
+
+    inst_reg_buf = local (/mem/ArrayList Re U32).empty
+    defer inst_reg_buf.deinit ()
+
+    inst_pos_buf = local (/mem/ArrayList Re U32).empty
+    defer inst_pos_buf.deinit ()
+
+    ii0 = local USize 0
+
+    while ii0 < n.
+        inst_reg_buf.append 0xFFFFFFFF
+        inst_pos_buf.append 0
+        ii0 <- ii0 + 1
+
+    nr = body.regions.len ()
+    reg_parent_buf = local (/mem/ArrayList Re U32).empty
+    defer reg_parent_buf.deinit ()
+
+    reg_pos_buf = local (/mem/ArrayList Re U32).empty
+    defer reg_pos_buf.deinit ()
+
+    ri0 = local USize 0
+
+    while ri0 < nr.
+        reg_parent_buf.append 0xFFFFFFFF
+        reg_pos_buf.append 0
+        ri0 <- ri0 + 1
+
+    buildDomTables body body.entry 0xFFFFFFFF 0 (inst_reg_buf.slice ()) (inst_pos_buf.slice ()) (reg_parent_buf.slice ()) (reg_pos_buf.slice ())
+
+    wc = wc_buf.slice ()
+    sv = sv_buf.slice ()
+    set_inst = si_buf.slice ()
+    inst_reg = inst_reg_buf.slice ()
+    inst_pos = inst_pos_buf.slice ()
+    reg_parent = reg_parent_buf.slice ()
+    reg_pos = reg_pos_buf.slice ()
+    insts = body.insts.slice ()
+
+    ii = local USize 0
+
+    while ii < n.
+        when insts[ii].op is .local_set ls.
+            lid = ls.local_id.toUSize ()
+            wc[lid] <- wc[lid] + 1
+            sv[lid] <- ls.val
+            set_inst[lid] <- mids/InstId.fromUSize ii
+
+        ii <- ii + 1
+
+    lbls = body.labels.slice ()
+    lbi = local USize 0
+
+    while lbi < lbls.len.
+        when lbls[lbi].catch_payload_local is val l. wc[l.toUSize ()] <- wc[l.toUSize ()] + 2
+        when lbls[lbi].catch_exn_local is val l. wc[l.toUSize ()] <- wc[l.toUSize ()] + 2
+        when lbls[lbi].resume_cont_local is val l. wc[l.toUSize ()] <- wc[l.toUSize ()] + 2
+
+        lbi <- lbi + 1
+
+    changed = local false
+    new_args = local (/mem/ArrayList Re mids/InstId).empty
+    defer new_args.deinit ()
+
+    i = local USize 0
+
+    while i < n.
+        site_iid = mids/InstId.fromUSize i
+
+        match insts[i].op.
+            .call_closure cc => do
+                when resolveOriginDom insts wc sv set_inst inst_reg inst_pos reg_parent reg_pos num_params site_iid cc.closure is val orig.
+                    when insts[orig.toUSize ()].op is .make_closure mc.
+                        when
+                            instDominates inst_reg inst_pos reg_parent reg_pos orig site_iid
+                            instDominates inst_reg inst_pos reg_parent reg_pos mc.env_ptr site_iid
+                        .
+                            old_args = body.getInstArgs cc.args
+                            new_args.clear ()
+                            new_args.append mc.env_ptr
+                            new_args.appendSlice old_args
+                            nrng = body.inst_args.appendSlice (new_args.slice ())
+                            insts[i].op <- .call_direct minst/CallDirectData{ .func = mc.func, .args = nrng }
+                            changed <- true
+
+            .call_indirect ci => do
+                when resolveOriginDom insts wc sv set_inst inst_reg inst_pos reg_parent reg_pos num_params site_iid ci.callee is val orig.
+                    when insts[orig.toUSize ()].op is .func_ref rf.
+                        when instDominates inst_reg inst_pos reg_parent reg_pos orig site_iid.
+                            insts[i].op <- .call_direct minst/CallDirectData{ .func = rf, .args = ci.args }
+                            changed <- true
+
+            _ => ()
+
+        i <- i + 1
+
+    changed
+
+public runModuleWithPreDevirt = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+    devirted: ptr $Rd slice Bool
+-> Bool with [
+    /mem/Read Rd
+    /mem/Read Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    nf = m.functions.len ()
+
+    when nf == 0. return false
+
+    any_changed = local false
+    di0 = local USize 0
+
+    while di0 < nf.
+        when devirted[di0]. any_changed <- true
+
+        di0 <- di0 + 1
+
+    ;; Build direct call graph, per-callee call-site counts, and pinned/address-taken flags
+    call_site_buf = local (/mem/ArrayList Re U32).empty
+    defer call_site_buf.deinit ()
+
+    pinned_buf = local (/mem/ArrayList Re Bool).empty
+    defer pinned_buf.deinit ()
+
+    rec_buf = local (/mem/ArrayList Re Bool).empty
+    defer rec_buf.deinit ()
+
+    self_loop_buf = local (/mem/ArrayList Re Bool).empty
+    defer self_loop_buf.deinit ()
+
+    seen_stamp_buf = local (/mem/ArrayList Re U32).empty
+    defer seen_stamp_buf.deinit ()
+
+    i0 = local USize 0
+
+    while i0 < nf.
+        f = m.functions[i0]
+        call_site_buf.append 0
+        pinned_buf.append (f.visibility == .public or f.visibility == .test_vis or f.gpu != null or f.export_spec != null)
+        rec_buf.append false
+        self_loop_buf.append false
+        seen_stamp_buf.append 0
+        i0 <- i0 + 1
+
+    call_sites = call_site_buf.slice ()
+    is_pinned = pinned_buf.slice ()
+    is_recursive = rec_buf.slice ()
+    has_self_loop = self_loop_buf.slice ()
+    seen_stamp = seen_stamp_buf.slice ()
+
+    when m.entry_func is val ef.
+        is_pinned[ef.toUSize ()] <- true
+
+    consts = m.consts.slice ()
+    ci_c = local USize 0
+
+    while ci_c < consts.len.
+        when consts[ci_c] is .func_ref fid.
+            is_pinned[fid.toUSize ()] <- true
+
+        ci_c <- ci_c + 1
+
+    ;; Pin functions referenced directly by inline assembly `.symbols`.
+    ias = m.inline_asms.slice ()
+    iai = local USize 0
+
+    while iai < ias.len.
+        asyms = m.getAsmSyms ias[iai].syms
+        asi = local USize 0
+
+        while asi < asyms.len.
+            when asyms[asi].target is .func fid.
+                is_pinned[fid.toUSize ()] <- true
+
+            asi <- asi + 1
+
+        iai <- iai + 1
+
+    edge_offsets = local (/mem/ArrayList Re USize).empty
+    defer edge_offsets.deinit ()
+
+    edge_targets = local (/mem/ArrayList Re USize).empty
+    defer edge_targets.deinit ()
+
+    fi1 = local USize 0
+
+    while fi1 < nf.
+        edge_offsets.append (edge_targets.len ())
+        stamp = /instr/castWrap U32 (fi1 + 1)
+
+        when m.functions[fi1].defined_body is val bp.
+            insts = bp.insts.slice ()
+            ii = local USize 0
+
+            while ii < insts.len.
+                match insts[ii].op.
+                    .call_direct cd => do
+                        t = cd.func.toUSize ()
+                        call_sites[t] <- call_sites[t] + 1
+                        when t == fi1. has_self_loop[fi1] <- true
+                        when seen_stamp[t] != stamp.
+                            seen_stamp[t] <- stamp
+                            edge_targets.append t
+
+                    .func_ref fid => is_pinned[fid.toUSize ()] <- true
+                    .make_closure mc => is_pinned[mc.func.toUSize ()] <- true
+                    .cont_new fid => is_pinned[fid.toUSize ()] <- true
+                    _ => ()
+
+                ii <- ii + 1
+
+        fi1 <- fi1 + 1
+
+    edge_offsets.append (edge_targets.len ())
+
+    ;; Iterative Tarjan's SCC -> bottom-up order (callees before callers) & recursion detection
+    disc_buf = local (/mem/ArrayList Re U32).empty
+    defer disc_buf.deinit ()
+
+    low_buf = local (/mem/ArrayList Re U32).empty
+    defer low_buf.deinit ()
+
+    on_stk_buf = local (/mem/ArrayList Re Bool).empty
+    defer on_stk_buf.deinit ()
+
+    t0 = local USize 0
+
+    while t0 < nf.
+        disc_buf.append 0
+        low_buf.append 0
+        on_stk_buf.append false
+        t0 <- t0 + 1
+
+    disc = disc_buf.slice ()
+    low = low_buf.slice ()
+    on_stk = on_stk_buf.slice ()
+    eo = edge_offsets.slice ()
+    et = edge_targets.slice ()
+
+    tarjan_stk = local (/mem/ArrayList Re USize).empty
+    defer tarjan_stk.deinit ()
+
+    dfs_stk = local (/mem/ArrayList Re TarjanFrame).empty
+    defer dfs_stk.deinit ()
+
+    bottom_up = local (/mem/ArrayList Re USize).empty
+    defer bottom_up.deinit ()
+
+    timer = local U32 0
+    root = local USize 0
+
+    while root < nf.
+        when disc[root] == 0.
+            timer <- timer + 1
+            disc[root] <- timer
+            low[root] <- timer
+            tarjan_stk.append root
+            on_stk[root] <- true
+            dfs_stk.append TarjanFrame{ .u = root, .edge_idx = eo[root] }
+
+            while dfs_stk.len () > 0.
+                top_idx = dfs_stk.len () - 1
+                u = dfs_stk[top_idx].u
+                e_idx = dfs_stk[top_idx].edge_idx
+
+                if e_idx < eo[u + 1].
+                    v = et[e_idx]
+                    ds = dfs_stk.slice ()
+                    ds[top_idx].edge_idx <- e_idx + 1
+
+                    if disc[v] == 0.
+                        timer <- timer + 1
+                        disc[v] <- timer
+                        low[v] <- timer
+                        tarjan_stk.append v
+                        on_stk[v] <- true
+                        dfs_stk.append TarjanFrame{ .u = v, .edge_idx = eo[v] }
+                    else when on_stk[v] and disc[v] < low[u].
+                        low[u] <- disc[v]
+                else
+                    _ = dfs_stk.pop ()
+
+                    when dfs_stk.len () > 0.
+                        p_u = dfs_stk[dfs_stk.len () - 1].u
+
+                        when low[u] < low[p_u]. low[p_u] <- low[u]
+
+                    when low[u] == disc[u].
+                        scc_start = bottom_up.len ()
+
+                        while true.
+                            w = tarjan_stk.pop () orelse break
+                            on_stk[w] <- false
+                            bottom_up.append w
+
+                            when w == u. break
+
+                        scc_end = bottom_up.len ()
+
+                        if scc_end - scc_start > 1.
+                            bu = bottom_up.slice ()
+                            si = local scc_start
+
+                            while si < scc_end.
+                                is_recursive[bu[si]] <- true
+                                si <- si + 1
+                        else when has_self_loop[u].
+                            is_recursive[u] <- true
+
+        root <- root + 1
+
+    ;; Compute initial CalleeSummary for every function
+    sum_buf = local (/mem/ArrayList Re CalleeSummary).empty
+    defer sum_buf.deinit ()
+
+    si0 = local USize 0
+
+    while si0 < nf.
+        sum_buf.append (analyzeCallee m si0 is_recursive[si0])
+        si0 <- si0 + 1
+
+    summaries = sum_buf.slice ()
+
+    ;; Bottom-up inlining + second-order devirtualization + immediate local cleanup
+    bu_order = bottom_up.slice ()
+    bi = local USize 0
+
+    while bi < bu_order.len.
+        fi = bu_order[bi]
+
+        when m.functions[fi].defined_body is val bp.
+            fn_changed = local devirted[fi]
+
+            when inlineIntoCaller Re m fi is_recursive[fi] bp summaries call_sites is_pinned.
+                fn_changed <- true
+
+                ;; Second-order devirtualization: inlining a higher-order helper may expose new direct closure calls
+                when devirtualizeFn Re bp (USize m.functions[fi].sig.params.len).
+                    _ = inlineIntoCaller Re m fi is_recursive[fi] bp summaries call_sites is_pinned
+
+            when fn_changed.
+                any_changed <- true
+                num_params = USize m.functions[fi].sig.params.len
+                cleanupFnCore Re m bp num_params
+
+                ;; Post-cleanup devirtualization: `mem_opt` forwarding through TLS `EvNode` slots
+                ;; can expose direct `make_closure` calls inside `where` blocks
+                when devirtualizeFn Re bp num_params.
+                    _ = inlineIntoCaller Re m fi is_recursive[fi] bp summaries call_sites is_pinned
+                    cleanupFnCore Re m bp num_params
+
+                summaries[fi] <- analyzeCallee m fi is_recursive[fi]
+
+        bi <- bi + 1
+
+    any_changed
+
+public runModule = fun
+    Re: Region
+    m: ptr $Rmod (mmod/MirModule $Rm)
+-> Bool with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Re
+    /mem/Alloc Re
+    /ctrl/Err
+].
+    nf = m.functions.len ()
+
+    when nf == 0. return false
+
+    devirt_buf = local (/mem/ArrayList Re Bool).empty
+    defer devirt_buf.deinit ()
+
+    devirt_buf.ensureCapacity nf
+    fi0 = local USize 0
+
+    while fi0 < nf.
+        dv = local false
+
+        when m.functions[fi0].defined_body is val bp.
+            when devirtualizeFn Re bp (USize m.functions[fi0].sig.params.len).
+                dv <- true
+
+        devirt_buf.append dv
+        fi0 <- fi0 + 1
+
+    runModuleWithPreDevirt Re m (devirt_buf.slice ())
+
+private tiny_max_cost : USize = 12
+private tiny_max_insts : USize = 24
+private tiny_max_frame : U32 = 64
+private tiny_caller_ceiling : USize = 16384
+private single_caller_max_insts : USize = 400
+private closure_max_cost : USize = 120
+private closure_max_insts : USize = 256
+private normal_base_threshold : USize = 45
+private normal_max_insts : USize = 160
+private max_caller_insts : USize = 4096
+private cold_tiny_max_cost : USize = 8
+private rec_caller_max_callee_frame : U32 = 128
+
+private RetShape = enum [/attr/backing U8] {
+    .no_ret = 0
+    .trailing_ret = 1
+    .early_ret = 2
+}
+
+private CalleeSummary = struct {
+    .eligible: Bool = false
+    .ret_shape: RetShape = .early_ret
+    .trailing_ret_inst: mids/InstId = mids/InstId.invalid
+    .effective_cost: USize = 0
+    .raw_insts: USize = 0
+    .frame_size_bytes: U32 = 0
+    .has_loop: Bool = false
+    .is_leaf: Bool = false
+    .has_agg_abi: Bool = false
+    .can_unwind: Bool = false
+    .param_imm_mask: U64 = 0
+}
+
+private TarjanFrame = struct {
+    .u: USize = 0
+    .edge_idx: USize = 0
+}
+
 private resolveOriginDom = fun
     insts: ptr $Ri slice minst/MirInst
     wc: ptr $Rw slice U32
@@ -140,19 +557,27 @@ private resolveOriginDom = fun
 ].
     cur = local id
     guard = local USize 0
+
     while guard < 8.
         when insts[cur.toUSize ()].op is .local_get l.
             lid = l.toUSize ()
+
             ;; Never devirtualize parameter locals (they already hold an incoming value before any local_set)
             when lid < num_params or wc[lid] != 1. return null
+
             s_iid = set_inst[lid] orelse return null
             v = sv[lid] orelse return null
+
             ;; Require the sole local_set to strictly dominate `site_iid`
             unless instDominates inst_reg inst_pos reg_parent reg_pos s_iid site_iid. return null
+
             cur <- v
             guard <- guard + 1
+
             continue
+
         break
+
     cur
 
 private instDominates = fun
@@ -165,16 +590,24 @@ private instDominates = fun
 -> Bool with [/mem/Read Rir, /mem/Read Rip, /mem/Read Rrp, /mem/Read Rrpos].
     dr = inst_reg[def_id.toUSize ()]
     dp = inst_pos[def_id.toUSize ()]
+
     when dr == 0xFFFFFFFF. return false
+
     cur_r = local inst_reg[use_id.toUSize ()]
     cur_p = local inst_pos[use_id.toUSize ()]
+
     when cur_r == 0xFFFFFFFF. return false
+
     while true.
         when cur_r == dr. return dp <= cur_p
+
         pr = reg_parent[USize cur_r]
+
         when pr == 0xFFFFFFFF. return false
+
         cur_p <- reg_pos[USize cur_r]
         cur_r <- pr
+
     false
 
 private DomTableVis = fun Rm: Region, Rb: Region, Rir: Region, Rip: Region, Rrp: Region, Rrpos: Region -> Type.
@@ -236,123 +669,13 @@ private buildDomTables = fun
         .reg_parent = reg_parent
         .reg_pos = reg_pos
     }
+
     _ = mvis/walkRegion @v body rid
-
-;;; Devirtualizes direct `make_closure` and `func_ref` call sites within a single function (Crit #6)
-public devirtualizeFn = fun
-    Re: Region
-    body: ptr $Rb (mmod/MirDefinedBody $Rm)
-    num_params: USize
--> Bool with [
-    /mem/ReadWrite Rb
-    /mem/ReadWrite Rm
-    /mem/Alloc Rm
-    /mem/ReadWrite Re
-    /mem/Alloc Re
-    /ctrl/Err
-].
-    n = body.insts.len ()
-    when n == 0. return false
-
-    nl = body.locals.len ()
-    wc_buf = local (/mem/ArrayList Re U32).empty
-    defer wc_buf.deinit ()
-    sv_buf = local (/mem/ArrayList Re opt mids/InstId).empty
-    defer sv_buf.deinit ()
-    si_buf = local (/mem/ArrayList Re opt mids/InstId).empty
-    defer si_buf.deinit ()
-    li = local USize 0
-    while li < nl.
-        wc_buf.append 0
-        sv_buf.append null
-        si_buf.append null
-        li <- li + 1
-
-    inst_reg_buf = local (/mem/ArrayList Re U32).empty
-    defer inst_reg_buf.deinit ()
-    inst_pos_buf = local (/mem/ArrayList Re U32).empty
-    defer inst_pos_buf.deinit ()
-    ii0 = local USize 0
-    while ii0 < n.
-        inst_reg_buf.append 0xFFFFFFFF
-        inst_pos_buf.append 0
-        ii0 <- ii0 + 1
-
-    nr = body.regions.len ()
-    reg_parent_buf = local (/mem/ArrayList Re U32).empty
-    defer reg_parent_buf.deinit ()
-    reg_pos_buf = local (/mem/ArrayList Re U32).empty
-    defer reg_pos_buf.deinit ()
-    ri0 = local USize 0
-    while ri0 < nr.
-        reg_parent_buf.append 0xFFFFFFFF
-        reg_pos_buf.append 0
-        ri0 <- ri0 + 1
-
-    buildDomTables body body.entry 0xFFFFFFFF 0 (inst_reg_buf.slice ()) (inst_pos_buf.slice ()) (reg_parent_buf.slice ()) (reg_pos_buf.slice ())
-
-    wc = wc_buf.slice ()
-    sv = sv_buf.slice ()
-    set_inst = si_buf.slice ()
-    inst_reg = inst_reg_buf.slice ()
-    inst_pos = inst_pos_buf.slice ()
-    reg_parent = reg_parent_buf.slice ()
-    reg_pos = reg_pos_buf.slice ()
-    insts = body.insts.slice ()
-
-    ii = local USize 0
-    while ii < n.
-        when insts[ii].op is .local_set ls.
-            lid = ls.local_id.toUSize ()
-            wc[lid] <- wc[lid] + 1
-            sv[lid] <- ls.val
-            set_inst[lid] <- mids/InstId.fromUSize ii
-        ii <- ii + 1
-
-    lbls = body.labels.slice ()
-    lbi = local USize 0
-    while lbi < lbls.len.
-        when lbls[lbi].catch_payload_local is val l. wc[l.toUSize ()] <- wc[l.toUSize ()] + 2
-        when lbls[lbi].catch_exn_local is val l. wc[l.toUSize ()] <- wc[l.toUSize ()] + 2
-        when lbls[lbi].resume_cont_local is val l. wc[l.toUSize ()] <- wc[l.toUSize ()] + 2
-        lbi <- lbi + 1
-
-    changed = local false
-    new_args = local (/mem/ArrayList Re mids/InstId).empty
-    defer new_args.deinit ()
-
-    i = local USize 0
-    while i < n.
-        site_iid = mids/InstId.fromUSize i
-        match insts[i].op.
-            .call_closure cc => do
-                when resolveOriginDom insts wc sv set_inst inst_reg inst_pos reg_parent reg_pos num_params site_iid cc.closure is val orig.
-                    when insts[orig.toUSize ()].op is .make_closure mc.
-                        when
-                            instDominates inst_reg inst_pos reg_parent reg_pos orig site_iid
-                            instDominates inst_reg inst_pos reg_parent reg_pos mc.env_ptr site_iid
-                        .
-                            old_args = body.getInstArgs cc.args
-                            new_args.clear ()
-                            new_args.append mc.env_ptr
-                            new_args.appendSlice old_args
-                            nrng = body.inst_args.appendSlice (new_args.slice ())
-                            insts[i].op <- .call_direct minst/CallDirectData{ .func = mc.func, .args = nrng }
-                            changed <- true
-            .call_indirect ci => do
-                when resolveOriginDom insts wc sv set_inst inst_reg inst_pos reg_parent reg_pos num_params site_iid ci.callee is val orig.
-                    when insts[orig.toUSize ()].op is .func_ref rf.
-                        when instDominates inst_reg inst_pos reg_parent reg_pos orig site_iid.
-                            insts[i].op <- .call_direct minst/CallDirectData{ .func = rf, .args = ci.args }
-                            changed <- true
-            _ => ()
-        i <- i + 1
-
-    changed
 
 private isAggAbiType = fun m: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeId -> Bool
     with [/mem/Read Rmod, /mem/Read Rm].
         entry = m.getType tid
+
         match entry.kind.
             .struct_ty _ | .array_ty _ | .vec_ty _ | .slice_ty _ | .closure _ | .union_ty _ => true
             .optional_ty o => o.repr != .null_pointer_niche
@@ -360,10 +683,12 @@ private isAggAbiType = fun m: ptr $Rmod (mmod/MirModule $Rm), tid: mids/MirTypeI
 
 private paramIsImm = fun mask: U64, lid: USize, n_params: USize -> Bool.
     when lid >= n_params or lid >= 64. return false
+
     mask band ((U64 1) bshl (/instr/castWrap U64 lid)) != 0
 
 private isSsaLocal = fun mask: U64, lid: USize -> Bool.
     when lid >= 64. return false
+
     mask band ((U64 1) bshl (/instr/castWrap U64 lid)) != 0
 
 private isControlFlowExitOrBranch = fun op: minst/MirOp -> Bool.
@@ -380,16 +705,23 @@ private coldTailStart = fun
     rid: mids/RegionId
 -> USize with [/mem/Read Rb, /mem/Read Rm].
     rxs = body.getRegionInsts body.regions[rid.toUSize ()]
+
     when rxs.len == 0. return 0
+
     is_cold_term = match body.insts[rxs[rxs.len - 1].toUSize ()].op.
         .trap | .unreachable_hint | .throw _ | .throw_ref _ => true
         _ => false
+
     unless is_cold_term. return rxs.len
+
     k = local rxs.len - 1
+
     while k > 0.
         k <- k - 1
+
         when isControlFlowExitOrBranch body.insts[rxs[k].toUSize ()].op.
             return k + 1
+
     0
 
 private accumulateCalleeCost = fun
@@ -413,13 +745,18 @@ private accumulateCalleeCost = fun
     /mem/ReadWrite Rhc
 ].
     when depth >= 64. return
+
     rxs = bp.getRegionInsts bp.regions[rid.toUSize ()]
+
     cold_start = if in_cold. USize 0 else coldTailStart bp rid
+
     k = local USize 0
+
     while k < rxs.len.
         inst_cold = in_cold or k >= cold_start
         ci = rxs[k].toUSize ()
         op = bp.insts[ci].op
+
         c : USize = match op.
             .const_unit | .const_undef | .const_bool _ | .const_i64 _ | .const_f64 _ | .const_ref _ | .slot_addr _ | .ptr_offset _ => 0
             .local_get lid => if paramIsImm imm_mask (lid.toUSize ()) n_params or isSsaLocal ssa_local_mask (lid.toUSize ()). 0 else 1
@@ -428,24 +765,30 @@ private accumulateCalleeCost = fun
             .block _ | .if_expr _ | .br _ | .br_if _ => 2
             .switch_int sw => 2 + USize sw.cases.len
             .loop_expr _ => 12
+
             .call_direct _ | .call_closure _ | .call_indirect _ => do
                 unless inst_cold. has_hot_call.* <- true
                 4
+
             .try_table _ => 4
             _ => 1
+
         if inst_cold.
             cold_cost.* <- cold_cost.* + c
         else
             hot_cost.* <- hot_cost.* + c
+
         match op.
             .block b => accumulateCalleeCost bp b.body inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
             .loop_expr l => accumulateCalleeCost bp l.body inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+
             .if_expr ie => do
                 then_cold = inst_cold or ie.hint == .unlikely
                 else_cold = inst_cold or ie.hint == .likely
                 accumulateCalleeCost bp ie.then_region then_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
                 when ie.else_region is val er.
                     accumulateCalleeCost bp er else_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+
             .switch_int sw => do
                 cs = bp.getSwitchCases sw.cases
                 sci = local USize 0
@@ -453,8 +796,10 @@ private accumulateCalleeCost = fun
                     accumulateCalleeCost bp cs[sci].body inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
                     sci <- sci + 1
                 accumulateCalleeCost bp sw.default_region inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
+
             .try_table tt => accumulateCalleeCost bp tt.body inst_cold (depth + 1) n_params imm_mask ssa_local_mask ret_shape sole_ret hot_cost cold_cost has_hot_call
             _ => ()
+
         k <- k + 1
 
 private analyzeCallee = fun
@@ -463,10 +808,14 @@ private analyzeCallee = fun
     is_rec: Bool
 -> CalleeSummary with [/mem/Read Rmod, /mem/Read Rm].
     when is_rec. return CalleeSummary{}
+
     f = m.functions[fi]
+
     when f.body_kind != .defined or f.gpu != null or f.is_naked. return CalleeSummary{}
+
     bp = f.defined_body orelse return CalleeSummary{}
     n = bp.insts.len ()
+
     when n == 0. return CalleeSummary{}
 
     n_params = USize f.sig.params.len
@@ -474,31 +823,39 @@ private analyzeCallee = fun
     seen_write_mask = local U64 0
     multi_write_mask = local U64 0
     pi0 = local USize 0
+
     while pi0 < n_params and pi0 < 64.
         imm_mask <- imm_mask bor ((U64 1) bshl (/instr/castWrap U64 pi0))
         pi0 <- pi0 + 1
 
     lbls = bp.labels.slice ()
     lbi = local USize 0
+
     while lbi < lbls.len.
         when lbls[lbi].catch_payload_local is val l.
             li = l.toUSize ()
+
             when li < 64.
                 bit = (U64 1) bshl (/instr/castWrap U64 li)
                 imm_mask <- imm_mask band bnot bit
                 multi_write_mask <- multi_write_mask bor bit
+
         when lbls[lbi].catch_exn_local is val l.
             li = l.toUSize ()
+
             when li < 64.
                 bit = (U64 1) bshl (/instr/castWrap U64 li)
                 imm_mask <- imm_mask band bnot bit
                 multi_write_mask <- multi_write_mask bor bit
+
         when lbls[lbi].resume_cont_local is val l.
             li = l.toUSize ()
+
             when li < 64.
                 bit = (U64 1) bshl (/instr/castWrap U64 li)
                 imm_mask <- imm_mask band bnot bit
                 multi_write_mask <- multi_write_mask bor bit
+
         lbi <- lbi + 1
 
     insts = bp.insts.slice ()
@@ -506,43 +863,55 @@ private analyzeCallee = fun
     sole_ret = local mids/InstId.invalid
     has_loop = local false
     i = local USize 0
+
     while i < n.
         match insts[i].op.
             .effect_suspend _ | .cont_new _ | .cont_bind _ | .cont_resume _ | .cont_resume_throw _ | .cont_stack_alloc | .cont_stack_free _ =>
                 return CalleeSummary{}
+
             .call_direct cd => when cd.func.toUSize () == fi. return CalleeSummary{}
+
             .local_set ls => do
                 li = ls.local_id.toUSize ()
                 when li < 64.
                     bit = (U64 1) bshl (/instr/castWrap U64 li)
                     imm_mask <- imm_mask band bnot bit
+
                     when seen_write_mask band bit != 0.
                         multi_write_mask <- multi_write_mask bor bit
+
                     seen_write_mask <- seen_write_mask bor bit
+
             .ret _ => do
                 ret_count <- ret_count + 1
                 sole_ret <- mids/InstId.fromUSize i
+
             .loop_expr _ => has_loop <- true
             _ => ()
+
         i <- i + 1
 
     ssa_local_mask = local U64 0
     locs = bp.locals.slice ()
     li_s = local n_params
+
     while li_s < locs.len and li_s < 64.
         bit = (U64 1) bshl (/instr/castWrap U64 li_s)
+
         when
             seen_write_mask band bit != 0
             multi_write_mask band bit == 0
             not isAggAbiType m locs[li_s].ty
         .
             ssa_local_mask <- ssa_local_mask bor bit
+
         li_s <- li_s + 1
 
     ret_shape : RetShape = if ret_count == 0.
         .no_ret
     else if ret_count == 1.
         entry_rxs = bp.getRegionInsts bp.regions[bp.entry.toUSize ()]
+
         if entry_rxs.len > 0 and entry_rxs[entry_rxs.len - 1] == sole_ret.
             .trailing_ret
         else
@@ -557,13 +926,17 @@ private analyzeCallee = fun
     cost = hot_cost + cold_cost / 4
 
     agg_abi = local isAggAbiType m f.sig.result
+
     unless agg_abi.
         ptys = m.types.getTypeList f.sig.params
         pi1 = local USize 0
+
         while pi1 < ptys.len.
             when isAggAbiType m ptys[pi1].
                 agg_abi <- true
+
                 break
+
             pi1 <- pi1 + 1
 
     CalleeSummary{
@@ -584,29 +957,38 @@ private argIsConst = fun insts: ptr $Ri slice minst/MirInst, id: mids/InstId -> 
     with [/mem/Read Ri].
         cur = local id
         guard = local USize 0
+
         while guard < 4.
             match insts[cur.toUSize ()].op.
                 .const_bool _ | .const_i64 _ | .const_f64 _ | .const_ref _ | .opt_none | .opt_some _ => return true
+
                 .make_slice ms => do
                     cur <- ms.ptr_val
                     guard <- guard + 1
+
                 .cast c => do
                     cur <- c.val
                     guard <- guard + 1
+
                 _ => return false
+
         false
 
 private argIsSlotAddr = fun insts: ptr $Ri slice minst/MirInst, id: mids/InstId -> Bool
     with [/mem/Read Ri].
         cur = local id
         guard = local USize 0
+
         while guard < 8.
             match insts[cur.toUSize ()].op.
                 .slot_addr _ => return true
+
                 .ptr_offset po => do
                     cur <- po.base
                     guard <- guard + 1
+
                 _ => return false
+
         false
 
 private argIsCallable = fun insts: ptr $Ri slice minst/MirInst, id: mids/InstId -> Bool
@@ -633,8 +1015,11 @@ private shouldInlineCallSite = fun
     tier: U8
 -> Bool with [/mem/Read Rmod, /mem/Read Rm, /mem/Read Ri, /mem/Read Rs].
     ci = callee_fid.toUSize ()
+
     when ci == caller_idx or not sum.eligible. return false
+
     callee = m.functions[ci]
+
     when args.len != USize callee.sig.params.len. return false
 
     ;; Stack-frame safety guard for recursive callers
@@ -642,18 +1027,23 @@ private shouldInlineCallSite = fun
 
     ;; Tiny net-shrinking wrappers: always inline (both hot and cold, up to safety ceiling)
     is_tiny = sum.effective_cost <= tiny_max_cost and sum.raw_insts <= tiny_max_insts and not sum.has_loop and sum.frame_size_bytes <= tiny_max_frame
+
     when is_tiny.
         when in_cold and sum.effective_cost > cold_tiny_max_cost. return false
+
         return caller_cur_insts + sum.raw_insts <= tiny_caller_ceiling
 
     ;; Growth cap for non-tiny inlines
     dyn_cap = caller_init_insts * 4 + 512
+
     caller_cap = if dyn_cap < max_caller_insts. dyn_cap else max_caller_insts
+
     when caller_cur_insts + sum.raw_insts > caller_cap. return false
 
     ;; Single-caller private function: zero net code size growth
     ;;    (suppress in cold regions when callee has a loop or non-tiny stack frame, e.g. ensureCapacity/rehash)
     is_single_priv = callee_sites == 1 and not callee_pinned and sum.raw_insts <= single_caller_max_insts
+
     when
         is_single_priv
         not in_cold or (not sum.has_loop and sum.frame_size_bytes <= tiny_max_frame)
@@ -676,24 +1066,30 @@ private shouldInlineCallSite = fun
     when tier == 0 and loop_depth == 0. return false
 
     thresh = local normal_base_threshold
+
     if loop_depth >= 2.
         thresh <- thresh + 48
     else when loop_depth == 1.
         thresh <- thresh + 32
+
     when sum.is_leaf and not sum.has_loop and sum.frame_size_bytes <= 64.
         thresh <- thresh + 12
+
     when sum.has_agg_abi. thresh <- thresh + 10
     when sum.can_unwind and callee_sites <= 4. thresh <- thresh + 8
 
     ai = local USize 0
+
     while ai < args.len.
         a = optu/resolveSubst subst args[ai]
+
         if argIsCallable caller_insts a.
             thresh <- thresh + 20
         else if argIsSlotAddr caller_insts a.
             thresh <- thresh + 12
         else when argIsConst caller_insts a.
             thresh <- thresh + 8
+
         ai <- ai + 1
 
     ;; Damp non-loop fan-out for medium multi-caller helpers so heavily shared functions
@@ -710,6 +1106,7 @@ private shouldInlineCallSite = fun
 
     when sum.frame_size_bytes > 256 and callee_sites > 1.
         pen = USize (sum.frame_size_bytes / 16)
+
         thresh <- if pen < thresh. thresh - pen else 0
 
     sum.effective_cost <= thresh
@@ -731,13 +1128,18 @@ private mapArgsFromSlice = fun
     /ctrl/Err
 ].
     xs = cbody.getInstArgs rng
+
     when xs.len == 0. return ids/empty_range
+
     buf = local (/mem/ArrayList Re mids/InstId).empty
     defer buf.deinit ()
+
     i = local USize 0
+
     while i < xs.len.
         buf.append inst_map[xs[i].toUSize ()]
         i <- i + 1
+
     dst.inst_args.appendSlice (buf.slice ())
 
 private cloneCalleeOp = fun
@@ -767,22 +1169,26 @@ private cloneCalleeOp = fun
     ml = fun id: mids/LocalId -> mids/LocalId. local_map[id.toUSize ()]
     mr = fun id: mids/RegionId -> mids/RegionId. region_map[id.toUSize ()]
     mb = fun id: mids/LabelId -> mids/LabelId. mids/LabelId.fromUSize (id.toUSize () + label_off)
+
     match op.
         .local_get l => .local_get (ml l)
         .local_set ls => .local_set minst/LocalSetData{ .local_id = ml ls.local_id, .val = mi ls.val }
         .global_set gs => .global_set minst/GlobalSetData{ .global = gs.global, .val = mi gs.val }
         .slot_addr s => .slot_addr (mids/StackSlotId.fromUSize (s.toUSize () + slot_off))
         .ptr_offset po => .ptr_offset minst/PtrOffsetData{ .base = mi po.base, .memory = po.memory, .byte_offset = po.byte_offset }
+
         .ptr_index pi => .ptr_index minst/PtrIndexData{
             .base = mi pi.base
             .index = mi pi.index
             .memory = pi.memory
             .elem_stride_bytes = pi.elem_stride_bytes
         }
+
         .load ld => .load minst/LoadData{ .ptr_val = mi ld.ptr_val, .memory = ld.memory, .alignment = ld.alignment }
         .store st => .store minst/StoreData{ .ptr_val = mi st.ptr_val, .val = mi st.val, .memory = st.memory, .alignment = st.alignment }
         .load_bits lb => .load_bits minst/LoadBitsData{ .ptr_val = mi lb.ptr_val, .memory = lb.memory, .bit_offset = lb.bit_offset, .bit_size = lb.bit_size, .signed = lb.signed }
         .store_bits sb => .store_bits minst/StoreBitsData{ .ptr_val = mi sb.ptr_val, .val = mi sb.val, .memory = sb.memory, .bit_offset = sb.bit_offset, .bit_size = sb.bit_size }
+
         .mem_copy mc => .mem_copy minst/MemCopyData{
             .dst_memory = mc.dst_memory
             .dst_ptr = mi mc.dst_ptr
@@ -790,12 +1196,14 @@ private cloneCalleeOp = fun
             .src_ptr = mi mc.src_ptr
             .byte_len = mi mc.byte_len
         }
+
         .mem_fill mf => .mem_fill minst/MemFillData{
             .memory = mf.memory
             .dst_ptr = mi mf.dst_ptr
             .byte_val = mi mf.byte_val
             .byte_len = mi mf.byte_len
         }
+
         .unary u => .unary minst/UnaryData{ .kind = u.kind, .operand = mi u.operand }
         .binary b => .binary minst/BinaryData{ .kind = b.kind, .lhs = mi b.lhs, .rhs = mi b.rhs }
         .ternary t => .ternary minst/TernaryData{ .kind = t.kind, .a = mi t.a, .b = mi t.b, .c = mi t.c }
@@ -804,6 +1212,7 @@ private cloneCalleeOp = fun
         .atomic_load a => .atomic_load minst/AtomicLoadData{ .ptr = mi a.ptr, .order = mi a.order }
         .atomic_store a => .atomic_store minst/AtomicStoreData{ .ptr = mi a.ptr, .val = mi a.val, .order = mi a.order }
         .atomic_xchg a => .atomic_xchg minst/AtomicXchgData{ .ptr = mi a.ptr, .val = mi a.val, .order = mi a.order }
+
         .atomic_cas a => .atomic_cas minst/AtomicCasData{
             .ptr = mi a.ptr
             .expected_ptr = mi a.expected_ptr
@@ -811,17 +1220,21 @@ private cloneCalleeOp = fun
             .succ_order = mi a.succ_order
             .fail_order = mi a.fail_order
         }
+
         .atomic_rmw a => .atomic_rmw minst/AtomicRmwData{
             .ptr = mi a.ptr
             .rmw_op = mi a.rmw_op
             .val = mi a.val
             .order = mi a.order
         }
+
         .atomic_fence ord => .atomic_fence (mi ord)
+
         .inline_asm ia => .inline_asm minst/InlineAsmMirData{
             .desc_idx = ia.desc_idx
             .inputs = mapArgsFromSlice Re cbody dst ia.inputs inst_map
         }
+
         .cast c => .cast minst/CastData{ .kind = c.kind, .val = mi c.val }
         .make_struct rng => .make_struct (mapArgsFromSlice Re cbody dst rng inst_map)
         .make_array rng => .make_array (mapArgsFromSlice Re cbody dst rng inst_map)
@@ -843,12 +1256,14 @@ private cloneCalleeOp = fun
         .call_indirect c => .call_indirect minst/CallIndirectData{ .callee = mi c.callee, .args = mapArgsFromSlice Re cbody dst c.args inst_map }
         .block b => .block minst/BlockData{ .label = mb b.label, .body = mr b.body }
         .loop_expr l => .loop_expr minst/BlockData{ .label = mb l.label, .body = mr l.body }
+
         .if_expr ie => .if_expr minst/IfExprData{
             .cond = mi ie.cond
             .then_region = mr ie.then_region
             .else_region = match ie.else_region. val er => mr er; null => null
             .hint = ie.hint
         }
+
         .switch_int sw => do
             cs = cbody.getSwitchCases sw.cases
             cbuf = local (/mem/ArrayList Re minst/SwitchCase).empty
@@ -863,21 +1278,26 @@ private cloneCalleeOp = fun
                 .cases = nrng
                 .default_region = mr sw.default_region
             }
+
         .br b => .br minst/BrData{
             .target = mb b.target
             .val = match b.val. val v => mi v; null => null
         }
+
         .br_if b => .br_if minst/BrIfData{
             .cond = mi b.cond
             .target = mb b.target
             .val = match b.val. val v => mi v; null => null
         }
+
         .ret rv => match ret_label.
             val rl => .br minst/BrData{
                 .target = rl
                 .val = match rv. val v => mi v; null => null
             }
+
             null => unreachable
+
         .try_table tt => do
             ccs = cbody.getCatchClauses tt.catches
             ccbuf = local (/mem/ArrayList Re minst/CatchClause).empty
@@ -889,10 +1309,12 @@ private cloneCalleeOp = fun
                     .catch_tag_ref c => .catch_tag_ref minst/CatchTagData{ .tag = c.tag, .target = mb c.target }
                     .catch_all lbl => .catch_all (mb lbl)
                     .catch_all_ref lbl => .catch_all_ref (mb lbl)
+
                 ccbuf.append nc
                 ci <- ci + 1
             nrng = dst.catch_clauses.appendSlice (ccbuf.slice ())
             .try_table minst/TryTableData{ .body = mr tt.body, .catches = nrng }
+
         .throw th => .throw minst/ThrowData{ .tag = th.tag, .payload = match th.payload. val p => mi p; null => null }
         .throw_ref ex => .throw_ref (mi ex)
         _ => op
@@ -928,28 +1350,35 @@ private inlineCallIntoList = fun
     callee = m.functions[callee_idx]
     cbody = callee.defined_body orelse return
     call_inst = body.insts[call_id.toUSize ()]
+
     call_args_rng = match call_inst.op. .call_direct cd => cd.args; _ => return
 
     ;; Copy & resolve caller argument InstIds before mutating `body`
     n_params = USize callee.sig.params.len
     resolved_args = local (/mem/ArrayList Re mids/InstId).empty
     defer resolved_args.deinit ()
+
     raw_args = body.getInstArgs call_args_rng
     ai0 = local USize 0
+
     while ai0 < raw_args.len.
         resolved_args.append (optu/resolveSubst (subst.slice ()) raw_args[ai0])
         ai0 <- ai0 + 1
+
     rargs = resolved_args.slice ()
 
     ;; Update module call-site counts: -1 for this call, +1 for each direct call cloned from callee
     when call_site_count[callee_idx] > 0.
         call_site_count[callee_idx] <- call_site_count[callee_idx] - 1
+
     cinsts = cbody.insts.slice ()
     cni = local USize 0
+
     while cni < cinsts.len.
         when cinsts[cni].op is .call_direct sub_cd.
             si = sub_cd.func.toUSize ()
             call_site_count[si] <- call_site_count[si] + 1
+
         cni <- cni + 1
 
     slot_off = body.stack_slots.len ()
@@ -960,36 +1389,49 @@ private inlineCallIntoList = fun
     clocs = cbody.locals.slice ()
     callee_reg_keys = local (/mem/ArrayList Re U32).empty
     defer callee_reg_keys.deinit ()
+
     callee_reg_vals = local (/mem/ArrayList Re U32).empty
     defer callee_reg_vals.deinit ()
+
     pmi = local USize 0
+
     while pmi < n_params and pmi < clocs.len and pmi < rargs.len.
         cr = clocs[pmi].alias_region
+
         when cr != 0.
             caller_ar : U32 = match body.insts[rargs[pmi].toUSize ()].op.
                 .local_get caller_lid => body.locals[caller_lid.toUSize ()].alias_region
                 _ => 0
+
             found = local false
             ki = local USize 0
             cks = callee_reg_keys.slice ()
             cvs = callee_reg_vals.slice ()
+
             while ki < cks.len.
                 when cks[ki] == cr.
                     when cvs[ki] != caller_ar. cvs[ki] <- 0
+
                     found <- true
+
                     break
+
                 ki <- ki + 1
+
             unless found.
                 callee_reg_keys.append cr
                 callee_reg_vals.append caller_ar
+
         pmi <- pmi + 1
 
     ;; Map callee locals: skip immutable params, allocate fresh locals for mutable params + body locals
     local_map = local (/mem/ArrayList Re mids/LocalId).empty
     defer local_map.deinit ()
+
     cks_s = callee_reg_keys.slice ()
     cvs_s = callee_reg_vals.slice ()
     li = local USize 0
+
     while li < clocs.len.
         if paramIsImm sum.param_imm_mask li n_params.
             local_map.append (mids/LocalId.fromUSize 0)
@@ -997,17 +1439,22 @@ private inlineCallIntoList = fun
             new_lid = mids/LocalId.fromUSize (body.locals.len ())
             is_mut = li < n_params or clocs[li].mutable
             mapped_ar = local U32 0
+
             if li < n_params and li < rargs.len.
                 mapped_ar <- match body.insts[rargs[li].toUSize ()].op.
                     .local_get caller_lid => body.locals[caller_lid.toUSize ()].alias_region
                     _ => 0
             else when clocs[li].alias_region != 0.
                 ki = local USize 0
+
                 while ki < cks_s.len.
                     when cks_s[ki] == clocs[li].alias_region.
                         mapped_ar <- cvs_s[ki]
+
                         break
+
                     ki <- ki + 1
+
             body.locals.append mmod/MirLocal{
                 .name = clocs[li].name
                 .ty = clocs[li].ty
@@ -1015,23 +1462,30 @@ private inlineCallIntoList = fun
                 .range_bounds = clocs[li].range_bounds
                 .alias_region = mapped_ar
             }
+
             local_map.append new_lid
+
         li <- li + 1
+
     lm_s = local_map.slice ()
 
     ;; Emit `local_set` only for mutable parameters (usually 0)
     pi = local USize 0
+
     while pi < n_params.
         unless paramIsImm sum.param_imm_mask pi n_params.
             ps_id = mids/InstId.fromUSize (body.insts.len ())
+
             body.insts.append minst/MirInst{
                 .ty = m.unit_ty
                 .span = call_inst.span
                 .op = .local_set minst/LocalSetData{ .local_id = lm_s[pi], .val = rargs[pi] }
             }
+
             keep.append true
             subst.append ps_id
             out_rxs.append ps_id
+
         pi <- pi + 1
 
     ;; Append callee stack slots (`compactBodyFull` recomputes tight aligned offsets)
@@ -1040,8 +1494,10 @@ private inlineCallIntoList = fun
     ;; Append callee labels (shifted + local_map applied) + optional `ret_label` for `.early_ret`
     clbls = cbody.labels.slice ()
     lbi = local USize 0
+
     while lbi < clbls.len.
         lbl = clbls[lbi]
+
         body.labels.append mmod/MirLabel{
             .kind = lbl.kind
             .payload_ty = lbl.payload_ty
@@ -1049,9 +1505,11 @@ private inlineCallIntoList = fun
             .catch_exn_local = match lbl.catch_exn_local. val l => lm_s[l.toUSize ()]; null => null
             .resume_cont_local = match lbl.resume_cont_local. val l => lm_s[l.toUSize ()]; null => null
         }
+
         lbi <- lbi + 1
 
     blockless = sum.ret_shape != .early_ret
+
     ret_label_opt : opt mids/LabelId = if blockless.
         null
     else
@@ -1064,7 +1522,9 @@ private inlineCallIntoList = fun
     centry_idx = cbody.entry.toUSize ()
     region_map = local (/mem/ArrayList Re mids/RegionId).empty
     defer region_map.deinit ()
+
     cri0 = local USize 0
+
     while cri0 < cregs.len.
         if blockless and cri0 == centry_idx.
             region_map.append (mids/RegionId.fromUSize 0)
@@ -1072,25 +1532,32 @@ private inlineCallIntoList = fun
             rid = mids/RegionId.fromUSize (body.regions.len ())
             body.regions.append mmod/MirRegion{ .insts = ids/empty_range, .result = null }
             region_map.append rid
+
         cri0 <- cri0 + 1
+
     rm_s = region_map.slice ()
 
     ;; Two-pass instruction cloning: allocate dense InstIds first so any operand ordering is valid
     cn = cinsts.len
     callee_inst_map = local (/mem/ArrayList Re mids/InstId).empty
     defer callee_inst_map.deinit ()
+
     is_elided = local (/mem/ArrayList Re Bool).empty
     defer is_elided.deinit ()
 
     cross_file_inline = callee.source_id != caller_source_id
     ci0 = local USize 0
+
     while ci0 < cn.
         elide_param = match cinsts[ci0].op.
             .local_get lid => paramIsImm sum.param_imm_mask (lid.toUSize ()) n_params
             _ => false
+
         elide_ret = sum.ret_shape == .trailing_ret and ci0 == sum.trailing_ret_inst.toUSize ()
+
         if elide_param.
             plid = match cinsts[ci0].op. .local_get l => l.toUSize (); _ => unreachable
+
             callee_inst_map.append rargs[plid]
             is_elided.append true
         else if elide_ret.
@@ -1098,52 +1565,69 @@ private inlineCallIntoList = fun
             is_elided.append true
         else
             nid = mids/InstId.fromUSize (body.insts.len ())
+
             c_span = if cross_file_inline. call_inst.span else cinsts[ci0].span
+
             body.insts.append minst/MirInst{ .ty = cinsts[ci0].ty, .span = c_span, .op = .const_unit }
             keep.append true
             subst.append nid
             callee_inst_map.append nid
             is_elided.append false
+
         ci0 <- ci0 + 1
 
     cim_s = callee_inst_map.slice ()
     el_s = is_elided.slice ()
 
     ci1 = local USize 0
+
     while ci1 < cn.
         unless el_s[ci1].
             nop = cloneCalleeOp Re cbody body cinsts[ci1].op cim_s lm_s slot_off label_off rm_s ret_label_opt
             bis = body.insts.slice ()
             bis[cim_s[ci1].toUSize ()].op <- nop
+
         ci1 <- ci1 + 1
 
     ;; Populate cloned child regions
     r_buf = local (/mem/ArrayList Re mids/InstId).empty
     defer r_buf.deinit ()
+
     cri1 = local USize 0
+
     while cri1 < cregs.len.
         unless blockless and cri1 == centry_idx.
             creg = cregs[cri1]
             r_buf.clear ()
             crxs = cbody.getRegionInsts creg
             k = local USize 0
+
             while k < crxs.len.
                 old_id = crxs[k].toUSize ()
+
                 unless el_s[old_id]. r_buf.append cim_s[old_id]
+
                 k <- k + 1
+
             nrng = body.region_insts.appendSlice (r_buf.slice ())
+
             nres : opt mids/InstId = match creg.result. val r => cim_s[r.toUSize ()]; null => null
+
             brs = body.regions.slice ()
             brs[rm_s[cri1].toUSize ()] <- mmod/MirRegion{ .insts = nrng, .result = nres }
+
         cri1 <- cri1 + 1
 
     ;; Splice entry region directly (blockless) OR replace `call_id` with `.block`
     if blockless.
         centry_rxs = cbody.getRegionInsts cregs[centry_idx]
         ek = local USize 0
+
         while ek < centry_rxs.len.
             old_id = centry_rxs[ek].toUSize ()
+
             unless el_s[old_id]. out_rxs.append cim_s[old_id]
+
             ek <- ek + 1
 
         callee_res : opt mids/InstId = if sum.ret_shape == .trailing_ret.
@@ -1154,8 +1638,10 @@ private inlineCallIntoList = fun
             cregs[centry_idx].result
 
         replaced_by_subst = local false
+
         when callee_res is val cr.
             mapped_r = optu/resolveSubst (subst.slice ()) cim_s[cr.toUSize ()]
+
             when body.insts[mapped_r.toUSize ()].ty == call_inst.ty.
                 ss = subst.slice ()
                 ks = keep.slice ()
@@ -1165,10 +1651,12 @@ private inlineCallIntoList = fun
 
         unless replaced_by_subst.
             bis = body.insts.slice ()
+
             if call_inst.ty == m.unit_ty.
                 bis[call_id.toUSize ()].op <- .const_unit
             else
                 bis[call_id.toUSize ()].op <- .const_undef
+
             out_rxs.append call_id
     else
         rl = ret_label_opt orelse unreachable
@@ -1211,6 +1699,7 @@ private walkCallerRegion = fun
     /ctrl/Err
 ].
     ri = rid.toUSize ()
+
     when ri >= orig_reg_limit. return
 
     cold_start = if in_cold. USize 0 else coldTailStart body rid
@@ -1218,14 +1707,17 @@ private walkCallerRegion = fun
     ;; Copy current region instruction list since inlining may append to `body.region_insts`
     cur_rxs_copy = local (/mem/ArrayList Re mids/InstId).empty
     defer cur_rxs_copy.deinit ()
+
     cur_rxs_copy.appendSlice (body.getRegionInsts body.regions[ri])
     rxs = cur_rxs_copy.slice ()
 
     new_rxs = local (/mem/ArrayList Re mids/InstId).empty
     defer new_rxs.deinit ()
+
     reg_changed = local false
 
     k = local USize 0
+
     while k < rxs.len.
         inst_cold = in_cold or k >= cold_start
         iid = rxs[k]
@@ -1236,12 +1728,14 @@ private walkCallerRegion = fun
         match op.
             .block b => walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed b.body loop_depth inst_cold tier
             .loop_expr l => walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed l.body (loop_depth + 1) inst_cold tier
+
             .if_expr ie => do
                 then_cold = inst_cold or ie.hint == .unlikely
                 else_cold = inst_cold or ie.hint == .likely
                 walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed ie.then_region loop_depth then_cold tier
                 when ie.else_region is val er.
                     walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed er loop_depth else_cold tier
+
             .switch_int sw => do
                 cs_copy = local (/mem/ArrayList Re mids/RegionId).empty
                 defer cs_copy.deinit ()
@@ -1256,14 +1750,17 @@ private walkCallerRegion = fun
                     walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed cs_sl[ci] loop_depth inst_cold tier
                     ci <- ci + 1
                 walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed sw.default_region loop_depth inst_cold tier
+
             .try_table tt => walkCallerRegion Re m caller_idx caller_is_rec caller_init_insts orig_inst_limit orig_reg_limit body summaries call_site_count is_pinned keep subst changed tt.body loop_depth inst_cold tier
             _ => ()
 
         inlined_here = local false
+
         when idx < orig_inst_limit and (keep.slice ())[idx].
             when body.insts[idx].op is .call_direct cd.
                 c_idx = cd.func.toUSize ()
                 c_args = body.getInstArgs cd.args
+
                 when shouldInlineCallSite m (body.insts.slice ()) (subst.slice ()) caller_idx caller_is_rec (body.insts.len ()) caller_init_insts cd.func summaries[c_idx] call_site_count[c_idx] is_pinned[c_idx] c_args loop_depth inst_cold tier.
                     inlineCallIntoList Re m body keep subst @new_rxs call_site_count m.functions[caller_idx].source_id iid cd.func summaries[c_idx]
                     inlined_here <- true
@@ -1272,6 +1769,7 @@ private walkCallerRegion = fun
 
         unless inlined_here.
             new_rxs.append iid
+
         k <- k + 1
 
     when reg_changed.
@@ -1302,13 +1800,17 @@ private inlineIntoCaller = fun
 ].
     orig_insts = body.insts.len ()
     orig_regs = body.regions.len ()
+
     when orig_insts == 0 or orig_regs == 0. return false
 
     keep = local (/mem/ArrayList Re Bool).empty
     defer keep.deinit ()
+
     subst = local (/mem/ArrayList Re mids/InstId).empty
     defer subst.deinit ()
+
     i0 = local USize 0
+
     while i0 < orig_insts.
         keep.append true
         subst.append (mids/InstId.fromUSize i0)
@@ -1327,242 +1829,15 @@ private inlineIntoCaller = fun
     optu/replaceBody body new_body
     true
 
-public runModuleWithPreDevirt = fun
-    Re: Region
-    m: ptr $Rmod (mmod/MirModule $Rm)
-    devirted: ptr $Rd slice Bool
--> Bool with [
-    /mem/Read Rd
-    /mem/Read Rmod
-    /mem/ReadWrite Rm
-    /mem/Alloc Rm
-    /mem/ReadWrite Re
-    /mem/Alloc Re
-    /ctrl/Err
-].
-    nf = m.functions.len ()
-    when nf == 0. return false
-
-    any_changed = local false
-    di0 = local USize 0
-    while di0 < nf.
-        when devirted[di0]. any_changed <- true
-        di0 <- di0 + 1
-
-    ;; Build direct call graph, per-callee call-site counts, and pinned/address-taken flags
-    call_site_buf = local (/mem/ArrayList Re U32).empty
-    defer call_site_buf.deinit ()
-    pinned_buf = local (/mem/ArrayList Re Bool).empty
-    defer pinned_buf.deinit ()
-    rec_buf = local (/mem/ArrayList Re Bool).empty
-    defer rec_buf.deinit ()
-    self_loop_buf = local (/mem/ArrayList Re Bool).empty
-    defer self_loop_buf.deinit ()
-    seen_stamp_buf = local (/mem/ArrayList Re U32).empty
-    defer seen_stamp_buf.deinit ()
-
-    i0 = local USize 0
-    while i0 < nf.
-        f = m.functions[i0]
-        call_site_buf.append 0
-        pinned_buf.append (f.visibility == .public or f.visibility == .test_vis or f.gpu != null or f.export_spec != null)
-        rec_buf.append false
-        self_loop_buf.append false
-        seen_stamp_buf.append 0
-        i0 <- i0 + 1
-
-    call_sites = call_site_buf.slice ()
-    is_pinned = pinned_buf.slice ()
-    is_recursive = rec_buf.slice ()
-    has_self_loop = self_loop_buf.slice ()
-    seen_stamp = seen_stamp_buf.slice ()
-
-    when m.entry_func is val ef.
-        is_pinned[ef.toUSize ()] <- true
-
-    consts = m.consts.slice ()
-    ci_c = local USize 0
-    while ci_c < consts.len.
-        when consts[ci_c] is .func_ref fid.
-            is_pinned[fid.toUSize ()] <- true
-        ci_c <- ci_c + 1
-
-    ;; Pin functions referenced directly by inline assembly `.symbols`.
-    ias = m.inline_asms.slice ()
-    iai = local USize 0
-    while iai < ias.len.
-        asyms = m.getAsmSyms ias[iai].syms
-        asi = local USize 0
-        while asi < asyms.len.
-            when asyms[asi].target is .func fid.
-                is_pinned[fid.toUSize ()] <- true
-            asi <- asi + 1
-        iai <- iai + 1
-
-    edge_offsets = local (/mem/ArrayList Re USize).empty
-    defer edge_offsets.deinit ()
-    edge_targets = local (/mem/ArrayList Re USize).empty
-    defer edge_targets.deinit ()
-
-    fi1 = local USize 0
-    while fi1 < nf.
-        edge_offsets.append (edge_targets.len ())
-        stamp = /instr/castWrap U32 (fi1 + 1)
-        when m.functions[fi1].defined_body is val bp.
-            insts = bp.insts.slice ()
-            ii = local USize 0
-            while ii < insts.len.
-                match insts[ii].op.
-                    .call_direct cd => do
-                        t = cd.func.toUSize ()
-                        call_sites[t] <- call_sites[t] + 1
-                        when t == fi1. has_self_loop[fi1] <- true
-                        when seen_stamp[t] != stamp.
-                            seen_stamp[t] <- stamp
-                            edge_targets.append t
-                    .func_ref fid => is_pinned[fid.toUSize ()] <- true
-                    .make_closure mc => is_pinned[mc.func.toUSize ()] <- true
-                    .cont_new fid => is_pinned[fid.toUSize ()] <- true
-                    _ => ()
-                ii <- ii + 1
-        fi1 <- fi1 + 1
-    edge_offsets.append (edge_targets.len ())
-
-    ;; Iterative Tarjan's SCC -> bottom-up order (callees before callers) & recursion detection
-    disc_buf = local (/mem/ArrayList Re U32).empty
-    defer disc_buf.deinit ()
-    low_buf = local (/mem/ArrayList Re U32).empty
-    defer low_buf.deinit ()
-    on_stk_buf = local (/mem/ArrayList Re Bool).empty
-    defer on_stk_buf.deinit ()
-    t0 = local USize 0
-    while t0 < nf.
-        disc_buf.append 0
-        low_buf.append 0
-        on_stk_buf.append false
-        t0 <- t0 + 1
-
-    disc = disc_buf.slice ()
-    low = low_buf.slice ()
-    on_stk = on_stk_buf.slice ()
-    eo = edge_offsets.slice ()
-    et = edge_targets.slice ()
-
-    tarjan_stk = local (/mem/ArrayList Re USize).empty
-    defer tarjan_stk.deinit ()
-    dfs_stk = local (/mem/ArrayList Re TarjanFrame).empty
-    defer dfs_stk.deinit ()
-    bottom_up = local (/mem/ArrayList Re USize).empty
-    defer bottom_up.deinit ()
-
-    timer = local U32 0
-    root = local USize 0
-    while root < nf.
-        when disc[root] == 0.
-            timer <- timer + 1
-            disc[root] <- timer
-            low[root] <- timer
-            tarjan_stk.append root
-            on_stk[root] <- true
-            dfs_stk.append TarjanFrame{ .u = root, .edge_idx = eo[root] }
-
-            while dfs_stk.len () > 0.
-                top_idx = dfs_stk.len () - 1
-                u = dfs_stk[top_idx].u
-                e_idx = dfs_stk[top_idx].edge_idx
-                if e_idx < eo[u + 1].
-                    v = et[e_idx]
-                    ds = dfs_stk.slice ()
-                    ds[top_idx].edge_idx <- e_idx + 1
-                    if disc[v] == 0.
-                        timer <- timer + 1
-                        disc[v] <- timer
-                        low[v] <- timer
-                        tarjan_stk.append v
-                        on_stk[v] <- true
-                        dfs_stk.append TarjanFrame{ .u = v, .edge_idx = eo[v] }
-                    else when on_stk[v] and disc[v] < low[u].
-                        low[u] <- disc[v]
-                else
-                    _ = dfs_stk.pop ()
-                    when dfs_stk.len () > 0.
-                        p_u = dfs_stk[dfs_stk.len () - 1].u
-                        when low[u] < low[p_u]. low[p_u] <- low[u]
-                    when low[u] == disc[u].
-                        scc_start = bottom_up.len ()
-                        while true.
-                            w = tarjan_stk.pop () orelse break
-                            on_stk[w] <- false
-                            bottom_up.append w
-                            when w == u. break
-                        scc_end = bottom_up.len ()
-                        if scc_end - scc_start > 1.
-                            bu = bottom_up.slice ()
-                            si = local scc_start
-                            while si < scc_end.
-                                is_recursive[bu[si]] <- true
-                                si <- si + 1
-                        else when has_self_loop[u].
-                            is_recursive[u] <- true
-        root <- root + 1
-
-    ;; Compute initial CalleeSummary for every function
-    sum_buf = local (/mem/ArrayList Re CalleeSummary).empty
-    defer sum_buf.deinit ()
-    si0 = local USize 0
-    while si0 < nf.
-        sum_buf.append (analyzeCallee m si0 is_recursive[si0])
-        si0 <- si0 + 1
-    summaries = sum_buf.slice ()
-
-    ;; Bottom-up inlining + second-order devirtualization + immediate local cleanup
-    bu_order = bottom_up.slice ()
-    bi = local USize 0
-    while bi < bu_order.len.
-        fi = bu_order[bi]
-        when m.functions[fi].defined_body is val bp.
-            fn_changed = local devirted[fi]
-            when inlineIntoCaller Re m fi is_recursive[fi] bp summaries call_sites is_pinned.
-                fn_changed <- true
-                ;; Second-order devirtualization: inlining a higher-order helper may expose new direct closure calls
-                when devirtualizeFn Re bp (USize m.functions[fi].sig.params.len).
-                    _ = inlineIntoCaller Re m fi is_recursive[fi] bp summaries call_sites is_pinned
-            when fn_changed.
-                any_changed <- true
-                num_params = USize m.functions[fi].sig.params.len
-                cleanupFnCore Re m bp num_params
-                ;; Post-cleanup devirtualization: `mem_opt` forwarding through TLS `EvNode` slots
-                ;; can expose direct `make_closure` calls inside `where` blocks
-                when devirtualizeFn Re bp num_params.
-                    _ = inlineIntoCaller Re m fi is_recursive[fi] bp summaries call_sites is_pinned
-                    cleanupFnCore Re m bp num_params
-                summaries[fi] <- analyzeCallee m fi is_recursive[fi]
-        bi <- bi + 1
-
-    any_changed
-
-public runModule = fun
-    Re: Region
-    m: ptr $Rmod (mmod/MirModule $Rm)
--> Bool with [
-    /mem/Read Rmod
-    /mem/ReadWrite Rm
-    /mem/Alloc Rm
-    /mem/ReadWrite Re
-    /mem/Alloc Re
-    /ctrl/Err
-].
-    nf = m.functions.len ()
-    when nf == 0. return false
-    devirt_buf = local (/mem/ArrayList Re Bool).empty
-    defer devirt_buf.deinit ()
-    devirt_buf.ensureCapacity nf
-    fi0 = local USize 0
-    while fi0 < nf.
-        dv = local false
-        when m.functions[fi0].defined_body is val bp.
-            when devirtualizeFn Re bp (USize m.functions[fi0].sig.params.len).
-                dv <- true
-        devirt_buf.append dv
-        fi0 <- fi0 + 1
-    runModuleWithPreDevirt Re m (devirt_buf.slice ())
+ids = ~/core/ids
+mids = ../ids
+minst = ../inst
+mmod = ../module
+mvis = ../visitor
+optu = ~/mir/opt/util
+eh_opt = ~/mir/opt/eh_opt
+const_fold = ~/mir/opt/const_fold
+sroa = ~/mir/opt/sroa
+mem_opt = ~/mir/opt/mem_opt
+ival = ~/mir/opt/interval
+dce = ~/mir/opt/dce

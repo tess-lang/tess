@@ -1,27 +1,5 @@
 ;;; MIR unary, binary, ternary, and vector lane arithmetic/comparison lowering to `/ssa`.
 
-mids = ~/mir/ids
-mty = ~/mir/types
-minst = ~/mir/inst
-nty = ~/native/types
-nci = ~/native/const_init
-fctx = ~/native/fn_ctx
-stgt = /granite/target
-sids = /granite/ir/ids
-sop = /granite/ir/op
-
-private maxU64ForBits = fun bits: U16 -> U64.
-    when bits >= 64. return U64 0xFFFFFFFFFFFFFFFF
-    ((U64 1) bshl (/instr/castWrap U64 bits)) - 1
-
-private minI64ForBits = fun bits: U16 -> I64.
-    when bits >= 64. return /refl/bitCast I64 (U64 0x8000000000000000)
-    /refl/bitCast I64 (bnot ((U64 1) bshl (/instr/castWrap U64 (bits - 1))) - 1)
-
-private maxI64ForBits = fun bits: U16 -> I64.
-    when bits >= 64. return /refl/bitCast I64 (U64 0x7FFFFFFFFFFFFFFF)
-    /refl/bitCast I64 (((U64 1) bshl (/instr/castWrap U64 (bits - 1))) - 1)
-
 ;;; Inline unsigned bit-width masking (`bits <= 64`).
 public emitMaskU64 = fun
     ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
@@ -29,6 +7,7 @@ public emitMaskU64 = fun
     bits: U16
 -> sids/ValueId with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
     when bits >= 64. return src_l
+
     ctx.b.binary .and_op .i64 src_l (ctx.b.iconst .i64 (maxU64ForBits bits))
 
 ;;; Inline signed bit-width sign extension (`bits <= 64`).
@@ -38,6 +17,7 @@ public emitSextI64 = fun
     bits: U16
 -> sids/ValueId with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
     when bits >= 64. return src_l
+
     sh = ctx.b.iconst .i64 (U64 (64 - bits))
     ctx.b.binary .ashr .i64 (ctx.b.binary .shl .i64 src_l sh) sh
 
@@ -60,6 +40,455 @@ public callEhLong = fun
     unw = ctx.b.load .i8 sp 8 1
     fctx/emitUnwindCheckI8 ctx unw
     ctx.b.load .i64 sp 0 8
+
+public emitUnary = fun
+    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    iid: mids/InstId
+    ty: mids/MirTypeId
+    kind: minst/UnaryOp
+    operand: mids/InstId
+-> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    entry = ctx.mod.getType ty
+
+    when entry.kind is .vec_ty v.
+        is_v128 = nty/isNativeV128Vec ctx.mod ty
+
+        when is_v128, nty/vecLaneForMirType ctx.mod ty is val lane.
+            sv = fctx/instVal ctx operand
+            is_fp = sop/vecLaneIsFloat lane
+
+            is_unsigned_int = match (ctx.mod.getType v.elem).kind.
+                .int_ty ii => not ii.signed
+                _ => false
+
+            simd_res : opt sids/ValueId = match kind.
+                .bit_not => ctx.b.vnot sv
+                .neg_wrap => ctx.b.vunary .vneg lane sv
+                .neg_trap | .neg_checked => if is_fp. ctx.b.vunary .vneg lane sv else null
+                .abs => if is_fp. ctx.b.vunary .vabs lane sv else if is_unsigned_int. sv else null
+                .sqrt => if is_fp. ctx.b.vunary .vsqrt lane sv else null
+                _ => null
+
+            when simd_res is val rv.
+                fctx/setInstVal ctx iid rv
+
+                return
+
+        esc = nty/storageClass ctx.mod v.elem
+
+        src_base = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx operand) else fctx/instVal ctx operand
+        dst_base = if is_v128. fctx/allocNoEscapeSlotPtr ctx 16 16 else fctx/instVal ctx iid
+
+        abi_sz = nty/abiByteSize ctx.mod ty
+
+        if nty/isByteBackedVec ctx.mod ty.
+            nci/emitFillConstToPtr @ctx.b dst_base 0 abi_sz (nty/alignBytes ctx.mod ty)
+            ebits = (ctx.mod.getType v.elem).layout.size_bits
+
+            tmp_s = if esc == .aggregate. fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
+            tmp_d = if esc == .aggregate. fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
+
+            lane_i = local U32 0
+
+            while lane_i < v.len.
+                bo = ctx.b.iconst .i64 ((U64 lane_i) * ebits)
+                sv = fctx/loadBitVecLane ctx src_base bo v.elem tmp_s
+                rv = emitScalarUnary ctx v.elem kind sv null tmp_d
+                fctx/storeBitVecLane ctx dst_base bo v.elem (if esc == .scalar. rv else tmp_d)
+                lane_i <- lane_i + 1
+        else
+            esz = nty/byteSize ctx.mod v.elem
+            used = (U64 v.len) * esz
+
+            when abi_sz > used.
+                fctx/fillMemTailZero ctx dst_base used abi_sz
+
+            lane_i = local U32 0
+
+            while lane_i < v.len.
+                off = (U64 lane_i) * esz
+                sp = nci/ptrAddConst @ctx.b src_base off
+                dp = nci/ptrAddConst @ctx.b dst_base off
+
+                if esc == .scalar.
+                    sv = fctx/loadMirValue ctx v.elem sp sids/ValueId.invalid
+                    rv = emitScalarUnary ctx v.elem kind sv null sids/ValueId.invalid
+                    fctx/storeMirValue ctx rv v.elem dp
+                else
+                    _ = emitScalarUnary ctx v.elem kind sp null dp
+
+                lane_i <- lane_i + 1
+
+        when is_v128.
+            fctx/setInstVal ctx iid (ctx.b.load .v128 dst_base 0 16)
+
+        return
+
+    dst_agg = if nty/storageClass ctx.mod ty == .aggregate. fctx/instVal ctx iid else sids/ValueId.invalid
+
+    res = emitScalarUnary ctx ty kind (fctx/instVal ctx operand) operand dst_agg
+
+    when nty/storageClass ctx.mod ty == .scalar.
+        fctx/setInstVal ctx iid res
+
+public emitBinary = fun
+    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    iid: mids/InstId
+    res_ty: mids/MirTypeId
+    kind: minst/BinaryOp
+    lhs: mids/InstId
+    rhs: mids/InstId
+-> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    lhs_ty = ctx.body.insts[lhs.toUSize ()].ty
+    lhs_entry = ctx.mod.getType lhs_ty
+
+    when lhs_entry.kind is .vec_ty v.
+        op_v128 = nty/isNativeV128Vec ctx.mod lhs_ty
+        res_v128 = nty/isNativeV128Vec ctx.mod res_ty
+
+        when op_v128, nty/vecLaneForMirType ctx.mod lhs_ty is val lane.
+            la = fctx/instVal ctx lhs
+            rb_v = fctx/instVal ctx rhs
+
+            when minst/binaryIsComparison kind.
+                mask_v : sids/ValueId = if sop/vecLaneIsFloat lane. do
+                    fc : sop/FcmpCond = match kind.
+                        .eq => .oeq
+                        .ne => .une
+                        .lt => .olt
+                        .le => .ole
+                        .gt => .ogt
+                        _ => .oge
+                    ctx.b.vfcmp lane fc la rb_v
+                else do
+                    signed = mty/entryIsSignedInt (ctx.mod.getType v.elem)
+                    ic : sop/IcmpCond = match kind.
+                        .eq => .eq
+                        .ne => .ne
+                        .lt => if signed. .slt else .ult
+                        .le => if signed. .sle else .ule
+                        .gt => if signed. .sgt else .ugt
+                        _ => if signed. .sge else .uge
+                    ctx.b.vicmp lane ic la rb_v
+
+                fctx/setVecCmpMask ctx iid mask_v
+                bm = ctx.b.vbitmask lane mask_v
+                db_m = fctx/instVal ctx iid
+                res_abi_sz_m = nty/abiByteSize ctx.mod res_ty
+
+                if v.len <= 8.
+                    when res_abi_sz_m > 1.
+                        nci/emitFillConstToPtr @ctx.b db_m 0 res_abi_sz_m (nty/alignBytes ctx.mod res_ty)
+
+                    _ = ctx.b.store db_m (ctx.b.unary .trunc .i8 bm) 0 1
+                else
+                    when res_abi_sz_m > 2.
+                        nci/emitFillConstToPtr @ctx.b db_m 0 res_abi_sz_m (nty/alignBytes ctx.mod res_ty)
+
+                    _ = ctx.b.store db_m (ctx.b.unary .trunc .i16 bm) 0 2
+
+                return
+
+            when res_v128.
+                is_fp = sop/vecLaneIsFloat lane
+                signed = mty/entryIsSignedInt (ctx.mod.getType v.elem)
+
+                simd_res : opt sids/ValueId = match kind.
+                    .bit_and => ctx.b.vbitwise .vand la rb_v
+                    .bit_or => ctx.b.vbitwise .vor la rb_v
+                    .bit_xor => ctx.b.vbitwise .vxor la rb_v
+                    .add_wrap => ctx.b.vbinary .vadd lane la rb_v
+                    .sub_wrap => ctx.b.vbinary .vsub lane la rb_v
+                    .mul_wrap => if lane != .i8x16. ctx.b.vbinary .vmul lane la rb_v else null
+                    .add_trap | .add_checked => if is_fp. ctx.b.vbinary .vadd lane la rb_v else null
+                    .sub_trap | .sub_checked => if is_fp. ctx.b.vbinary .vsub lane la rb_v else null
+                    .mul_trap | .mul_checked => if is_fp. ctx.b.vbinary .vmul lane la rb_v else null
+                    .div_trap | .div_checked => if is_fp. ctx.b.vbinary .vdiv lane la rb_v else null
+
+                    .min => if is_fp. ctx.b.vbinary .vfmin lane la rb_v
+                        else if lane != .i64x2. ctx.b.vbinary (if signed. .vsmin else .vumin) lane la rb_v
+                        else null
+
+                    .max => if is_fp. ctx.b.vbinary .vfmax lane la rb_v
+                        else if lane != .i64x2. ctx.b.vbinary (if signed. .vsmax else .vumax) lane la rb_v
+                        else null
+
+                    _ => null
+
+                when simd_res is val rv.
+                    fctx/setInstVal ctx iid rv
+
+                    return
+
+        res_entry = ctx.mod.getType res_ty
+
+        res_elem = match res_entry.kind.
+            .vec_ty rv => rv.elem
+            _ => ctx.mod.bool_ty
+
+        op_bb = nty/isByteBackedVec ctx.mod lhs_ty
+        res_bb = nty/isByteBackedVec ctx.mod res_ty
+        op_esz = nty/byteSize ctx.mod v.elem
+        res_esz = nty/byteSize ctx.mod res_elem
+        op_ebits = (ctx.mod.getType v.elem).layout.size_bits
+        res_ebits = (ctx.mod.getType res_elem).layout.size_bits
+        op_sc = nty/storageClass ctx.mod v.elem
+        res_sc = nty/storageClass ctx.mod res_elem
+
+        lb = if op_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx lhs) else fctx/instVal ctx lhs
+        rb = if op_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx rhs) else fctx/instVal ctx rhs
+        db = if res_v128. fctx/allocNoEscapeSlotPtr ctx 16 16 else fctx/instVal ctx iid
+
+        res_abi_sz = nty/abiByteSize ctx.mod res_ty
+
+        if res_bb.
+            nci/emitFillConstToPtr @ctx.b db 0 res_abi_sz (nty/alignBytes ctx.mod res_ty)
+        else
+            res_used = (U64 v.len) * res_esz
+
+            when res_abi_sz > res_used.
+                fctx/fillMemTailZero ctx db res_used res_abi_sz
+
+        tmp_l = if
+            op_bb
+            op_sc == .aggregate
+        .
+            fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
+
+        tmp_r = if
+            op_bb
+            op_sc == .aggregate
+        .
+            fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
+
+        tmp_d = if
+            res_bb
+            res_sc == .aggregate
+        .
+            fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod res_elem) (nty/alignBytes ctx.mod res_elem) else sids/ValueId.invalid
+
+        lane_i = local U32 0
+
+        while lane_i < v.len.
+            lv : sids/ValueId = if op_bb.
+                fctx/loadBitVecLane ctx lb (ctx.b.iconst .i64 ((U64 lane_i) * op_ebits)) v.elem tmp_l
+            else
+                lp = nci/ptrAddConst @ctx.b lb ((U64 lane_i) * op_esz)
+
+                if op_sc == .scalar. fctx/loadMirValue ctx v.elem lp sids/ValueId.invalid else lp
+
+            rv : sids/ValueId = if op_bb.
+                fctx/loadBitVecLane ctx rb (ctx.b.iconst .i64 ((U64 lane_i) * op_ebits)) v.elem tmp_r
+            else
+                rp = nci/ptrAddConst @ctx.b rb ((U64 lane_i) * op_esz)
+
+                if op_sc == .scalar. fctx/loadMirValue ctx v.elem rp sids/ValueId.invalid else rp
+
+            if res_bb.
+                dv = emitScalarBinary ctx res_elem v.elem kind lv rv tmp_d
+                fctx/storeBitVecLane ctx db (ctx.b.iconst .i64 ((U64 lane_i) * res_ebits)) res_elem (if res_sc == .scalar. dv else tmp_d)
+            else
+                dp = nci/ptrAddConst @ctx.b db ((U64 lane_i) * res_esz)
+
+                if res_sc == .scalar.
+                    dv = emitScalarBinary ctx res_elem v.elem kind lv rv sids/ValueId.invalid
+                    fctx/storeMirValue ctx dv res_elem dp
+                else
+                    _ = emitScalarBinary ctx res_elem v.elem kind lv rv dp
+
+            lane_i <- lane_i + 1
+
+        when res_v128.
+            fctx/setInstVal ctx iid (ctx.b.load .v128 db 0 16)
+
+        return
+
+    dst_agg = if nty/storageClass ctx.mod res_ty == .aggregate. fctx/instVal ctx iid else sids/ValueId.invalid
+
+    res = emitScalarBinary ctx res_ty lhs_ty kind (fctx/instVal ctx lhs) (fctx/instVal ctx rhs) dst_agg
+
+    when nty/storageClass ctx.mod res_ty == .scalar.
+        fctx/setInstVal ctx iid res
+
+public emitTernary = fun
+    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
+    iid: mids/InstId
+    ty: mids/MirTypeId
+    kind: minst/TernaryOp
+    a: mids/InstId
+    b: mids/InstId
+    c: mids/InstId
+-> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
+    entry = ctx.mod.getType ty
+
+    match kind.
+        .select => do
+            cond_ty = ctx.body.insts[a.toUSize ()].ty
+            is_v128 = nty/isNativeV128Vec ctx.mod ty
+            when (ctx.mod.getType cond_ty).kind is .vec_ty _, entry.kind is .vec_ty v.
+                when is_v128.
+                    cmask = fctx/getVecCmpMask ctx a
+
+                    when cmask.isValid ().
+                        fctx/setInstVal ctx iid (ctx.b.vbitselect cmask (fctx/instVal ctx b) (fctx/instVal ctx c))
+
+                        return
+
+                ab = fctx/instVal ctx a
+
+                bb = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx b) else fctx/instVal ctx b
+                cb = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx c) else fctx/instVal ctx c
+                db = if is_v128. fctx/allocNoEscapeSlotPtr ctx 16 16 else fctx/instVal ctx iid
+
+                is_bb = nty/isByteBackedVec ctx.mod ty
+                abi_sz = nty/abiByteSize ctx.mod ty
+
+                if is_bb.
+                    nci/emitFillConstToPtr @ctx.b db 0 abi_sz (nty/alignBytes ctx.mod ty)
+                else
+                    esz_fill = nty/byteSize ctx.mod v.elem
+                    used = (U64 v.len) * esz_fill
+
+                    when abi_sz > used.
+                        fctx/fillMemTailZero ctx db used abi_sz
+
+                esc = nty/storageClass ctx.mod v.elem
+                ebits = (ctx.mod.getType v.elem).layout.size_bits
+
+                tmp_e = if
+                    is_bb
+                    esc == .aggregate
+                .
+                    fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
+
+                esz = nty/byteSize ctx.mod v.elem
+                lane = local U32 0
+
+                while lane < v.len.
+                    byte_p = nci/ptrAddConst @ctx.b ab (U64 (lane / 8))
+                    b_val = ctx.b.load .i8 byte_p 0 1
+                    bit_sh = U64 (lane % 8)
+
+                    shifted = if bit_sh == 0. b_val else ctx.b.binary .lshr .i8 b_val (ctx.b.iconst .i8 bit_sh)
+
+                    cv_b = ctx.b.binary .and_op .i8 shifted (ctx.b.iconst .i8 1)
+                    tb = ctx.b.createBlock ()
+                    fb = ctx.b.createBlock ()
+                    mb = ctx.b.createBlock ()
+
+                    if is_bb.
+                        bo = ctx.b.iconst .i64 ((U64 lane) * ebits)
+                        _ = ctx.b.brIf cv_b tb ctx.empty_args fb ctx.empty_args
+                        ctx.b.switchTo tb
+                        vt = fctx/loadBitVecLane ctx bb bo v.elem tmp_e
+                        fctx/storeBitVecLane ctx db bo v.elem (if esc == .scalar. vt else tmp_e)
+                        _ = ctx.b.jmp mb ctx.empty_args
+                        ctx.b.switchTo fb
+                        vf = fctx/loadBitVecLane ctx cb bo v.elem tmp_e
+                        fctx/storeBitVecLane ctx db bo v.elem (if esc == .scalar. vf else tmp_e)
+                        _ = ctx.b.jmp mb ctx.empty_args
+                    else
+                        bp = nci/ptrAddConst @ctx.b bb ((U64 lane) * esz)
+                        ep = nci/ptrAddConst @ctx.b cb ((U64 lane) * esz)
+                        dp = nci/ptrAddConst @ctx.b db ((U64 lane) * esz)
+                        _ = ctx.b.brIf cv_b tb ctx.empty_args fb ctx.empty_args
+                        ctx.b.switchTo tb
+                        fctx/copyMem ctx bp dp esz
+                        _ = ctx.b.jmp mb ctx.empty_args
+                        ctx.b.switchTo fb
+                        fctx/copyMem ctx ep dp esz
+                        _ = ctx.b.jmp mb ctx.empty_args
+
+                    ctx.b.switchTo mb
+                    lane <- lane + 1
+
+                when is_v128.
+                    fctx/setInstVal ctx iid (ctx.b.load .v128 db 0 16)
+
+                return
+            cond_v = fctx/instVal ctx a
+            fctx/emitBoolRangeTrapInst ctx a cond_v
+            sc = nty/storageClass ctx.mod ty
+            if is_v128.
+                res = ctx.b.select .v128 cond_v (fctx/instVal ctx b) (fctx/instVal ctx c)
+                fctx/setInstVal ctx iid res
+            else if sc == .scalar.
+                sty = nty/scalarSsaType ctx.mod ty
+                res = ctx.b.select sty cond_v (fctx/instVal ctx b) (fctx/instVal ctx c)
+                fctx/setInstVal ctx iid res
+            else when sc == .aggregate.
+                sz = nty/abiByteSize ctx.mod ty
+                tb = ctx.b.createBlock ()
+                fb = ctx.b.createBlock ()
+                mb = ctx.b.createBlock ()
+                _ = ctx.b.brIf cond_v tb ctx.empty_args fb ctx.empty_args
+                ctx.b.switchTo tb
+                fctx/copyMem ctx (fctx/instVal ctx b) (fctx/instVal ctx iid) sz
+                _ = ctx.b.jmp mb ctx.empty_args
+                ctx.b.switchTo fb
+                fctx/copyMem ctx (fctx/instVal ctx c) (fctx/instVal ctx iid) sz
+                _ = ctx.b.jmp mb ctx.empty_args
+                ctx.b.switchTo mb
+
+        .mul_add => do
+            match entry.kind.
+                .vec_ty v => do
+                    is_v128 = nty/isNativeV128Vec ctx.mod ty
+                    ft = match (ctx.mod.getType v.elem).kind.
+                        .float_ty f => f
+                        _ => /ctrl/fail 'UnsupportedNativeOp "vec mul_add requires float elem"
+                    esz = nty/byteSize ctx.mod v.elem
+                    esc = nty/storageClass ctx.mod v.elem
+                    ab = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx a) else fctx/instVal ctx a
+                    bb = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx b) else fctx/instVal ctx b
+                    cb = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx c) else fctx/instVal ctx c
+                    db = if is_v128. fctx/allocNoEscapeSlotPtr ctx 16 16 else fctx/instVal ctx iid
+                    used = (U64 v.len) * esz
+                    abi_sz = nty/abiByteSize ctx.mod ty
+                    when abi_sz > used.
+                        fctx/fillMemTailZero ctx db used abi_sz
+                    lane = local U32 0
+                    while lane < v.len.
+                        off = (U64 lane) * esz
+                        ap = nci/ptrAddConst @ctx.b ab off
+                        bp = nci/ptrAddConst @ctx.b bb off
+                        cp = nci/ptrAddConst @ctx.b cb off
+                        dp = nci/ptrAddConst @ctx.b db off
+
+                        if esc == .scalar.
+                            va = fctx/loadMirValue ctx v.elem ap sids/ValueId.invalid
+                            vb = fctx/loadMirValue ctx v.elem bp sids/ValueId.invalid
+                            vc = fctx/loadMirValue ctx v.elem cp sids/ValueId.invalid
+                            vr = emitFmaScalar ctx ft va vb vc sids/ValueId.invalid
+                            fctx/storeMirValue ctx vr v.elem dp
+                        else
+                            _ = emitFmaScalar ctx ft ap bp cp dp
+
+                        lane <- lane + 1
+                    when is_v128.
+                        fctx/setInstVal ctx iid (ctx.b.load .v128 db 0 16)
+
+                .float_ty ft => do
+                    dst_agg = if ft == .f128. fctx/instVal ctx iid else sids/ValueId.invalid
+                    res = emitFmaScalar ctx ft (fctx/instVal ctx a) (fctx/instVal ctx b) (fctx/instVal ctx c) dst_agg
+                    when ft != .f128. fctx/setInstVal ctx iid res
+
+                _ => /ctrl/fail 'UnsupportedNativeOp "mul_add requires float"
+
+private maxU64ForBits = fun bits: U16 -> U64.
+    when bits >= 64. return U64 0xFFFFFFFFFFFFFFFF
+
+    ((U64 1) bshl (/instr/castWrap U64 bits)) - 1
+
+private minI64ForBits = fun bits: U16 -> I64.
+    when bits >= 64. return /refl/bitCast I64 (U64 0x8000000000000000)
+
+    /refl/bitCast I64 (bnot ((U64 1) bshl (/instr/castWrap U64 (bits - 1))) - 1)
+
+private maxI64ForBits = fun bits: U16 -> I64.
+    when bits >= 64. return /refl/bitCast I64 (U64 0x7FFFFFFFFFFFFFFF)
+
+    /refl/bitCast I64 (((U64 1) bshl (/instr/castWrap U64 (bits - 1))) - 1)
 
 private fcmpCondFor = fun kind: minst/BinaryOp -> sop/FcmpCond.
     match kind.
@@ -88,7 +517,9 @@ private emitFloatUnaryScalar = fun
     src: sids/ValueId
 -> sids/ValueId with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
     is_f32 = ft == .f32
+
     sty : stgt/Type = if is_f32. .f32 else .f64
+
     match kind.
         .neg_trap | .neg_checked | .neg_wrap => ctx.b.unary .fneg sty src
         .abs => ctx.b.unary .fabs sty src
@@ -96,10 +527,12 @@ private emitFloatUnaryScalar = fun
         .floor => ctx.b.unary .ffloor sty src
         .ceil => ctx.b.unary .fceil sty src
         .trunc => ctx.b.unary .ftrunc sty src
+
         .rsqrt => do
             sq = ctx.b.unary .fsqrt sty src
             one = if is_f32. ctx.b.fconst32 1.0 else ctx.b.fconst64 1.0
             ctx.b.binary .fdiv sty one sq
+
         _ => do
             fn_name : str 'Constant = match kind.
                 .round => if is_f32. "roundf" else "round"
@@ -127,9 +560,11 @@ private emitScalarUnary = fun
 
     when entry.kind is .bool_ty.
         when kind != .bool_not. /ctrl/fail 'UnsupportedNativeOp "unsupported bool unary op"
+
         match src_iid.
             val siid => fctx/emitBoolRangeTrapInst ctx siid src
             null => fctx/emitBoolRangeTrapVal ctx src
+
         return ctx.b.icmp .eq src (ctx.b.iconst .i8 0)
 
     when entry.kind is .float_ty ft.
@@ -140,7 +575,9 @@ private emitScalarUnary = fun
             f32v = ctx.b.call .f32 to32 (@a0)[0 ..< 1]
             r32 = emitFloatUnaryScalar ctx .f32 kind f32v
             a1 = local [r32]
+
             return ctx.b.call .i16 from32 (@a1)[0 ..< 1]
+
         when ft == .f128.
             f128_op : U64 = match kind.
                 .neg_trap | .neg_checked | .neg_wrap => 0
@@ -159,28 +596,35 @@ private emitScalarUnary = fun
                 .log2 => 13
                 .rsqrt => 14
                 _ => /ctrl/fail 'UnsupportedNativeOp "unsupported F128 unary op"
+
             sym = fctx/rtSym ctx "tess_qbe_f128_unop"
             cargs = local [src, agg_dst, ctx.b.iconst .i32 f128_op]
             _ = ctx.b.call .void_ty sym (@cargs)[0 ..< 3]
+
             return agg_dst
+
         return emitFloatUnaryScalar ctx ft kind src
 
     when nty/intBits ctx.mod ty is val ii.
         when ii.bits <= 64.
             sl = fctx/toI64 ctx src ty ii.signed
+
             res64 : sids/ValueId = match kind.
                 .neg_trap => do
                     min_v = ctx.b.iconst .i64 (/refl/bitCast U64 (minI64ForBits ii.bits))
                     fctx/emitTrapIfReason ctx (ctx.b.icmp .eq sl min_v) fctx/trap_reason_int_overflow
                     ctx.b.unary .neg .i64 sl
+
                 .neg_checked => do
                     sym = fctx/rtSym ctx "tess_neg_i_checked"
                     cargs = local [sl, ctx.b.iconst .i32 (U64 ii.bits)]
                     pabis = local [stgt/AbiParam{ .ty = .i64 }, stgt/AbiParam{ .ty = .i32 }]
                     callEhLong ctx sym (@cargs)[0 ..< 2] (@pabis)[0 ..< 2]
+
                 .neg_wrap => do
                     neg0 = ctx.b.unary .neg .i64 sl
                     if ii.signed. emitSextI64 ctx neg0 ii.bits else emitMaskU64 ctx neg0 ii.bits
+
                 .abs => do
                     if ii.signed.
                         min_v = ctx.b.iconst .i64 (/refl/bitCast U64 (minI64ForBits ii.bits))
@@ -190,15 +634,18 @@ private emitScalarUnary = fun
                         neg_v = ctx.b.unary .neg .i64 sl
                         ctx.b.select .i64 is_neg neg_v sl
                     else sl
+
                 .bit_not => do
                     inv = ctx.b.unary .not_op .i64 sl
                     if ii.signed. emitSextI64 ctx inv ii.bits else emitMaskU64 ctx inv ii.bits
+
                 .clz => do
                     u64_v = emitMaskU64 ctx sl ii.bits
                     c64 = ctx.b.unary .clz .i64 u64_v
                     if ii.bits < 64.
                         ctx.b.binary .sub .i64 c64 (ctx.b.iconst .i64 (U64 (64 - ii.bits)))
                     else c64
+
                 .ctz => do
                     u64_v = emitMaskU64 ctx sl ii.bits
                     c64 = ctx.b.unary .ctz .i64 u64_v
@@ -206,10 +653,13 @@ private emitScalarUnary = fun
                         z = ctx.b.icmp .eq u64_v (ctx.b.iconst .i64 0)
                         ctx.b.select .i64 z (ctx.b.iconst .i64 (U64 ii.bits)) c64
                     else c64
+
                 .popcnt => do
                     u64_v = emitMaskU64 ctx sl ii.bits
                     ctx.b.unary .popcnt .i64 u64_v
+
                 _ => /ctrl/fail 'UnsupportedNativeOp "unsupported int unary op"
+
             return fctx/fromI64 ctx res64 ty
 
         when ii.bits <= 256.
@@ -218,10 +668,13 @@ private emitScalarUnary = fun
                     sym = fctx/rtSym ctx "tess_qbe_abs_128"
                     cargs = local [src, agg_dst, ctx.b.iconst .i32 (if ii.signed. U64 1 else U64 0)]
                     _ = ctx.b.call .void_ty sym (@cargs)[0 ..< 3]
+
                     return agg_dst
                 else unless ii.signed.
                     fctx/copyMem ctx src agg_dst 32
+
                     return agg_dst
+
             op_code : U64 = match kind.
                 .neg_trap => 0
                 .neg_checked => 1
@@ -232,84 +685,22 @@ private emitScalarUnary = fun
                 .ctz => 6
                 .popcnt => 7
                 _ => /ctrl/fail 'UnsupportedNativeOp "unsupported wide int unary op"
+
             hname : str 'Constant = if ii.bits <= 128. "tess_qbe_unop_128" else "tess_qbe_unop_256"
+
             hsym = fctx/rtSym ctx hname
             cargs = local [src, agg_dst, ctx.b.iconst .i32 op_code, ctx.b.iconst .i32 (U64 ii.bits)]
+
             if kind == .neg_checked.
                 unw = ctx.b.call (if ii.bits <= 128. .i32 else .i8) hsym (@cargs)[0 ..< 4]
+
                 if ii.bits <= 128. fctx/emitUnwindCheckI32 ctx unw else fctx/emitUnwindCheckI8 ctx unw
             else
                 _ = ctx.b.call .void_ty hsym (@cargs)[0 ..< 4]
+
             return agg_dst
 
     /ctrl/fail 'UnsupportedNativeOp "unsupported unary op"
-
-public emitUnary = fun
-    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
-    iid: mids/InstId
-    ty: mids/MirTypeId
-    kind: minst/UnaryOp
-    operand: mids/InstId
--> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
-    entry = ctx.mod.getType ty
-    when entry.kind is .vec_ty v.
-        is_v128 = nty/isNativeV128Vec ctx.mod ty
-        when is_v128, nty/vecLaneForMirType ctx.mod ty is val lane.
-            sv = fctx/instVal ctx operand
-            is_fp = sop/vecLaneIsFloat lane
-            is_unsigned_int = match (ctx.mod.getType v.elem).kind.
-                .int_ty ii => not ii.signed
-                _ => false
-            simd_res : opt sids/ValueId = match kind.
-                .bit_not => ctx.b.vnot sv
-                .neg_wrap => ctx.b.vunary .vneg lane sv
-                .neg_trap | .neg_checked => if is_fp. ctx.b.vunary .vneg lane sv else null
-                .abs => if is_fp. ctx.b.vunary .vabs lane sv else if is_unsigned_int. sv else null
-                .sqrt => if is_fp. ctx.b.vunary .vsqrt lane sv else null
-                _ => null
-            when simd_res is val rv.
-                fctx/setInstVal ctx iid rv
-                return
-        esc = nty/storageClass ctx.mod v.elem
-        src_base = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx operand) else fctx/instVal ctx operand
-        dst_base = if is_v128. fctx/allocNoEscapeSlotPtr ctx 16 16 else fctx/instVal ctx iid
-        abi_sz = nty/abiByteSize ctx.mod ty
-        if nty/isByteBackedVec ctx.mod ty.
-            nci/emitFillConstToPtr @ctx.b dst_base 0 abi_sz (nty/alignBytes ctx.mod ty)
-            ebits = (ctx.mod.getType v.elem).layout.size_bits
-            tmp_s = if esc == .aggregate. fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
-            tmp_d = if esc == .aggregate. fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
-            lane_i = local U32 0
-            while lane_i < v.len.
-                bo = ctx.b.iconst .i64 ((U64 lane_i) * ebits)
-                sv = fctx/loadBitVecLane ctx src_base bo v.elem tmp_s
-                rv = emitScalarUnary ctx v.elem kind sv null tmp_d
-                fctx/storeBitVecLane ctx dst_base bo v.elem (if esc == .scalar. rv else tmp_d)
-                lane_i <- lane_i + 1
-        else
-            esz = nty/byteSize ctx.mod v.elem
-            used = (U64 v.len) * esz
-            when abi_sz > used.
-                fctx/fillMemTailZero ctx dst_base used abi_sz
-            lane_i = local U32 0
-            while lane_i < v.len.
-                off = (U64 lane_i) * esz
-                sp = nci/ptrAddConst @ctx.b src_base off
-                dp = nci/ptrAddConst @ctx.b dst_base off
-                if esc == .scalar.
-                    sv = fctx/loadMirValue ctx v.elem sp sids/ValueId.invalid
-                    rv = emitScalarUnary ctx v.elem kind sv null sids/ValueId.invalid
-                    fctx/storeMirValue ctx rv v.elem dp
-                else
-                    _ = emitScalarUnary ctx v.elem kind sp null dp
-                lane_i <- lane_i + 1
-        when is_v128.
-            fctx/setInstVal ctx iid (ctx.b.load .v128 dst_base 0 16)
-        return
-    dst_agg = if nty/storageClass ctx.mod ty == .aggregate. fctx/instVal ctx iid else sids/ValueId.invalid
-    res = emitScalarUnary ctx ty kind (fctx/instVal ctx operand) operand dst_agg
-    when nty/storageClass ctx.mod ty == .scalar.
-        fctx/setInstVal ctx iid res
 
 private emitFloatBinaryScalar = fun
     ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
@@ -319,20 +710,25 @@ private emitFloatBinaryScalar = fun
     r: sids/ValueId
 -> sids/ValueId with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
     is_f32 = ft == .f32
+
     sty : stgt/Type = if is_f32. .f32 else .f64
+
     match kind.
         .add_trap | .add_checked | .add_wrap | .add_sat => ctx.b.binary .fadd sty l r
         .sub_trap | .sub_checked | .sub_wrap | .sub_sat => ctx.b.binary .fsub sty l r
         .mul_trap | .mul_checked | .mul_wrap | .mul_sat => ctx.b.binary .fmul sty l r
         .div_trap | .div_checked => ctx.b.binary .fdiv sty l r
+
         .rem_trap | .rem_checked => do
             sym = fctx/rtSym ctx (if is_f32. "fmodf" else "fmod")
             cargs = local [l, r]
             ctx.b.call sty sym (@cargs)[0 ..< 2]
+
         .pow => do
             sym = fctx/rtSym ctx (if is_f32. "powf" else "pow")
             cargs = local [l, r]
             ctx.b.call sty sym (@cargs)[0 ..< 2]
+
         .min | .max => do
             ;; IEEE-754 `minimumNumber` / `maximumNumber`: non-NaN wins and `-0.0 < +0.0`,
             ;; matching Granite `.vfmin`/`.vfmax` identically across scalar tails and SIMD lanes.
@@ -348,6 +744,7 @@ private emitFloatBinaryScalar = fun
             pick0 = ctx.b.binary .or_op .i8 ord_cmp tie_l
             pick_l = ctx.b.binary .or_op .i8 pick0 r_nan
             ctx.b.select sty pick_l l r
+
         _ => /ctrl/fail 'UnsupportedNativeOp "unsupported float binary op"
 
 private emitIntBinary64 = fun
@@ -365,6 +762,7 @@ private emitIntBinary64 = fun
     ;; Fast hardware overflow arithmetic for standard bit widths (`8, 16, 32, 64`).
     when std_w.
         sty = nty/scalarSsaType ctx.mod op_ty
+
         match kind.
             .add_wrap => return ctx.b.binary .add sty l r
             .sub_wrap => return ctx.b.binary .sub sty l r
@@ -372,18 +770,22 @@ private emitIntBinary64 = fun
             .bit_and => return ctx.b.binary .and_op sty l r
             .bit_or => return ctx.b.binary .or_op sty l r
             .bit_xor => return ctx.b.binary .xor_op sty l r
+
             .add_trap | .add_checked => do
                 ov = ctx.b.binaryOvf (if ii.signed. .sadd_ovf else .uadd_ovf) sty l r
                 if is_chk. fctx/emitCheckedReject ctx ov.overflow else fctx/emitTrapIfReason ctx ov.overflow fctx/trap_reason_int_overflow
                 return ov.val
+
             .sub_trap | .sub_checked => do
                 ov = ctx.b.binaryOvf (if ii.signed. .ssub_ovf else .usub_ovf) sty l r
                 if is_chk. fctx/emitCheckedReject ctx ov.overflow else fctx/emitTrapIfReason ctx ov.overflow fctx/trap_reason_int_overflow
                 return ov.val
+
             .mul_trap | .mul_checked => do
                 ov = ctx.b.binaryOvf (if ii.signed. .smul_ovf else .umul_ovf) sty l r
                 if is_chk. fctx/emitCheckedReject ctx ov.overflow else fctx/emitTrapIfReason ctx ov.overflow fctx/trap_reason_int_overflow
                 return ov.val
+
             _ => ()
 
     ll = fctx/toI64 ctx l op_ty ii.signed
@@ -396,15 +798,19 @@ private emitIntBinary64 = fun
         .add_wrap => do
             s0 = ctx.b.binary .add .i64 ll rl
             if ii.signed. emitSextI64 ctx s0 ii.bits else emitMaskU64 ctx s0 ii.bits
+
         .sub_wrap => do
             s0 = ctx.b.binary .sub .i64 ll rl
             if ii.signed. emitSextI64 ctx s0 ii.bits else emitMaskU64 ctx s0 ii.bits
+
         .mul_wrap => do
             s0 = ctx.b.binary .mul .i64 ll rl
             if ii.signed. emitSextI64 ctx s0 ii.bits else emitMaskU64 ctx s0 ii.bits
+
         .bit_and => ctx.b.binary .and_op .i64 ll rl
         .bit_or => ctx.b.binary .or_op .i64 ll rl
         .bit_xor => ctx.b.binary .xor_op .i64 ll rl
+
         .add_trap | .add_checked => do
             s0 = ctx.b.binary .add .i64 ll rl
             ov = if ii.signed. do
@@ -415,6 +821,7 @@ private emitIntBinary64 = fun
                 ctx.b.icmp .ugt s0 (ctx.b.iconst .i64 (maxU64ForBits ii.bits))
             if is_chk. fctx/emitCheckedReject ctx ov else fctx/emitTrapIfReason ctx ov fctx/trap_reason_int_overflow
             s0
+
         .sub_trap | .sub_checked => do
             s0 = ctx.b.binary .sub .i64 ll rl
             ov = if ii.signed. do
@@ -425,6 +832,7 @@ private emitIntBinary64 = fun
                 ctx.b.icmp .ult lu ru
             if is_chk. fctx/emitCheckedReject ctx ov else fctx/emitTrapIfReason ctx ov fctx/trap_reason_int_overflow
             s0
+
         .mul_trap | .mul_checked => do
             if is_chk.
                 sym = fctx/rtSym ctx (if ii.signed. "tess_mul_i_checked" else "tess_mul_u_checked")
@@ -434,6 +842,7 @@ private emitIntBinary64 = fun
                 sym = fctx/rtSym ctx (if ii.signed. "tess_mul_i" else "tess_mul_u")
                 cargs = local [ll, rl, ctx.b.iconst .i32 (U64 ii.bits)]
                 ctx.b.call .i64 sym (@cargs)[0 ..< 3]
+
         .div_trap | .div_checked | .rem_trap | .rem_checked => do
             is_rem = kind == .rem_trap or kind == .rem_checked
             z_bad = ctx.b.icmp .eq rl (ctx.b.iconst .i64 0)
@@ -446,10 +855,12 @@ private emitIntBinary64 = fun
             if is_chk. fctx/emitCheckedReject ctx bad else fctx/emitTrapIfReason ctx bad fctx/trap_reason_div_by_zero
             op_tag : sop/Opcode = if ii.signed. (if is_rem. .srem else .sdiv) else (if is_rem. .urem else .udiv)
             ctx.b.binary op_tag .i64 ll rl
+
         .add_sat => do
             sym = fctx/rtSym ctx (if ii.signed. "tess_add_sat_i" else "tess_add_sat_u")
             cargs = local [ll, rl, ctx.b.iconst .i32 (U64 ii.bits)]
             ctx.b.call .i64 sym (@cargs)[0 ..< 3]
+
         .sub_sat => do
             if ii.signed.
                 sym = fctx/rtSym ctx "tess_sub_sat_i"
@@ -459,20 +870,25 @@ private emitIntBinary64 = fun
                 sym = fctx/rtSym ctx "tess_sub_sat_u"
                 cargs = local [lu, ru]
                 ctx.b.call .i64 sym (@cargs)[0 ..< 2]
+
         .mul_sat => do
             sym = fctx/rtSym ctx (if ii.signed. "tess_mul_sat_i" else "tess_mul_sat_u")
             cargs = local [ll, rl, ctx.b.iconst .i32 (U64 ii.bits)]
             ctx.b.call .i64 sym (@cargs)[0 ..< 3]
+
         .pow => do
             sym = fctx/rtSym ctx (if ii.signed. "tess_pow_i" else "tess_pow_u")
             cargs = local [ll, rl, ctx.b.iconst .i32 (U64 ii.bits)]
             ctx.b.call .i64 sym (@cargs)[0 ..< 3]
+
         .min => do
             c = ctx.b.icmp (if ii.signed. .slt else .ult) ll rl
             ctx.b.select .i64 c ll rl
+
         .max => do
             c = ctx.b.icmp (if ii.signed. .sgt else .ugt) ll rl
             ctx.b.select .i64 c ll rl
+
         .shl_trap | .shl_checked => do
             if is_chk.
                 sym = fctx/rtSym ctx (if ii.signed. "tess_shl_i_checked" else "tess_shl_u_checked")
@@ -482,10 +898,12 @@ private emitIntBinary64 = fun
                 sym = fctx/rtSym ctx (if ii.signed. "tess_shl_i" else "tess_shl_u")
                 cargs = local [ll, ru, ctx.b.iconst .i32 (U64 ii.bits)]
                 ctx.b.call .i64 sym (@cargs)[0 ..< 3]
+
         .shl_wrap => do
             amt = ctx.b.binary .urem .i64 ru (ctx.b.iconst .i64 (U64 ii.bits))
             s0 = ctx.b.binary .shl .i64 ll amt
             if ii.signed. emitSextI64 ctx s0 ii.bits else emitMaskU64 ctx s0 ii.bits
+
         .shr_trap | .shr_checked => do
             if is_chk.
                 sym = fctx/rtSym ctx (if ii.signed. "tess_shr_i_checked" else "tess_shr_u_checked")
@@ -494,10 +912,13 @@ private emitIntBinary64 = fun
             else
                 bad = ctx.b.icmp .uge ru (ctx.b.iconst .i64 (U64 ii.bits))
                 fctx/emitTrapIfReason ctx bad fctx/trap_reason_int_overflow
+
                 if ii.signed. ctx.b.binary .ashr .i64 ll ru else ctx.b.binary .lshr .i64 lu ru
+
         .shr_wrap => do
             amt = ctx.b.binary .urem .i64 ru (ctx.b.iconst .i64 (U64 ii.bits))
             if ii.signed. ctx.b.binary .ashr .i64 ll amt else ctx.b.binary .lshr .i64 lu amt
+
         .rotl => do
             if std_w and ii.bits == 64.
                 ctx.b.binary .rotl .i64 lu ru
@@ -505,6 +926,7 @@ private emitIntBinary64 = fun
                 sym = fctx/rtSym ctx "tess_rotl_u64"
                 cargs = local [lu, ru, ctx.b.iconst .i32 (U64 ii.bits)]
                 ctx.b.call .i64 sym (@cargs)[0 ..< 3]
+
         .rotr => do
             if std_w and ii.bits == 64.
                 ctx.b.binary .rotr .i64 lu ru
@@ -512,7 +934,9 @@ private emitIntBinary64 = fun
                 sym = fctx/rtSym ctx "tess_rotr_u64"
                 cargs = local [lu, ru, ctx.b.iconst .i32 (U64 ii.bits)]
                 ctx.b.call .i64 sym (@cargs)[0 ..< 3]
+
         _ => /ctrl/fail 'UnsupportedNativeOp "unsupported 64-bit int binary op"
+
     fctx/fromI64 ctx res64 res_ty
 
 private emitScalarBinary = fun
@@ -535,6 +959,7 @@ private emitScalarBinary = fun
             .gt => 4
             .ge => 5
             _ => 0
+
         when op_entry.kind is .float_ty ft.
             when ft == .f16.
                 to32 = fctx/rtSym ctx "tess_f16_to_f32"
@@ -542,25 +967,34 @@ private emitScalarBinary = fun
                 ar = local [r]
                 lf = ctx.b.call .f32 to32 (@al)[0 ..< 1]
                 rf = ctx.b.call .f32 to32 (@ar)[0 ..< 1]
+
                 return ctx.b.fcmp (fcmpCondFor kind) lf rf
+
             when ft == .f128.
                 sym = fctx/rtSym ctx "tess_qbe_f128_cmp"
                 cargs = local [l, r, ctx.b.iconst .i32 cmp_code]
                 w = ctx.b.call .i32 sym (@cargs)[0 ..< 3]
+
                 return ctx.b.unary .trunc .i8 w
+
             return ctx.b.fcmp (fcmpCondFor kind) l r
 
         when nty/intBits ctx.mod op_ty is val ii.
             when ii.bits > 128.
                 sym = fctx/rtSym ctx "tess_qbe_cmp_256"
                 cargs = local [l, r, ctx.b.iconst .i32 (if ii.signed. U64 1 else U64 0), ctx.b.iconst .i32 cmp_code]
+
                 return ctx.b.unary .trunc .i8 (ctx.b.call .i32 sym (@cargs)[0 ..< 4])
+
             when ii.bits > 64.
                 sym = fctx/rtSym ctx "tess_qbe_cmp_128"
                 cargs = local [l, r, ctx.b.iconst .i32 (if ii.signed. U64 1 else U64 0), ctx.b.iconst .i32 cmp_code]
+
                 return ctx.b.unary .trunc .i8 (ctx.b.call .i32 sym (@cargs)[0 ..< 4])
+
             ll = fctx/toI64 ctx l op_ty ii.signed
             rl = fctx/toI64 ctx r op_ty ii.signed
+
             return ctx.b.icmp (icmpCondFor kind ii.signed) ll rl
 
         ;; Bool / pointers / fn_ref / cont_ref
@@ -572,7 +1006,9 @@ private emitScalarBinary = fun
             .bit_or => .or_op
             .bit_xor => .xor_op
             _ => /ctrl/fail 'UnsupportedNativeOp "unsupported bool binary op"
+
         raw = ctx.b.binary bop .i8 l r
+
         return ctx.b.binary .and_op .i8 raw (ctx.b.iconst .i8 1)
 
     when op_entry.kind is .float_ty ft.
@@ -585,7 +1021,9 @@ private emitScalarBinary = fun
             rf = ctx.b.call .f32 to32 (@ar)[0 ..< 1]
             rv = emitFloatBinaryScalar ctx .f32 kind lf rf
             a1 = local [rv]
+
             return ctx.b.call .i16 from32 (@a1)[0 ..< 1]
+
         when ft == .f128.
             op_code : U64 = match kind.
                 .add_trap | .add_checked | .add_wrap | .add_sat => 0
@@ -597,21 +1035,26 @@ private emitScalarBinary = fun
                 .min => 6
                 .max => 7
                 _ => /ctrl/fail 'UnsupportedNativeOp "unsupported f128 binary op"
+
             sym = fctx/rtSym ctx "tess_qbe_f128_binop"
             cargs = local [l, r, agg_dst, ctx.b.iconst .i32 op_code]
             _ = ctx.b.call .void_ty sym (@cargs)[0 ..< 4]
+
             return agg_dst
+
         return emitFloatBinaryScalar ctx ft kind l r
 
     when nty/intBits ctx.mod op_ty is val ii.
         when ii.bits <= 64.
             return emitIntBinary64 ctx res_ty op_ty ii kind l r
+
         when ii.bits <= 256.
             mode : U64 = match kind.
                 .add_checked | .sub_checked | .mul_checked | .div_checked | .rem_checked | .shl_checked | .shr_checked => 1
                 .add_wrap | .sub_wrap | .mul_wrap | .shl_wrap | .shr_wrap | .bit_and | .bit_or | .bit_xor | .min | .max | .rotl | .rotr => 2
                 .add_sat | .sub_sat | .mul_sat => 3
                 _ => 0
+
             op_code : U64 = match kind.
                 .add_trap | .add_checked | .add_wrap | .add_sat => 0
                 .sub_trap | .sub_checked | .sub_wrap | .sub_sat => 1
@@ -629,8 +1072,11 @@ private emitScalarBinary = fun
                 .rotr => 13
                 .pow => 14
                 _ => /ctrl/fail 'UnsupportedNativeOp "unsupported wide int binary op"
+
             hname : str 'Constant = if ii.bits <= 128. "tess_qbe_binop_128_ex" else "tess_qbe_binop_256"
+
             hsym = fctx/rtSym ctx hname
+
             cargs = local [
                 l
                 r
@@ -640,155 +1086,16 @@ private emitScalarBinary = fun
                 ctx.b.iconst .i32 mode
                 ctx.b.iconst .i32 (U64 ii.bits)
             ]
+
             if mode == 1.
                 unw = ctx.b.call .i8 hsym (@cargs)[0 ..< 7]
                 fctx/emitUnwindCheckI8 ctx unw
             else
                 _ = ctx.b.call .void_ty hsym (@cargs)[0 ..< 7]
+
             return agg_dst
 
     /ctrl/fail 'UnsupportedNativeOp "unsupported binary op"
-
-public emitBinary = fun
-    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
-    iid: mids/InstId
-    res_ty: mids/MirTypeId
-    kind: minst/BinaryOp
-    lhs: mids/InstId
-    rhs: mids/InstId
--> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
-    lhs_ty = ctx.body.insts[lhs.toUSize ()].ty
-    lhs_entry = ctx.mod.getType lhs_ty
-    when lhs_entry.kind is .vec_ty v.
-        op_v128 = nty/isNativeV128Vec ctx.mod lhs_ty
-        res_v128 = nty/isNativeV128Vec ctx.mod res_ty
-        when op_v128, nty/vecLaneForMirType ctx.mod lhs_ty is val lane.
-            la = fctx/instVal ctx lhs
-            rb_v = fctx/instVal ctx rhs
-            when minst/binaryIsComparison kind.
-                mask_v : sids/ValueId = if sop/vecLaneIsFloat lane. do
-                    fc : sop/FcmpCond = match kind.
-                        .eq => .oeq
-                        .ne => .une
-                        .lt => .olt
-                        .le => .ole
-                        .gt => .ogt
-                        _ => .oge
-                    ctx.b.vfcmp lane fc la rb_v
-                else do
-                    signed = mty/entryIsSignedInt (ctx.mod.getType v.elem)
-                    ic : sop/IcmpCond = match kind.
-                        .eq => .eq
-                        .ne => .ne
-                        .lt => if signed. .slt else .ult
-                        .le => if signed. .sle else .ule
-                        .gt => if signed. .sgt else .ugt
-                        _ => if signed. .sge else .uge
-                    ctx.b.vicmp lane ic la rb_v
-                fctx/setVecCmpMask ctx iid mask_v
-                bm = ctx.b.vbitmask lane mask_v
-                db_m = fctx/instVal ctx iid
-                res_abi_sz_m = nty/abiByteSize ctx.mod res_ty
-                if v.len <= 8.
-                    when res_abi_sz_m > 1.
-                        nci/emitFillConstToPtr @ctx.b db_m 0 res_abi_sz_m (nty/alignBytes ctx.mod res_ty)
-                    _ = ctx.b.store db_m (ctx.b.unary .trunc .i8 bm) 0 1
-                else
-                    when res_abi_sz_m > 2.
-                        nci/emitFillConstToPtr @ctx.b db_m 0 res_abi_sz_m (nty/alignBytes ctx.mod res_ty)
-                    _ = ctx.b.store db_m (ctx.b.unary .trunc .i16 bm) 0 2
-                return
-            when res_v128.
-                is_fp = sop/vecLaneIsFloat lane
-                signed = mty/entryIsSignedInt (ctx.mod.getType v.elem)
-                simd_res : opt sids/ValueId = match kind.
-                    .bit_and => ctx.b.vbitwise .vand la rb_v
-                    .bit_or => ctx.b.vbitwise .vor la rb_v
-                    .bit_xor => ctx.b.vbitwise .vxor la rb_v
-                    .add_wrap => ctx.b.vbinary .vadd lane la rb_v
-                    .sub_wrap => ctx.b.vbinary .vsub lane la rb_v
-                    .mul_wrap => if lane != .i8x16. ctx.b.vbinary .vmul lane la rb_v else null
-                    .add_trap | .add_checked => if is_fp. ctx.b.vbinary .vadd lane la rb_v else null
-                    .sub_trap | .sub_checked => if is_fp. ctx.b.vbinary .vsub lane la rb_v else null
-                    .mul_trap | .mul_checked => if is_fp. ctx.b.vbinary .vmul lane la rb_v else null
-                    .div_trap | .div_checked => if is_fp. ctx.b.vbinary .vdiv lane la rb_v else null
-                    .min => if is_fp. ctx.b.vbinary .vfmin lane la rb_v
-                        else if lane != .i64x2. ctx.b.vbinary (if signed. .vsmin else .vumin) lane la rb_v
-                        else null
-                    .max => if is_fp. ctx.b.vbinary .vfmax lane la rb_v
-                        else if lane != .i64x2. ctx.b.vbinary (if signed. .vsmax else .vumax) lane la rb_v
-                        else null
-                    _ => null
-                when simd_res is val rv.
-                    fctx/setInstVal ctx iid rv
-                    return
-        res_entry = ctx.mod.getType res_ty
-        res_elem = match res_entry.kind.
-            .vec_ty rv => rv.elem
-            _ => ctx.mod.bool_ty
-        op_bb = nty/isByteBackedVec ctx.mod lhs_ty
-        res_bb = nty/isByteBackedVec ctx.mod res_ty
-        op_esz = nty/byteSize ctx.mod v.elem
-        res_esz = nty/byteSize ctx.mod res_elem
-        op_ebits = (ctx.mod.getType v.elem).layout.size_bits
-        res_ebits = (ctx.mod.getType res_elem).layout.size_bits
-        op_sc = nty/storageClass ctx.mod v.elem
-        res_sc = nty/storageClass ctx.mod res_elem
-        lb = if op_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx lhs) else fctx/instVal ctx lhs
-        rb = if op_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx rhs) else fctx/instVal ctx rhs
-        db = if res_v128. fctx/allocNoEscapeSlotPtr ctx 16 16 else fctx/instVal ctx iid
-        res_abi_sz = nty/abiByteSize ctx.mod res_ty
-        if res_bb.
-            nci/emitFillConstToPtr @ctx.b db 0 res_abi_sz (nty/alignBytes ctx.mod res_ty)
-        else
-            res_used = (U64 v.len) * res_esz
-            when res_abi_sz > res_used.
-                fctx/fillMemTailZero ctx db res_used res_abi_sz
-        tmp_l = if
-            op_bb
-            op_sc == .aggregate
-        .
-            fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
-        tmp_r = if
-            op_bb
-            op_sc == .aggregate
-        .
-            fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
-        tmp_d = if
-            res_bb
-            res_sc == .aggregate
-        .
-            fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod res_elem) (nty/alignBytes ctx.mod res_elem) else sids/ValueId.invalid
-        lane_i = local U32 0
-        while lane_i < v.len.
-            lv : sids/ValueId = if op_bb.
-                fctx/loadBitVecLane ctx lb (ctx.b.iconst .i64 ((U64 lane_i) * op_ebits)) v.elem tmp_l
-            else
-                lp = nci/ptrAddConst @ctx.b lb ((U64 lane_i) * op_esz)
-                if op_sc == .scalar. fctx/loadMirValue ctx v.elem lp sids/ValueId.invalid else lp
-            rv : sids/ValueId = if op_bb.
-                fctx/loadBitVecLane ctx rb (ctx.b.iconst .i64 ((U64 lane_i) * op_ebits)) v.elem tmp_r
-            else
-                rp = nci/ptrAddConst @ctx.b rb ((U64 lane_i) * op_esz)
-                if op_sc == .scalar. fctx/loadMirValue ctx v.elem rp sids/ValueId.invalid else rp
-            if res_bb.
-                dv = emitScalarBinary ctx res_elem v.elem kind lv rv tmp_d
-                fctx/storeBitVecLane ctx db (ctx.b.iconst .i64 ((U64 lane_i) * res_ebits)) res_elem (if res_sc == .scalar. dv else tmp_d)
-            else
-                dp = nci/ptrAddConst @ctx.b db ((U64 lane_i) * res_esz)
-                if res_sc == .scalar.
-                    dv = emitScalarBinary ctx res_elem v.elem kind lv rv sids/ValueId.invalid
-                    fctx/storeMirValue ctx dv res_elem dp
-                else
-                    _ = emitScalarBinary ctx res_elem v.elem kind lv rv dp
-            lane_i <- lane_i + 1
-        when res_v128.
-            fctx/setInstVal ctx iid (ctx.b.load .v128 db 0 16)
-        return
-    dst_agg = if nty/storageClass ctx.mod res_ty == .aggregate. fctx/instVal ctx iid else sids/ValueId.invalid
-    res = emitScalarBinary ctx res_ty lhs_ty kind (fctx/instVal ctx lhs) (fctx/instVal ctx rhs) dst_agg
-    when nty/storageClass ctx.mod res_ty == .scalar.
-        fctx/setInstVal ctx iid res
 
 private emitFmaScalar = fun
     ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
@@ -813,158 +1120,29 @@ private emitFmaScalar = fun
             r32 = ctx.b.call .f32 fmaf_s (@fa3)[0 ..< 3]
             a1 = local [r32]
             ctx.b.call .i16 from32 (@a1)[0 ..< 1]
+
         .f32 => do
             sym = fctx/rtSym ctx "fmaf"
             cargs = local [a, b, c]
             ctx.b.call .f32 sym (@cargs)[0 ..< 3]
+
         .f64 => do
             sym = fctx/rtSym ctx "fma"
             cargs = local [a, b, c]
             ctx.b.call .f64 sym (@cargs)[0 ..< 3]
+
         .f128 => do
             sym = fctx/rtSym ctx "tess_qbe_f128_fma"
             cargs = local [a, b, c, agg_dst]
             _ = ctx.b.call .void_ty sym (@cargs)[0 ..< 4]
             agg_dst
 
-public emitTernary = fun
-    ctx: ptr $Rc (fctx/FnCtx $Rm $Rmod $Rd $Ri $Rsm $Rtc $Rs $Re)
-    iid: mids/InstId
-    ty: mids/MirTypeId
-    kind: minst/TernaryOp
-    a: mids/InstId
-    b: mids/InstId
-    c: mids/InstId
--> () with [...(fctx/FnEffects Rm Rmod Rd Ri Rsm Rtc Rs Re Rc)].
-    entry = ctx.mod.getType ty
-    match kind.
-        .select => do
-            cond_ty = ctx.body.insts[a.toUSize ()].ty
-            is_v128 = nty/isNativeV128Vec ctx.mod ty
-            when (ctx.mod.getType cond_ty).kind is .vec_ty _, entry.kind is .vec_ty v.
-                when is_v128.
-                    cmask = fctx/getVecCmpMask ctx a
-                    when cmask.isValid ().
-                        fctx/setInstVal ctx iid (ctx.b.vbitselect cmask (fctx/instVal ctx b) (fctx/instVal ctx c))
-                        return
-                ab = fctx/instVal ctx a
-                bb = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx b) else fctx/instVal ctx b
-                cb = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx c) else fctx/instVal ctx c
-                db = if is_v128. fctx/allocNoEscapeSlotPtr ctx 16 16 else fctx/instVal ctx iid
-                is_bb = nty/isByteBackedVec ctx.mod ty
-                abi_sz = nty/abiByteSize ctx.mod ty
-                if is_bb.
-                    nci/emitFillConstToPtr @ctx.b db 0 abi_sz (nty/alignBytes ctx.mod ty)
-                else
-                    esz_fill = nty/byteSize ctx.mod v.elem
-                    used = (U64 v.len) * esz_fill
-                    when abi_sz > used.
-                        fctx/fillMemTailZero ctx db used abi_sz
-                esc = nty/storageClass ctx.mod v.elem
-                ebits = (ctx.mod.getType v.elem).layout.size_bits
-                tmp_e = if
-                    is_bb
-                    esc == .aggregate
-                .
-                    fctx/allocAlignedSlotPtr ctx (nty/abiByteSize ctx.mod v.elem) (nty/alignBytes ctx.mod v.elem) else sids/ValueId.invalid
-                esz = nty/byteSize ctx.mod v.elem
-                lane = local U32 0
-                while lane < v.len.
-                    byte_p = nci/ptrAddConst @ctx.b ab (U64 (lane / 8))
-                    b_val = ctx.b.load .i8 byte_p 0 1
-                    bit_sh = U64 (lane % 8)
-                    shifted = if bit_sh == 0. b_val else ctx.b.binary .lshr .i8 b_val (ctx.b.iconst .i8 bit_sh)
-                    cv_b = ctx.b.binary .and_op .i8 shifted (ctx.b.iconst .i8 1)
-                    tb = ctx.b.createBlock ()
-                    fb = ctx.b.createBlock ()
-                    mb = ctx.b.createBlock ()
-                    if is_bb.
-                        bo = ctx.b.iconst .i64 ((U64 lane) * ebits)
-                        _ = ctx.b.brIf cv_b tb ctx.empty_args fb ctx.empty_args
-                        ctx.b.switchTo tb
-                        vt = fctx/loadBitVecLane ctx bb bo v.elem tmp_e
-                        fctx/storeBitVecLane ctx db bo v.elem (if esc == .scalar. vt else tmp_e)
-                        _ = ctx.b.jmp mb ctx.empty_args
-                        ctx.b.switchTo fb
-                        vf = fctx/loadBitVecLane ctx cb bo v.elem tmp_e
-                        fctx/storeBitVecLane ctx db bo v.elem (if esc == .scalar. vf else tmp_e)
-                        _ = ctx.b.jmp mb ctx.empty_args
-                    else
-                        bp = nci/ptrAddConst @ctx.b bb ((U64 lane) * esz)
-                        ep = nci/ptrAddConst @ctx.b cb ((U64 lane) * esz)
-                        dp = nci/ptrAddConst @ctx.b db ((U64 lane) * esz)
-                        _ = ctx.b.brIf cv_b tb ctx.empty_args fb ctx.empty_args
-                        ctx.b.switchTo tb
-                        fctx/copyMem ctx bp dp esz
-                        _ = ctx.b.jmp mb ctx.empty_args
-                        ctx.b.switchTo fb
-                        fctx/copyMem ctx ep dp esz
-                        _ = ctx.b.jmp mb ctx.empty_args
-                    ctx.b.switchTo mb
-                    lane <- lane + 1
-                when is_v128.
-                    fctx/setInstVal ctx iid (ctx.b.load .v128 db 0 16)
-                return
-            cond_v = fctx/instVal ctx a
-            fctx/emitBoolRangeTrapInst ctx a cond_v
-            sc = nty/storageClass ctx.mod ty
-            if is_v128.
-                res = ctx.b.select .v128 cond_v (fctx/instVal ctx b) (fctx/instVal ctx c)
-                fctx/setInstVal ctx iid res
-            else if sc == .scalar.
-                sty = nty/scalarSsaType ctx.mod ty
-                res = ctx.b.select sty cond_v (fctx/instVal ctx b) (fctx/instVal ctx c)
-                fctx/setInstVal ctx iid res
-            else when sc == .aggregate.
-                sz = nty/abiByteSize ctx.mod ty
-                tb = ctx.b.createBlock ()
-                fb = ctx.b.createBlock ()
-                mb = ctx.b.createBlock ()
-                _ = ctx.b.brIf cond_v tb ctx.empty_args fb ctx.empty_args
-                ctx.b.switchTo tb
-                fctx/copyMem ctx (fctx/instVal ctx b) (fctx/instVal ctx iid) sz
-                _ = ctx.b.jmp mb ctx.empty_args
-                ctx.b.switchTo fb
-                fctx/copyMem ctx (fctx/instVal ctx c) (fctx/instVal ctx iid) sz
-                _ = ctx.b.jmp mb ctx.empty_args
-                ctx.b.switchTo mb
-        .mul_add => do
-            match entry.kind.
-                .vec_ty v => do
-                    is_v128 = nty/isNativeV128Vec ctx.mod ty
-                    ft = match (ctx.mod.getType v.elem).kind.
-                        .float_ty f => f
-                        _ => /ctrl/fail 'UnsupportedNativeOp "vec mul_add requires float elem"
-                    esz = nty/byteSize ctx.mod v.elem
-                    esc = nty/storageClass ctx.mod v.elem
-                    ab = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx a) else fctx/instVal ctx a
-                    bb = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx b) else fctx/instVal ctx b
-                    cb = if is_v128. fctx/v128ToTempPtr ctx (fctx/instVal ctx c) else fctx/instVal ctx c
-                    db = if is_v128. fctx/allocNoEscapeSlotPtr ctx 16 16 else fctx/instVal ctx iid
-                    used = (U64 v.len) * esz
-                    abi_sz = nty/abiByteSize ctx.mod ty
-                    when abi_sz > used.
-                        fctx/fillMemTailZero ctx db used abi_sz
-                    lane = local U32 0
-                    while lane < v.len.
-                        off = (U64 lane) * esz
-                        ap = nci/ptrAddConst @ctx.b ab off
-                        bp = nci/ptrAddConst @ctx.b bb off
-                        cp = nci/ptrAddConst @ctx.b cb off
-                        dp = nci/ptrAddConst @ctx.b db off
-                        if esc == .scalar.
-                            va = fctx/loadMirValue ctx v.elem ap sids/ValueId.invalid
-                            vb = fctx/loadMirValue ctx v.elem bp sids/ValueId.invalid
-                            vc = fctx/loadMirValue ctx v.elem cp sids/ValueId.invalid
-                            vr = emitFmaScalar ctx ft va vb vc sids/ValueId.invalid
-                            fctx/storeMirValue ctx vr v.elem dp
-                        else
-                            _ = emitFmaScalar ctx ft ap bp cp dp
-                        lane <- lane + 1
-                    when is_v128.
-                        fctx/setInstVal ctx iid (ctx.b.load .v128 db 0 16)
-                .float_ty ft => do
-                    dst_agg = if ft == .f128. fctx/instVal ctx iid else sids/ValueId.invalid
-                    res = emitFmaScalar ctx ft (fctx/instVal ctx a) (fctx/instVal ctx b) (fctx/instVal ctx c) dst_agg
-                    when ft != .f128. fctx/setInstVal ctx iid res
-                _ => /ctrl/fail 'UnsupportedNativeOp "mul_add requires float"
+mids = ~/mir/ids
+mty = ~/mir/types
+minst = ~/mir/inst
+nty = ~/native/types
+nci = ~/native/const_init
+fctx = ~/native/fn_ctx
+stgt = /granite/target
+sids = /granite/ir/ids
+sop = /granite/ir/op

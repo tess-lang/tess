@@ -1,20 +1,795 @@
 ;;; Algebraic effects, `/ctrl/Cont` continuations, `where` handlers, `catch`, and `orelse`
 
-ids = ~/core/ids
-sp = ~/core/span
-dg = ~/core/diag
-iop = ~/ir/op
-tm = ~/ir/term
-tir = ~/ir/intern
-sem = ~/sema/tc/sem
-tc = ~/sema/tc/tc
-lyt = ~/sema/tc/layout
-sidx = ../semantic_index
-ctx = ~/sema/elab/ctx
-fun_e = ~/sema/elab/fun
-ifaces = ~/sema/elab/interfaces
-expr_e = ~/sema/elab/expr
-mem_e = ~/sema/elab/mem
+public elabEffectHeaderAndDecls = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    hint_name: ids/NameId
+-> ids/TermId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c aid
+    t = ctx/astTree c
+
+    il = match nd.kind.
+        .iface_like x => x
+        _ => ctx/fail c nd.span "effect requires a body"
+
+    prev_ct = c.in_comptime
+    c.in_comptime <- true
+    defer (c.in_comptime <- prev_ct)
+
+    eff_name = if hint_name != tm/invalid_name. hint_name else c.db.intern "<effect>"
+
+    specs = local (/mem/ArrayList Re ctx/ParamSpec).empty
+    defer specs.deinit ()
+
+    ifaces/collectHeaderParamSpecs c il.header_args @specs
+
+    abi_name : opt ids/NameId = local null
+
+    when il.header_attrs is val attr_aid.
+        attrs_res = ctx/elabTypeAttrRow c attr_aid .effect_def null
+        attrs_norm = tc/whnf c.tc c.sem_env c.depth attrs_res.attrs
+
+        when lyt/getAttr p (ctx/internerPtr c) attrs_norm "abi" is val v.
+            vn = tc/whnf c.tc c.sem_env c.depth v
+            nm = p.asString vn orelse ctx/fail c (ctx/spanOf c attr_aid) "'/attr/abi' must evaluate to a concrete string literal"
+
+            when (c.db.nameSlice nm).len == 0.
+                ctx/fail c (ctx/spanOf c attr_aid) "'/attr/abi' namespace name must be non-empty"
+
+            abi_name <- nm
+
+    saved_bindings = c.bindings.len ()
+    defer c.bindings.truncate saved_bindings
+
+    bind_lvl = c.depth
+    c.depth <- c.depth + 1
+    defer (c.depth <- c.depth - 1)
+
+    params = local (/mem/ArrayList Re ids/TermId).empty
+    defer params.deinit ()
+
+    param_types = local (/mem/ArrayList Re ids/TermId).empty
+    defer param_types.deinit ()
+
+    ssl = specs.slice ()
+    i = local USize 0
+
+    while i < ssl.len.
+        spec = ssl[i]
+        cfg = iop/BoundConfig{ .stage = .compilation, .implicity = spec.config.implicity }
+
+        pty = match spec.ty_ast.
+            val ta => (ctx/checkExpr c ta (p.builtinTerm .ty)).term
+            null => p.builtinTerm .ty
+
+        params.append (p.makeIndexVar cfg 0 (/instr/castWrap U32 i))
+        param_types.append (tc/closeBinder c.tc pty bind_lvl)
+        rv = c.tc.freshRigid bind_lvl (/instr/castWrap U32 i) pty
+
+        when spec.has_name.
+            ctx/bindStaged c spec.name rv pty .compilation
+            ctx/indexLastBinding c .parameter spec.span spec.name_span p.term_empty_row
+
+        i <- i + 1
+
+    decls_list = local (/mem/ArrayList Re ids/AstId).empty
+    defer decls_list.deinit ()
+
+    match (ctx/nodeAt c il.body).kind.
+        .block r => do
+            cs = t.childSlice r
+            j = local USize 0
+            while j < cs.len.
+                decls_list.append cs[j]
+                j <- j + 1
+
+        _ => decls_list.append il.body
+
+    decls_tbl = local p.term_empty_table
+    resumptive_set = local p.term_empty_set
+    pending_ops = local (/mem/ArrayList Re PendingEffOp).empty
+    defer pending_ops.deinit ()
+
+    dsl = decls_list.slice ()
+    di = local USize 0
+
+    while di < dsl.len.
+        d_aid = dsl[di]
+        dnd = ctx/nodeAt c d_aid
+
+        dp = match dnd.kind.
+            .decl x => x
+            _ => ctx/fail c dnd.span "expected 'op : fun (...) -> Ret' in effect body"
+
+        unless (ctx/nodeAt c dp.lhs).kind is .name.
+            ctx/fail c dnd.span "expected 'op : fun (...) -> Ret' in effect body"
+
+        op_name = ctx/nameFromAst c dp.lhs
+        op_ty_res = ctx/checkExpr c dp.rhs (p.builtinTerm .ty)
+        op_ty_norm = tc/whnf c.tc c.sem_env c.depth op_ty_res.term
+        extracted = extractResumptiveOpSig c (ctx/spanOf c dp.rhs) op_ty_norm
+        validateEffectOpContext c (ctx/spanOf c dp.rhs) extracted.caller_pi
+
+        when abi_name != null.
+            validateAbiEffectOp c (ctx/spanOf c dp.rhs) extracted.caller_pi extracted.is_resumptive
+
+        closed_op_ty = tc/closeBinder c.tc extracted.caller_pi bind_lvl
+        decls_tbl <- p.tablePut decls_tbl (p.makeIdent op_name) closed_op_ty catch ctx/fail c dnd.span "duplicate operation in effect"
+
+        when extracted.is_resumptive.
+            resumptive_set <- p.setPut resumptive_set (p.makeIdent op_name)
+
+        when c.sidx != null.
+            pending_ops.append PendingEffOp{
+                .name = op_name
+                .span = dnd.span
+                .sel_span = ctx/spanOf c dp.lhs
+                .ty = op_ty_norm
+            }
+
+        di <- di + 1
+
+    iid = ctx/allocIfaceId c
+    eff_term = p.makeIfaceWithAbi iid eff_name abi_name .effect_kind .none (params.slice ()) (param_types.slice ()) p.term_empty_row decls_tbl p.term_empty_table p.term_empty_table resumptive_set p.term_undef
+
+    when c.sidx is val si.
+        pos = pending_ops.slice ()
+        poi = local USize 0
+
+        while poi < pos.len.
+            po = pos[poi]
+
+            did = si.addDef sidx/Def{
+                .name = po.name
+                .kind = .interface_member
+                .origin = ctx/originOf c po.span
+                .selection_origin = ctx/originOf c po.sel_span
+                .ty = po.ty
+            }
+
+            si.registerIfaceMember iid po.name did
+            poi <- poi + 1
+
+    eff_term
+
+public elabEffectWithScope = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    base_eff_tid: ids/TermId
+-> ids/TermId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c aid
+    t = ctx/astTree c
+
+    il = match nd.kind.
+        .iface_like x => x
+        _ => return base_eff_tid
+
+    wb = match il.trailing_with.
+        val w => w
+        null => return base_eff_tid
+
+    iidx = match p.getNode base_eff_tid.
+        .iface ix => ix
+        _ => return base_eff_tid
+
+    id = p.getIface iidx
+
+    prev_ct = c.in_comptime
+    c.in_comptime <- true
+    defer (c.in_comptime <- prev_ct)
+
+    stmts = local (/mem/ArrayList Re ids/AstId).empty
+    defer stmts.deinit ()
+
+    match (ctx/nodeAt c wb).kind.
+        .block r => do
+            cs = t.childSlice r
+            i = local USize 0
+            while i < cs.len.
+                stmts.append cs[i]
+                i <- i + 1
+
+        _ => stmts.append wb
+
+    with_saved = c.bindings.len ()
+    defer c.bindings.truncate with_saved
+
+    self_ty = if (p.getArgs id.params).len == 0. p.builtinTerm .effect_kind else p.builtinTerm .ty
+
+    ctx/bind c id.name base_eff_tid self_ty
+
+    scope = local p.term_empty_table
+    ssl = stmts.slice ()
+    si = local USize 0
+
+    while si < ssl.len.
+        raw_s = ssl[si]
+        raw_nd = ctx/nodeAt c raw_s
+        is_erased = local false
+        stmt_aid = local raw_s
+
+        when raw_nd.kind is .erase inner.
+            is_erased <- true
+            stmt_aid <- inner
+
+        snd = ctx/nodeAt c stmt_aid
+
+        dp = match snd.kind.
+            .def x => x
+            _ => ctx/fail c raw_nd.span "expected 'name = value' in effect 'with' scope"
+
+        mnm = local tm/invalid_name
+        sel_span = local raw_nd.span
+        ty_init : opt ids/AstId = null
+        ty_opt = local ty_init
+
+        match (ctx/nodeAt c dp.lhs).kind.
+            .name => do
+                mnm <- ctx/nameFromAst c dp.lhs
+                sel_span <- ctx/spanOf c dp.lhs
+
+            .decl d2 => do
+                unless (ctx/nodeAt c d2.lhs).kind is .name.
+                    ctx/fail c raw_nd.span "expected 'name = value' in effect 'with' scope"
+                mnm <- ctx/nameFromAst c d2.lhs
+                sel_span <- ctx/spanOf c d2.lhs
+                ty_opt <- d2.rhs
+
+            _ => ctx/fail c raw_nd.span "expected 'name = value' in effect 'with' scope"
+
+        prev_ct_w = c.in_comptime
+
+        when is_erased. c.in_comptime <- true
+
+        defer (c.in_comptime <- prev_ct_w)
+
+        val_res = match ty_opt.
+            val tt => do
+                tr = ctx/checkExpr c tt (p.builtinTerm .ty)
+                ctx/checkExpr c dp.rhs tr.term
+
+            null => ctx/inferExpr c dp.rhs
+
+        term = local c.tc.deepZonk val_res.term
+
+        when is_erased.
+            ctx/checkComptimeEffects c raw_nd.span val_res.effects
+
+            when ctx/termContainsRuntimeVar c term.
+                ctx/fail c raw_nd.span "cannot capture runtime variable in 'erase' definition"
+
+            is_fn = match (ctx/nodeAt c dp.rhs).kind.
+                .callable cp => cp.kind == .function
+                _ => false
+
+            unless is_fn.
+                term <- tc/whnf c.tc c.sem_env c.depth term
+
+                when term == p.term_err.
+                    ctx/fail c raw_nd.span "compile-time evaluation failed for 'erase' definition"
+
+        scope <- p.tablePut scope (p.makeIdent mnm) term catch ctx/fail c raw_nd.span "duplicate member in effect 'with' scope"
+
+        when c.sidx is val si.
+            base_kind = sidx/classifyValueKind p val_res.ty
+
+            mkind : sidx/DefKind = match base_kind.
+                .function => .interface_member
+                .type_def => .type_def
+                .module => .module
+                _ => .associate
+
+            did = si.addDef sidx/Def{
+                .name = mnm
+                .kind = mkind
+                .origin = ctx/originOf c raw_nd.span
+                .selection_origin = ctx/originOf c sel_span
+                .term = term
+                .ty = val_res.ty
+                .effects = val_res.effects
+            }
+
+            si.registerIfaceMember id.id mnm did
+
+        si <- si + 1
+
+    p.makeIfaceWithAbi id.id id.name id.abi_name id.kind id.structural (p.getArgs id.params) (p.getArgs id.param_types) id.context id.decls id.defaults scope id.resumptive id.structural_body
+
+public elabEffect = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    hint_name: ids/NameId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    base_e = elabEffectHeaderAndDecls c aid hint_name
+    full_e = elabEffectWithScope c aid base_e
+
+    res_ty = match p.getNode full_e.
+        .iface iidx => if (p.getArgs (p.getIface iidx).params).len == 0. p.builtinTerm .effect_kind else p.builtinTerm .ty
+        _ => p.builtinTerm .ty
+
+    ctx/ElabResult{
+        .term = full_e
+        .ty = res_ty
+        .effects = p.term_empty_row
+    }
+
+public elabEffectOpCallEx = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    span: sp/Span
+    eff_aid: ids/AstId
+    op_name_aid: ids/AstId
+    arg_aids_in: ptr $Ra slice ids/AstId
+-> opt ctx/ElabResult with [/mem/Read Ra, ...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    t = ctx/astTree c
+
+    unless (ctx/nodeAt c op_name_aid).kind is .name. return null
+
+    snap = c.tc.saveSlots ()
+
+    eff_res_opt : opt ctx/ElabResult = dg/suppressDiags Rd fun.
+        r_inner : opt ctx/ElabResult = (ctx/inferExpr c eff_aid) catch null
+        r_inner
+
+    eff_res = match eff_res_opt.
+        val r => r
+
+        null => do
+            c.tc.restoreSlots snap
+            return null
+
+    resolved = match resolveEffectValue c eff_res.term.
+        val r => r
+
+        null => do
+            c.tc.restoreSlots snap
+            return null
+
+    op_name = ctx/nameFromAst c op_name_aid
+
+    op_pi_tid = instantiateEffectOpPi c resolved op_name orelse
+        ctx/fail c (ctx/spanOf c op_name_aid) "effect has no such operation"
+
+    _ = getInstantiatedOpStyle c span resolved op_name op_pi_tid
+
+    when c.sidx is val si.
+        eff_id = (p.getIface resolved.iface_idx).id
+
+        when ctx/lookupOrImportIfaceMember c si eff_id op_name is val did.
+            si.addRef (ctx/originOf c (ctx/spanOf c op_name_aid)) did false
+
+    op_pi = match p.getNode op_pi_tid. .pi pd => pd; _ => unreachable
+
+    ins = p.getArgs op_pi.inputs
+    intys = p.getArgs op_pi.input_types
+    exp_cnt = local USize 0
+    pi0 = local USize 0
+
+    while pi0 < ins.len.
+        is_exp = match p.asVar ins[pi0].
+            val vd => not vd.has_config or vd.implicity == .explicit
+            null => true
+
+        when is_exp. exp_cnt <- exp_cnt + 1
+
+        pi0 <- pi0 + 1
+
+    arg_list = local (/mem/ArrayList Re ids/AstId).empty
+    defer arg_list.deinit ()
+
+    if arg_aids_in.len == 1.
+        a0nd = ctx/nodeAt c arg_aids_in[0]
+
+        match a0nd.kind.
+            .unit => when exp_cnt != 0. arg_list.append arg_aids_in[0]
+
+            .het_list r => do
+                hcs = t.childSlice r
+                if hcs.len == exp_cnt.
+                    hi = local USize 0
+
+                    while hi < hcs.len.
+                        arg_list.append hcs[hi]
+                        hi <- hi + 1
+                else
+                    arg_list.append arg_aids_in[0]
+
+            _ => arg_list.append arg_aids_in[0]
+    else
+        ai0 = local USize 0
+
+        while ai0 < arg_aids_in.len.
+            arg_list.append arg_aids_in[ai0]
+            ai0 <- ai0 + 1
+
+    arg_sl = arg_list.slice ()
+
+    when arg_sl.len != exp_cnt.
+        ctx/fail c span "effect operation argument count mismatch"
+
+    call_args = local (/mem/ArrayList Re ids/TermId).empty
+    defer call_args.deinit ()
+
+    eval_args = local (/mem/ArrayList Re ids/SemId).empty
+    defer eval_args.deinit ()
+
+    call_args.append resolved.eff_val
+    call_args.append (p.makeIdent op_name)
+
+    acc_eff = local eff_res.effects
+    arg_i = local USize 0
+    pi1 = local USize 0
+
+    while pi1 < ins.len.
+        vd_opt = p.asVar ins[pi1]
+
+        is_imp = match vd_opt. val vd => vd.has_config and vd.implicity == .implicit; null => false
+        is_ct_cfg = match vd_opt. val vd => vd.has_config and vd.stage == .compilation; null => false
+
+        penv = c.tc.sem_pool.pushFrame c.sem_env (eval_args.slice ())
+        pty = tc/quote c.tc penv c.depth (tc/eval c.tc penv c.depth intys[pi1])
+
+        if is_imp.
+            m = c.tc.freshMeta c.depth pty
+            call_args.append m
+            eval_args.append (c.tc.sem_pool.makeMeta m)
+        else
+            is_ct = is_ct_cfg or ctx/isComptimeOnlyType c pty
+            prev_ct = c.in_comptime
+
+            when is_ct. c.in_comptime <- true
+
+            defer (c.in_comptime <- prev_ct)
+
+            aaid = arg_sl[arg_i]
+            arg_i <- arg_i + 1
+            ares = ctx/checkExpr c aaid pty
+
+            when is_ct.
+                ctx/checkComptimeEffects c (ctx/spanOf c aaid) ares.effects
+
+                when ctx/termContainsRuntimeVar c (c.tc.deepZonk ares.term).
+                    ctx/fail c (ctx/spanOf c aaid) "cannot pass runtime value to compile-time ('erase') effect parameter"
+
+            acc_eff <- p.rowUnion acc_eff ares.effects
+            call_args.append ares.term
+            eval_args.append (tc/eval c.tc c.sem_env c.depth ares.term)
+
+        pi1 <- pi1 + 1
+
+    full_env = c.tc.sem_pool.pushFrame c.sem_env (eval_args.slice ())
+    raw_res_ty = tc/quote c.tc full_env c.depth (tc/eval c.tc full_env c.depth op_pi.result)
+    op_ctx_q = tc/quoteRow c.tc full_env c.depth op_pi.context
+    op_ctx_final = tc/finalizeMetas c.tc op_ctx_q c.depth
+    ca_mut = call_args.slice ()
+    fi = local USize 2
+
+    while fi < ca_mut.len.
+        ca_mut[fi] <- tc/finalizeMetas c.tc ca_mut[fi] c.depth
+        fi <- fi + 1
+
+    res_ty = tc/finalizeMetas c.tc raw_res_ty c.depth
+
+    acc_eff <- p.rowUnion acc_eff op_ctx_final
+    acc_eff <- p.rowPutElem acc_eff resolved.eff_val
+    term = p.makeOpApp .perform_effect (call_args.slice ())
+
+    ctx/ElabResult{
+        .term = term
+        .ty = res_ty
+        .effects = acc_eff
+    }
+
+;;; Hook entry for `app` nodes from `expr.tess`
+public elabEffectOpCallHook = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+-> opt ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    nd = ctx/nodeAt c aid
+    t = ctx/astTree c
+
+    match nd.kind.
+        .app r => do
+            ops = t.childSlice r
+            when ops.len < 2. return null
+            when (ctx/nodeAt c ops[0]).kind is .member_select ms.
+                return elabEffectOpCallEx c nd.span ms.lhs ms.rhs ops[1 ..< ops.len]
+            null
+
+        _ => null
+
+public elabEffectOpMemberSelectHook = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    sel_aid: ids/AstId
+    base_aid: ids/AstId
+    op_name: ids/NameId
+-> opt ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    span = ctx/spanOf c sel_aid
+    snap = c.tc.saveSlots ()
+
+    base_opt : opt ctx/ElabResult = dg/suppressDiags Rd fun.
+        r_inner : opt ctx/ElabResult = (ctx/inferExpr c base_aid) catch null
+        r_inner
+
+    base_res = match base_opt.
+        val r => r
+
+        null => do
+            c.tc.restoreSlots snap
+            return null
+
+    resolved = match resolveEffectValue c base_res.term.
+        val r => r
+
+        null => do
+            c.tc.restoreSlots snap
+            return null
+
+    id = p.getIface resolved.iface_idx
+
+    when p.getNode id.decls is .table td, td.keys.len == 0. return null
+
+    op_pi_tid = match instantiateEffectOpPi c resolved op_name.
+        val pt => pt
+
+        null => do
+            when p.tableGet id.scope (p.makeIdent op_name) != null. return null
+            ctx/fail c span "effect has no such operation"
+
+    _ = getInstantiatedOpStyle c span resolved op_name op_pi_tid
+
+    when c.sidx is val si.
+        op_span = match (ctx/nodeAt c sel_aid).kind.
+            .member_select ms => ctx/spanOf c ms.rhs
+            _ => span
+
+        when ctx/lookupOrImportIfaceMember c si id.id op_name is val did.
+            si.addRef (ctx/originOf c op_span) did false
+
+    op_pi = match p.getNode op_pi_tid. .pi pd => pd; _ => unreachable
+
+    ins = p.getArgs op_pi.inputs
+    intys = p.getArgs op_pi.input_types
+
+    pb = local fun_e/makePiBuilder c
+    defer fun_e/deinitPiBuilder @pb
+
+    call_args = local (/mem/ArrayList Re ids/TermId).empty
+    defer call_args.deinit ()
+
+    call_args.append resolved.eff_val
+    call_args.append (p.makeIdent op_name)
+
+    i = local USize 0
+
+    while i < ins.len.
+        cfg = match p.asVar ins[i].
+            val vd => if vd.has_config. iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity } else iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
+            null => iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
+
+        bv = fun_e/piAddInput c @pb cfg tm/invalid_name false intys[i]
+        call_args.append bv
+        i <- i + 1
+
+    pb.result <- op_pi.result
+    pb.context <- p.rowPutElem op_pi.context resolved.eff_val
+    fin = fun_e/piFinalize c @pb
+    body_app = p.makeOpApp .perform_effect (call_args.slice ())
+    eta_fn = p.makeFunc fin.ty body_app fin.debug_names
+
+    ctx/ElabResult{
+        .term = eta_fn
+        .ty = fin.ty
+        .effects = base_res.effects
+    }
+
+public checkAffineContHook = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    body: ids/TermId
+    target: ids/TermId
+-> Bool with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    checkAffineResume c body target != .violation
+
+public elabWhere = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    expected: opt ids/TermId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    t = ctx/astTree c
+    nd = ctx/nodeAt c aid
+
+    wp = match nd.kind.
+        .where_expr x => x
+        _ => ctx/fail c nd.span "'where' requires a body and at least one handler"
+
+    arms = t.childSlice wp.arms
+
+    when arms.len == 0.
+        ctx/fail c nd.span "'where' requires a body and at least one handler"
+
+    all_native = local true
+    ni = local USize 0
+
+    while ni < arms.len.
+        unless isNativeWhereArm c arms[ni].
+            all_native <- false
+
+            break
+
+        ni <- ni + 1
+
+    when all_native.
+        return elabWhereNativeWithBody c nd.span wp.body arms expected fun c2. ctx/inferValue c2 wp.body
+
+    elabWhereSlice c nd.span wp.body arms 0 expected
+
+public elabOrelse = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    expected: opt ids/TermId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c aid
+
+    pp = match nd.kind.
+        .orelse_expr x => x
+        _ => ctx/fail c nd.span "'orelse' requires an optional expression and a fallback expression"
+
+    push_exp : opt ids/TermId = match expected.
+        val exp => if ctx/isConcreteExpectedVal c exp. exp else null
+        null => null
+
+    lhs_raw = if push_exp is val exp and ctx/treeNeedsExpected c pp.lhs.
+        ctx/checkExpr c pp.lhs (bapp1 c .optional exp)
+    else
+        ctx/inferValue c pp.lhs
+
+    lhs_res = ctx/readPlaceResult c (ctx/spanOf c pp.lhs) lhs_raw
+
+    lhs_ty = tc/whnf c.tc c.sem_env c.depth (c.tc.deepZonk lhs_res.ty)
+    inner_ty = local ids/TermId.invalid
+    got_inner = local false
+
+    when p.asBuiltinApp lhs_ty is val ba.
+        if ba.builtin == .optional and ba.args.len == 1.
+            when push_exp is val exp.
+                st = tc/constrain c.tc c.sem_env c.depth ba.args[0] exp
+
+                when st != .ok. ctx/failUnify c (ctx/spanOf c pp.lhs) st exp ba.args[0]
+
+            inner_ty <- ba.args[0]
+            got_inner <- true
+        else when ba.builtin == .enumerant and ba.args.len == 1.
+            when p.asIdent ba.args[0] is val en.
+                when /str/eql (c.db.nameSlice en) "null".
+                    inner_ty <- p.builtinTerm .never
+                    got_inner <- true
+
+    unless got_inner.
+        if c.tc.ownMetaVar lhs_ty != null.
+            im = c.tc.freshMeta c.depth (p.builtinTerm .ty)
+            om = bapp1 c .optional im
+            st = tc/unify c.tc c.sem_env c.depth lhs_ty om
+
+            when st != .ok. ctx/failUnify c (ctx/spanOf c pp.lhs) st om lhs_ty
+
+            when push_exp is val exp.
+                st2 = tc/constrain c.tc c.sem_env c.depth im exp
+
+                when st2 != .ok. ctx/failUnify c (ctx/spanOf c pp.lhs) st2 exp im
+
+            inner_ty <- im
+        else
+            ctx/failWithTerm c (ctx/spanOf c pp.lhs) "'orelse' expects an optional expression, got " lhs_ty ""
+
+    rhs_raw = if push_exp is val exp.
+        ctx/checkExpr c pp.rhs exp
+    else if ctx/treeNeedsExpected c pp.rhs and ctx/isConcreteExpectedVal c inner_ty.
+        ctx/checkExpr c pp.rhs inner_ty
+    else
+        ctx/inferValue c pp.rhs
+
+    rhs_res = ctx/readPlaceResult c (ctx/spanOf c pp.rhs) rhs_raw
+
+    rhs_ty = tc/whnf c.tc c.sem_env c.depth rhs_res.ty
+
+    result_ty = if push_exp is val exp.
+        exp
+    else if rhs_ty == p.builtinTerm .never.
+        inner_ty
+    else do
+        pr = tc/peerResolve c.tc c.sem_env c.depth inner_ty rhs_res.ty
+        when pr.status != .ok. ctx/failUnify c (ctx/spanOf c pp.rhs) pr.status inner_ty rhs_res.ty
+        pr.term
+
+    when expected is val exp.
+        when push_exp == null.
+            st = tc/constrain c.tc c.sem_env c.depth result_ty exp
+
+            when st != .ok. ctx/failUnify c nd.span st exp result_ty
+
+    acc_eff = p.rowUnion lhs_res.effects rhs_res.effects
+    term = oapp3 c .orelse_op lhs_res.term rhs_res.term result_ty
+
+    ctx/ElabResult{
+        .term = term
+        .ty = result_ty
+        .effects = acc_eff
+    }
+
+public elabCatch = fun
+    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
+    aid: ids/AstId
+    expected: opt ids/TermId
+-> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
+    p = ctx/poolPtr c
+    nd = ctx/nodeAt c aid
+
+    pp = match nd.kind.
+        .catch_expr x => x
+        _ => ctx/fail c nd.span "'catch' requires a body expression and a fallback expression"
+
+    push_exp : opt ids/TermId = match expected.
+        val exp => if ctx/isConcreteExpectedVal c exp. exp else null
+        null => null
+
+    body_raw = match push_exp.
+        val exp => ctx/checkExpr c pp.lhs exp
+        null => ctx/inferValue c pp.lhs
+
+    body_res = ctx/readPlaceResult c (ctx/spanOf c pp.lhs) body_raw
+
+    fb_raw = if push_exp is val exp.
+        ctx/checkExpr c pp.rhs exp
+    else if ctx/treeNeedsExpected c pp.rhs and ctx/isConcreteExpectedVal c body_res.ty.
+        ctx/checkExpr c pp.rhs body_res.ty
+    else
+        ctx/inferValue c pp.rhs
+
+    fb_res = ctx/readPlaceResult c (ctx/spanOf c pp.rhs) fb_raw
+
+    result_ty = match push_exp.
+        val exp => exp
+
+        null => do
+            pr = tc/peerResolve c.tc c.sem_env c.depth body_res.ty fb_res.ty
+            when pr.status != .ok. ctx/failUnify c (ctx/spanOf c pp.rhs) pr.status body_res.ty fb_res.ty
+            pr.term
+
+    when expected is val exp.
+        when push_exp == null.
+            st = tc/constrain c.tc c.sem_env c.depth result_ty exp
+
+            when st != .ok. ctx/failUnify c nd.span st exp result_ty
+
+    handled = local p.term_empty_set
+
+    when p.getNode body_res.effects is .row rd.
+        es = p.setSlice rd.elements
+        i = local USize 0
+
+        while i < es.len.
+            when isUnwindEffect c (tc/whnf c.tc c.sem_env c.depth es[i]).
+                handled <- p.setPut handled es[i]
+
+            i <- i + 1
+
+    unhandled = p.rowDiffElems body_res.effects handled
+    escaping = p.rowUnion unhandled fb_res.effects
+
+    catch_key = p.makeIdent (c.db.intern "Unwind")
+    handlers = p.tablePut p.term_empty_table catch_key fb_res.term catch unreachable
+    blk = p.makeBlockWithSpan body_res.term escaping handlers result_ty (ctx/spanOf c pp.lhs)
+
+    ctx/ElabResult{
+        .term = blk
+        .ty = result_ty
+        .effects = escaping
+    }
 
 private bapp1 = fun c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx), b: iop/Builtin, a0: ids/TermId -> ids/TermId
     with [
@@ -81,60 +856,77 @@ private termMentionsCont = fun
     val_t: ids/TermId
 -> Bool with [/mem/Read Rdb, /mem/Read Rd].
     unless val_t.isValid (). return false
+
     match p.getNode val_t.
         .builtin b => b == .cont
+
         .app ap => do
             when termMentionsCont p ap.callee. return true
             args = p.getArgs ap.args
             i = local USize 0
             while i < args.len.
                 when termMentionsCont p args[i]. return true
+
                 i <- i + 1
             false
+
         .pi pd => do
             itys = p.getArgs pd.input_types
             i = local USize 0
             while i < itys.len.
                 when termMentionsCont p itys[i]. return true
+
                 i <- i + 1
             termMentionsCont p pd.context or termMentionsCont p pd.result
+
         .row rd => do
             es = p.setSlice rd.elements
             i = local USize 0
             while i < es.len.
                 when termMentionsCont p es[i]. return true
+
                 i <- i + 1
             ts = p.setSlice rd.tails
             j = local USize 0
             while j < ts.len.
                 when termMentionsCont p ts[j]. return true
+
                 j <- j + 1
             false
+
         .array ar => do
             es = p.getArgs ar
             i = local USize 0
             while i < es.len.
                 when termMentionsCont p es[i]. return true
+
                 i <- i + 1
             false
+
         .table td => do
             vs = p.getArgs td.vals
             i = local USize 0
             while i < vs.len.
                 when termMentionsCont p vs[i]. return true
+
                 i <- i + 1
             false
+
         .sequence sd => do
             es = p.getArgs sd.exprs
             i = local USize 0
             while i < es.len.
                 when termMentionsCont p es[i]. return true
+
                 i <- i + 1
             termMentionsCont p sd.result
+
         .branch bd =>
             termMentionsCont p bd.cond or termMentionsCont p bd.then_br or termMentionsCont p bd.else_br
+
         .block bd =>
             termMentionsCont p bd.body or termMentionsCont p bd.context or termMentionsCont p bd.handlers or termMentionsCont p bd.result_ty
+
         .func fd => termMentionsCont p fd.ty or termMentionsCont p fd.body
         _ => false
 
@@ -144,36 +936,45 @@ private extractResumptiveOpSig = fun
     op_ty_norm: ids/TermId
 -> ResumptiveOpSig with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
+
     op_pi = match p.getNode op_ty_norm.
         .pi pd => pd
         _ => ctx/fail c span "effect operation must have a function type"
+
     unless termMentionsCont p op_ty_norm.
         return ResumptiveOpSig{ .is_resumptive = false, .caller_pi = op_ty_norm }
 
     ins = p.getArgs op_pi.inputs
     intys = p.getArgs op_pi.input_types
     n = ins.len
+
     when n < 2.
         ctx/fail c span "resumptive effect operation must have signature 'fun [args...], k: /ctrl/Cont Reply $R -> R'"
 
     ;; Last parameter must be an explicit runtime parameter of type `/ctrl/Cont Reply R`
     last_idx = n - 1
+
     when p.asVar ins[last_idx] is val lvd.
         when lvd.has_config and (lvd.stage != .runtime or lvd.implicity != .explicit).
             ctx/fail c span "resumptive effect operation continuation parameter must be explicit and runtime"
 
     rigs = local (/mem/ArrayList Re ids/SemId).empty
     defer rigs.deinit ()
+
     ri = local USize 0
+
     while ri < n.
         rigs.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 ri))
         ri <- ri + 1
+
     renv = c.tc.sem_pool.pushFrame c.sem_env (rigs.slice ())
 
     k_ty_open = tc/whnf c.tc renv (c.depth + 1) intys[last_idx]
+
     k_ba = match p.asBuiltinApp k_ty_open.
         val ba => if ba.builtin == .cont and ba.args.len == 2. ba
             else ctx/fail c span "resumptive effect operation must end with a '/ctrl/Cont Reply $R' parameter and return 'R'"
+
         null => ctx/fail c span "resumptive effect operation must end with a '/ctrl/Cont Reply $R' parameter and return 'R'"
 
     reply_open = tc/whnf c.tc renv (c.depth + 1) k_ba.args[0]
@@ -183,57 +984,75 @@ private extractResumptiveOpSig = fun
     r_vd = match p.asVar r_open.
         val vd => vd
         null => ctx/fail c span "resumptive effect operation '/ctrl/Cont' result must be a fresh type parameter '$R'"
+
     when r_vd.scope != .level or r_vd.level != c.depth or USize r_vd.slot >= last_idx.
         ctx/fail c span "resumptive effect operation '/ctrl/Cont' result must be a fresh type parameter '$R'"
+
     r_slot = USize r_vd.slot
 
     when res_open != r_open.
         ctx/fail c span "resumptive effect operation must return the continuation's result type parameter '$R'"
 
     r_in_vd = p.asVar ins[r_slot] orelse ctx/fail c span "malformed result type parameter in resumptive effect operation"
+
     unless r_in_vd.has_config and r_in_vd.stage == .compilation.
         ctx/fail c span "resumptive effect operation result type parameter '$R' must be a compile-time 'Type' parameter"
+
     r_in_ty = tc/whnf c.tc renv (c.depth + 1) intys[r_slot]
+
     when r_in_ty != p.builtinTerm .ty.
         ctx/fail c span "resumptive effect operation result type parameter '$R' must have kind 'Type'"
 
     when reply_open == p.builtinTerm .never.
         ctx/fail c span "resumptive effect operation reply type cannot be 'Never'"
+
     when termMentionsCont p reply_open.
         ctx/fail c span "resumptive effect operation reply type cannot contain '/ctrl/Cont'"
+
     when p.hasVariable reply_open r_open.
         ctx/fail c span "resumptive effect operation result type parameter '$R' cannot appear in reply type"
 
     k_rigid = p.makeLevelVar c.depth (/instr/castWrap U32 last_idx)
+
     when p.hasVariable reply_open k_rigid.
         ctx/fail c span "resumptive effect operation reply type cannot reference continuation parameter"
 
     ctx_open = tc/quoteRow c.tc renv (c.depth + 1) op_pi.context
+
     when termMentionsCont p ctx_open.
         ctx/fail c span "resumptive effect operation effect row cannot contain '/ctrl/Cont'"
+
     when p.hasVariable ctx_open r_open or p.hasVariable ctx_open k_rigid.
         ctx/fail c span "resumptive effect operation effect row cannot reference '$R' or continuation parameter"
 
     ;; Verify no kept parameter mentions `$R` or `/ctrl/Cont`
     ci = local USize 0
+
     while ci < last_idx.
         when ci != r_slot.
             pty_open = tc/whnf c.tc renv (c.depth + 1) intys[ci]
+
             when termMentionsCont p pty_open.
                 ctx/fail c span "resumptive effect operation may only use '/ctrl/Cont' as its trailing parameter"
+
             when p.hasVariable pty_open r_open.
                 ctx/fail c span "resumptive effect operation result type parameter '$R' cannot appear in other parameter types"
+
         ci <- ci + 1
 
     ;; Build normalized caller-side Pi `fun KeptArgs... -> Reply` by shifting kept parameter slots via NbE
     shift_frame = local (/mem/ArrayList Re ids/SemId).empty
     defer shift_frame.deinit ()
+
     new_ins = local (/mem/ArrayList Re ids/TermId).empty
     defer new_ins.deinit ()
+
     kept_indices = local (/mem/ArrayList Re USize).empty
     defer kept_indices.deinit ()
+
     next_slot = local U32 0
     si = local USize 0
+
     while si < n.
         if si == r_slot or si == last_idx.
             shift_frame.append (c.tc.sem_pool.makeRigid c.depth 99999)
@@ -241,26 +1060,32 @@ private extractResumptiveOpSig = fun
             cfg = match p.asVar ins[si].
                 val vd => if vd.has_config. iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity } else iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
                 null => iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
+
             new_ins.append (p.makeIndexVar cfg 0 next_slot)
             shift_frame.append (c.tc.sem_pool.makeRigid c.depth next_slot)
             kept_indices.append si
             next_slot <- next_slot + 1
+
         si <- si + 1
 
     senv = c.tc.sem_pool.pushFrame c.sem_env (shift_frame.slice ())
     new_intys = local (/mem/ArrayList Re ids/TermId).empty
     defer new_intys.deinit ()
+
     ks = kept_indices.slice ()
     ki = local USize 0
+
     while ki < ks.len.
         q_ty = tc/quote c.tc senv (c.depth + 1) (tc/eval c.tc senv (c.depth + 1) intys[ks[ki]])
         new_intys.append (tc/closeBinder c.tc q_ty c.depth)
         ki <- ki + 1
 
     k_ty_sh = tc/whnf c.tc senv (c.depth + 1) intys[last_idx]
+
     reply_sh = match p.asBuiltinApp k_ty_sh.
         val ba => ba.args[0]
         null => unreachable
+
     closed_reply = tc/closeBinder c.tc reply_sh c.depth
     ctx_sh = tc/quoteRow c.tc senv (c.depth + 1) op_pi.context
     closed_ctx = tc/closeBinder c.tc ctx_sh c.depth
@@ -282,16 +1107,19 @@ private substSlotMapInTerm = fun
     /ctrl/Err
 ].
     when not val_t.isValid () or (p.getFlags val_t).index == 0. return val_t
+
     match p.getNode val_t.
         .variable vd => do
             when vd.scope == .index and vd.level == target_depth and USize vd.slot < slot_repls.len.
                 rep = slot_repls[USize vd.slot]
+
                 if rep.isValid ().
                     return rep
                 else
                     cfg = if vd.has_config. iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity } else iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
                     return p.makeIndexVar cfg target_depth slot_new_idx[USize vd.slot]
             val_t
+
         .app ap => do
             nc = substSlotMapInTerm p ap.callee target_depth slot_repls slot_new_idx
             args = p.getArgs ap.args
@@ -301,10 +1129,13 @@ private substSlotMapInTerm = fun
             i = local USize 0
             while i < args.len.
                 na = substSlotMapInTerm p args[i] target_depth slot_repls slot_new_idx
+
                 when na != args[i]. changed <- true
+
                 nargs.append na
                 i <- i + 1
             if not changed. val_t else p.makeApp nc (nargs.slice ())
+
         .sequence sd => do
             ts = p.getArgs sd.types
             es = p.getArgs sd.exprs
@@ -317,13 +1148,16 @@ private substSlotMapInTerm = fun
             while i < ts.len.
                 nt = substSlotMapInTerm p ts[i] (target_depth + 1) slot_repls slot_new_idx
                 ne = substSlotMapInTerm p es[i] (target_depth + 1) slot_repls slot_new_idx
+
                 when nt != ts[i] or ne != es[i]. changed <- true
+
                 nts.append nt
                 nes.append ne
                 i <- i + 1
             nres = substSlotMapInTerm p sd.result (target_depth + 1) slot_repls slot_new_idx
             when nres != sd.result. changed <- true
             if not changed. val_t else p.makeSeqWithSpans (nts.slice ()) (nes.slice ()) nres sd.debug_names (p.getSpans sd.expr_spans)
+
         .branch bd => do
             nc = substSlotMapInTerm p bd.cond target_depth slot_repls slot_new_idx
             nt = substSlotMapInTerm p bd.then_br target_depth slot_repls slot_new_idx
@@ -336,6 +1170,7 @@ private substSlotMapInTerm = fun
                 nr == bd.result_ty
             .
                 val_t else p.makeBranchWithSpans nc nt ne nr (p.getSpans bd.spans)
+
         .block bd => do
             nb = substSlotMapInTerm p bd.body target_depth slot_repls slot_new_idx
             nc = substSlotMapInTerm p bd.context target_depth slot_repls slot_new_idx
@@ -348,6 +1183,7 @@ private substSlotMapInTerm = fun
                 nr == bd.result_ty
             .
                 val_t else p.makeBlockWithSpan nb nc nh nr bd.body_span
+
         .func fd => do
             nt = substSlotMapInTerm p fd.ty target_depth slot_repls slot_new_idx
             nb = substSlotMapInTerm p fd.body (target_depth + 1) slot_repls slot_new_idx
@@ -358,6 +1194,7 @@ private substSlotMapInTerm = fun
                 nd == fd.defaults
             .
                 val_t else p.makeFuncFull nt nb fd.debug_names nd fd.origin fd.body_span
+
         .pi pd => do
             itys = p.getArgs pd.input_types
             nitys = local (/mem/ArrayList Rd ids/TermId).empty
@@ -366,13 +1203,16 @@ private substSlotMapInTerm = fun
             i = local USize 0
             while i < itys.len.
                 nt = substSlotMapInTerm p itys[i] (target_depth + 1) slot_repls slot_new_idx
+
                 when nt != itys[i]. changed <- true
+
                 nitys.append nt
                 i <- i + 1
             nc = substSlotMapInTerm p pd.context (target_depth + 1) slot_repls slot_new_idx
             nr = substSlotMapInTerm p pd.result (target_depth + 1) slot_repls slot_new_idx
             when nc != pd.context or nr != pd.result. changed <- true
             if not changed. val_t else p.makePi (p.getArgs pd.inputs) (nitys.slice ()) nc nr
+
         .array ar => do
             es = p.getArgs ar
             nes = local (/mem/ArrayList Rd ids/TermId).empty
@@ -381,10 +1221,13 @@ private substSlotMapInTerm = fun
             i = local USize 0
             while i < es.len.
                 ne = substSlotMapInTerm p es[i] target_depth slot_repls slot_new_idx
+
                 when ne != es[i]. changed <- true
+
                 nes.append ne
                 i <- i + 1
             if not changed. val_t else p.makeArray (nes.slice ())
+
         .table td => do
             ks = p.getArgs td.keys
             vs = p.getArgs td.vals
@@ -397,11 +1240,14 @@ private substSlotMapInTerm = fun
             while i < ks.len.
                 nk = substSlotMapInTerm p ks[i] target_depth slot_repls slot_new_idx
                 nv = substSlotMapInTerm p vs[i] target_depth slot_repls slot_new_idx
+
                 when nk != ks[i] or nv != vs[i]. changed <- true
+
                 nks.append nk
                 nvs.append nv
                 i <- i + 1
             if not changed. val_t else p.makeTable (nks.slice ()) (nvs.slice ())
+
         .row rd => do
             es = p.setSlice rd.elements
             ts = p.setSlice rd.tails
@@ -410,16 +1256,21 @@ private substSlotMapInTerm = fun
             i = local USize 0
             while i < es.len.
                 ne = substSlotMapInTerm p es[i] target_depth slot_repls slot_new_idx
+
                 when ne != es[i]. changed <- true
+
                 out <- p.rowPutElem out ne
                 i <- i + 1
             j = local USize 0
             while j < ts.len.
                 nt = substSlotMapInTerm p ts[j] target_depth slot_repls slot_new_idx
+
                 when nt != ts[j]. changed <- true
+
                 out <- p.rowPutTail out nt
                 j <- j + 1
             if not changed. val_t else out
+
         _ => val_t
 
 private checkAbiFfiSafeCoreType = fun
@@ -432,62 +1283,83 @@ private checkAbiFfiSafeCoreType = fun
     rec_depth: U32
 -> () with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     when rec_depth >= 64. return
+
     p = ctx/poolPtr c
     ty = tc/whnf c.tc env depth (c.tc.deepZonk ty_in)
+
     match p.getNode ty.
         .builtin b => match b.
             .unit | .bool_ty | .enumerant => ()
+
             .opaque_ty => unless inside_ptr.
                 ctx/fail c span "boundary effect '/attr/abi' cannot pass or return unsized 'Opaque' directly (use 'ptr R Opaque')"
+
             .place => ctx/fail c span "boundary effect '/attr/abi' cannot pass or return 'Place' across the FFI boundary"
             .cont => ctx/fail c span "boundary effect '/attr/abi' cannot pass or return '/ctrl/Cont' across the FFI boundary"
+
             .interface_kind | .effect_kind | .instance_kind =>
                 ctx/fail c span "boundary effect '/attr/abi' cannot pass or return 'Interface', 'Effect', or 'Instance' across the FFI boundary"
+
             .never => ctx/fail c span "boundary effect '/attr/abi' only supports tail-resumptive operations (cannot return 'Never')"
             _ => ctx/failWithTerm c span "boundary effect '/attr/abi' parameter or return type is not FFI-safe: " ty ""
+
         .pi _ => ctx/fail c span "boundary effect '/attr/abi' cannot pass or return runtime closures or function values across the FFI boundary"
         .iface _ => ctx/fail c span "boundary effect '/attr/abi' cannot pass or return an 'Interface' or 'Effect' across the FFI boundary"
         .inst _ => ctx/fail c span "boundary effect '/attr/abi' cannot pass or return an 'Instance' across the FFI boundary"
+
         .newtype_val idx => do
             nt_body = tc/unfoldNewtypeBody c.tc env depth ty idx
             checkAbiFfiSafeCoreType c span env depth nt_body inside_ptr (rec_depth + 1)
+
         .app ap => do
             if p.asBuiltinApp ty is val ba.
                 match ba.builtin.
                     .bit_int | .bit_float | .range_int | .range_float | .enum_ty => ()
                     .place => ctx/fail c span "boundary effect '/attr/abi' cannot pass or return 'Place' across the FFI boundary"
                     .cont => ctx/fail c span "boundary effect '/attr/abi' cannot pass or return '/ctrl/Cont' across the FFI boundary"
+
                     .optional => when ba.args.len >= 1.
                         checkAbiFfiSafeCoreType c span env depth ba.args[0] false (rec_depth + 1)
+
                     .array => when ba.args.len >= 3.
                         checkAbiFfiSafeCoreType c span env depth ba.args[2] false (rec_depth + 1)
+
                     .vec => when ba.args.len >= 3.
                         checkAbiFfiSafeCoreType c span env depth ba.args[2] false (rec_depth + 1)
+
                     .ptr => when ba.args.len >= 3.
                         checkAbiFfiSafeCoreType c span env depth ba.args[2] true (rec_depth + 1)
+
                     .slice => do
                         unless inside_ptr.
                             ctx/fail c span "boundary effect '/attr/abi' cannot pass or return unsized 'slice' directly (use 'ptr R slice T')"
                         when ba.args.len >= 2.
                             checkAbiFfiSafeCoreType c span env depth ba.args[1] false (rec_depth + 1)
+
                     .buffer => do
                         unless inside_ptr.
                             ctx/fail c span "boundary effect '/attr/abi' cannot pass or return unsized 'buffer' directly (use 'ptr R buffer T')"
                         when ba.args.len >= 2.
                             checkAbiFfiSafeCoreType c span env depth ba.args[1] false (rec_depth + 1)
+
                     .struct_ty | .union_ty => when ba.args.len >= 2.
                         ftbl = tc/whnf c.tc env depth ba.args[1]
+
                         when p.getNode ftbl is .table td.
                             fvs = p.getArgs td.vals
                             fi = local USize 0
+
                             while fi < fvs.len.
                                 checkAbiFfiSafeCoreType c span env depth fvs[fi] false (rec_depth + 1)
                                 fi <- fi + 1
+
                     _ => ctx/failWithTerm c span "boundary effect '/attr/abi' parameter or return type is not FFI-safe: " ty ""
             else
                 cal = tc/whnf c.tc env depth ap.callee
+
                 when p.getNode cal is .iface _.
                     ctx/failWithTerm c span "boundary effect '/attr/abi' cannot pass or return an 'Interface' or 'Effect' across the FFI boundary: " ty ""
+
         .variable _ => ()
         _ => ()
 
@@ -498,78 +1370,101 @@ private termMentionsOpBinder = fun
     op_lvl: U32
 -> Bool with [/mem/Read Rdb, /mem/Read Rd].
     unless t.isValid (). return false
+
     fl = p.getFlags t
+
     when fl.index == 0 and fl.level == 0. return false
+
     when
         fl.level == 0
         fl.index band tm/overflow_mask == 0
         binder_depth >= 63 or fl.index bshr U64 binder_depth == 0
     .
         return false
+
     match p.getNode t.
         .variable vd => (vd.scope == .index and vd.level == binder_depth) or (vd.scope == .level and vd.level == op_lvl)
+
         .app ap => do
             when termMentionsOpBinder p ap.callee binder_depth op_lvl. return true
             args = p.getArgs ap.args
             i = local USize 0
             while i < args.len.
                 when termMentionsOpBinder p args[i] binder_depth op_lvl. return true
+
                 i <- i + 1
             false
+
         .pi pd => do
             itys = p.getArgs pd.input_types
             i = local USize 0
             while i < itys.len.
                 when termMentionsOpBinder p itys[i] (if i == 0. binder_depth else binder_depth + 1) op_lvl. return true
+
                 i <- i + 1
             termMentionsOpBinder p pd.context (binder_depth + 1) op_lvl or termMentionsOpBinder p pd.result (binder_depth + 1) op_lvl
+
         .func fd => termMentionsOpBinder p fd.ty binder_depth op_lvl or termMentionsOpBinder p fd.body (binder_depth + 1) op_lvl
+
         .row rd => do
             es = p.setSlice rd.elements
             i = local USize 0
             while i < es.len.
                 when termMentionsOpBinder p es[i] binder_depth op_lvl. return true
+
                 i <- i + 1
             ts = p.setSlice rd.tails
             j = local USize 0
             while j < ts.len.
                 when termMentionsOpBinder p ts[j] binder_depth op_lvl. return true
+
                 j <- j + 1
             false
+
         .set sr => do
             es = p.getArgs sr
             i = local USize 0
             while i < es.len.
                 when termMentionsOpBinder p es[i] binder_depth op_lvl. return true
+
                 i <- i + 1
             false
+
         .array ar => do
             es = p.getArgs ar
             i = local USize 0
             while i < es.len.
                 when termMentionsOpBinder p es[i] binder_depth op_lvl. return true
+
                 i <- i + 1
             false
+
         .table td => do
             vs = p.getArgs td.vals
             i = local USize 0
             while i < vs.len.
                 when termMentionsOpBinder p vs[i] binder_depth op_lvl. return true
+
                 i <- i + 1
             false
+
         .sequence sd => do
             es = p.getArgs sd.exprs
             i = local USize 0
             while i < es.len.
                 when termMentionsOpBinder p es[i] (binder_depth + 1) op_lvl. return true
+
                 i <- i + 1
             termMentionsOpBinder p sd.result (binder_depth + 1) op_lvl
+
         .branch bd => termMentionsOpBinder p bd.cond binder_depth op_lvl
             or termMentionsOpBinder p bd.then_br binder_depth op_lvl
             or termMentionsOpBinder p bd.else_br binder_depth op_lvl
+
         .block bd => termMentionsOpBinder p bd.body binder_depth op_lvl
             or termMentionsOpBinder p bd.handlers binder_depth op_lvl
             or termMentionsOpBinder p bd.result_ty binder_depth op_lvl
+
         _ => false
 
 private isCapabilityOrStaticEffect = fun
@@ -581,21 +1476,29 @@ private isCapabilityOrStaticEffect = fun
     p = ctx/poolPtr c
     prl = ctx/preludePtr c
     el = tc/whnf c.tc env depth (c.tc.deepZonk eff_el)
+
     when p.getNode el is .bool_val _. return true
+
     when p.asOpApp el is val oa.
         when oa.op == .constrain_eq or oa.op == .constrain_sub_row or oa.op == .map_row.
             return true
+
     when p.asBuiltinApp el is val ba.
         when ba.builtin == .attr. return true
+
     cal = match p.getNode el.
         .app ap => tc/whnf c.tc env depth ap.callee
         _ => el
+
     when cal == prl.read_iface or cal == prl.write_iface or cal == prl.end_region_iface or cal == prl.interop_iface or cal == prl.transmute_iface or cal == prl.return_iface.
         return true
+
     when p.getNode cal is .iface idx.
         id = p.getIface idx
+
         when id.kind == .constraint. return true
         when id.decls == p.term_empty_table. return true
+
     false
 
 ;;; Rejects runtime (evidence-passing or unwinding) effects in an effect operation's `with` row
@@ -608,36 +1511,51 @@ private validateEffectOpContext = fun
     op_pi_tid: ids/TermId
 -> () with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
+
     op_pi = match p.getNode op_pi_tid.
         .pi pd => pd
         _ => return
+
     when op_pi.context == p.term_empty_row. return
+
     ins = p.getArgs op_pi.inputs
+
     when ins.len == 0. return
+
     rigs = local (/mem/ArrayList Re ids/SemId).empty
     defer rigs.deinit ()
+
     i = local USize 0
+
     while i < ins.len.
         rigs.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 i))
         i <- i + 1
+
     full_env = c.tc.sem_pool.pushFrame c.sem_env (rigs.slice ())
     res_depth = c.depth + 1
     quoted_row = tc/quoteRow c.tc full_env res_depth op_pi.context
+
     rd = match p.getNode quoted_row.
         .row r => r
         _ => return
+
     ts = p.setSlice rd.tails
     ti = local USize 0
+
     while ti < ts.len.
         when termMentionsOpBinder p ts[ti] 0 c.depth.
             ctx/fail c span "effect operation 'with' clause cannot reference an op-level row parameter; move the row parameter to the effect header"
+
         ti <- ti + 1
+
     es = p.setSlice rd.elements
     ei = local USize 0
+
     while ei < es.len.
         when termMentionsOpBinder p es[ei] 0 c.depth.
             unless isCapabilityOrStaticEffect c full_env res_depth es[ei].
                 ctx/failWithTerm c span "effect operation cannot reference an op-level parameter in runtime effect " es[ei] "; move the parameter to the effect header (e.g. 'effect E R = ...') or pass caller-owned storage"
+
         ei <- ei + 1
 
 private validateAbiEffectOp = fun
@@ -647,284 +1565,46 @@ private validateAbiEffectOp = fun
     is_resumptive: Bool
 -> () with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
+
     when is_resumptive.
         ctx/fail c span "boundary effect '/attr/abi' only supports tail-resumptive operations (cannot use '/ctrl/Cont')"
+
     op_pi = match p.getNode op_pi_tid.
         .pi pd => pd
         _ => return
+
     ins = p.getArgs op_pi.inputs
     itys = p.getArgs op_pi.input_types
     rigs = local (/mem/ArrayList Re ids/SemId).empty
     defer rigs.deinit ()
+
     i = local USize 0
+
     while i < ins.len.
         penv = c.tc.sem_pool.pushFrame c.sem_env (rigs.slice ())
+
         pdepth = if i == 0. c.depth else c.depth + 1
+
         pty = tc/whnf c.tc penv pdepth itys[i]
+
         is_ct = match p.asVar ins[i].
             val vd => vd.has_config and vd.stage == .compilation
             null => false
+
         if is_ct.
             when pty != p.builtinTerm .region.
                 ctx/fail c span "boundary effect '/attr/abi' operation compile-time parameters must have kind 'Region'"
         else
             checkAbiFfiSafeCoreType c span penv pdepth pty false 0
+
         rigs.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 i))
         i <- i + 1
+
     full_env = c.tc.sem_pool.pushFrame c.sem_env (rigs.slice ())
+
     res_depth = if ins.len == 0. c.depth else c.depth + 1
+
     checkAbiFfiSafeCoreType c span full_env res_depth op_pi.result false 0
-
-public elabEffectHeaderAndDecls = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    aid: ids/AstId
-    hint_name: ids/NameId
--> ids/TermId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    p = ctx/poolPtr c
-    nd = ctx/nodeAt c aid
-    t = ctx/astTree c
-    il = match nd.kind.
-        .iface_like x => x
-        _ => ctx/fail c nd.span "effect requires a body"
-
-    prev_ct = c.in_comptime
-    c.in_comptime <- true
-    defer (c.in_comptime <- prev_ct)
-
-    eff_name = if hint_name != tm/invalid_name. hint_name else c.db.intern "<effect>"
-    specs = local (/mem/ArrayList Re ctx/ParamSpec).empty
-    defer specs.deinit ()
-    ifaces/collectHeaderParamSpecs c il.header_args @specs
-
-    abi_name : opt ids/NameId = local null
-    when il.header_attrs is val attr_aid.
-        attrs_res = ctx/elabTypeAttrRow c attr_aid .effect_def null
-        attrs_norm = tc/whnf c.tc c.sem_env c.depth attrs_res.attrs
-        when lyt/getAttr p (ctx/internerPtr c) attrs_norm "abi" is val v.
-            vn = tc/whnf c.tc c.sem_env c.depth v
-            nm = p.asString vn orelse ctx/fail c (ctx/spanOf c attr_aid) "'/attr/abi' must evaluate to a concrete string literal"
-            when (c.db.nameSlice nm).len == 0.
-                ctx/fail c (ctx/spanOf c attr_aid) "'/attr/abi' namespace name must be non-empty"
-            abi_name <- nm
-
-    saved_bindings = c.bindings.len ()
-    defer c.bindings.truncate saved_bindings
-
-    bind_lvl = c.depth
-    c.depth <- c.depth + 1
-    defer (c.depth <- c.depth - 1)
-
-    params = local (/mem/ArrayList Re ids/TermId).empty
-    defer params.deinit ()
-    param_types = local (/mem/ArrayList Re ids/TermId).empty
-    defer param_types.deinit ()
-
-    ssl = specs.slice ()
-    i = local USize 0
-    while i < ssl.len.
-        spec = ssl[i]
-        cfg = iop/BoundConfig{ .stage = .compilation, .implicity = spec.config.implicity }
-        pty = match spec.ty_ast.
-            val ta => (ctx/checkExpr c ta (p.builtinTerm .ty)).term
-            null => p.builtinTerm .ty
-        params.append (p.makeIndexVar cfg 0 (/instr/castWrap U32 i))
-        param_types.append (tc/closeBinder c.tc pty bind_lvl)
-        rv = c.tc.freshRigid bind_lvl (/instr/castWrap U32 i) pty
-        when spec.has_name.
-            ctx/bindStaged c spec.name rv pty .compilation
-            ctx/indexLastBinding c .parameter spec.span spec.name_span p.term_empty_row
-        i <- i + 1
-
-    decls_list = local (/mem/ArrayList Re ids/AstId).empty
-    defer decls_list.deinit ()
-    match (ctx/nodeAt c il.body).kind.
-        .block r => do
-            cs = t.childSlice r
-            j = local USize 0
-            while j < cs.len.
-                decls_list.append cs[j]
-                j <- j + 1
-        _ => decls_list.append il.body
-
-    decls_tbl = local p.term_empty_table
-    resumptive_set = local p.term_empty_set
-    pending_ops = local (/mem/ArrayList Re PendingEffOp).empty
-    defer pending_ops.deinit ()
-    dsl = decls_list.slice ()
-    di = local USize 0
-    while di < dsl.len.
-        d_aid = dsl[di]
-        dnd = ctx/nodeAt c d_aid
-        dp = match dnd.kind.
-            .decl x => x
-            _ => ctx/fail c dnd.span "expected 'op : fun (...) -> Ret' in effect body"
-        unless (ctx/nodeAt c dp.lhs).kind is .name.
-            ctx/fail c dnd.span "expected 'op : fun (...) -> Ret' in effect body"
-        op_name = ctx/nameFromAst c dp.lhs
-        op_ty_res = ctx/checkExpr c dp.rhs (p.builtinTerm .ty)
-        op_ty_norm = tc/whnf c.tc c.sem_env c.depth op_ty_res.term
-        extracted = extractResumptiveOpSig c (ctx/spanOf c dp.rhs) op_ty_norm
-        validateEffectOpContext c (ctx/spanOf c dp.rhs) extracted.caller_pi
-        when abi_name != null.
-            validateAbiEffectOp c (ctx/spanOf c dp.rhs) extracted.caller_pi extracted.is_resumptive
-        closed_op_ty = tc/closeBinder c.tc extracted.caller_pi bind_lvl
-        decls_tbl <- p.tablePut decls_tbl (p.makeIdent op_name) closed_op_ty catch ctx/fail c dnd.span "duplicate operation in effect"
-        when extracted.is_resumptive.
-            resumptive_set <- p.setPut resumptive_set (p.makeIdent op_name)
-        when c.sidx != null.
-            pending_ops.append PendingEffOp{
-                .name = op_name
-                .span = dnd.span
-                .sel_span = ctx/spanOf c dp.lhs
-                .ty = op_ty_norm
-            }
-        di <- di + 1
-
-    iid = ctx/allocIfaceId c
-    eff_term = p.makeIfaceWithAbi iid eff_name abi_name .effect_kind .none (params.slice ()) (param_types.slice ()) p.term_empty_row decls_tbl p.term_empty_table p.term_empty_table resumptive_set p.term_undef
-    when c.sidx is val si.
-        pos = pending_ops.slice ()
-        poi = local USize 0
-        while poi < pos.len.
-            po = pos[poi]
-            did = si.addDef sidx/Def{
-                .name = po.name
-                .kind = .interface_member
-                .origin = ctx/originOf c po.span
-                .selection_origin = ctx/originOf c po.sel_span
-                .ty = po.ty
-            }
-            si.registerIfaceMember iid po.name did
-            poi <- poi + 1
-    eff_term
-
-public elabEffectWithScope = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    aid: ids/AstId
-    base_eff_tid: ids/TermId
--> ids/TermId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    p = ctx/poolPtr c
-    nd = ctx/nodeAt c aid
-    t = ctx/astTree c
-    il = match nd.kind.
-        .iface_like x => x
-        _ => return base_eff_tid
-    wb = match il.trailing_with.
-        val w => w
-        null => return base_eff_tid
-    iidx = match p.getNode base_eff_tid.
-        .iface ix => ix
-        _ => return base_eff_tid
-    id = p.getIface iidx
-
-    prev_ct = c.in_comptime
-    c.in_comptime <- true
-    defer (c.in_comptime <- prev_ct)
-
-    stmts = local (/mem/ArrayList Re ids/AstId).empty
-    defer stmts.deinit ()
-    match (ctx/nodeAt c wb).kind.
-        .block r => do
-            cs = t.childSlice r
-            i = local USize 0
-            while i < cs.len.
-                stmts.append cs[i]
-                i <- i + 1
-        _ => stmts.append wb
-
-    with_saved = c.bindings.len ()
-    defer c.bindings.truncate with_saved
-    self_ty = if (p.getArgs id.params).len == 0. p.builtinTerm .effect_kind else p.builtinTerm .ty
-    ctx/bind c id.name base_eff_tid self_ty
-
-    scope = local p.term_empty_table
-    ssl = stmts.slice ()
-    si = local USize 0
-    while si < ssl.len.
-        raw_s = ssl[si]
-        raw_nd = ctx/nodeAt c raw_s
-        is_erased = local false
-        stmt_aid = local raw_s
-        when raw_nd.kind is .erase inner.
-            is_erased <- true
-            stmt_aid <- inner
-        snd = ctx/nodeAt c stmt_aid
-        dp = match snd.kind.
-            .def x => x
-            _ => ctx/fail c raw_nd.span "expected 'name = value' in effect 'with' scope"
-        mnm = local tm/invalid_name
-        sel_span = local raw_nd.span
-        ty_init : opt ids/AstId = null
-        ty_opt = local ty_init
-        match (ctx/nodeAt c dp.lhs).kind.
-            .name => do
-                mnm <- ctx/nameFromAst c dp.lhs
-                sel_span <- ctx/spanOf c dp.lhs
-            .decl d2 => do
-                unless (ctx/nodeAt c d2.lhs).kind is .name.
-                    ctx/fail c raw_nd.span "expected 'name = value' in effect 'with' scope"
-                mnm <- ctx/nameFromAst c d2.lhs
-                sel_span <- ctx/spanOf c d2.lhs
-                ty_opt <- d2.rhs
-            _ => ctx/fail c raw_nd.span "expected 'name = value' in effect 'with' scope"
-        prev_ct_w = c.in_comptime
-        when is_erased. c.in_comptime <- true
-        defer (c.in_comptime <- prev_ct_w)
-        val_res = match ty_opt.
-            val tt => do
-                tr = ctx/checkExpr c tt (p.builtinTerm .ty)
-                ctx/checkExpr c dp.rhs tr.term
-            null => ctx/inferExpr c dp.rhs
-        term = local c.tc.deepZonk val_res.term
-        when is_erased.
-            ctx/checkComptimeEffects c raw_nd.span val_res.effects
-            when ctx/termContainsRuntimeVar c term.
-                ctx/fail c raw_nd.span "cannot capture runtime variable in 'erase' definition"
-            is_fn = match (ctx/nodeAt c dp.rhs).kind.
-                .callable cp => cp.kind == .function
-                _ => false
-            unless is_fn.
-                term <- tc/whnf c.tc c.sem_env c.depth term
-                when term == p.term_err.
-                    ctx/fail c raw_nd.span "compile-time evaluation failed for 'erase' definition"
-        scope <- p.tablePut scope (p.makeIdent mnm) term catch ctx/fail c raw_nd.span "duplicate member in effect 'with' scope"
-        when c.sidx is val si.
-            base_kind = sidx/classifyValueKind p val_res.ty
-            mkind : sidx/DefKind = match base_kind.
-                .function => .interface_member
-                .type_def => .type_def
-                .module => .module
-                _ => .associate
-            did = si.addDef sidx/Def{
-                .name = mnm
-                .kind = mkind
-                .origin = ctx/originOf c raw_nd.span
-                .selection_origin = ctx/originOf c sel_span
-                .term = term
-                .ty = val_res.ty
-                .effects = val_res.effects
-            }
-            si.registerIfaceMember id.id mnm did
-        si <- si + 1
-
-    p.makeIfaceWithAbi id.id id.name id.abi_name id.kind id.structural (p.getArgs id.params) (p.getArgs id.param_types) id.context id.decls id.defaults scope id.resumptive id.structural_body
-
-public elabEffect = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    aid: ids/AstId
-    hint_name: ids/NameId
--> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    p = ctx/poolPtr c
-    base_e = elabEffectHeaderAndDecls c aid hint_name
-    full_e = elabEffectWithScope c aid base_e
-    res_ty = match p.getNode full_e.
-        .iface iidx => if (p.getArgs (p.getIface iidx).params).len == 0. p.builtinTerm .effect_kind else p.builtinTerm .ty
-        _ => p.builtinTerm .ty
-    ctx/ElabResult{
-        .term = full_e
-        .ty = res_ty
-        .effects = p.term_empty_row
-    }
 
 private OpStyle = enum [/attr/backing U8] {
     .tail_resumptive = 0
@@ -945,30 +1625,40 @@ private resolveEffectValue = fun
 -> opt ResolvedEffect with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
     v = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth (c.tc.deepZonk val_in))
+
     match p.getNode v.
         .iface iidx => do
             id = p.getIface iidx
             when id.kind == .effect_kind and (p.getArgs id.params).len == 0.
                 return ResolvedEffect{ .eff_val = v, .iface_idx = iidx, .has_args = false }
+
         .app ap => do
             cal = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth ap.callee)
             when p.getNode cal is .iface iidx.
                 id = p.getIface iidx
                 rargs = p.getArgs ap.args
+
                 when id.kind == .effect_kind and rargs.len == (p.getArgs id.params).len.
                     nargs = local (/mem/ArrayList Re ids/TermId).empty
                     defer nargs.deinit ()
+
                     changed = local ap.callee != cal
                     i = local USize 0
+
                     while i < rargs.len.
                         na = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth (c.tc.deepZonk rargs[i]))
                         nargs.append na
+
                         when na != rargs[i]. changed <- true
+
                         i <- i + 1
+
                     canon = if not changed. v else p.makeApp cal (nargs.slice ())
                     cap = match p.getNode canon. .app x => x; _ => return null
                     return ResolvedEffect{ .eff_val = canon, .iface_idx = iidx, .args_range = cap.args, .has_args = true }
+
         _ => ()
+
     null
 
 private instantiateEffectOpPi = fun
@@ -979,18 +1669,25 @@ private instantiateEffectOpPi = fun
     p = ctx/poolPtr c
     id = p.getIface eff.iface_idx
     raw_ty = p.tableGet id.decls (p.makeIdent op_name) orelse return null
+
     when not eff.has_args or eff.args_range.len == 0.
         norm = tc/whnf c.tc c.sem_env c.depth raw_ty
+
         return match p.getNode norm. .pi _ => norm; _ => null
+
     args = p.getArgs eff.args_range
     eargs = local (/mem/ArrayList Re ids/SemId).empty
     defer eargs.deinit ()
+
     i = local USize 0
+
     while i < args.len.
         eargs.append (tc/eval c.tc c.sem_env c.depth args[i])
         i <- i + 1
+
     ienv = c.tc.sem_pool.pushFrame c.sem_env (eargs.slice ())
     q = tc/quote c.tc ienv c.depth (tc/eval c.tc ienv c.depth raw_ty)
+
     match p.getNode q. .pi _ => q; _ => null
 
 private getInstantiatedOpStyle = fun
@@ -1002,8 +1699,11 @@ private getInstantiatedOpStyle = fun
 -> OpStyle with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
     id = p.getIface eff.iface_idx
+
     op_pi = match p.getNode op_pi_tid. .pi pd => pd; _ => ctx/fail c span "effect operation is not a function"
+
     ins = p.getArgs op_pi.inputs
+
     norm_res = if ins.len > 0. do
         rigs = local (/mem/ArrayList Re ids/SemId).empty
         defer rigs.deinit ()
@@ -1017,229 +1717,18 @@ private getInstantiatedOpStyle = fun
         tc/whnf c.tc c.sem_env c.depth op_pi.result
 
     op_id_term = p.makeIdent op_name
+
     when p.tableGet id.decls op_id_term == null.
         ctx/fail c span "effect has no such operation"
+
     is_res = p.setContains id.resumptive op_id_term
+
     when is_res and norm_res == p.builtinTerm .never.
         ctx/fail c span "resumptive effect operation cannot instantiate reply type to 'Never'"
+
     if is_res. .resumptive
     else if norm_res == p.builtinTerm .never. .abort
     else .tail_resumptive
-
-public elabEffectOpCallEx = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    span: sp/Span
-    eff_aid: ids/AstId
-    op_name_aid: ids/AstId
-    arg_aids_in: ptr $Ra slice ids/AstId
--> opt ctx/ElabResult with [/mem/Read Ra, ...(ctx/ElabEffects Rd Rdb Re Rx)].
-    p = ctx/poolPtr c
-    t = ctx/astTree c
-    unless (ctx/nodeAt c op_name_aid).kind is .name. return null
-
-    snap = c.tc.saveSlots ()
-    eff_res_opt : opt ctx/ElabResult = dg/suppressDiags Rd fun.
-        r_inner : opt ctx/ElabResult = (ctx/inferExpr c eff_aid) catch null
-        r_inner
-    eff_res = match eff_res_opt.
-        val r => r
-        null => do
-            c.tc.restoreSlots snap
-            return null
-
-    resolved = match resolveEffectValue c eff_res.term.
-        val r => r
-        null => do
-            c.tc.restoreSlots snap
-            return null
-
-    op_name = ctx/nameFromAst c op_name_aid
-    op_pi_tid = instantiateEffectOpPi c resolved op_name orelse
-        ctx/fail c (ctx/spanOf c op_name_aid) "effect has no such operation"
-    _ = getInstantiatedOpStyle c span resolved op_name op_pi_tid
-
-    when c.sidx is val si.
-        eff_id = (p.getIface resolved.iface_idx).id
-        when ctx/lookupOrImportIfaceMember c si eff_id op_name is val did.
-            si.addRef (ctx/originOf c (ctx/spanOf c op_name_aid)) did false
-
-    op_pi = match p.getNode op_pi_tid. .pi pd => pd; _ => unreachable
-    ins = p.getArgs op_pi.inputs
-    intys = p.getArgs op_pi.input_types
-    exp_cnt = local USize 0
-    pi0 = local USize 0
-    while pi0 < ins.len.
-        is_exp = match p.asVar ins[pi0].
-            val vd => not vd.has_config or vd.implicity == .explicit
-            null => true
-        when is_exp. exp_cnt <- exp_cnt + 1
-        pi0 <- pi0 + 1
-
-    arg_list = local (/mem/ArrayList Re ids/AstId).empty
-    defer arg_list.deinit ()
-    if arg_aids_in.len == 1.
-        a0nd = ctx/nodeAt c arg_aids_in[0]
-        match a0nd.kind.
-            .unit => when exp_cnt != 0. arg_list.append arg_aids_in[0]
-            .het_list r => do
-                hcs = t.childSlice r
-                if hcs.len == exp_cnt.
-                    hi = local USize 0
-                    while hi < hcs.len.
-                        arg_list.append hcs[hi]
-                        hi <- hi + 1
-                else
-                    arg_list.append arg_aids_in[0]
-            _ => arg_list.append arg_aids_in[0]
-    else
-        ai0 = local USize 0
-        while ai0 < arg_aids_in.len.
-            arg_list.append arg_aids_in[ai0]
-            ai0 <- ai0 + 1
-
-    arg_sl = arg_list.slice ()
-    when arg_sl.len != exp_cnt.
-        ctx/fail c span "effect operation argument count mismatch"
-
-    call_args = local (/mem/ArrayList Re ids/TermId).empty
-    defer call_args.deinit ()
-    eval_args = local (/mem/ArrayList Re ids/SemId).empty
-    defer eval_args.deinit ()
-    call_args.append resolved.eff_val
-    call_args.append (p.makeIdent op_name)
-
-    acc_eff = local eff_res.effects
-    arg_i = local USize 0
-    pi1 = local USize 0
-    while pi1 < ins.len.
-        vd_opt = p.asVar ins[pi1]
-        is_imp = match vd_opt. val vd => vd.has_config and vd.implicity == .implicit; null => false
-        is_ct_cfg = match vd_opt. val vd => vd.has_config and vd.stage == .compilation; null => false
-        penv = c.tc.sem_pool.pushFrame c.sem_env (eval_args.slice ())
-        pty = tc/quote c.tc penv c.depth (tc/eval c.tc penv c.depth intys[pi1])
-        if is_imp.
-            m = c.tc.freshMeta c.depth pty
-            call_args.append m
-            eval_args.append (c.tc.sem_pool.makeMeta m)
-        else
-            is_ct = is_ct_cfg or ctx/isComptimeOnlyType c pty
-            prev_ct = c.in_comptime
-            when is_ct. c.in_comptime <- true
-            defer (c.in_comptime <- prev_ct)
-            aaid = arg_sl[arg_i]
-            arg_i <- arg_i + 1
-            ares = ctx/checkExpr c aaid pty
-            when is_ct.
-                ctx/checkComptimeEffects c (ctx/spanOf c aaid) ares.effects
-                when ctx/termContainsRuntimeVar c (c.tc.deepZonk ares.term).
-                    ctx/fail c (ctx/spanOf c aaid) "cannot pass runtime value to compile-time ('erase') effect parameter"
-            acc_eff <- p.rowUnion acc_eff ares.effects
-            call_args.append ares.term
-            eval_args.append (tc/eval c.tc c.sem_env c.depth ares.term)
-        pi1 <- pi1 + 1
-
-    full_env = c.tc.sem_pool.pushFrame c.sem_env (eval_args.slice ())
-    raw_res_ty = tc/quote c.tc full_env c.depth (tc/eval c.tc full_env c.depth op_pi.result)
-    op_ctx_q = tc/quoteRow c.tc full_env c.depth op_pi.context
-    op_ctx_final = tc/finalizeMetas c.tc op_ctx_q c.depth
-    ca_mut = call_args.slice ()
-    fi = local USize 2
-    while fi < ca_mut.len.
-        ca_mut[fi] <- tc/finalizeMetas c.tc ca_mut[fi] c.depth
-        fi <- fi + 1
-    res_ty = tc/finalizeMetas c.tc raw_res_ty c.depth
-
-    acc_eff <- p.rowUnion acc_eff op_ctx_final
-    acc_eff <- p.rowPutElem acc_eff resolved.eff_val
-    term = p.makeOpApp .perform_effect (call_args.slice ())
-    ctx/ElabResult{
-        .term = term
-        .ty = res_ty
-        .effects = acc_eff
-    }
-
-;;; Hook entry for `app` nodes from `expr.tess`
-public elabEffectOpCallHook = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    aid: ids/AstId
--> opt ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    nd = ctx/nodeAt c aid
-    t = ctx/astTree c
-    match nd.kind.
-        .app r => do
-            ops = t.childSlice r
-            when ops.len < 2. return null
-            when (ctx/nodeAt c ops[0]).kind is .member_select ms.
-                return elabEffectOpCallEx c nd.span ms.lhs ms.rhs ops[1 ..< ops.len]
-            null
-        _ => null
-
-public elabEffectOpMemberSelectHook = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    sel_aid: ids/AstId
-    base_aid: ids/AstId
-    op_name: ids/NameId
--> opt ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    p = ctx/poolPtr c
-    span = ctx/spanOf c sel_aid
-    snap = c.tc.saveSlots ()
-    base_opt : opt ctx/ElabResult = dg/suppressDiags Rd fun.
-        r_inner : opt ctx/ElabResult = (ctx/inferExpr c base_aid) catch null
-        r_inner
-    base_res = match base_opt.
-        val r => r
-        null => do
-            c.tc.restoreSlots snap
-            return null
-    resolved = match resolveEffectValue c base_res.term.
-        val r => r
-        null => do
-            c.tc.restoreSlots snap
-            return null
-    id = p.getIface resolved.iface_idx
-    when p.getNode id.decls is .table td. when td.keys.len == 0. return null
-    op_pi_tid = match instantiateEffectOpPi c resolved op_name.
-        val pt => pt
-        null => do
-            when p.tableGet id.scope (p.makeIdent op_name) != null. return null
-            ctx/fail c span "effect has no such operation"
-    _ = getInstantiatedOpStyle c span resolved op_name op_pi_tid
-    when c.sidx is val si.
-        op_span = match (ctx/nodeAt c sel_aid).kind.
-            .member_select ms => ctx/spanOf c ms.rhs
-            _ => span
-        when ctx/lookupOrImportIfaceMember c si id.id op_name is val did.
-            si.addRef (ctx/originOf c op_span) did false
-
-    op_pi = match p.getNode op_pi_tid. .pi pd => pd; _ => unreachable
-    ins = p.getArgs op_pi.inputs
-    intys = p.getArgs op_pi.input_types
-
-    pb = local fun_e/makePiBuilder c
-    defer fun_e/deinitPiBuilder @pb
-    call_args = local (/mem/ArrayList Re ids/TermId).empty
-    defer call_args.deinit ()
-    call_args.append resolved.eff_val
-    call_args.append (p.makeIdent op_name)
-
-    i = local USize 0
-    while i < ins.len.
-        cfg = match p.asVar ins[i].
-            val vd => if vd.has_config. iop/BoundConfig{ .stage = vd.stage, .implicity = vd.implicity } else iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
-            null => iop/BoundConfig{ .stage = .runtime, .implicity = .explicit }
-        bv = fun_e/piAddInput c @pb cfg tm/invalid_name false intys[i]
-        call_args.append bv
-        i <- i + 1
-    pb.result <- op_pi.result
-    pb.context <- p.rowPutElem op_pi.context resolved.eff_val
-    fin = fun_e/piFinalize c @pb
-    body_app = p.makeOpApp .perform_effect (call_args.slice ())
-    eta_fn = p.makeFunc fin.ty body_app fin.debug_names
-    ctx/ElabResult{
-        .term = eta_fn
-        .ty = fin.ty
-        .effects = base_res.effects
-    }
 
 private AffineUse = enum [/attr/backing U8] {
     .zero = 0
@@ -1251,11 +1740,13 @@ private combineSeq = fun a: AffineUse, b: AffineUse -> AffineUse.
     when a == .violation or b == .violation. return .violation
     when a == .one and b == .one. return .violation
     when a == .one or b == .one. return .one
+
     .zero
 
 private combineBranch = fun a: AffineUse, b: AffineUse -> AffineUse.
     when a == .violation or b == .violation. return .violation
     when a == .one or b == .one. return .one
+
     .zero
 
 private isBlockKeySymbol = fun
@@ -1264,15 +1755,18 @@ private isBlockKeySymbol = fun
     name: str 'Constant
 -> Bool with [/mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
     p = ctx/poolPtr c
+
     when p.asBuiltinApp key is val kb.
         when kb.builtin == .symbol and kb.args.len == 1.
             when p.asIdent kb.args[0] is val nm.
                 return /str/eql (c.db.nameSlice nm) name
+
     when p.getNode key is .app ap.
         when p.asBuiltinApp ap.callee is val cb.
             when cb.builtin == .symbol and cb.args.len == 1.
                 when p.asIdent cb.args[0] is val nm.
                     return /str/eql (c.db.nameSlice nm) name
+
     false
 
 private isReturnBlockKey = fun
@@ -1280,11 +1774,14 @@ private isReturnBlockKey = fun
     key: ids/TermId
 -> Bool with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
+
     when p.getNode key is .app ap.
         when p.getNode ap.callee is .iface iidx.
             ret_tid = (ctx/preludePtr c).return_iface
+
             when p.getNode ret_tid is .iface ridx.
                 return (p.getIface iidx).id == (p.getIface ridx).id
+
     false
 
 private classifyUserEffectKeyStyle = fun
@@ -1293,14 +1790,19 @@ private classifyUserEffectKeyStyle = fun
 -> opt OpStyle with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
     oa = p.asOpApp key orelse return null
+
     when oa.op != .perform_effect or oa.args.len != 2. return null
+
     op_nm = p.asIdent oa.args[1] orelse return null
     resolved = resolveEffectValue c oa.args[0] orelse return null
     op_pi_tid = instantiateEffectOpPi c resolved op_nm orelse return null
     id = p.getIface resolved.iface_idx
+
     when p.setContains id.resumptive (p.makeIdent op_nm). return .resumptive
+
     when p.getNode op_pi_tid is .pi pd.
         when pd.result == p.builtinTerm .never. return .abort
+
     .tail_resumptive
 
 private termHasIndexSlot = fun
@@ -1310,69 +1812,89 @@ private termHasIndexSlot = fun
     slot: U32
 -> Bool with [/mem/Read Rdb, /mem/Read Rd].
     when (p.getFlags val_t).index == 0. return false
+
     match p.getNode val_t.
         .variable vd => vd.scope == .index and vd.level == depth and vd.slot == slot
+
         .app ap => do
             when termHasIndexSlot p ap.callee depth slot. return true
             args = p.getArgs ap.args
             i = local USize 0
             while i < args.len.
                 when termHasIndexSlot p args[i] depth slot. return true
+
                 i <- i + 1
             false
+
         .sequence sd => do
             es = p.getArgs sd.exprs
             i = local USize 0
             while i < es.len.
                 when termHasIndexSlot p es[i] (depth + 1) slot. return true
+
                 i <- i + 1
             termHasIndexSlot p sd.result (depth + 1) slot
+
         .branch bd =>
             termHasIndexSlot p bd.cond depth slot or termHasIndexSlot p bd.then_br depth slot or termHasIndexSlot p bd.else_br depth slot
+
         .block bd => do
             when termHasIndexSlot p bd.body depth slot. return true
             when p.getNode bd.handlers is .table td.
                 ks = p.getArgs td.keys
                 vs = p.getArgs td.vals
                 i = local USize 0
+
                 while i < ks.len.
                     when ks[i] != p.term_undef and termHasIndexSlot p vs[i] depth slot. return true
+
                     i <- i + 1
             false
+
         .func fd => termHasIndexSlot p fd.body (depth + 1) slot
+
         .pi pd => do
             itys = p.getArgs pd.input_types
             i = local USize 0
             while i < itys.len.
                 when termHasIndexSlot p itys[i] (depth + 1) slot. return true
+
                 i <- i + 1
             termHasIndexSlot p pd.context (depth + 1) slot or termHasIndexSlot p pd.result (depth + 1) slot
+
         .row rd => do
             es = p.setSlice rd.elements
             i = local USize 0
             while i < es.len.
                 when termHasIndexSlot p es[i] depth slot. return true
+
                 i <- i + 1
             ts = p.setSlice rd.tails
             j = local USize 0
             while j < ts.len.
                 when termHasIndexSlot p ts[j] depth slot. return true
+
                 j <- j + 1
             false
+
         .array ar => do
             es = p.getArgs ar
             i = local USize 0
             while i < es.len.
                 when termHasIndexSlot p es[i] depth slot. return true
+
                 i <- i + 1
             false
+
         .table td => do
             vs = p.getArgs td.vals
             i = local USize 0
             while i < vs.len.
                 when termHasIndexSlot p vs[i] depth slot. return true
+
                 i <- i + 1
             false
+
         _ => false
 
 private checkAffineResume = fun
@@ -1381,25 +1903,31 @@ private checkAffineResume = fun
     target: ids/TermId
 -> AffineUse with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
+
     unless p.hasVariable val_t target. return .zero
 
     match p.getNode val_t.
         .variable _ => if val_t == target. .violation else .zero
         .func _ => .violation
+
         .sequence sd => do
             acc = local AffineUse .zero
             es = p.getArgs sd.exprs
             i = local USize 0
             while i < es.len.
                 acc <- combineSeq acc (checkAffineResume c es[i] target)
+
                 when acc == .violation. return .violation
+
                 i <- i + 1
             combineSeq acc (checkAffineResume c sd.result target)
+
         .branch bd => do
             cu = checkAffineResume c bd.cond target
             tu = checkAffineResume c bd.then_br target
             eu = checkAffineResume c bd.else_br target
             combineSeq cu (combineBranch tu eu)
+
         .block bd => do
             bu = checkAffineResume c bd.body target
             when bu == .violation. return .violation
@@ -1408,6 +1936,7 @@ private checkAffineResume = fun
                 ks = p.getArgs td.keys
                 vs = p.getArgs td.vals
                 mi = local USize 0
+
                 while mi < ks.len.
                     when ks[mi] != p.term_undef.
                         when classifyUserEffectKeyStyle c ks[mi] is val st.
@@ -1415,12 +1944,15 @@ private checkAffineResume = fun
                                 when p.getNode vs[mi] is .func fd.
                                     when p.getNode fd.ty is .pi pd.
                                         n_in = (p.getArgs pd.inputs).len
+
                                         when
                                             n_in > 0
                                             termHasIndexSlot p fd.body 0 (/instr/castWrap U32 (n_in - 1))
                                         .
                                             inner_multishot <- true
+
                                             break
+
                     mi <- mi + 1
 
             seq_u = local AffineUse .zero
@@ -1430,80 +1962,105 @@ private checkAffineResume = fun
                 ks = p.getArgs td.keys
                 vs = p.getArgs td.vals
                 hi = local USize 0
+
                 while hi < ks.len.
                     when ks[hi] != p.term_undef.
                         is_def = isBlockKeySymbol c ks[hi] "DeferAll" or isBlockKeySymbol c ks[hi] "DeferReturn" or isBlockKeySymbol c ks[hi] "DeferUnwind"
                         is_ret = isReturnBlockKey c ks[hi]
                         ustyle = classifyUserEffectKeyStyle c ks[hi]
+
                         hb = match p.getNode vs[hi]. .func fd => fd.body; _ => vs[hi]
+
                         hu = checkAffineResume c hb target
+
                         when hu == .violation. return .violation
+
                         if is_def or is_ret.
                             seq_u <- combineSeq seq_u hu
                         else if ustyle is val us.
                             match us.
                                 .tail_resumptive => when hu != .zero. return .violation
+
                                 .resumptive => do
                                     when inner_multishot and hu != .zero. return .violation
                                     res_u <- combineBranch res_u hu
+
                                 .abort => abort_u <- combineBranch abort_u hu
                         else
                             abort_u <- combineBranch abort_u hu
+
                         when seq_u == .violation. return .violation
+
                     hi <- hi + 1
             exit_u = combineSeq (combineBranch abort_u res_u) seq_u
             combineSeq bu exit_u
+
         .app ap => do
             args = p.getArgs ap.args
             when p.getNode ap.callee is .op opk.
                 match opk.
                     .resume_cont => when args.len == 2 and args[0] == target.
                         return combineSeq (checkAffineResume c args[1] target) .one
+
                     .while_loop => do
                         cu = if args.len >= 1. checkAffineResume c args[0] target else .zero
                         bu = if args.len >= 2. checkAffineResume c args[1] target else .zero
                         when cu != .zero or bu != .zero. return .violation
                         return if args.len >= 3. checkAffineResume c args[2] target else .zero
+
                     .while_in => do
                         iu = if args.len >= 1. checkAffineResume c args[0] target else .zero
                         when iu == .violation. return .violation
                         when args.len >= 2.
                             bi = match p.getNode args[1]. .func fd => fd.body; _ => args[1]
+
                             when checkAffineResume c bi target != .zero. return .violation
                         eu = if args.len >= 3. checkAffineResume c args[2] target else .zero
                         return combineSeq iu eu
+
                     .loop_expr => do
                         bu = if args.len >= 1. checkAffineResume c args[0] target else .zero
                         uu = if args.len >= 2. checkAffineResume c args[1] target else .zero
                         when bu != .zero or uu != .zero. return .violation
                         return if args.len >= 3. checkAffineResume c args[2] target else .zero
+
                     .label_block => return if args.len >= 2. checkAffineResume c args[1] target else .zero
+
                     .pat_branch => do
                         cu = local AffineUse .zero
                         tu = local AffineUse .zero
                         when args.len >= 1.
                             when p.getNode args[0] is .func wf.
                                 handled_pc = local false
+
                                 when p.asOpApp wf.body is val ca.
                                     when ca.op == .pat_chain and ca.args.len == 2.
                                         handled_pc <- true
+
                                         when p.getNode ca.args[0] is .array sr.
                                             ss = p.getArgs sr
                                             si = local USize 0
+
                                             while si < ss.len.
                                                 cu <- combineSeq cu (checkAffineResume c ss[si] target)
+
                                                 when cu == .violation. return .violation
+
                                                 si <- si + 1
+
                                         tu <- checkAffineResume c ca.args[1] target
+
                                 unless handled_pc.
                                     tu <- checkAffineResume c wf.body target
                         eu = if args.len >= 2. checkAffineResume c args[1] target else .zero
                         return combineSeq cu (combineBranch tu eu)
+
                     .pat_while => do
                         when args.len >= 1.
                             when p.getNode args[0] is .func wf.
                                 when checkAffineResume c wf.body target != .zero. return .violation
                         return if args.len >= 2. checkAffineResume c args[1] target else .zero
+
                     .match_expr => do
                         su = if args.len >= 1. checkAffineResume c args[0] target else .zero
                         when su == .violation. return .violation
@@ -1512,18 +2069,26 @@ private checkAffineResume = fun
                             when p.getNode args[1] is .array ar.
                                 ents = p.getArgs ar
                                 ai = local USize 0
+
                                 while ai < ents.len.
                                     when p.getNode ents[ai] is .array pr.
                                         ps = p.getArgs pr
+
                                         when ps.len >= 2.
                                             when checkAffineResume c ps[0] target != .zero. return .violation
+
                                             av = ps[1]
+
                                             has_b = if ps.len >= 3. (p.asBool ps[2] orelse false) else (p.getNode av is .func _)
                                             ab = if has_b. (match p.getNode av. .func fd => fd.body; _ => av) else av
+
                                             au <- combineBranch au (checkAffineResume c ab target)
+
                                             when au == .violation. return .violation
+
                                     ai <- ai + 1
                         return combineSeq su au
+
                     _ => ()
             acc = local checkAffineResume c ap.callee target
             when acc == .violation. return .violation
@@ -1540,40 +2105,44 @@ private checkAffineResume = fun
                         val itr => do
                             its = p.getArgs itr
                             if ai < its.len. ctx/isContType c its[ai] else false
+
                         null => false
                     if is_cont_param. .one else .violation
                 else
                     checkAffineResume c args[ai] target
+
                 acc <- combineSeq acc arg_use
+
                 when acc == .violation. return .violation
+
                 ai <- ai + 1
             acc
+
         .array ar => do
             acc = local AffineUse .zero
             es = p.getArgs ar
             i = local USize 0
             while i < es.len.
                 acc <- combineSeq acc (checkAffineResume c es[i] target)
+
                 when acc == .violation. return .violation
+
                 i <- i + 1
             acc
+
         .table td => do
             acc = local AffineUse .zero
             vs = p.getArgs td.vals
             i = local USize 0
             while i < vs.len.
                 acc <- combineSeq acc (checkAffineResume c vs[i] target)
+
                 when acc == .violation. return .violation
+
                 i <- i + 1
             acc
-        _ => .violation
 
-public checkAffineContHook = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    body: ids/TermId
-    target: ids/TermId
--> Bool with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    checkAffineResume c body target != .violation
+        _ => .violation
 
 private dischargeContext = fun
     c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
@@ -1583,13 +2152,16 @@ private dischargeContext = fun
     p = ctx/poolPtr c
     handled = local p.term_empty_set
     generated = local p.term_empty_row
+
     when p.getNode handlers is .table td.
         ks = p.getArgs td.keys
         vs = p.getArgs td.vals
         i = local USize 0
+
         while i < ks.len.
             when ks[i] != p.term_undef.
                 handled <- p.setPut handled (tc/whnf c.tc c.sem_env c.depth ks[i])
+
             match p.getNode vs[i].
                 .inst iidx => do
                     id = p.getInst iidx
@@ -1597,14 +2169,19 @@ private dischargeContext = fun
                     when p.getNode id.members is .table mtd.
                         mvs = p.getArgs mtd.vals
                         mi = local USize 0
+
                         while mi < mvs.len.
                             when p.getNode mvs[mi] is .func fd.
                                 when p.getNode fd.ty is .pi pd.
                                     generated <- p.rowUnion generated pd.context
+
                             mi <- mi + 1
+
                 .func _ => ()
                 _ => ()
+
             i <- i + 1
+
     unhandled = p.rowDiffElems body_ctx handled
     p.rowUnion unhandled generated
 
@@ -1614,12 +2191,16 @@ private extractEffectPayloadType = fun
 -> opt ids/TermId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
     ev = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth eff_term)
+
     when p.getNode ev is .app ap.
         cal = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth ap.callee)
+
         when p.getNode cal is .iface iidx.
             args = p.getArgs ap.args
+
             when (p.getIface iidx).kind == .effect_kind and args.len == 1.
                 return args[0]
+
     null
 
 private isReturnEffectArm = fun
@@ -1628,20 +2209,28 @@ private isReturnEffectArm = fun
 -> Bool with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
     t = ctx/astTree c
+
     ap = match (ctx/nodeAt c arm_aid).kind. .arm x => x; _ => return false
     ops = match (ctx/nodeAt c ap.lhs).kind. .app r => t.childSlice r; _ => return false
+
     when ops.len != 2. return false
+
     snap = c.tc.saveSlots ()
     defer c.tc.restoreSlots snap
+
     hr_opt : opt ctx/ElabResult = dg/suppressDiags Rd fun.
         r_inner : opt ctx/ElabResult = (ctx/inferExpr c ops[0]) catch null
         r_inner
+
     hr = hr_opt orelse return false
     eh = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth hr.term)
+
     when p.getNode eh is .iface iidx.
         ret_tid = (ctx/preludePtr c).return_iface
+
         when p.getNode ret_tid is .iface ridx.
             return (p.getIface iidx).id == (p.getIface ridx).id
+
     false
 
 private ParsedUserArm = struct {
@@ -1669,6 +2258,7 @@ private tryParseUserEffectArm = fun
         .member_select ms => do
             eff_aid <- ms.lhs
             op_aid <- ms.rhs
+
         .app r => do
             ops = t.childSlice r
             when ops.len < 2. return null
@@ -1678,29 +2268,39 @@ private tryParseUserEffectArm = fun
                     op_aid <- ms.rhs
                     pat_rng <- ids/IdRange{ .start = r.start + 1, .len = r.len - 1 }
                     has_exp <- true
+
                 _ => return null
+
         _ => return null
 
     unless (ctx/nodeAt c op_aid).kind is .name. return null
 
     snap = c.tc.saveSlots ()
+
     er_opt : opt ctx/ElabResult = dg/suppressDiags Rd fun.
         r_inner : opt ctx/ElabResult = (ctx/inferExpr c eff_aid) catch null
         r_inner
+
     er = match er_opt.
         val r => r
+
         null => do
             c.tc.restoreSlots snap
             return null
+
     resolved = match resolveEffectValue c er.term.
         val r => r
+
         null => do
             c.tc.restoreSlots snap
             return null
+
     id = p.getIface resolved.iface_idx
+
     when p.getNode id.decls is .table td.
         when td.keys.len == 0.
             c.tc.restoreSlots snap
+
             return null
 
     ParsedUserArm{
@@ -1716,11 +2316,16 @@ private extractPatBinderName = fun
     aid: ids/AstId
 -> opt ids/NameId with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     nd = ctx/nodeAt c aid
+
     when nd.kind is .unit. return null
+
     when nd.kind is .name.
         sl = ctx/cleanIdentSlice c aid
+
         when /str/eql sl "_". return null
+
         return c.db.intern sl
+
     ctx/fail c nd.span "expected parameter binder name or '_' in effect handler arm"
 
 private HandledUserEff = fun Re: Region -> Type.
@@ -1751,22 +2356,27 @@ private inspectPiRunner = fun
     pi_tid: ids/TermId
 -> PiRunnerInfo with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
+
     pi_d = match p.getNode pi_tid.
         .pi pd => pd
         _ => return PiRunnerInfo{}
+
     ins = p.getArgs pi_d.inputs
     in_tys = p.getArgs pi_d.input_types
 
     exp_cnt = local USize 0
     last_exp_ty = local ids/TermId.invalid
     i = local USize 0
+
     while i < ins.len.
         is_exp = match p.asVar ins[i].
             val vd => not vd.has_config or vd.implicity == .explicit
             null => true
+
         when is_exp.
             exp_cnt <- exp_cnt + 1
             last_exp_ty <- in_tys[i]
+
         i <- i + 1
 
     when exp_cnt == 0 or not last_exp_ty.isValid ().
@@ -1774,6 +2384,7 @@ private inspectPiRunner = fun
 
     last_pi_opt : opt tm/PiData = match p.getNode last_exp_ty.
         .pi lpd => lpd
+
         _ => do
             ;; Normalize only when closed so open binder indices in `last_exp_ty` stay intact.
             fl = p.getFlags last_exp_ty
@@ -1787,16 +2398,21 @@ private inspectPiRunner = fun
     l_ins = p.getArgs lpd.inputs
     l_exp = local USize 0
     li = local USize 0
+
     while li < l_ins.len.
         is_exp = match p.asVar l_ins[li].
             val vd => not vd.has_config or vd.implicity == .explicit
             null => true
+
         when is_exp. l_exp <- l_exp + 1
+
         li <- li + 1
+
     when l_exp != 0.
         return PiRunnerInfo{ .explicit_arity = exp_cnt }
 
     returns_body = local false
+
     when p.asVar pi_d.result is val rv and p.asVar lpd.result is val lrv.
         when
             rv.scope == .index
@@ -1833,6 +2449,7 @@ private invokeWhereRunner = fun
 -> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     _p = ctx/poolPtr c
     rinfo = inspectPiRunner c pi_env pi_tid
+
     pass_exp : opt ids/TermId = if rinfo.returns_body_result.
         match expected.
             val exp => if ctx/isConcreteExpectedVal c exp. exp else null
@@ -1841,20 +2458,26 @@ private invokeWhereRunner = fun
 
     res = expr_e/applyPiWithTrailingThunk c span callee_term pi_env pi_tid base_eff prepended extra_args fun c2, exp_in_ty.
         exp_sem = tc/forceSem c2.tc c2.sem_env c2.depth (tc/eval c2.tc c2.sem_env c2.depth exp_in_ty)
+
         epcl = tc/asPiSem c2.tc exp_sem orelse
             ctx/fail c2 arm_span "handler in 'where' must accept a zero-argument 'fun -> ...' body"
+
         ep = fun_e/ExpectedPi{ .env = epcl.env, .pi_term = epcl.term }
+
         fun_e/elabZeroArgThunk c2 span ep pass_exp fun c3, exp_ret.
             elabWhereSlice c3 span body_aid arms next_start exp_ret
 
     when expected is val exp and pass_exp == null.
         st = tc/constrain c.tc c.sem_env c.depth res.ty exp
+
         when st != .ok. ctx/failUnify c span st exp res.ty
+
         return ctx/ElabResult{
             .term = res.term
             .ty = tc/whnf c.tc c.sem_env c.depth exp
             .effects = res.effects
         }
+
     res
 
 private isInstanceValOrTy = fun
@@ -1863,13 +2486,18 @@ private isInstanceValOrTy = fun
     ty: ids/TermId
 -> Bool with [...(ctx/ElabEffects Rd Rdb Re Rx)].
     p = ctx/poolPtr c
+
     when p.getNode val_t is .inst _. return true
+
     nt = tc/whnf c.tc c.sem_env c.depth ty
+
     when nt == p.builtinTerm .instance_kind. return true
+
     match p.getNode nt.
         .app ap => match p.getNode (ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth ap.callee)).
             .iface iidx => (p.getIface iidx).kind == .constraint
             _ => false
+
         _ => false
 
 private elabWhereHandlerArm = fun
@@ -1892,6 +2520,7 @@ private elabWhereHandlerArm = fun
         when (ctx/nodeAt c ms.rhs).kind is .name.
             when mem_e/resolveMethodCallTarget c ms.lhs (ctx/nameFromAst c ms.rhs) (ctx/spanOf c ms.rhs) is val mt.
                 rinfo = inspectPiRunner c mt.pi_env mt.pi_term
+
                 when rinfo.explicit_arity == 2 and rinfo.last_is_zero_arg_fun.
                     return invokeWhereRunner c span arm_span mt.method_term mt.pi_env mt.pi_term mt.acc_eff mt.recv empty_ast body_aid arms next_start expected
 
@@ -1900,21 +2529,28 @@ private elabWhereHandlerArm = fun
         ops = t.childSlice arng
         n_supplied = ops.len - 1
         tried_val_method = local false
+
         when (ctx/nodeAt c ops[0]).kind is .member_select ms.
             when (ctx/nodeAt c ms.rhs).kind is .name.
                 when mem_e/resolveMethodCallTarget c ms.lhs (ctx/nameFromAst c ms.rhs) (ctx/spanOf c ms.rhs) is val mt.
                     tried_val_method <- true
                     rinfo = inspectPiRunner c mt.pi_env mt.pi_term
+
                     when rinfo.explicit_arity == 1 + n_supplied + 1 and rinfo.last_is_zero_arg_fun.
                         return invokeWhereRunner c span arm_span mt.method_term mt.pi_env mt.pi_term mt.acc_eff mt.recv ops[1 ..< ops.len] body_aid arms next_start expected
+
         unless tried_val_method.
             cal_opt = local (opt ctx/ElabResult) null
+
             dg/suppressDiags Rd fun.
                 cal_opt <- (ctx/inferExpr c ops[0]) catch null
+
             when cal_opt is val cal_res.
                 cal_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth cal_res.ty)
+
                 when tc/asPiSem c.tc cal_sem is val pcl.
                     rinfo = inspectPiRunner c pcl.env pcl.term
+
                     when rinfo.explicit_arity == n_supplied + 1 and rinfo.last_is_zero_arg_fun.
                         return invokeWhereRunner c span arm_span cal_res.term pcl.env pcl.term cal_res.effects null ops[1 ..< ops.len] body_aid arms next_start expected
 
@@ -1925,18 +2561,23 @@ private elabWhereHandlerArm = fun
 
     when isInstanceValOrTy c val_t h_ty.
         is_bad_val = val_t == p.term_undef or val_t == p.opTerm .trap or (match p.asOpApp val_t. val oa => oa.op == .trap; null => false)
+
         when is_bad_val.
             ctx/fail c arm_span "instance value in 'where' did not evaluate to a valid instance"
+
         saved_instances = c.sem_env.active_instances
         saved_floor = c.instance_scope_floor
         c.instance_scope_floor <- (p.arraySlice saved_instances).len
+
         defer do
             c.sem_env.active_instances <- saved_instances
             c.instance_scope_floor <- saved_floor
+
         ifaces/activateInstanceChecked c arm_span val_t
         inner = elabWhereSlice c span body_aid arms next_start expected
         inst_arr = local (array _ ids/TermId) [val_t]
         wrapped = oapp2 c .with_instances inner.term (p.makeArray inst_arr[0 ..< 1])
+
         return ctx/ElabResult{
             .term = wrapped
             .ty = inner.ty
@@ -1944,15 +2585,19 @@ private elabWhereHandlerArm = fun
         }
 
     h_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth h_ty)
+
     when tc/asPiSem c.tc h_sem is val pcl.
         rinfo = inspectPiRunner c pcl.env pcl.term
+
         when rinfo.explicit_arity == 1 and rinfo.last_is_zero_arg_fun.
             return invokeWhereRunner c span arm_span h_res.term pcl.env pcl.term h_res.effects null empty_ast body_aid arms next_start expected
 
     when mem_e/resolveMethodCallTarget c arm_aid (c.db.intern "run") arm_span is val run_mt.
         rinfo = inspectPiRunner c run_mt.pi_env run_mt.pi_term
+
         when rinfo.explicit_arity == 2 and rinfo.last_is_zero_arg_fun.
             return invokeWhereRunner c span arm_span run_mt.method_term run_mt.pi_env run_mt.pi_term run_mt.acc_eff run_mt.recv empty_ast body_aid arms next_start expected
+
         ctx/fail c arm_span "'.run' method on handler value in 'where' must take a single zero-argument 'fun -> ...' body"
 
     ctx/failWithTerm c arm_span "expected an effect arm ('Eff.op => ...'), an 'instance', a handler value with a '.run' method, or a runner function in 'where', got " h_ty ""
@@ -1972,40 +2617,18 @@ private elabWhereSlice = fun
 
     if isNativeWhereArm c arms[start].
         end_run = local start + 1
+
         while end_run < arms.len and isNativeWhereArm c arms[end_run].
             end_run <- end_run + 1
+
         end_i: USize = end_run
+
         if end_i == arms.len.
             elabWhereNativeWithBody c span body_aid arms[start ..< end_i] expected fun c2. ctx/inferValue c2 body_aid
         else
             elabWhereNativeWithBody c span body_aid arms[start ..< end_i] expected fun c2. elabWhereSlice c2 span body_aid arms end_i null
     else
         elabWhereHandlerArm c span arms[start] body_aid arms (start + 1) expected
-
-public elabWhere = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    aid: ids/AstId
-    expected: opt ids/TermId
--> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    t = ctx/astTree c
-    nd = ctx/nodeAt c aid
-    wp = match nd.kind.
-        .where_expr x => x
-        _ => ctx/fail c nd.span "'where' requires a body and at least one handler"
-    arms = t.childSlice wp.arms
-    when arms.len == 0.
-        ctx/fail c nd.span "'where' requires a body and at least one handler"
-
-    all_native = local true
-    ni = local USize 0
-    while ni < arms.len.
-        unless isNativeWhereArm c arms[ni].
-            all_native <- false
-            break
-        ni <- ni + 1
-    when all_native.
-        return elabWhereNativeWithBody c nd.span wp.body arms expected fun c2. ctx/inferValue c2 wp.body
-    elabWhereSlice c nd.span wp.body arms 0 expected
 
 private elabWhereNativeWithBody = fun
     c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
@@ -2026,19 +2649,23 @@ private elabWhereNativeWithBody = fun
     saved_instances = c.sem_env.active_instances
     saved_floor = c.instance_scope_floor
     c.instance_scope_floor <- (p.arraySlice saved_instances).len
+
     defer do
         c.sem_env.active_instances <- saved_instances
         c.instance_scope_floor <- saved_floor
 
     ai0 = local USize 0
+
     while ai0 < arms.len.
         and_nd = ctx/nodeAt c arms[ai0]
+
         when and_nd.kind is .iface_like il.
             when il.kind == .instance_def.
                 ires = ifaces/elabInstance c arms[ai0]
                 handler_effects <- p.rowUnion handler_effects ires.effects
                 ifaces/activateInstanceChecked c and_nd.span ires.term
                 handlers <- p.tablePut handlers ires.ty ires.term catch ctx/fail c and_nd.span "duplicate instance in 'where'"
+
         ai0 <- ai0 + 1
 
     body_res = elab_body c
@@ -2051,13 +2678,17 @@ private elabWhereNativeWithBody = fun
     when expected == null.
         btn = tc/whnf c.tc c.sem_env c.depth body_res.ty
         needs_rm = btn == p.builtinTerm .never or (match p.asBuiltinApp btn. val ba => ba.builtin == .range_int or ba.builtin == .range_float; null => false)
+
         when needs_rm.
             rm = c.tc.freshMeta c.depth (p.builtinTerm .ty)
+
             when btn != p.builtinTerm .never.
                 _ = tc/constrain c.tc c.sem_env c.depth btn rm
+
             resume_ret_meta_val <- rm
 
     handled_user_effs = local (/mem/ArrayList Re (HandledUserEff Re)).empty
+
     defer do
         hs = handled_user_effs.slice ()
         hi = local USize 0
@@ -2069,25 +2700,36 @@ private elabWhereNativeWithBody = fun
     ;; Process `/ctrl/Return` arms first so `block_result_ty` is established before resumptive/abort arms
     arm_order = local (/mem/ArrayList Re USize).empty
     defer arm_order.deinit ()
+
     oi1 = local USize 0
+
     while oi1 < arms.len.
         is_inst = match (ctx/nodeAt c arms[oi1]).kind. .iface_like il => il.kind == .instance_def; _ => false
+
         when not is_inst and isReturnEffectArm c arms[oi1]. arm_order.append oi1
+
         oi1 <- oi1 + 1
+
     oi2 = local USize 0
+
     while oi2 < arms.len.
         is_inst = match (ctx/nodeAt c arms[oi2]).kind. .iface_like il => il.kind == .instance_def; _ => false
+
         when not is_inst and not isReturnEffectArm c arms[oi2]. arm_order.append oi2
+
         oi2 <- oi2 + 1
 
     ord_sl = arm_order.slice ()
     ao_i = local USize 0
+
     while ao_i < ord_sl.len.
         arm_aid = arms[ord_sl[ao_i]]
         arm_nd = ctx/nodeAt c arm_aid
+
         ap = match arm_nd.kind.
             .arm x => x
             _ => ctx/fail c arm_nd.span "expected 'Effect => handler' or 'instance' in 'where'"
+
         pat_aid = ap.lhs
         handler_aid = ap.rhs
         h_span = ctx/spanOf c handler_aid
@@ -2096,38 +2738,52 @@ private elabWhereNativeWithBody = fun
         when tryParseUserEffectArm c pat_aid is val uarm.
             eff = uarm.eff
             op_name = uarm.op_name
+
             op_pi_tid = instantiateEffectOpPi c eff op_name orelse
                 ctx/fail c uarm.op_span "effect has no such operation"
+
             op_style = getInstantiatedOpStyle c uarm.op_span eff op_name op_pi_tid
+
             op_pi = match p.getNode op_pi_tid. .pi pd => pd; _ => unreachable
+
             ins = p.getArgs op_pi.inputs
             intys = p.getArgs op_pi.input_types
             n_params = ins.len
             exp_param_cnt = local USize 0
             epi0 = local USize 0
+
             while epi0 < n_params.
                 is_exp = match p.asVar ins[epi0].
                     val vd => not vd.has_config or vd.implicity == .explicit
                     null => true
+
                 when is_exp. exp_param_cnt <- exp_param_cnt + 1
+
                 epi0 <- epi0 + 1
+
             reply_ty = op_pi.result
+
             resume_ret_ty = match expected.
                 val exp => exp
+
                 null => if has_return_handler. block_result_ty
                     else match resume_ret_meta_val. val rmv => rmv; null => block_result_ty
 
             ;; Enforce 256-byte static ceiling on abort / resumptive effect payloads & replies
             when op_style == .abort or op_style == .resumptive.
                 when op_style == .resumptive. has_resumptive_arm <- true
+
                 pi_chk = local USize 0
+
                 while pi_chk < n_params.
                     ctx/checkPayloadSizeCeiling c (ctx/spanOf c pat_aid) intys[pi_chk] "effect operation payload"
                     pi_chk <- pi_chk + 1
+
                 when op_style == .resumptive.
                     ctx/checkPayloadSizeCeiling c (ctx/spanOf c pat_aid) reply_ty "resumptive effect reply"
 
             h_fn_val = local ids/TermId.invalid
+
             if uarm.has_explicit_pats.
                 pat_args = t.childSlice uarm.pat_args_range
                 flat_pats = local (/mem/ArrayList Re ids/AstId).empty
@@ -2143,26 +2799,34 @@ private elabWhereNativeWithBody = fun
                 else if pat_args.len == 1 and (ctx/nodeAt c pat_args[0]).kind is .het_list hr.
                     hcs = t.childSlice hr
                     hi = local USize 0
+
                     while hi < hcs.len.
                         unless (ctx/nodeAt c hcs[hi]).kind is .unit and exp_param_cnt == 0.
                             flat_pats.append hcs[hi]
+
                         hi <- hi + 1
                 else if op_style == .resumptive and pat_args.len == 2 and (ctx/nodeAt c pat_args[0]).kind is .het_list hr and USize hr.len == exp_param_cnt.
                     hcs = t.childSlice hr
                     hi = local USize 0
+
                     while hi < hcs.len.
                         flat_pats.append hcs[hi]
                         hi <- hi + 1
+
                     flat_pats.append pat_args[1]
                 else
                     pi = local USize 0
+
                     while pi < pat_args.len.
                         is_u = (ctx/nodeAt c pat_args[pi]).kind is .unit
                         skip_u = is_u and exp_param_cnt == 0 and ((op_style == .resumptive and pat_args.len == 2) or (op_style != .resumptive and pat_args.len == 1))
+
                         unless skip_u. flat_pats.append pat_args[pi]
+
                         pi <- pi + 1
 
                 exp_binders = exp_param_cnt + (if op_style == .resumptive. USize 1 else USize 0)
+
                 when flat_pats.len () != exp_binders.
                     ctx/fail c (ctx/spanOf c pat_aid) "effect handler arm binder count mismatch"
 
@@ -2171,29 +2835,38 @@ private elabWhereNativeWithBody = fun
                 c.depth <- c.depth + 1
                 pb = local fun_e/makePiBuilder c
                 defer fun_e/deinitPiBuilder @pb
+
                 st_stage : iop/Stage = if c.in_comptime. .compilation else .runtime
+
                 fps = flat_pats.slice ()
 
                 arm_rigs = local (/mem/ArrayList Re ids/SemId).empty
                 defer arm_rigs.deinit ()
+
                 exp_bi = local USize 0
                 bi = local USize 0
+
                 while bi < n_params.
                     arm_env = c.tc.sem_pool.pushFrame c.sem_env (arm_rigs.slice ())
                     pty = tc/quote c.tc arm_env c.depth (tc/eval c.tc arm_env c.depth intys[bi])
                     vd_opt = p.asVar ins[bi]
+
                     is_imp = match vd_opt.
                         val vd => vd.has_config and vd.implicity == .implicit
                         null => false
+
                     is_ct = match vd_opt.
                         val vd => vd.has_config and vd.stage == .compilation
                         null => false
+
                     cfg = iop/BoundConfig{
                         .stage = if is_ct. .compilation else .runtime
                         .implicity = if is_imp. .implicit else .explicit
                     }
+
                     rv = c.tc.freshRigid bind_lvl (/instr/castWrap U32 bi) pty
                     arm_rigs.append (c.tc.sem_pool.makeRigid bind_lvl (/instr/castWrap U32 bi))
+
                     if is_imp.
                         _ = fun_e/piAddInput c @pb cfg tm/invalid_name false (tc/closeBinder c.tc pty bind_lvl)
                     else
@@ -2203,9 +2876,11 @@ private elabWhereNativeWithBody = fun
                         has_bn = bn_opt != null
                         bn_id = bn_opt orelse tm/invalid_name
                         _ = fun_e/piAddInput c @pb cfg bn_id has_bn (tc/closeBinder c.tc pty bind_lvl)
+
                         when bn_opt is val bn.
                             ctx/bindStaged c bn rv pty (if is_ct. .compilation else st_stage)
                             ctx/indexLastBinding c .parameter (ctx/spanOf c fp_aid) (ctx/spanOf c fp_aid) p.term_empty_row
+
                     bi <- bi + 1
 
                 full_arm_env = c.tc.sem_pool.pushFrame c.sem_env (arm_rigs.slice ())
@@ -2214,6 +2889,7 @@ private elabWhereNativeWithBody = fun
 
                 rr_init : opt ids/TermId = null
                 resume_rigid = local rr_init
+
                 when op_style == .resumptive.
                     k_cont_ty = bapp2 c .cont reply_ty_open resume_ret_ty
                     rn_opt = extractPatBinderName c fps[exp_param_cnt]
@@ -2222,6 +2898,7 @@ private elabWhereNativeWithBody = fun
                     fun_e/piAddInput c @pb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } rn_id has_rn k_cont_ty
                     rrv = c.tc.freshRigid bind_lvl (/instr/castWrap U32 n_params) k_cont_ty
                     resume_rigid <- rrv
+
                     when rn_opt is val rn.
                         ctx/bindStaged c rn rrv k_cont_ty st_stage
                         ctx/indexLastBinding c .parameter (ctx/spanOf c fps[exp_param_cnt]) (ctx/spanOf c fps[exp_param_cnt]) p.term_empty_row
@@ -2233,7 +2910,9 @@ private elabWhereNativeWithBody = fun
                     c.tc.freshMeta c.depth (p.builtinTerm .ty)
                 else
                     null
+
                 saved_ret_ty = c.current_ret_ty
+
                 c.current_ret_ty <- match op_style.
                     .tail_resumptive => reply_ty_open
                     .abort | .resumptive => expected orelse (arm_ret_meta orelse unreachable)
@@ -2241,11 +2920,15 @@ private elabWhereNativeWithBody = fun
 
                 saved_freg = c.current_frame_region
                 saved_ofr_len = c.outer_frame_regions.len ()
+
                 when saved_freg is val fr. c.outer_frame_regions.append fr
+
                 c.current_frame_region <- null
+
                 defer do
                     c.current_frame_region <- saved_freg
                     c.outer_frame_regions.truncate saved_ofr_len
+
                 saved_arm_metas = c.tc.slots.len ()
                 saved_arm_trail = c.tc.slot_trail.len ()
 
@@ -2255,6 +2938,7 @@ private elabWhereNativeWithBody = fun
                         c.depth <- c.depth - 1
                     match op_style.
                         .tail_resumptive => ctx/checkExpr c handler_aid reply_ty_open
+
                         .abort | .resumptive => match expected.
                             val exp => ctx/checkExpr c handler_aid exp
                             null => ctx/inferValue c handler_aid
@@ -2264,12 +2948,14 @@ private elabWhereNativeWithBody = fun
                         d_eff = ctx/dischargeLocalRegionEffects c h_res.effects areg
                         ctx/checkFrameRegionNoEscape c h_span areg h_res.ty d_eff saved_arm_metas saved_arm_trail
                         d_eff
+
                     null => h_res.effects
 
                 ;; Capabilities declared in the op's own `with [...]` row (e.g. `/mem/Read R`) are
                 ;; supplied by the caller and must not leak rigid op-parameter regions to the enclosing scope.
                 ;; Normalize `arm_eff` first so solved metavariables match the quoted `op_ctx_open` elements.
                 arm_eff_norm = tc/quoteRow c.tc full_arm_env (bind_lvl + 1) arm_eff
+
                 arm_eff_outer = match p.getNode op_ctx_open.
                     .row r_op => p.rowDiffElems arm_eff_norm r_op.elements
                     _ => arm_eff_norm
@@ -2279,25 +2965,34 @@ private elabWhereNativeWithBody = fun
                         ctx/fail c h_span "one-shot continuation cannot be invoked more than once, inside a loop, or captured/escaped"
 
                 eff_arm_ty = local h_res.ty
+
                 when arm_ret_meta is val arm_m.
                     when eff_arm_ty != p.builtinTerm .never.
                         st = tc/constrain c.tc c.sem_env c.depth eff_arm_ty arm_m
+
                         when st != .ok. ctx/failUnify c h_span st arm_m eff_arm_ty
+
                     res_arm = tc/finalizeMetas c.tc arm_m c.depth
+
                     unless tc/hasUnsolvedMeta c.tc res_arm.
                         eff_arm_ty <- res_arm
 
                 handler_effects <- p.rowUnion handler_effects arm_eff_outer
+
                 when op_style != .tail_resumptive and expected == null.
                     when resume_ret_meta_val is val rmv.
                         when eff_arm_ty != p.builtinTerm .never.
                             st = tc/constrain c.tc c.sem_env c.depth eff_arm_ty rmv
+
                             when st != .ok. ctx/failUnify c h_span st rmv eff_arm_ty
+
                     if block_result_ty == p.builtinTerm .never.
                         block_result_ty <- eff_arm_ty
                     else when eff_arm_ty != p.builtinTerm .never.
                         pr = tc/peerResolve c.tc c.sem_env c.depth block_result_ty eff_arm_ty
+
                         when pr.status != .ok. ctx/failUnify c h_span pr.status block_result_ty eff_arm_ty
+
                         block_result_ty <- pr.term
 
                 pb.result <- tc/closeBinder c.tc eff_arm_ty bind_lvl
@@ -2307,13 +3002,18 @@ private elabWhereNativeWithBody = fun
             else
                 ;; Handler RHS is a `fun ...` literal, existing function value, or bare value for 0-param op
                 hnd = ctx/nodeAt c handler_aid
+
                 is_fn_lit = match hnd.kind. .callable cp => cp.kind == .function; _ => false
+
                 if is_fn_lit.
                     cp = match hnd.kind. .callable x => x; _ => unreachable
+
                     fn_params = local (/mem/ArrayList Re ctx/ParamSpec).empty
                     defer fn_params.deinit ()
+
                     fun_e/collectParams c cp.params @fn_params
                     exp_p_cnt = n_params + (if op_style == .resumptive. USize 1 else USize 0)
+
                     when fn_params.len () != exp_p_cnt.
                         ctx/fail c h_span "effect handler lambda parameter count mismatch"
 
@@ -2323,36 +3023,48 @@ private elabWhereNativeWithBody = fun
                         c.depth <- c.depth + 1
                         pb = local fun_e/makePiBuilder c
                         defer fun_e/deinitPiBuilder @pb
+
                         st_stage : iop/Stage = if c.in_comptime. .compilation else .runtime
+
                         fps = fn_params.slice ()
 
                         bi = local USize 0
+
                         while bi < n_params.
                             pty = intys[bi]
+
                             when fps[bi].ty_ast is val pta.
                                 prev_ct_p = c.in_comptime
                                 c.in_comptime <- true
                                 ann_pty = (ctx/checkExpr c pta (p.builtinTerm .ty)).term
                                 c.in_comptime <- prev_ct_p
                                 st = tc/constrain c.tc c.sem_env c.depth pty ann_pty
+
                                 when st != .ok. ctx/failUnify c (ctx/spanOf c pta) st ann_pty pty
+
                             fun_e/piAddInput c @pb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } fps[bi].name fps[bi].has_name pty
                             rv = c.tc.freshRigid bind_lvl (/instr/castWrap U32 bi) pty
+
                             when fps[bi].has_name.
                                 ctx/bindStaged c fps[bi].name rv pty st_stage
                                 ctx/indexLastBinding c .parameter fps[bi].span fps[bi].name_span p.term_empty_row
+
                             bi <- bi + 1
 
                         k_cont_ty = bapp2 c .cont reply_ty resume_ret_ty
+
                         when fps[n_params].ty_ast is val kta.
                             prev_ct_k = c.in_comptime
                             c.in_comptime <- true
                             ann_kty = (ctx/checkExpr c kta (p.builtinTerm .ty)).term
                             c.in_comptime <- prev_ct_k
                             st = tc/constrain c.tc c.sem_env c.depth k_cont_ty ann_kty
+
                             when st != .ok. ctx/failUnify c (ctx/spanOf c kta) st ann_kty k_cont_ty
+
                         fun_e/piAddInput c @pb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } fps[n_params].name fps[n_params].has_name k_cont_ty
                         rrv = c.tc.freshRigid bind_lvl (/instr/castWrap U32 n_params) k_cont_ty
+
                         when fps[n_params].has_name.
                             ctx/bindStaged c fps[n_params].name rrv k_cont_ty st_stage
                             ctx/indexLastBinding c .parameter fps[n_params].span fps[n_params].name_span p.term_empty_row
@@ -2360,25 +3072,34 @@ private elabWhereNativeWithBody = fun
                         ann_ret : opt ids/TermId = match cp.ret_ty.
                             val rt => (ctx/checkExpr c rt (p.builtinTerm .ty)).term
                             null => null
+
                         ann_with : opt ids/TermId = match cp.eff_row.
                             val er => ctx/elabQualifierRow c er
                             null => null
+
                         check_tgt : opt ids/TermId = if ann_ret != null. ann_ret else expected
                         arm_m : opt ids/TermId = if check_tgt == null. c.tc.freshMeta c.depth (p.builtinTerm .ty) else null
+
                         saved_ret_ty = c.current_ret_ty
                         c.current_ret_ty <- check_tgt orelse (arm_m orelse unreachable)
                         defer (c.current_ret_ty <- saved_ret_ty)
+
                         saved_freg = c.current_frame_region
                         saved_ofr_len2 = c.outer_frame_regions.len ()
+
                         when saved_freg is val fr. c.outer_frame_regions.append fr
+
                         c.current_frame_region <- null
+
                         defer do
                             c.current_frame_region <- saved_freg
                             c.outer_frame_regions.truncate saved_ofr_len2
+
                         saved_arm_metas = c.tc.slots.len ()
                         saved_arm_trail = c.tc.slot_trail.len ()
 
                         body_aid = cp.body orelse ctx/fail c h_span "resumptive handler lambda requires a body"
+
                         h_res = do
                             defer do
                                 c.bindings.truncate saved_b
@@ -2392,35 +3113,50 @@ private elabWhereNativeWithBody = fun
                                 d_eff = ctx/dischargeLocalRegionEffects c h_res.effects areg
                                 ctx/checkFrameRegionNoEscape c h_span areg h_res.ty d_eff saved_arm_metas saved_arm_trail
                                 d_eff
+
                             null => h_res.effects
+
                         when ann_ret is val art.
                             when expected is val exp.
                                 st = tc/constrain c.tc c.sem_env c.depth art exp
+
                                 when st != .ok. ctx/failUnify c h_span st exp art
+
                         when ann_with is val awr.
                             when tc/checkRowSubsumes c.tc c.sem_env c.depth awr arm_eff != .ok.
                                 ctx/fail c h_span "unhandled effects in resumptive handler lambda"
+
                         when checkAffineResume c h_res.term rrv == .violation.
                             ctx/fail c h_span "one-shot continuation cannot be invoked more than once, inside a loop, or captured/escaped"
 
                         eff_h_ty = local h_res.ty
+
                         when arm_m is val am.
                             when eff_h_ty != p.builtinTerm .never.
                                 st = tc/constrain c.tc c.sem_env c.depth eff_h_ty am
+
                                 when st != .ok. ctx/failUnify c h_span st am eff_h_ty
+
                             ra = tc/finalizeMetas c.tc am c.depth
+
                             unless tc/hasUnsolvedMeta c.tc ra. eff_h_ty <- ra
+
                         handler_effects <- p.rowUnion handler_effects arm_eff
+
                         when expected == null.
                             when resume_ret_meta_val is val rmv.
                                 when eff_h_ty != p.builtinTerm .never.
                                     _ = tc/constrain c.tc c.sem_env c.depth eff_h_ty rmv
+
                             if block_result_ty == p.builtinTerm .never.
                                 block_result_ty <- eff_h_ty
                             else when eff_h_ty != p.builtinTerm .never.
                                 pr = tc/peerResolve c.tc c.sem_env c.depth block_result_ty eff_h_ty
+
                                 when pr.status != .ok. ctx/failUnify c h_span pr.status block_result_ty eff_h_ty
+
                                 block_result_ty <- pr.term
+
                         pb.result <- tc/closeBinder c.tc eff_h_ty bind_lvl
                         pb.context <- tc/closeBinder c.tc arm_eff bind_lvl
                         fin_pi = fun_e/piFinalize c @pb
@@ -2428,107 +3164,150 @@ private elabWhereNativeWithBody = fun
                     else
                         epb = local fun_e/makePiBuilder c
                         defer fun_e/deinitPiBuilder @epb
+
                         fps = fn_params.slice ()
                         bi = local USize 0
+
                         while bi < n_params.
                             fun_e/piAddInput c @epb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } fps[bi].name fps[bi].has_name intys[bi]
                             bi <- bi + 1
+
                         epb.result <- if op_style == .tail_resumptive. reply_ty
                             else match expected. val exp => exp; null => c.tc.freshMeta c.depth (p.builtinTerm .ty)
+
                         epb.context <- p.rowPutTail epb.context (c.tc.freshMeta c.depth (p.builtinTerm .row))
                         exp_pi = (fun_e/piFinalize c @epb).ty
                         h_res = fun_e/elabFunction c handler_aid fun_e/ExpectedPi{ .env = c.sem_env, .pi_term = exp_pi }
+
                         h_fn_d = match p.getNode h_res.term. .func fd => fd; _ => unreachable
                         h_pi_d = match p.getNode h_fn_d.ty. .pi pd => pd; _ => unreachable
+
                         h_ins = p.getArgs h_pi_d.inputs
                         rigs = local (/mem/ArrayList Re ids/SemId).empty
                         defer rigs.deinit ()
+
                         ri = local USize 0
+
                         while ri < h_ins.len.
                             rigs.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 ri))
                             ri <- ri + 1
+
                         henv = c.tc.sem_pool.pushFrame c.sem_env (rigs.slice ())
                         h_ctx = tc/quoteRow c.tc henv (c.depth + 1) h_pi_d.context
                         handler_effects <- p.rowUnion handler_effects h_ctx
+
                         when op_style == .abort and expected == null.
                             h_ret = tc/finalizeMetas c.tc (tc/quote c.tc henv (c.depth + 1) (tc/eval c.tc henv (c.depth + 1) h_pi_d.result)) c.depth
+
                             when resume_ret_meta_val is val rmv.
                                 when h_ret != p.builtinTerm .never. _ = tc/constrain c.tc c.sem_env c.depth h_ret rmv
+
                             if block_result_ty == p.builtinTerm .never.
                                 block_result_ty <- h_ret
                             else when h_ret != p.builtinTerm .never.
                                 pr = tc/peerResolve c.tc c.sem_env c.depth block_result_ty h_ret
+
                                 when pr.status != .ok. ctx/failUnify c h_span pr.status block_result_ty h_ret
+
                                 block_result_ty <- pr.term
+
                         h_fn_val <- h_res.term
                 else if op_style != .resumptive.
                     h_res = ctx/inferValue c handler_aid
                     h_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth h_res.ty)
+
                     if tc/asPiSem c.tc h_sem is val h_cl.
                         h_pi = match p.getNode h_cl.term. .pi pd => pd; _ => unreachable
+
                         h_ins = p.getArgs h_pi.inputs
                         h_intys = p.getArgs h_pi.input_types
+
                         when h_ins.len != n_params. ctx/fail c h_span "effect handler parameter count mismatch"
+
                         rigs = local (/mem/ArrayList Re ids/SemId).empty
                         defer rigs.deinit ()
+
                         pb = local fun_e/makePiBuilder c
                         defer fun_e/deinitPiBuilder @pb
+
                         cargs = local (/mem/ArrayList Re ids/TermId).empty
                         defer cargs.deinit ()
+
                         bi = local USize 0
+
                         while bi < n_params.
                             op_pty = intys[bi]
                             penv = c.tc.sem_pool.pushFrame h_cl.env (rigs.slice ())
                             h_pty = tc/quote c.tc penv c.depth (tc/eval c.tc penv c.depth h_intys[bi])
                             st = tc/constrain c.tc c.sem_env c.depth op_pty h_pty
+
                             when st != .ok. ctx/failUnify c h_span st h_pty op_pty
+
                             bv = fun_e/piAddInput c @pb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } tm/invalid_name false op_pty
                             cargs.append bv
                             rigs.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 bi))
                             bi <- bi + 1
+
                         henv = c.tc.sem_pool.pushFrame h_cl.env (rigs.slice ())
                         h_ret = tc/quote c.tc henv (c.depth + 1) (tc/eval c.tc henv (c.depth + 1) h_pi.result)
                         h_ctx = tc/quoteRow c.tc henv (c.depth + 1) h_pi.context
                         handler_effects <- p.rowUnion (p.rowUnion handler_effects h_res.effects) h_ctx
+
                         if op_style == .tail_resumptive.
                             st = tc/constrain c.tc c.sem_env c.depth h_ret reply_ty
+
                             when st != .ok. ctx/failUnify c h_span st reply_ty h_ret
+
                             pb.result <- reply_ty
                         else
                             if expected is val exp.
                                 st = tc/constrain c.tc c.sem_env c.depth h_ret exp
+
                                 when st != .ok. ctx/failUnify c h_span st exp h_ret
                             else
                                 when resume_ret_meta_val is val rmv.
                                     when h_ret != p.builtinTerm .never. _ = tc/constrain c.tc c.sem_env c.depth h_ret rmv
+
                                 if block_result_ty == p.builtinTerm .never.
                                     block_result_ty <- h_ret
                                 else when h_ret != p.builtinTerm .never.
                                     pr = tc/peerResolve c.tc c.sem_env c.depth block_result_ty h_ret
+
                                     when pr.status != .ok. ctx/failUnify c h_span pr.status block_result_ty h_ret
+
                                     block_result_ty <- pr.term
+
                             pb.result <- h_ret
+
                         pb.context <- p.rowUnion pb.context h_ctx
                         fin_pi = fun_e/piFinalize c @pb
                         h_fn_val <- p.makeFuncWithSpan fin_pi.ty (p.makeApp h_res.term (cargs.slice ())) p.term_empty_map h_span
                     else if n_params == 0.
                         tgt_ret = if op_style == .tail_resumptive. reply_ty else (expected orelse block_result_ty)
+
                         if op_style == .tail_resumptive or expected != null.
                             st = tc/constrain c.tc c.sem_env c.depth h_res.ty tgt_ret
+
                             when st != .ok. ctx/failUnify c h_span st tgt_ret h_res.ty
                         else
                             when resume_ret_meta_val is val rmv.
                                 when h_res.ty != p.builtinTerm .never. _ = tc/constrain c.tc c.sem_env c.depth h_res.ty rmv
+
                             if block_result_ty == p.builtinTerm .never.
                                 block_result_ty <- h_res.ty
                             else when h_res.ty != p.builtinTerm .never.
                                 pr = tc/peerResolve c.tc c.sem_env c.depth block_result_ty h_res.ty
+
                                 when pr.status != .ok. ctx/failUnify c h_span pr.status block_result_ty h_res.ty
+
                                 block_result_ty <- pr.term
+
                         handler_effects <- p.rowUnion handler_effects h_res.effects
                         pb = local fun_e/makePiBuilder c
                         defer fun_e/deinitPiBuilder @pb
+
                         pb.result <- if op_style == .tail_resumptive. reply_ty else h_res.ty
+
                         pb.context <- h_res.effects
                         fin_pi = fun_e/piFinalize c @pb
                         h_fn_val <- p.makeFuncWithSpan fin_pi.ty h_res.term p.term_empty_map h_span
@@ -2538,31 +3317,41 @@ private elabWhereNativeWithBody = fun
                     ;; Resumptive handler RHS is a named/existing function value `Eff.op => myHandler`
                     h_res = ctx/inferExpr c handler_aid
                     h_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth h_res.ty)
+
                     h_cl = tc/asPiSem c.tc h_sem orelse
                         ctx/fail c h_span "resumptive effect handler must be a function or bind operation parameters on the left of '=>'"
+
                     h_pi = match p.getNode h_cl.term. .pi pd => pd; _ => unreachable
+
                     h_ins = p.getArgs h_pi.inputs
                     h_intys = p.getArgs h_pi.input_types
 
                     arg_sems = local (/mem/ArrayList Re ids/SemId).empty
                     defer arg_sems.deinit ()
+
                     slot_metas = local (/mem/ArrayList Re ids/TermId).empty
                     defer slot_metas.deinit ()
+
                     slot_new_idx = local (/mem/ArrayList Re U32).empty
                     defer slot_new_idx.deinit ()
+
                     pb = local fun_e/makePiBuilder c
                     defer fun_e/deinitPiBuilder @pb
+
                     k_cont_ty = bapp2 c .cont reply_ty resume_ret_ty
 
                     h_imp_cnt = local USize 0
                     exp_i = local USize 0
                     hi_slot = local USize 0
+
                     while hi_slot < h_ins.len.
                         is_imp = match p.asVar h_ins[hi_slot].
                             val vd => vd.has_config and vd.implicity == .implicit
                             null => false
+
                         penv = c.tc.sem_pool.pushFrame h_cl.env (arg_sems.slice ())
                         h_pty = tc/quote c.tc penv c.depth (tc/eval c.tc penv c.depth h_intys[hi_slot])
+
                         if is_imp.
                             m = c.tc.freshMeta c.depth h_pty
                             slot_metas.append m
@@ -2572,15 +3361,21 @@ private elabWhereNativeWithBody = fun
                         else
                             when exp_i > n_params.
                                 ctx/fail c h_span "resumptive effect handler parameter count mismatch"
+
                             want_pty = if exp_i < n_params. intys[exp_i] else k_cont_ty
+
                             st = tc/constrain c.tc c.sem_env c.depth want_pty h_pty
+
                             when st != .ok. ctx/failUnify c h_span st h_pty want_pty
+
                             fun_e/piAddInput c @pb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } tm/invalid_name false want_pty
                             slot_metas.append ids/TermId.invalid
                             slot_new_idx.append (/instr/castWrap U32 exp_i)
                             arg_sems.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 exp_i))
                             exp_i <- exp_i + 1
+
                         hi_slot <- hi_slot + 1
+
                     when exp_i != n_params + 1.
                         ctx/fail c h_span "resumptive effect handler parameter count mismatch"
 
@@ -2592,26 +3387,33 @@ private elabWhereNativeWithBody = fun
 
                     if expected is val exp.
                         st = tc/constrain c.tc c.sem_env c.depth h_ret exp
+
                         when st != .ok. ctx/failUnify c h_span st exp h_ret
                     else
                         when resume_ret_meta_val is val rmv.
                             when h_ret != p.builtinTerm .never. _ = tc/constrain c.tc c.sem_env c.depth h_ret rmv
+
                         if block_result_ty == p.builtinTerm .never.
                             block_result_ty <- h_ret
                         else when h_ret != p.builtinTerm .never.
                             pr = tc/peerResolve c.tc c.sem_env c.depth block_result_ty h_ret
+
                             when pr.status != .ok. ctx/failUnify c h_span pr.status block_result_ty h_ret
+
                             block_result_ty <- pr.term
 
                     h_val = local ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth h_res.term)
+
                     when p.getNode h_val is .fix fx.
                         when p.getNode fx.group is .rec_group rg.
                             bods = p.getArgs rg.bodies
+
                             when
                                 USize fx.index < bods.len
                                 p.getNode bods[USize fx.index] is .func _
                             .
                                 h_val <- bods[USize fx.index]
+
                     hfd = match p.getNode h_val.
                         .func fd => fd
                         _ => ctx/fail c h_span "resumptive effect handler must be a statically known function (use an 'erase' parameter to pass one generically)"
@@ -2622,10 +3424,12 @@ private elabWhereNativeWithBody = fun
                     ;; Always verify one-shot affinity of the instantiated continuation parameter
                     chk_repls = local (/mem/ArrayList Re ids/TermId).empty
                     defer chk_repls.deinit ()
+
                     k_chk_rigid = c.tc.freshRigid c.depth 0 k_cont_ty
                     sms_c = slot_metas.slice ()
                     sni_c = slot_new_idx.slice ()
                     sci = local USize 0
+
                     while sci < sms_c.len.
                         if sms_c[sci].isValid ().
                             chk_repls.append (tc/finalizeMetas c.tc sms_c[sci] c.depth)
@@ -2633,8 +3437,11 @@ private elabWhereNativeWithBody = fun
                             chk_repls.append k_chk_rigid
                         else
                             chk_repls.append ids/TermId.invalid
+
                         sci <- sci + 1
+
                     chk_body = substSlotMapInTerm p hfd.body 0 (chk_repls.slice ()) sni_c
+
                     when checkAffineResume c chk_body k_chk_rigid == .violation.
                         ctx/fail c h_span "one-shot continuation cannot be invoked more than once, inside a loop, or captured/escaped"
 
@@ -2643,14 +3450,18 @@ private elabWhereNativeWithBody = fun
                     else
                         slot_repls = local (/mem/ArrayList Re ids/TermId).empty
                         defer slot_repls.deinit ()
+
                         sms = slot_metas.slice ()
                         sm_i = local USize 0
+
                         while sm_i < sms.len.
                             if sms[sm_i].isValid ().
                                 slot_repls.append (tc/finalizeMetas c.tc sms[sm_i] c.depth)
                             else
                                 slot_repls.append ids/TermId.invalid
+
                             sm_i <- sm_i + 1
+
                         spec_body = substSlotMapInTerm p hfd.body 0 (slot_repls.slice ()) (slot_new_idx.slice ())
                         pb.result <- h_ret
                         pb.context <- p.rowUnion pb.context h_ctx
@@ -2662,11 +3473,15 @@ private elabWhereNativeWithBody = fun
             found_idx = local f_idx_init
             hs_sl = handled_user_effs.slice ()
             hi0 = local USize 0
+
             while hi0 < hs_sl.len.
                 when hs_sl[hi0].eff.eff_val == eff.eff_val.
                     found_idx <- hi0
+
                     break
+
                 hi0 <- hi0 + 1
+
             if found_idx is val fidx.
                 hs_mut = handled_user_effs.slice ()
                 hs_mut[fidx].handled_ops.append op_name
@@ -2678,42 +3493,57 @@ private elabWhereNativeWithBody = fun
             op_key = oapp2 c .perform_effect eff.eff_val (p.makeIdent op_name)
             handlers <- p.tablePut handlers op_key h_fn_val catch ctx/fail c arm_nd.span "duplicate effect handler arm in 'where'"
             ao_i <- ao_i + 1
+
             continue
 
         ;; Wildcard or payload-binding arm: `/ctrl/Unwind _ => ...`, `/ctrl/Unwind u => ...`, `/ctrl/Return x => ...`
         handled_special = local false
+
         when (ctx/nodeAt c pat_aid).kind is .app pr.
             pops = t.childSlice pr
+
             when pops.len == 2.
                 eh_res = ctx/inferExpr c pops[0]
                 eh = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth eh_res.term)
+
                 when p.getNode eh is .iface eidx.
                     eid = p.getIface eidx
+
                     when eid.kind == .effect_kind.
                         arg_pat = pops[1]
                         apnd = ctx/nodeAt c arg_pat
+
                         if apnd.kind is .name and /str/eql (ctx/cleanIdentSlice c arg_pat) "_".
                             h_res = match expected.
                                 val exp => ctx/checkExpr c handler_aid exp
                                 null => ctx/inferExpr c handler_aid
+
                             handler_effects <- p.rowUnion handler_effects h_res.effects
+
                             when expected == null.
                                 if block_result_ty == p.builtinTerm .never.
                                     block_result_ty <- h_res.ty
                                 else
                                     pr2 = tc/peerResolve c.tc c.sem_env c.depth block_result_ty h_res.ty
+
                                     when pr2.status != .ok. ctx/failUnify c h_span pr2.status block_result_ty h_res.ty
+
                                     block_result_ty <- pr2.term
+
                             when p.getNode body_res.effects is .row brd.
                                 bes = p.setSlice brd.elements
                                 bi = local USize 0
+
                                 while bi < bes.len.
                                     nb = tc/whnf c.tc c.sem_env c.depth bes[bi]
+
                                     when p.getNode nb is .app ba.
                                         when p.getNode (ctx/resolveLocalValue c ba.callee) is .iface bi2.
                                             when (p.getIface bi2).id == eid.id.
                                                 extra_discharged <- p.setPut extra_discharged bes[bi]
+
                                     bi <- bi + 1
+
                             wild_sym = bapp1 c .symbol (p.makeIdent (c.db.intern "_"))
                             wargs = local (array _ ids/TermId) [wild_sym]
                             wild_key = p.makeApp eh wargs[0 ..< 1]
@@ -2721,43 +3551,60 @@ private elabWhereNativeWithBody = fun
                             handled_special <- true
                         else
                             prl = ctx/preludePtr c
+
                             is_ret_arm = match p.getNode prl.return_iface. .iface rix => (p.getIface rix).id == eid.id; _ => false
+
                             when apnd.kind is .splat_prefix _.
                                 ctx/fail c apnd.span "variadic return/unwind pattern '...' is not supported"
+
                             bn_init : opt ids/NameId = null
                             maybe_bn = local bn_init
+
                             when apnd.kind is .name.
                                 n = ctx/nameFromAst c arg_pat
+
                                 if is_ret_arm.
                                     maybe_bn <- n
                                 else
                                     nsl = c.db.nameSlice n
                                     starts_upper = nsl.len > 0 and nsl[0] >= U8 'A' and nsl[0] <= U8 'Z'
+
                                     is_ty_in_scope = starts_upper and (match ctx/lookup c n.
                                         val b => tc/whnf c.tc c.sem_env c.depth b.ty == p.builtinTerm .ty
+
                                         null => if c.use_prelude.
                                             match prl.lookup n.
                                                 val pe => tc/whnf c.tc c.sem_env c.depth pe.ty == p.builtinTerm .ty
                                                 null => false
                                         else false)
+
                                     unless is_ty_in_scope. maybe_bn <- n
+
                             when maybe_bn is val bind_name.
                                 when is_ret_arm. has_return_handler <- true
+
                                 matched_pty = local (if is_ret_arm. body_res.ty else p.builtinTerm .any)
+
                                 unless is_ret_arm.
                                     dtys = local (/mem/ArrayList Re ids/TermId).empty
                                     defer dtys.deinit ()
+
                                     melems = local (/mem/ArrayList Re ids/TermId).empty
                                     defer melems.deinit ()
+
                                     when p.getNode body_res.effects is .row brd.
                                         bes = p.setSlice brd.elements
                                         bi = local USize 0
+
                                         while bi < bes.len.
                                             nb = tc/whnf c.tc c.sem_env c.depth (c.tc.deepZonk bes[bi])
+
                                             when p.getNode nb is .app ba.
                                                 bc = ctx/resolveLocalValue c (tc/whnf c.tc c.sem_env c.depth ba.callee)
+
                                                 when p.getNode bc is .iface bi2.
                                                     bargs = p.getArgs ba.args
+
                                                     when
                                                         (p.getIface bi2).id == eid.id
                                                         bargs.len == 1
@@ -2767,18 +3614,26 @@ private elabWhereNativeWithBody = fun
                                                         dts = dtys.slice ()
                                                         seen = local false
                                                         di = local USize 0
+
                                                         while di < dts.len.
                                                             when dts[di] == pty. seen <- true; break
+
                                                             di <- di + 1
+
                                                         unless seen. dtys.append pty
+
                                             bi <- bi + 1
+
                                     when dtys.len () == 0.
                                         ctx/fail c arm_nd.span "payload-binding '/ctrl/Unwind' arm cannot infer error type because body has no '/ctrl/Unwind' effect"
+
                                     when dtys.len () > 1.
                                         ctx/fail c arm_nd.span "ambiguous payload-binding '/ctrl/Unwind' arm: body unwinds multiple distinct error types"
+
                                     matched_pty <- (dtys.slice ())[0]
                                     mes = melems.slice ()
                                     mi = local USize 0
+
                                     while mi < mes.len.
                                         extra_discharged <- p.setPut extra_discharged mes[mi]
                                         mi <- mi + 1
@@ -2787,9 +3642,12 @@ private elabWhereNativeWithBody = fun
                                 saved = c.bindings.len ()
                                 c.depth <- c.depth + 1
                                 rv = c.tc.freshRigid bind_lvl 0 matched_pty
+
                                 pstage : iop/Stage = if c.in_comptime. .compilation else .runtime
+
                                 ctx/bindStaged c bind_name rv matched_pty pstage
                                 ctx/indexLastBinding c .parameter apnd.span apnd.span p.term_empty_row
+
                                 h_res = do
                                     defer do
                                         c.bindings.truncate saved
@@ -2799,16 +3657,20 @@ private elabWhereNativeWithBody = fun
                                         null => ctx/inferValue c handler_aid
 
                                 handler_effects <- p.rowUnion handler_effects h_res.effects
+
                                 when expected == null.
                                     if is_ret_arm or block_result_ty == p.builtinTerm .never.
                                         block_result_ty <- h_res.ty
                                     else
                                         pr2 = tc/peerResolve c.tc c.sem_env c.depth block_result_ty h_res.ty
+
                                         when pr2.status != .ok. ctx/failUnify c h_span pr2.status block_result_ty h_res.ty
+
                                         block_result_ty <- pr2.term
 
                                 pb = local fun_e/makePiBuilder c
                                 defer fun_e/deinitPiBuilder @pb
+
                                 fun_e/piAddInput c @pb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } bind_name true matched_pty
                                 pb.result <- tc/closeBinder c.tc h_res.ty bind_lvl
                                 pb.context <- tc/closeBinder c.tc h_res.effects bind_lvl
@@ -2821,6 +3683,7 @@ private elabWhereNativeWithBody = fun
 
         when handled_special.
             ao_i <- ao_i + 1
+
             continue
 
         ;; General `Effect => handler` arm
@@ -2830,106 +3693,147 @@ private elabWhereNativeWithBody = fun
         handler_term = local ids/TermId.invalid
 
         hnd = ctx/nodeAt c handler_aid
+
         is_fn_lit = match hnd.kind. .callable cp => cp.kind == .function; _ => false
+
         if is_fn_lit.
             if payload_ty is val pty.
                 cp = match hnd.kind. .callable x => x; _ => unreachable
+
                 params = local (/mem/ArrayList Re ctx/ParamSpec).empty
                 defer params.deinit ()
+
                 fun_e/collectParams c cp.params @params
                 is_unit_p = tc/whnf c.tc c.sem_env c.depth pty == p.builtinTerm .unit
                 epb = local fun_e/makePiBuilder c
                 defer fun_e/deinitPiBuilder @epb
+
                 if params.len () == 1.
                     ps0 = (params.slice ())[0]
                     _ = fun_e/piAddInput c @epb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } ps0.name ps0.has_name pty
                 else unless params.len () == 0 and is_unit_p.
                     ctx/fail c h_span "effect handler parameter count mismatch"
+
                 epb.result <- expected orelse c.tc.freshMeta c.depth (p.builtinTerm .ty)
                 epb.context <- p.rowPutTail epb.context (c.tc.freshMeta c.depth (p.builtinTerm .row))
                 exp_pi = (fun_e/piFinalize c @epb).ty
                 h_res = fun_e/elabFunction c handler_aid fun_e/ExpectedPi{ .env = c.sem_env, .pi_term = exp_pi }
+
                 h_fn_d = match p.getNode h_res.term. .func fd => fd; _ => unreachable
                 h_pi_d = match p.getNode h_fn_d.ty. .pi pd => pd; _ => unreachable
+
                 h_ins = p.getArgs h_pi_d.inputs
                 rigs = local (/mem/ArrayList Re ids/SemId).empty
                 defer rigs.deinit ()
+
                 ri = local USize 0
+
                 while ri < h_ins.len.
                     rigs.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 ri))
                     ri <- ri + 1
+
                 henv = c.tc.sem_pool.pushFrame c.sem_env (rigs.slice ())
                 handler_effects <- p.rowUnion handler_effects (tc/quoteRow c.tc henv (c.depth + 1) h_pi_d.context)
+
                 when expected == null.
                     h_ret = tc/finalizeMetas c.tc (tc/quote c.tc henv (c.depth + 1) (tc/eval c.tc henv (c.depth + 1) h_pi_d.result)) c.depth
+
                     if block_result_ty == p.builtinTerm .never.
                         block_result_ty <- h_ret
                     else when h_ret != p.builtinTerm .never.
                         pr2 = tc/peerResolve c.tc c.sem_env c.depth block_result_ty h_ret
+
                         when pr2.status != .ok. ctx/failUnify c h_span pr2.status block_result_ty h_ret
+
                         block_result_ty <- pr2.term
+
                 handler_term <- h_res.term
             else
                 h_res = ctx/inferExpr c handler_aid
+
                 h_fn_d = match p.getNode h_res.term. .func fd => fd; _ => unreachable
                 h_pi_d = match p.getNode h_fn_d.ty. .pi pd => pd; _ => unreachable
+
                 h_ins = p.getArgs h_pi_d.inputs
                 rigs = local (/mem/ArrayList Re ids/SemId).empty
                 defer rigs.deinit ()
+
                 ri = local USize 0
+
                 while ri < h_ins.len.
                     rigs.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 ri))
                     ri <- ri + 1
+
                 henv = c.tc.sem_pool.pushFrame c.sem_env (rigs.slice ())
                 h_ret = tc/quote c.tc henv (c.depth + 1) (tc/eval c.tc henv (c.depth + 1) h_pi_d.result)
                 st = tc/constrain c.tc c.sem_env (c.depth + 1) h_ret block_result_ty
+
                 when st != .ok. ctx/failUnify c h_span st block_result_ty h_ret
+
                 handler_term <- h_res.term
         else
             h_res = ctx/inferValue c handler_aid
             handler_effects <- p.rowUnion handler_effects h_res.effects
             h_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth h_res.ty)
             b_sem = tc/forceSem c.tc c.sem_env c.depth (tc/eval c.tc c.sem_env c.depth block_result_ty)
+
             if tc/asPiSem c.tc h_sem is val h_cl and tc/asPiSem c.tc b_sem == null.
                 h_pi = match p.getNode h_cl.term. .pi pd => pd; _ => unreachable
+
                 h_ins = p.getArgs h_pi.inputs
                 h_intys = p.getArgs h_pi.input_types
+
                 when payload_ty is val pty.
                     is_unit_p = tc/whnf c.tc c.sem_env c.depth pty == p.builtinTerm .unit
+
                     if h_ins.len == 1.
                         in_ty = tc/quote c.tc h_cl.env c.depth (tc/eval c.tc h_cl.env c.depth h_intys[0])
                         st = tc/constrain c.tc c.sem_env c.depth pty in_ty
+
                         when st != .ok. ctx/failUnify c h_span st in_ty pty
                     else unless h_ins.len == 0 and is_unit_p.
                         ctx/fail c h_span "effect handler parameter count mismatch"
+
                 rigs = local (/mem/ArrayList Re ids/SemId).empty
                 defer rigs.deinit ()
+
                 ri = local USize 0
+
                 while ri < h_ins.len.
                     rigs.append (c.tc.sem_pool.makeRigid c.depth (/instr/castWrap U32 ri))
                     ri <- ri + 1
+
                 henv = c.tc.sem_pool.pushFrame h_cl.env (rigs.slice ())
                 h_ret = tc/quote c.tc henv (c.depth + 1) (tc/eval c.tc henv (c.depth + 1) h_pi.result)
+
                 if expected is val exp.
                     st = tc/constrain c.tc c.sem_env (c.depth + 1) h_ret exp
+
                     when st != .ok. ctx/failUnify c h_span st exp h_ret
                 else if block_result_ty == p.builtinTerm .never.
                     block_result_ty <- h_ret
                 else when h_ret != p.builtinTerm .never.
                     pr2 = tc/peerResolve c.tc c.sem_env c.depth block_result_ty h_ret
+
                     when pr2.status != .ok. ctx/failUnify c h_span pr2.status block_result_ty h_ret
+
                     block_result_ty <- pr2.term
+
                 h_ctx = tc/quoteRow c.tc henv (c.depth + 1) h_pi.context
                 handler_effects <- p.rowUnion handler_effects h_ctx
+
                 if not p.getNode h_res.term is .func _.
                     epb = local fun_e/makePiBuilder c
                     defer fun_e/deinitPiBuilder @epb
+
                     eargs = local (/mem/ArrayList Re ids/TermId).empty
                     defer eargs.deinit ()
+
                     when h_ins.len == 1.
                         p_ty = payload_ty orelse tc/quote c.tc h_cl.env c.depth (tc/eval c.tc h_cl.env c.depth h_intys[0])
                         pv = fun_e/piAddInput c @epb iop/BoundConfig{ .stage = .runtime, .implicity = .explicit } (c.db.intern "__err") true p_ty
                         eargs.append pv
+
                     epb.context <- h_ctx
                     epb.result <- h_ret
                     efin = fun_e/piFinalize c @epb
@@ -2939,13 +3843,17 @@ private elabWhereNativeWithBody = fun
             else
                 if expected is val exp.
                     st = tc/constrain c.tc c.sem_env c.depth h_res.ty exp
+
                     when st != .ok. ctx/failUnify c h_span st exp h_res.ty
                 else if block_result_ty == p.builtinTerm .never.
                     block_result_ty <- h_res.ty
                 else when h_res.ty != p.builtinTerm .never.
                     pr2 = tc/peerResolve c.tc c.sem_env c.depth block_result_ty h_res.ty
+
                     when pr2.status != .ok. ctx/failUnify c h_span pr2.status block_result_ty h_res.ty
+
                     block_result_ty <- pr2.term
+
                 handler_term <- h_res.term
 
         handlers <- p.tablePut handlers eff_res.term handler_term catch ctx/fail c arm_nd.span "duplicate effect handler in 'where'"
@@ -2954,45 +3862,62 @@ private elabWhereNativeWithBody = fun
     ;; Pass 3: verify completeness for every user-defined effect handled in this `where` block
     hs_fin = handled_user_effs.slice ()
     hi = local USize 0
+
     while hi < hs_fin.len.
         he = hs_fin[hi]
         id = p.getIface he.eff.iface_idx
+
         when p.getNode id.decls is .table dtd.
             dks = p.getArgs dtd.keys
             di = local USize 0
+
             while di < dks.len.
                 when dks[di] != p.term_undef.
                     when p.asIdent dks[di] is val dnm.
                         hops = hs_fin[hi].handled_ops.slice ()
                         is_h = local false
                         hj = local USize 0
+
                         while hj < hops.len.
                             when hops[hj] == dnm. is_h <- true; break
+
                             hj <- hj + 1
+
                         unless is_h.
                             ctx/fail c he.first_span "incomplete handler for effect: missing operation arm"
+
                 di <- di + 1
+
         extra_discharged <- p.setPut extra_discharged he.eff.eff_val
+
         when p.getNode body_res.effects is .row brd.
             bes = p.setSlice brd.elements
             bi = local USize 0
+
             while bi < bes.len.
                 when resolveEffectValue c bes[bi] is val rbe.
                     when rbe.eff_val == he.eff.eff_val.
                         extra_discharged <- p.setPut extra_discharged bes[bi]
+
                 bi <- bi + 1
+
         hi <- hi + 1
 
     if expected is val exp.
         when not has_return_handler and body_res.ty != p.builtinTerm .never.
             st = tc/constrain c.tc c.sem_env c.depth body_res.ty exp
+
             when st != .ok. ctx/failUnify c (ctx/spanOf c body_aid) st exp body_res.ty
+
         block_result_ty <- exp
     else when resume_ret_meta_val is val rmv.
         cur_blk = tc/finalizeMetas c.tc block_result_ty c.depth
+
         when cur_blk != p.builtinTerm .never and cur_blk != rmv.
             _ = tc/constrain c.tc c.sem_env c.depth cur_blk rmv
+
         fin_rm = tc/finalizeMetas c.tc rmv c.depth
+
         if not tc/hasUnsolvedMeta c.tc fin_rm.
             block_result_ty <- fin_rm
         else
@@ -3001,6 +3926,7 @@ private elabWhereNativeWithBody = fun
 
     when has_resumptive_arm.
         ctx/checkPayloadSizeCeiling c span block_result_ty "resumptive 'where' result"
+
         when not c.in_comptime and ctx/typeContainsRuntimeClosure c block_result_ty.
             ctx/failWithTerm c span "non-escaping stack-allocated closure cannot escape resumptive 'where' block in type " block_result_ty ""
 
@@ -3008,90 +3934,11 @@ private elabWhereNativeWithBody = fun
     discharged = dischargeContext c body_after_extra handlers
     escaping = p.rowUnion discharged handler_effects
     blk = p.makeBlockWithSpan body_res.term escaping handlers block_result_ty (ctx/spanOf c body_aid)
+
     ctx/ElabResult{
         .term = blk
         .ty = block_result_ty
         .effects = escaping
-    }
-
-public elabOrelse = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    aid: ids/AstId
-    expected: opt ids/TermId
--> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    p = ctx/poolPtr c
-    nd = ctx/nodeAt c aid
-    pp = match nd.kind.
-        .orelse_expr x => x
-        _ => ctx/fail c nd.span "'orelse' requires an optional expression and a fallback expression"
-
-    push_exp : opt ids/TermId = match expected.
-        val exp => if ctx/isConcreteExpectedVal c exp. exp else null
-        null => null
-
-    lhs_raw = if push_exp is val exp and ctx/treeNeedsExpected c pp.lhs.
-        ctx/checkExpr c pp.lhs (bapp1 c .optional exp)
-    else
-        ctx/inferValue c pp.lhs
-    lhs_res = ctx/readPlaceResult c (ctx/spanOf c pp.lhs) lhs_raw
-
-    lhs_ty = tc/whnf c.tc c.sem_env c.depth (c.tc.deepZonk lhs_res.ty)
-    inner_ty = local ids/TermId.invalid
-    got_inner = local false
-    when p.asBuiltinApp lhs_ty is val ba.
-        if ba.builtin == .optional and ba.args.len == 1.
-            when push_exp is val exp.
-                st = tc/constrain c.tc c.sem_env c.depth ba.args[0] exp
-                when st != .ok. ctx/failUnify c (ctx/spanOf c pp.lhs) st exp ba.args[0]
-            inner_ty <- ba.args[0]
-            got_inner <- true
-        else when ba.builtin == .enumerant and ba.args.len == 1.
-            when p.asIdent ba.args[0] is val en.
-                when /str/eql (c.db.nameSlice en) "null".
-                    inner_ty <- p.builtinTerm .never
-                    got_inner <- true
-    unless got_inner.
-        if c.tc.ownMetaVar lhs_ty != null.
-            im = c.tc.freshMeta c.depth (p.builtinTerm .ty)
-            om = bapp1 c .optional im
-            st = tc/unify c.tc c.sem_env c.depth lhs_ty om
-            when st != .ok. ctx/failUnify c (ctx/spanOf c pp.lhs) st om lhs_ty
-            when push_exp is val exp.
-                st2 = tc/constrain c.tc c.sem_env c.depth im exp
-                when st2 != .ok. ctx/failUnify c (ctx/spanOf c pp.lhs) st2 exp im
-            inner_ty <- im
-        else
-            ctx/failWithTerm c (ctx/spanOf c pp.lhs) "'orelse' expects an optional expression, got " lhs_ty ""
-
-    rhs_raw = if push_exp is val exp.
-        ctx/checkExpr c pp.rhs exp
-    else if ctx/treeNeedsExpected c pp.rhs and ctx/isConcreteExpectedVal c inner_ty.
-        ctx/checkExpr c pp.rhs inner_ty
-    else
-        ctx/inferValue c pp.rhs
-    rhs_res = ctx/readPlaceResult c (ctx/spanOf c pp.rhs) rhs_raw
-
-    rhs_ty = tc/whnf c.tc c.sem_env c.depth rhs_res.ty
-    result_ty = if push_exp is val exp.
-        exp
-    else if rhs_ty == p.builtinTerm .never.
-        inner_ty
-    else do
-        pr = tc/peerResolve c.tc c.sem_env c.depth inner_ty rhs_res.ty
-        when pr.status != .ok. ctx/failUnify c (ctx/spanOf c pp.rhs) pr.status inner_ty rhs_res.ty
-        pr.term
-
-    when expected is val exp.
-        when push_exp == null.
-            st = tc/constrain c.tc c.sem_env c.depth result_ty exp
-            when st != .ok. ctx/failUnify c nd.span st exp result_ty
-
-    acc_eff = p.rowUnion lhs_res.effects rhs_res.effects
-    term = oapp3 c .orelse_op lhs_res.term rhs_res.term result_ty
-    ctx/ElabResult{
-        .term = term
-        .ty = result_ty
-        .effects = acc_eff
     }
 
 private isUnwindEffect = fun
@@ -3100,77 +3947,38 @@ private isUnwindEffect = fun
 -> Bool with [/mem/Read Re, /mem/Read Rx, /mem/Read Rdb, /mem/Read Rd].
     p = ctx/poolPtr c
     resolved = ctx/resolveLocalValue c eff
+
     when p.getNode resolved is .app ap.
         cal = ctx/resolveLocalValue c ap.callee
+
         when p.getNode cal is .iface iidx.
             unwind_id = match p.getNode c.tc.prelude.unwind_iface.
                 .iface uidx => (p.getIface uidx).id
                 _ => ids/IfaceId.invalid
+
             when (p.getIface iidx).id == unwind_id. return true
+
         when p.asBuiltinApp resolved is val ba.
             when ba.builtin == .symbol and ba.args.len == 1.
                 when p.asIdent ba.args[0] is val nm.
                     s = c.db.nameSlice nm
+
                     when /str/eql s "Reject" or /str/eql s "Unwind". return true
+
     false
 
-public elabCatch = fun
-    c: ptr $Rx (ctx/ElabCtx $Rd $Rdb $Re Rx)
-    aid: ids/AstId
-    expected: opt ids/TermId
--> ctx/ElabResult with [...(ctx/ElabEffects Rd Rdb Re Rx)].
-    p = ctx/poolPtr c
-    nd = ctx/nodeAt c aid
-    pp = match nd.kind.
-        .catch_expr x => x
-        _ => ctx/fail c nd.span "'catch' requires a body expression and a fallback expression"
-
-    push_exp : opt ids/TermId = match expected.
-        val exp => if ctx/isConcreteExpectedVal c exp. exp else null
-        null => null
-
-    body_raw = match push_exp.
-        val exp => ctx/checkExpr c pp.lhs exp
-        null => ctx/inferValue c pp.lhs
-    body_res = ctx/readPlaceResult c (ctx/spanOf c pp.lhs) body_raw
-
-    fb_raw = if push_exp is val exp.
-        ctx/checkExpr c pp.rhs exp
-    else if ctx/treeNeedsExpected c pp.rhs and ctx/isConcreteExpectedVal c body_res.ty.
-        ctx/checkExpr c pp.rhs body_res.ty
-    else
-        ctx/inferValue c pp.rhs
-    fb_res = ctx/readPlaceResult c (ctx/spanOf c pp.rhs) fb_raw
-
-    result_ty = match push_exp.
-        val exp => exp
-        null => do
-            pr = tc/peerResolve c.tc c.sem_env c.depth body_res.ty fb_res.ty
-            when pr.status != .ok. ctx/failUnify c (ctx/spanOf c pp.rhs) pr.status body_res.ty fb_res.ty
-            pr.term
-
-    when expected is val exp.
-        when push_exp == null.
-            st = tc/constrain c.tc c.sem_env c.depth result_ty exp
-            when st != .ok. ctx/failUnify c nd.span st exp result_ty
-
-    handled = local p.term_empty_set
-    when p.getNode body_res.effects is .row rd.
-        es = p.setSlice rd.elements
-        i = local USize 0
-        while i < es.len.
-            when isUnwindEffect c (tc/whnf c.tc c.sem_env c.depth es[i]).
-                handled <- p.setPut handled es[i]
-            i <- i + 1
-
-    unhandled = p.rowDiffElems body_res.effects handled
-    escaping = p.rowUnion unhandled fb_res.effects
-
-    catch_key = p.makeIdent (c.db.intern "Unwind")
-    handlers = p.tablePut p.term_empty_table catch_key fb_res.term catch unreachable
-    blk = p.makeBlockWithSpan body_res.term escaping handlers result_ty (ctx/spanOf c pp.lhs)
-    ctx/ElabResult{
-        .term = blk
-        .ty = result_ty
-        .effects = escaping
-    }
+ids = ~/core/ids
+sp = ~/core/span
+dg = ~/core/diag
+iop = ~/ir/op
+tm = ~/ir/term
+tir = ~/ir/intern
+sem = ~/sema/tc/sem
+tc = ~/sema/tc/tc
+lyt = ~/sema/tc/layout
+sidx = ../semantic_index
+ctx = ~/sema/elab/ctx
+fun_e = ~/sema/elab/fun
+ifaces = ~/sema/elab/interfaces
+expr_e = ~/sema/elab/expr
+mem_e = ~/sema/elab/mem

@@ -6,14 +6,6 @@
 ;;; `~/ir/mod_ser`, embedding a compact extra-term subgraph for `SemanticIndex`-only terms
 ;;; (such as `newtype` method `display_ty`, non-function associate types, and generic param vars).
 
-ids = ~/core/ids
-sp = ~/core/span
-db = ~/core/db
-iop = ~/ir/op
-tm = ~/ir/term
-mser = ~/ir/mod_ser
-sidx = ~/sema/semantic_index
-
 public sidx_magic_0 : U8 = U8 'T'
 public sidx_magic_1 : U8 = U8 'S'
 public sidx_magic_2 : U8 = U8 'S'
@@ -87,12 +79,708 @@ public ExtractedSidx = fun R: Region -> Type.
         ].
             when idx == 0xFFFFFFFF or USize idx >= self.str_spans.len ().
                 return /mem/emptySlice R U8
+
             spn = self.str_spans[USize idx]
             bs = self.str_bytes.slice ()
             s = USize spn.start
             e = s + USize spn.len
+
             when e > bs.len. return /mem/emptySlice R U8
+
             bs[s ..< e]
+
+;;; Extracts a self-contained own-module `ExtractedSidx R` from `si` using the `local_to_global`
+;;; table produced by `mser/extractModule`, plus a compact extra-term subgraph for any
+;;; `SemanticIndex`-only terms not already present in `local_to_global` or dependencies.
+public extractOwnSidx = fun
+    R: Region
+    src_db: ptr $Rdb (db/CompilerDb $Rd)
+    mod_path: ids/NameId
+    mod_sid: ids/SourceId
+    si: ptr $Rsi (sidx/SemanticIndex Rd)
+    direct_imports: ptr $Rdi slice ids/NameId
+    local_to_global: ptr $Rl slice ids/TermId
+-> opt (ExtractedSidx R) with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsi
+    /mem/Read Rdi
+    /mem/Read Rl
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when mod_path == tm/invalid_name or not mod_sid.isValid (). return null
+    unless src_db.has_prelude. return null
+
+    out_ptr = /mem/create R (ExtractedSidx R)
+    out_ptr.* <- (ExtractedSidx R).empty
+    out_ok = local false
+
+    defer unless out_ok.
+        out_ptr.deinit ()
+        /mem/destroy out_ptr
+
+    ex = local (SidxExtractor R R Rd Rdb R){
+        .src_db = src_db
+        .base_db = src_db.overlay_base
+        .out = out_ptr
+    }
+    defer deinitSidxExtractor @ex
+
+    out_ptr.mod_path_str <- internStr @ex mod_path
+    out_ptr.expected_local_nodes <- /instr/castWrap U32 local_to_global.len
+
+    defs = si.defs.slice ()
+    def_remap = local (/mem/ArrayList R U32).empty
+    defer def_remap.deinit ()
+
+    def_remap.resizeFill defs.len 0xFFFFFFFF
+    rm_sl = def_remap.slice ()
+
+    own_def_indices = local (/mem/ArrayList R USize).empty
+    defer own_def_indices.deinit ()
+
+    term_roots = local (/mem/ArrayList R ids/TermId).empty
+    defer term_roots.deinit ()
+
+    di = local USize 0
+
+    while di < defs.len.
+        d = defs[di]
+
+        src = if d.selection_origin.source.isValid (). d.selection_origin.source else d.origin.source
+
+        when not d.is_builtin and src == mod_sid.
+            new_idx = /instr/castWrap U32 (own_def_indices.len ())
+            rm_sl[di] <- new_idx
+            own_def_indices.append di
+            term_roots.append d.term
+            term_roots.append d.ty
+            term_roots.append d.effects
+
+        di <- di + 1
+
+    tbl_roots_base = term_roots.len ()
+    pending_tfs = local (/mem/ArrayList R PendingTblField).empty
+    defer pending_tfs.deinit ()
+
+    when si.table_field_defs.entries is val es_buf.
+        es = /unsafe/eraseAction es_buf[0 ..< si.table_field_defs.capacity]
+        i = local USize 0
+
+        while i < es.len.
+            when es[i].state == 1.
+                v = USize es[i].value
+
+                when v < rm_sl.len and rm_sl[v] != 0xFFFFFFFF.
+                    tbl_tid = ids/TermId (/instr/castWrap U32 (es[i].key bshr 32))
+                    fnm = /mem/InternId (/instr/castWrap U32 (es[i].key band 0xFFFFFFFF))
+
+                    when tbl_tid.isValid ().
+                        pending_tfs.append PendingTblField{ .fnm = fnm, .def_idx = rm_sl[v] }
+                        term_roots.append tbl_tid
+
+            i <- i + 1
+
+    root_refs = local (/mem/ArrayList R mser/SerTermRef).empty
+    defer root_refs.deinit ()
+
+    extra_mod = mser/extractExtraTerms R src_db direct_imports local_to_global (term_roots.slice ()) @root_refs orelse return null
+    out_ptr.extra_terms <- extra_mod
+    rrefs = root_refs.slice ()
+
+    own_sl = own_def_indices.slice ()
+    out_ptr.defs.ensureCapacity own_sl.len
+    oi = local USize 0
+
+    while oi < own_sl.len.
+        d = defs[own_sl[oi]]
+        rbase = oi * 3
+
+        out_ptr.defs.append SerSidxDef{
+            .name_str = internStr @ex d.name
+            .kind = U8 d.kind
+            .origin_start = d.origin.span.start
+            .origin_end = d.origin.span.end
+            .sel_start = d.selection_origin.span.start
+            .sel_end = d.selection_origin.span.end
+            .scope_start = d.scope_range.start
+            .scope_end = d.scope_range.end
+            .term = rrefs[rbase]
+            .ty = rrefs[rbase + 1]
+            .effects = rrefs[rbase + 2]
+            .has_vis = d.visibility != null
+
+            .vis = match d.visibility.
+                val v => U8 v
+                null => U8 0
+
+            .mutability = U8 d.mutability
+            .stage = U8 d.stage
+        }
+
+        oi <- oi + 1
+
+    when si.item_defs.entries is val es_buf.
+        es = /unsafe/eraseAction es_buf[0 ..< si.item_defs.capacity]
+        i = local USize 0
+
+        while i < es.len.
+            when es[i].state == 1.
+                v = USize es[i].value
+
+                when v < rm_sl.len and rm_sl[v] != 0xFFFFFFFF.
+                    item_nm = /mem/InternId (/instr/castWrap U32 (es[i].key band 0xFFFFFFFF))
+
+                    out_ptr.item_defs.append SerItemDef{
+                        .item_name_str = internStr @ex item_nm
+                        .def_idx = rm_sl[v]
+                    }
+
+            i <- i + 1
+
+    when si.newtype_member_defs.entries is val es_buf.
+        es = /unsafe/eraseAction es_buf[0 ..< si.newtype_member_defs.capacity]
+        i = local USize 0
+
+        while i < es.len.
+            when es[i].state == 1.
+                v = USize es[i].value
+
+                when v < rm_sl.len and rm_sl[v] != 0xFFFFFFFF.
+                    nt_id = ids/NewtypeId (/instr/castWrap U32 (es[i].key bshr 32))
+                    mnm = /mem/InternId (/instr/castWrap U32 (es[i].key band 0xFFFFFFFF))
+
+                    when src_db.pool.getNewtypeOrigin nt_id is val orig, orig.isValid ().
+                        om_str = if orig.mod_path == mod_path. out_ptr.mod_path_str else internBaseNameStr @ex orig.mod_path
+
+                        out_ptr.nt_members.append SerGenMember{
+                            .orig_mod_str = om_str
+                            .orig_ord = orig.ord
+                            .member_name_str = internStr @ex mnm
+                            .def_idx = rm_sl[v]
+                        }
+
+            i <- i + 1
+
+    when si.iface_member_defs.entries is val es_buf.
+        es = /unsafe/eraseAction es_buf[0 ..< si.iface_member_defs.capacity]
+        i = local USize 0
+
+        while i < es.len.
+            when es[i].state == 1.
+                v = USize es[i].value
+
+                when v < rm_sl.len and rm_sl[v] != 0xFFFFFFFF.
+                    if_id = ids/IfaceId (/instr/castWrap U32 (es[i].key bshr 32))
+                    mnm = /mem/InternId (/instr/castWrap U32 (es[i].key band 0xFFFFFFFF))
+
+                    when src_db.pool.getIfaceOrigin if_id is val orig, orig.isValid ().
+                        om_str = if orig.mod_path == mod_path. out_ptr.mod_path_str else internBaseNameStr @ex orig.mod_path
+
+                        out_ptr.if_members.append SerGenMember{
+                            .orig_mod_str = om_str
+                            .orig_ord = orig.ord
+                            .member_name_str = internStr @ex mnm
+                            .def_idx = rm_sl[v]
+                        }
+
+            i <- i + 1
+
+    ptfs = pending_tfs.slice ()
+    out_ptr.tbl_fields.ensureCapacity ptfs.len
+    tfi = local USize 0
+
+    while tfi < ptfs.len.
+        tref = rrefs[tbl_roots_base + tfi]
+
+        when tref.tag != 0.
+            out_ptr.tbl_fields.append SerTableField{
+                .tbl_ref = tref
+                .field_name_str = internStr @ex ptfs[tfi].fnm
+                .def_idx = ptfs[tfi].def_idx
+            }
+
+        tfi <- tfi + 1
+
+    out_val = out_ptr.*
+    out_ok <- true
+    /mem/destroy out_ptr
+    out_val
+
+;;; Encodes `m` into a compact `TSSI` v2 binary payload.
+public encodeSidxBytes = fun
+    m: ptr $Rm (ExtractedSidx $R)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read R
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    putU8 out sidx_magic_0
+    putU8 out sidx_magic_1
+    putU8 out sidx_magic_2
+    putU8 out sidx_magic_3
+    putVarU32 out sidx_format_version
+
+    putVarU32 out m.mod_path_str
+    putVarU32 out m.expected_local_nodes
+
+    putVarU32 out (/instr/castWrap U32 (m.str_bytes.len ()))
+
+    when m.str_bytes.len () > 0.
+        out.appendSlice (m.str_bytes.slice ())
+
+    spans = m.str_spans.slice ()
+    putVarU32 out (/instr/castWrap U32 spans.len)
+    i = local USize 0
+
+    while i < spans.len.
+        putVarU32 out spans[i].start
+        putVarU32 out spans[i].len
+        i <- i + 1
+
+    extra_buf = local (/mem/ArrayList Ra U8).empty
+    defer extra_buf.deinit ()
+
+    mser/encodeModuleBytes @m.extra_terms @extra_buf
+    putVarU32 out (/instr/castWrap U32 (extra_buf.len ()))
+
+    when extra_buf.len () > 0.
+        out.appendSlice (extra_buf.slice ())
+
+    defs = m.defs.slice ()
+    putVarU32 out (/instr/castWrap U32 defs.len)
+    i <- 0
+
+    while i < defs.len.
+        d = defs[i]
+        putVarU32 out d.name_str
+        putU8 out d.kind
+        putVarU32 out d.origin_start
+        putVarU32 out d.origin_end
+        putVarU32 out d.sel_start
+        putVarU32 out d.sel_end
+        putVarU32 out d.scope_start
+        putVarU32 out d.scope_end
+        putRef out d.term
+        putRef out d.ty
+        putRef out d.effects
+        putBool out d.has_vis
+
+        when d.has_vis. putU8 out d.vis
+
+        putU8 out d.mutability
+        putU8 out d.stage
+        i <- i + 1
+
+    its = m.item_defs.slice ()
+    putVarU32 out (/instr/castWrap U32 its.len)
+    i <- 0
+
+    while i < its.len.
+        putVarU32 out its[i].item_name_str
+        putVarU32 out its[i].def_idx
+        i <- i + 1
+
+    nts = m.nt_members.slice ()
+    putVarU32 out (/instr/castWrap U32 nts.len)
+    i <- 0
+
+    while i < nts.len.
+        putVarU32 out nts[i].orig_mod_str
+        putVarU32 out nts[i].orig_ord
+        putVarU32 out nts[i].member_name_str
+        putVarU32 out nts[i].def_idx
+        i <- i + 1
+
+    ifs = m.if_members.slice ()
+    putVarU32 out (/instr/castWrap U32 ifs.len)
+    i <- 0
+
+    while i < ifs.len.
+        putVarU32 out ifs[i].orig_mod_str
+        putVarU32 out ifs[i].orig_ord
+        putVarU32 out ifs[i].member_name_str
+        putVarU32 out ifs[i].def_idx
+        i <- i + 1
+
+    tfs = m.tbl_fields.slice ()
+    putVarU32 out (/instr/castWrap U32 tfs.len)
+    i <- 0
+
+    while i < tfs.len.
+        putRef out tfs[i].tbl_ref
+        putVarU32 out tfs[i].field_name_str
+        putVarU32 out tfs[i].def_idx
+        i <- i + 1
+
+;;; Decodes a `TSSI` v2 binary payload into `ExtractedSidx R`, returning `null` if corrupt or version mismatch.
+public decodeSidxBytes = fun
+    R: Region
+    data: str $Rd
+-> opt (ExtractedSidx R) with [/mem/Read Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when data.len < 5. return null
+
+    r = local (BinReader Rd){ .data = data, .pos = 0, .bad = false }
+    m0 = rdU8 @r
+    m1 = rdU8 @r
+    m2 = rdU8 @r
+    m3 = rdU8 @r
+
+    when m0 != sidx_magic_0 or m1 != sidx_magic_1 or m2 != sidx_magic_2 or m3 != sidx_magic_3.
+        return null
+
+    ver = rdVarU32 @r
+
+    when r.bad or ver != sidx_format_version. return null
+
+    m = local (ExtractedSidx R).empty
+    ok = local false
+    defer unless ok. m.deinit ()
+
+    m.mod_path_str <- rdVarU32 @r
+    m.expected_local_nodes <- rdVarU32 @r
+
+    nb = USize (rdVarU32 @r)
+
+    when r.bad or nb > data.len - r.pos. return null
+
+    when nb > 0.
+        m.str_bytes.appendSlice data[r.pos ..< r.pos + nb]
+        r.pos <- r.pos + nb
+
+    n_sp = USize (rdVarU32 @r)
+
+    when r.bad or n_sp > 2000000. return null
+
+    m.str_spans.ensureCapacity n_sp
+    i = local USize 0
+
+    while i < n_sp.
+        st = rdVarU32 @r
+        ln = rdVarU32 @r
+
+        when r.bad. return null
+
+        m.str_spans.append mser/SerStrSpan{ .start = st, .len = ln }
+        i <- i + 1
+
+    n_eb = USize (rdVarU32 @r)
+
+    when r.bad or n_eb > data.len - r.pos. return null
+
+    em = mser/decodeModuleBytes R data[r.pos ..< r.pos + n_eb] orelse return null
+    m.extra_terms <- em
+    r.pos <- r.pos + n_eb
+
+    n_defs = USize (rdVarU32 @r)
+
+    when r.bad or n_defs > 1000000. return null
+
+    m.defs.ensureCapacity n_defs
+    i <- 0
+
+    while i < n_defs.
+        nm = rdVarU32 @r
+        kd = rdU8 @r
+        os = rdVarU32 @r
+        oe = rdVarU32 @r
+        ss = rdVarU32 @r
+        se = rdVarU32 @r
+        scs = rdVarU32 @r
+        sce = rdVarU32 @r
+        tr = rdRef @r
+        tyr = rdRef @r
+        efr = rdRef @r
+        hv = rdBool @r
+
+        vv = if hv. rdU8 @r else U8 0
+
+        mt = rdU8 @r
+        sg = rdU8 @r
+
+        when r.bad. return null
+
+        m.defs.append SerSidxDef{
+            .name_str = nm
+            .kind = kd
+            .origin_start = os
+            .origin_end = oe
+            .sel_start = ss
+            .sel_end = se
+            .scope_start = scs
+            .scope_end = sce
+            .term = tr
+            .ty = tyr
+            .effects = efr
+            .has_vis = hv
+            .vis = vv
+            .mutability = mt
+            .stage = sg
+        }
+
+        i <- i + 1
+
+    n_it = USize (rdVarU32 @r)
+
+    when r.bad or n_it > 1000000. return null
+
+    m.item_defs.ensureCapacity n_it
+    i <- 0
+
+    while i < n_it.
+        nm = rdVarU32 @r
+        di = rdVarU32 @r
+
+        when r.bad. return null
+
+        m.item_defs.append SerItemDef{ .item_name_str = nm, .def_idx = di }
+        i <- i + 1
+
+    n_nt = USize (rdVarU32 @r)
+
+    when r.bad or n_nt > 1000000. return null
+
+    m.nt_members.ensureCapacity n_nt
+    i <- 0
+
+    while i < n_nt.
+        om = rdVarU32 @r
+        oo = rdVarU32 @r
+        mn = rdVarU32 @r
+        di = rdVarU32 @r
+
+        when r.bad. return null
+
+        m.nt_members.append SerGenMember{ .orig_mod_str = om, .orig_ord = oo, .member_name_str = mn, .def_idx = di }
+        i <- i + 1
+
+    n_if = USize (rdVarU32 @r)
+
+    when r.bad or n_if > 1000000. return null
+
+    m.if_members.ensureCapacity n_if
+    i <- 0
+
+    while i < n_if.
+        om = rdVarU32 @r
+        oo = rdVarU32 @r
+        mn = rdVarU32 @r
+        di = rdVarU32 @r
+
+        when r.bad. return null
+
+        m.if_members.append SerGenMember{ .orig_mod_str = om, .orig_ord = oo, .member_name_str = mn, .def_idx = di }
+        i <- i + 1
+
+    n_tf = USize (rdVarU32 @r)
+
+    when r.bad or n_tf > 1000000. return null
+
+    m.tbl_fields.ensureCapacity n_tf
+    i <- 0
+
+    while i < n_tf.
+        tr = rdRef @r
+        fnm = rdVarU32 @r
+        di = rdVarU32 @r
+
+        when r.bad. return null
+
+        m.tbl_fields.append SerTableField{ .tbl_ref = tr, .field_name_str = fnm, .def_idx = di }
+        i <- i + 1
+
+    when r.bad or r.pos != data.len. return null
+
+    ok <- true
+    m
+
+;;; Installs a decoded `ExtractedSidx` onto its already-loaded module in `dst_db`.
+;;; Returns `false` if the module or any referenced dependency node table does not match.
+public installSidxIntoDb = fun
+    dst_db: ptr $Rdb (db/CompilerDb $Rd)
+    m: ptr $Rm (ExtractedSidx $Rs)
+-> Bool with [
+    /mem/Read Rm
+    /mem/Read Rs
+    /mem/ReadWrite Rdb
+    /mem/ReadWrite Rd
+    /mem/Alloc Rd
+    /ctrl/Err
+].
+    prl = dst_db.ensurePrelude ()
+    prelude_end = prl.prelude_node_end
+
+    mp_s = m.strSlice m.mod_path_str
+
+    when mp_s.len == 0. return false
+
+    mod_path_id = dst_db.interner.lookup mp_s orelse return false
+    mod_p = dst_db.getLoadedModule mod_path_id orelse return false
+    meta = dst_db.getModuleMetaByPath mod_path_id orelse return false
+    ltg_sl = meta.local_to_global.slice ()
+
+    when /instr/castWrap U32 ltg_sl.len != m.expected_local_nodes. return false
+
+    mod_sid = mod_p.source_id
+
+    unless mod_sid.isValid (). return false
+
+    ;; Install extra sidecar term subgraph (and verify referenced dependency tables).
+    dep_tables = local (/mem/ArrayList Rd ptr Rd slice ids/TermId).empty
+    defer dep_tables.deinit ()
+
+    extra_tids = local (/mem/ArrayList Rd ids/TermId).empty
+    defer extra_tids.deinit ()
+
+    unless mser/installExtraTerms dst_db @m.extra_terms ltg_sl @dep_tables @extra_tids.
+        return false
+
+    dep_tbl_sl = dep_tables.slice ()
+    extra_sl = extra_tids.slice ()
+
+    ;; Intern string table.
+    n_strs = m.str_spans.len ()
+    str_remap = local (/mem/ArrayList Rd ids/NameId).empty
+    defer str_remap.deinit ()
+
+    str_remap.ensureCapacity n_strs
+    si_i = local USize 0
+
+    while si_i < n_strs.
+        str_remap.append (dst_db.intern (m.strSlice (/instr/castWrap U32 si_i)))
+        si_i <- si_i + 1
+
+    sremap = str_remap.slice ()
+
+    mapName = fun idx: U32 -> ids/NameId with [/mem/Read Rd].
+        when idx == 0xFFFFFFFF or USize idx >= sremap.len. return tm/invalid_name
+
+        sremap[USize idx]
+
+    resolveRef = fun r: mser/SerTermRef -> ids/TermId with [/mem/Read Rd].
+        if r.tag == 0.
+            ids/TermId.invalid
+        else if r.tag == 1.
+            if r.a < prelude_end. ids/TermId r.a else ids/TermId.invalid
+        else if r.tag == 2.
+            if USize r.a < dep_tbl_sl.len.
+                dt = dep_tbl_sl[USize r.a]
+
+                if USize r.b < dt.len. dt[USize r.b] else ids/TermId.invalid
+            else
+                ids/TermId.invalid
+        else if r.tag == 3.
+            if USize r.a < extra_sl.len. extra_sl[USize r.a] else ids/TermId.invalid
+        else if r.tag == 4.
+            if USize r.a < ltg_sl.len. ltg_sl[USize r.a] else ids/TermId.invalid
+        else
+            ids/TermId.invalid
+
+    si_ptr = /mem/create Rd (sidx/SemanticIndex Rd)
+    si_ptr.* <- (sidx/SemanticIndex Rd).empty
+    si_owned = local true
+
+    defer when si_owned.
+        si_ptr.deinit ()
+        /mem/destroy si_ptr
+
+    sdefs = m.defs.slice ()
+    def_ids = local (/mem/ArrayList Rd sidx/DefId).empty
+    defer def_ids.deinit ()
+
+    def_ids.ensureCapacity sdefs.len
+
+    i = local USize 0
+
+    while i < sdefs.len.
+        sd = sdefs[i]
+
+        vis_opt : opt iop/Visibility = if sd.has_vis. decodeVisibility sd.vis else null
+
+        did = si_ptr.addDef sidx/Def{
+            .name = mapName sd.name_str
+            .kind = decodeDefKind sd.kind
+            .origin = sp/SourceSpan{ .source = mod_sid, .span = sp/Span{ .start = sd.origin_start, .end = sd.origin_end } }
+            .selection_origin = sp/SourceSpan{ .source = mod_sid, .span = sp/Span{ .start = sd.sel_start, .end = sd.sel_end } }
+            .scope_range = sp/Span{ .start = sd.scope_start, .end = sd.scope_end }
+            .term = resolveRef sd.term
+            .ty = resolveRef sd.ty
+            .effects = resolveRef sd.effects
+            .visibility = vis_opt
+            .mutability = decodeMutability sd.mutability
+            .stage = decodeStage sd.stage
+            .finalized = true
+        }
+
+        def_ids.append did
+        i <- i + 1
+
+    dids = def_ids.slice ()
+
+    its = m.item_defs.slice ()
+    i <- 0
+
+    while i < its.len.
+        nm = mapName its[i].item_name_str
+
+        when nm != tm/invalid_name and USize its[i].def_idx < dids.len.
+            ikey = ((U64 (mod_sid.raw ())) bshl 32) bor (U64 (U32 nm))
+            si_ptr.item_defs.put ikey dids[USize its[i].def_idx]
+
+        i <- i + 1
+
+    nts = m.nt_members.slice ()
+    i <- 0
+
+    while i < nts.len.
+        ent = nts[i]
+        om = mapName ent.orig_mod_str
+        mn = mapName ent.member_name_str
+
+        when om != tm/invalid_name and mn != tm/invalid_name and USize ent.def_idx < dids.len.
+            when dst_db.pool.lookupNewtypeByOrigin om ent.orig_ord is val nt_id.
+                si_ptr.registerNewtypeMember nt_id mn dids[USize ent.def_idx]
+
+        i <- i + 1
+
+    ifs = m.if_members.slice ()
+    i <- 0
+
+    while i < ifs.len.
+        ent = ifs[i]
+        om = mapName ent.orig_mod_str
+        mn = mapName ent.member_name_str
+
+        when om != tm/invalid_name and mn != tm/invalid_name and USize ent.def_idx < dids.len.
+            when dst_db.pool.lookupIfaceByOrigin om ent.orig_ord is val if_id.
+                si_ptr.registerIfaceMember if_id mn dids[USize ent.def_idx]
+
+        i <- i + 1
+
+    tfs = m.tbl_fields.slice ()
+    i <- 0
+
+    while i < tfs.len.
+        ent = tfs[i]
+        fnm = mapName ent.field_name_str
+        tbl_tid = resolveRef ent.tbl_ref
+
+        when tbl_tid.isValid () and fnm != tm/invalid_name and USize ent.def_idx < dids.len.
+            si_ptr.registerTableField tbl_tid fnm dids[USize ent.def_idx]
+
+        i <- i + 1
+
+    unless dst_db.setModuleSidx mod_path_id si_ptr.
+        return false
+
+    si_owned <- false
+    true
 
 private addRawString = fun
     out: ptr $Ro (ExtractedSidx $R)
@@ -100,11 +788,14 @@ private addRawString = fun
 -> U32 with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     idx = /instr/castWrap U32 (out.str_spans.len ())
     start = /instr/castWrap U32 (out.str_bytes.len ())
+
     when s.len > 0. out.str_bytes.appendSlice s
+
     out.str_spans.append mser/SerStrSpan{
         .start = start
         .len = /instr/castWrap U32 s.len
     }
+
     idx
 
 private SidxExtractor = fun R: Region, Ro: Region, Rd: Region, Rdb: Region, Re: Region -> Type.
@@ -135,6 +826,7 @@ private internStr = fun
 ].
     when nm == tm/invalid_name. return 0xFFFFFFFF
     when ex.name_to_str.get nm is val hit. return hit
+
     s = ex.src_db.nameSlice nm
     idx = addRawString ex.out s
     ex.name_to_str.put nm idx
@@ -155,202 +847,21 @@ private internBaseNameStr = fun
     /ctrl/Err
 ].
     when bnm == tm/invalid_name. return 0xFFFFFFFF
+
     when ex.base_db is val bdb.
         s = bdb.nameSlice bnm
+
         when ex.src_db.interner.lookup s is val snm.
             return internStr ex snm
+
         return addRawString ex.out s
+
     internStr ex bnm
 
 private PendingTblField = struct {
     .fnm: ids/NameId = tm/invalid_name
     .def_idx: U32 = 0
 }
-
-;;; Extracts a self-contained own-module `ExtractedSidx R` from `si` using the `local_to_global`
-;;; table produced by `mser/extractModule`, plus a compact extra-term subgraph for any
-;;; `SemanticIndex`-only terms not already present in `local_to_global` or dependencies.
-public extractOwnSidx = fun
-    R: Region
-    src_db: ptr $Rdb (db/CompilerDb $Rd)
-    mod_path: ids/NameId
-    mod_sid: ids/SourceId
-    si: ptr $Rsi (sidx/SemanticIndex Rd)
-    direct_imports: ptr $Rdi slice ids/NameId
-    local_to_global: ptr $Rl slice ids/TermId
--> opt (ExtractedSidx R) with [
-    /mem/Read Rdb
-    /mem/Read Rd
-    /mem/Read Rsi
-    /mem/Read Rdi
-    /mem/Read Rl
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    when mod_path == tm/invalid_name or not mod_sid.isValid (). return null
-    unless src_db.has_prelude. return null
-
-    out_ptr = /mem/create R (ExtractedSidx R)
-    out_ptr.* <- (ExtractedSidx R).empty
-    out_ok = local false
-    defer unless out_ok.
-        out_ptr.deinit ()
-        /mem/destroy out_ptr
-
-    ex = local (SidxExtractor R R Rd Rdb R){
-        .src_db = src_db
-        .base_db = src_db.overlay_base
-        .out = out_ptr
-    }
-    defer deinitSidxExtractor @ex
-
-    out_ptr.mod_path_str <- internStr @ex mod_path
-    out_ptr.expected_local_nodes <- /instr/castWrap U32 local_to_global.len
-
-    defs = si.defs.slice ()
-    def_remap = local (/mem/ArrayList R U32).empty
-    defer def_remap.deinit ()
-    def_remap.resizeFill defs.len 0xFFFFFFFF
-    rm_sl = def_remap.slice ()
-
-    own_def_indices = local (/mem/ArrayList R USize).empty
-    defer own_def_indices.deinit ()
-    term_roots = local (/mem/ArrayList R ids/TermId).empty
-    defer term_roots.deinit ()
-
-    di = local USize 0
-    while di < defs.len.
-        d = defs[di]
-        src = if d.selection_origin.source.isValid (). d.selection_origin.source else d.origin.source
-        when not d.is_builtin and src == mod_sid.
-            new_idx = /instr/castWrap U32 (own_def_indices.len ())
-            rm_sl[di] <- new_idx
-            own_def_indices.append di
-            term_roots.append d.term
-            term_roots.append d.ty
-            term_roots.append d.effects
-        di <- di + 1
-
-    tbl_roots_base = term_roots.len ()
-    pending_tfs = local (/mem/ArrayList R PendingTblField).empty
-    defer pending_tfs.deinit ()
-    when si.table_field_defs.entries is val es_buf.
-        es = /unsafe/eraseAction es_buf[0 ..< si.table_field_defs.capacity]
-        i = local USize 0
-        while i < es.len.
-            when es[i].state == 1.
-                v = USize es[i].value
-                when v < rm_sl.len and rm_sl[v] != 0xFFFFFFFF.
-                    tbl_tid = ids/TermId (/instr/castWrap U32 (es[i].key bshr 32))
-                    fnm = /mem/InternId (/instr/castWrap U32 (es[i].key band 0xFFFFFFFF))
-                    when tbl_tid.isValid ().
-                        pending_tfs.append PendingTblField{ .fnm = fnm, .def_idx = rm_sl[v] }
-                        term_roots.append tbl_tid
-            i <- i + 1
-
-    root_refs = local (/mem/ArrayList R mser/SerTermRef).empty
-    defer root_refs.deinit ()
-    extra_mod = mser/extractExtraTerms R src_db direct_imports local_to_global (term_roots.slice ()) @root_refs orelse return null
-    out_ptr.extra_terms <- extra_mod
-    rrefs = root_refs.slice ()
-
-    own_sl = own_def_indices.slice ()
-    out_ptr.defs.ensureCapacity own_sl.len
-    oi = local USize 0
-    while oi < own_sl.len.
-        d = defs[own_sl[oi]]
-        rbase = oi * 3
-        out_ptr.defs.append SerSidxDef{
-            .name_str = internStr @ex d.name
-            .kind = U8 d.kind
-            .origin_start = d.origin.span.start
-            .origin_end = d.origin.span.end
-            .sel_start = d.selection_origin.span.start
-            .sel_end = d.selection_origin.span.end
-            .scope_start = d.scope_range.start
-            .scope_end = d.scope_range.end
-            .term = rrefs[rbase]
-            .ty = rrefs[rbase + 1]
-            .effects = rrefs[rbase + 2]
-            .has_vis = d.visibility != null
-            .vis = match d.visibility.
-                val v => U8 v
-                null => U8 0
-            .mutability = U8 d.mutability
-            .stage = U8 d.stage
-        }
-        oi <- oi + 1
-
-    when si.item_defs.entries is val es_buf.
-        es = /unsafe/eraseAction es_buf[0 ..< si.item_defs.capacity]
-        i = local USize 0
-        while i < es.len.
-            when es[i].state == 1.
-                v = USize es[i].value
-                when v < rm_sl.len and rm_sl[v] != 0xFFFFFFFF.
-                    item_nm = /mem/InternId (/instr/castWrap U32 (es[i].key band 0xFFFFFFFF))
-                    out_ptr.item_defs.append SerItemDef{
-                        .item_name_str = internStr @ex item_nm
-                        .def_idx = rm_sl[v]
-                    }
-            i <- i + 1
-
-    when si.newtype_member_defs.entries is val es_buf.
-        es = /unsafe/eraseAction es_buf[0 ..< si.newtype_member_defs.capacity]
-        i = local USize 0
-        while i < es.len.
-            when es[i].state == 1.
-                v = USize es[i].value
-                when v < rm_sl.len and rm_sl[v] != 0xFFFFFFFF.
-                    nt_id = ids/NewtypeId (/instr/castWrap U32 (es[i].key bshr 32))
-                    mnm = /mem/InternId (/instr/castWrap U32 (es[i].key band 0xFFFFFFFF))
-                    when src_db.pool.getNewtypeOrigin nt_id is val orig, orig.isValid ().
-                        om_str = if orig.mod_path == mod_path. out_ptr.mod_path_str else internBaseNameStr @ex orig.mod_path
-                        out_ptr.nt_members.append SerGenMember{
-                            .orig_mod_str = om_str
-                            .orig_ord = orig.ord
-                            .member_name_str = internStr @ex mnm
-                            .def_idx = rm_sl[v]
-                        }
-            i <- i + 1
-
-    when si.iface_member_defs.entries is val es_buf.
-        es = /unsafe/eraseAction es_buf[0 ..< si.iface_member_defs.capacity]
-        i = local USize 0
-        while i < es.len.
-            when es[i].state == 1.
-                v = USize es[i].value
-                when v < rm_sl.len and rm_sl[v] != 0xFFFFFFFF.
-                    if_id = ids/IfaceId (/instr/castWrap U32 (es[i].key bshr 32))
-                    mnm = /mem/InternId (/instr/castWrap U32 (es[i].key band 0xFFFFFFFF))
-                    when src_db.pool.getIfaceOrigin if_id is val orig, orig.isValid ().
-                        om_str = if orig.mod_path == mod_path. out_ptr.mod_path_str else internBaseNameStr @ex orig.mod_path
-                        out_ptr.if_members.append SerGenMember{
-                            .orig_mod_str = om_str
-                            .orig_ord = orig.ord
-                            .member_name_str = internStr @ex mnm
-                            .def_idx = rm_sl[v]
-                        }
-            i <- i + 1
-
-    ptfs = pending_tfs.slice ()
-    out_ptr.tbl_fields.ensureCapacity ptfs.len
-    tfi = local USize 0
-    while tfi < ptfs.len.
-        tref = rrefs[tbl_roots_base + tfi]
-        when tref.tag != 0.
-            out_ptr.tbl_fields.append SerTableField{
-                .tbl_ref = tref
-                .field_name_str = internStr @ex ptfs[tfi].fnm
-                .def_idx = ptfs[tfi].def_idx
-            }
-        tfi <- tfi + 1
-
-    out_val = out_ptr.*
-    out_ok <- true
-    /mem/destroy out_ptr
-    out_val
 
 private putU8 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U8 -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
@@ -363,120 +874,27 @@ private putBool = fun out: ptr $Ro (/mem/ArrayList $R U8), v: Bool -> ()
 private putVarU32 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: U32 -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         v = local v_in
+
         while true.
             b = /instr/castWrap U8 (v band 0x7F)
             v <- v bshr 7
+
             when v == 0.
                 out.append b
+
                 return
+
             out.append (b bor 0x80)
 
 private putRef = fun out: ptr $Ro (/mem/ArrayList $R U8), r: mser/SerTermRef -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         putU8 out r.tag
+
         if r.tag == 1 or r.tag == 3 or r.tag == 4.
             putVarU32 out r.a
         else when r.tag == 2.
             putVarU32 out r.a
             putVarU32 out r.b
-
-;;; Encodes `m` into a compact `TSSI` v2 binary payload.
-public encodeSidxBytes = fun
-    m: ptr $Rm (ExtractedSidx $R)
-    out: ptr $Ro (/mem/ArrayList $Ra U8)
--> () with [
-    /mem/Read Rm
-    /mem/Read R
-    /mem/ReadWrite Ro
-    /mem/ReadWrite Ra
-    /mem/Alloc Ra
-    /ctrl/Err
-].
-    putU8 out sidx_magic_0
-    putU8 out sidx_magic_1
-    putU8 out sidx_magic_2
-    putU8 out sidx_magic_3
-    putVarU32 out sidx_format_version
-
-    putVarU32 out m.mod_path_str
-    putVarU32 out m.expected_local_nodes
-
-    putVarU32 out (/instr/castWrap U32 (m.str_bytes.len ()))
-    when m.str_bytes.len () > 0.
-        out.appendSlice (m.str_bytes.slice ())
-    spans = m.str_spans.slice ()
-    putVarU32 out (/instr/castWrap U32 spans.len)
-    i = local USize 0
-    while i < spans.len.
-        putVarU32 out spans[i].start
-        putVarU32 out spans[i].len
-        i <- i + 1
-
-    extra_buf = local (/mem/ArrayList Ra U8).empty
-    defer extra_buf.deinit ()
-    mser/encodeModuleBytes @m.extra_terms @extra_buf
-    putVarU32 out (/instr/castWrap U32 (extra_buf.len ()))
-    when extra_buf.len () > 0.
-        out.appendSlice (extra_buf.slice ())
-
-    defs = m.defs.slice ()
-    putVarU32 out (/instr/castWrap U32 defs.len)
-    i <- 0
-    while i < defs.len.
-        d = defs[i]
-        putVarU32 out d.name_str
-        putU8 out d.kind
-        putVarU32 out d.origin_start
-        putVarU32 out d.origin_end
-        putVarU32 out d.sel_start
-        putVarU32 out d.sel_end
-        putVarU32 out d.scope_start
-        putVarU32 out d.scope_end
-        putRef out d.term
-        putRef out d.ty
-        putRef out d.effects
-        putBool out d.has_vis
-        when d.has_vis. putU8 out d.vis
-        putU8 out d.mutability
-        putU8 out d.stage
-        i <- i + 1
-
-    its = m.item_defs.slice ()
-    putVarU32 out (/instr/castWrap U32 its.len)
-    i <- 0
-    while i < its.len.
-        putVarU32 out its[i].item_name_str
-        putVarU32 out its[i].def_idx
-        i <- i + 1
-
-    nts = m.nt_members.slice ()
-    putVarU32 out (/instr/castWrap U32 nts.len)
-    i <- 0
-    while i < nts.len.
-        putVarU32 out nts[i].orig_mod_str
-        putVarU32 out nts[i].orig_ord
-        putVarU32 out nts[i].member_name_str
-        putVarU32 out nts[i].def_idx
-        i <- i + 1
-
-    ifs = m.if_members.slice ()
-    putVarU32 out (/instr/castWrap U32 ifs.len)
-    i <- 0
-    while i < ifs.len.
-        putVarU32 out ifs[i].orig_mod_str
-        putVarU32 out ifs[i].orig_ord
-        putVarU32 out ifs[i].member_name_str
-        putVarU32 out ifs[i].def_idx
-        i <- i + 1
-
-    tfs = m.tbl_fields.slice ()
-    putVarU32 out (/instr/castWrap U32 tfs.len)
-    i <- 0
-    while i < tfs.len.
-        putRef out tfs[i].tbl_ref
-        putVarU32 out tfs[i].field_name_str
-        putVarU32 out tfs[i].def_idx
-        i <- i + 1
 
 private BinReader = fun Rb: Region -> Type.
     struct {
@@ -488,7 +906,9 @@ private BinReader = fun Rb: Region -> Type.
 private rdU8 = fun r: ptr $Rr (BinReader $Rb) -> U8 with [/mem/ReadWrite Rr, /mem/Read Rb].
     when r.bad or r.pos >= r.data.len.
         r.bad <- true
+
         return 0
+
     b = r.data[r.pos]
     r.pos <- r.pos + 1
     b
@@ -499,12 +919,18 @@ private rdBool = fun r: ptr $Rr (BinReader $Rb) -> Bool with [/mem/ReadWrite Rr,
 private rdVarU32 = fun r: ptr $Rr (BinReader $Rb) -> U32 with [/mem/ReadWrite Rr, /mem/Read Rb].
     out = local U32 0
     shift = local U32 0
+
     while shift < 35.
         b = rdU8 r
+
         when r.bad. return 0
+
         out <- out bor ((U32 (b band 0x7F)) bshl shift)
+
         when b band 0x80 == 0. return out
+
         shift <- shift + 7
+
     r.bad <- true
     0
 
@@ -513,6 +939,7 @@ private rdRef = fun r: ptr $Rr (BinReader $Rb) -> mser/SerTermRef with [
     /mem/Read Rb
 ].
     tag = rdU8 r
+
     if tag == 0.
         mser/ser_ref_invalid
     else if tag == 1 or tag == 3 or tag == 4.
@@ -525,144 +952,6 @@ private rdRef = fun r: ptr $Rr (BinReader $Rb) -> mser/SerTermRef with [
     else
         r.bad <- true
         mser/ser_ref_invalid
-
-;;; Decodes a `TSSI` v2 binary payload into `ExtractedSidx R`, returning `null` if corrupt or version mismatch.
-public decodeSidxBytes = fun
-    R: Region
-    data: str $Rd
--> opt (ExtractedSidx R) with [/mem/Read Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    when data.len < 5. return null
-    r = local (BinReader Rd){ .data = data, .pos = 0, .bad = false }
-    m0 = rdU8 @r
-    m1 = rdU8 @r
-    m2 = rdU8 @r
-    m3 = rdU8 @r
-    when m0 != sidx_magic_0 or m1 != sidx_magic_1 or m2 != sidx_magic_2 or m3 != sidx_magic_3.
-        return null
-    ver = rdVarU32 @r
-    when r.bad or ver != sidx_format_version. return null
-
-    m = local (ExtractedSidx R).empty
-    ok = local false
-    defer unless ok. m.deinit ()
-
-    m.mod_path_str <- rdVarU32 @r
-    m.expected_local_nodes <- rdVarU32 @r
-
-    nb = USize (rdVarU32 @r)
-    when r.bad or nb > data.len - r.pos. return null
-    when nb > 0.
-        m.str_bytes.appendSlice data[r.pos ..< r.pos + nb]
-        r.pos <- r.pos + nb
-    n_sp = USize (rdVarU32 @r)
-    when r.bad or n_sp > 2000000. return null
-    m.str_spans.ensureCapacity n_sp
-    i = local USize 0
-    while i < n_sp.
-        st = rdVarU32 @r
-        ln = rdVarU32 @r
-        when r.bad. return null
-        m.str_spans.append mser/SerStrSpan{ .start = st, .len = ln }
-        i <- i + 1
-
-    n_eb = USize (rdVarU32 @r)
-    when r.bad or n_eb > data.len - r.pos. return null
-    em = mser/decodeModuleBytes R data[r.pos ..< r.pos + n_eb] orelse return null
-    m.extra_terms <- em
-    r.pos <- r.pos + n_eb
-
-    n_defs = USize (rdVarU32 @r)
-    when r.bad or n_defs > 1000000. return null
-    m.defs.ensureCapacity n_defs
-    i <- 0
-    while i < n_defs.
-        nm = rdVarU32 @r
-        kd = rdU8 @r
-        os = rdVarU32 @r
-        oe = rdVarU32 @r
-        ss = rdVarU32 @r
-        se = rdVarU32 @r
-        scs = rdVarU32 @r
-        sce = rdVarU32 @r
-        tr = rdRef @r
-        tyr = rdRef @r
-        efr = rdRef @r
-        hv = rdBool @r
-        vv = if hv. rdU8 @r else U8 0
-        mt = rdU8 @r
-        sg = rdU8 @r
-        when r.bad. return null
-        m.defs.append SerSidxDef{
-            .name_str = nm
-            .kind = kd
-            .origin_start = os
-            .origin_end = oe
-            .sel_start = ss
-            .sel_end = se
-            .scope_start = scs
-            .scope_end = sce
-            .term = tr
-            .ty = tyr
-            .effects = efr
-            .has_vis = hv
-            .vis = vv
-            .mutability = mt
-            .stage = sg
-        }
-        i <- i + 1
-
-    n_it = USize (rdVarU32 @r)
-    when r.bad or n_it > 1000000. return null
-    m.item_defs.ensureCapacity n_it
-    i <- 0
-    while i < n_it.
-        nm = rdVarU32 @r
-        di = rdVarU32 @r
-        when r.bad. return null
-        m.item_defs.append SerItemDef{ .item_name_str = nm, .def_idx = di }
-        i <- i + 1
-
-    n_nt = USize (rdVarU32 @r)
-    when r.bad or n_nt > 1000000. return null
-    m.nt_members.ensureCapacity n_nt
-    i <- 0
-    while i < n_nt.
-        om = rdVarU32 @r
-        oo = rdVarU32 @r
-        mn = rdVarU32 @r
-        di = rdVarU32 @r
-        when r.bad. return null
-        m.nt_members.append SerGenMember{ .orig_mod_str = om, .orig_ord = oo, .member_name_str = mn, .def_idx = di }
-        i <- i + 1
-
-    n_if = USize (rdVarU32 @r)
-    when r.bad or n_if > 1000000. return null
-    m.if_members.ensureCapacity n_if
-    i <- 0
-    while i < n_if.
-        om = rdVarU32 @r
-        oo = rdVarU32 @r
-        mn = rdVarU32 @r
-        di = rdVarU32 @r
-        when r.bad. return null
-        m.if_members.append SerGenMember{ .orig_mod_str = om, .orig_ord = oo, .member_name_str = mn, .def_idx = di }
-        i <- i + 1
-
-    n_tf = USize (rdVarU32 @r)
-    when r.bad or n_tf > 1000000. return null
-    m.tbl_fields.ensureCapacity n_tf
-    i <- 0
-    while i < n_tf.
-        tr = rdRef @r
-        fnm = rdVarU32 @r
-        di = rdVarU32 @r
-        when r.bad. return null
-        m.tbl_fields.append SerTableField{ .tbl_ref = tr, .field_name_str = fnm, .def_idx = di }
-        i <- i + 1
-
-    when r.bad or r.pos != data.len. return null
-    ok <- true
-    m
 
 private decodeDefKind = fun b: U8 -> sidx/DefKind.
     match b.
@@ -702,151 +991,10 @@ private decodeStage = fun b: U8 -> iop/Stage.
         1 => .runtime
         _ => .compilation
 
-;;; Installs a decoded `ExtractedSidx` onto its already-loaded module in `dst_db`.
-;;; Returns `false` if the module or any referenced dependency node table does not match.
-public installSidxIntoDb = fun
-    dst_db: ptr $Rdb (db/CompilerDb $Rd)
-    m: ptr $Rm (ExtractedSidx $Rs)
--> Bool with [
-    /mem/Read Rm
-    /mem/Read Rs
-    /mem/ReadWrite Rdb
-    /mem/ReadWrite Rd
-    /mem/Alloc Rd
-    /ctrl/Err
-].
-    prl = dst_db.ensurePrelude ()
-    prelude_end = prl.prelude_node_end
-
-    mp_s = m.strSlice m.mod_path_str
-    when mp_s.len == 0. return false
-    mod_path_id = dst_db.interner.lookup mp_s orelse return false
-    mod_p = dst_db.getLoadedModule mod_path_id orelse return false
-    meta = dst_db.getModuleMetaByPath mod_path_id orelse return false
-    ltg_sl = meta.local_to_global.slice ()
-    when /instr/castWrap U32 ltg_sl.len != m.expected_local_nodes. return false
-    mod_sid = mod_p.source_id
-    unless mod_sid.isValid (). return false
-
-    ;; Install extra sidecar term subgraph (and verify referenced dependency tables).
-    dep_tables = local (/mem/ArrayList Rd ptr Rd slice ids/TermId).empty
-    defer dep_tables.deinit ()
-    extra_tids = local (/mem/ArrayList Rd ids/TermId).empty
-    defer extra_tids.deinit ()
-    unless mser/installExtraTerms dst_db @m.extra_terms ltg_sl @dep_tables @extra_tids.
-        return false
-    dep_tbl_sl = dep_tables.slice ()
-    extra_sl = extra_tids.slice ()
-
-    ;; Intern string table.
-    n_strs = m.str_spans.len ()
-    str_remap = local (/mem/ArrayList Rd ids/NameId).empty
-    defer str_remap.deinit ()
-    str_remap.ensureCapacity n_strs
-    si_i = local USize 0
-    while si_i < n_strs.
-        str_remap.append (dst_db.intern (m.strSlice (/instr/castWrap U32 si_i)))
-        si_i <- si_i + 1
-    sremap = str_remap.slice ()
-
-    mapName = fun idx: U32 -> ids/NameId with [/mem/Read Rd].
-        when idx == 0xFFFFFFFF or USize idx >= sremap.len. return tm/invalid_name
-        sremap[USize idx]
-
-    resolveRef = fun r: mser/SerTermRef -> ids/TermId with [/mem/Read Rd].
-        if r.tag == 0.
-            ids/TermId.invalid
-        else if r.tag == 1.
-            if r.a < prelude_end. ids/TermId r.a else ids/TermId.invalid
-        else if r.tag == 2.
-            if USize r.a < dep_tbl_sl.len.
-                dt = dep_tbl_sl[USize r.a]
-                if USize r.b < dt.len. dt[USize r.b] else ids/TermId.invalid
-            else
-                ids/TermId.invalid
-        else if r.tag == 3.
-            if USize r.a < extra_sl.len. extra_sl[USize r.a] else ids/TermId.invalid
-        else if r.tag == 4.
-            if USize r.a < ltg_sl.len. ltg_sl[USize r.a] else ids/TermId.invalid
-        else
-            ids/TermId.invalid
-
-    si_ptr = /mem/create Rd (sidx/SemanticIndex Rd)
-    si_ptr.* <- (sidx/SemanticIndex Rd).empty
-    si_owned = local true
-    defer when si_owned.
-        si_ptr.deinit ()
-        /mem/destroy si_ptr
-
-    sdefs = m.defs.slice ()
-    def_ids = local (/mem/ArrayList Rd sidx/DefId).empty
-    defer def_ids.deinit ()
-    def_ids.ensureCapacity sdefs.len
-
-    i = local USize 0
-    while i < sdefs.len.
-        sd = sdefs[i]
-        vis_opt : opt iop/Visibility = if sd.has_vis. decodeVisibility sd.vis else null
-        did = si_ptr.addDef sidx/Def{
-            .name = mapName sd.name_str
-            .kind = decodeDefKind sd.kind
-            .origin = sp/SourceSpan{ .source = mod_sid, .span = sp/Span{ .start = sd.origin_start, .end = sd.origin_end } }
-            .selection_origin = sp/SourceSpan{ .source = mod_sid, .span = sp/Span{ .start = sd.sel_start, .end = sd.sel_end } }
-            .scope_range = sp/Span{ .start = sd.scope_start, .end = sd.scope_end }
-            .term = resolveRef sd.term
-            .ty = resolveRef sd.ty
-            .effects = resolveRef sd.effects
-            .visibility = vis_opt
-            .mutability = decodeMutability sd.mutability
-            .stage = decodeStage sd.stage
-            .finalized = true
-        }
-        def_ids.append did
-        i <- i + 1
-    dids = def_ids.slice ()
-
-    its = m.item_defs.slice ()
-    i <- 0
-    while i < its.len.
-        nm = mapName its[i].item_name_str
-        when nm != tm/invalid_name and USize its[i].def_idx < dids.len.
-            ikey = ((U64 (mod_sid.raw ())) bshl 32) bor (U64 (U32 nm))
-            si_ptr.item_defs.put ikey dids[USize its[i].def_idx]
-        i <- i + 1
-
-    nts = m.nt_members.slice ()
-    i <- 0
-    while i < nts.len.
-        ent = nts[i]
-        om = mapName ent.orig_mod_str
-        mn = mapName ent.member_name_str
-        when om != tm/invalid_name and mn != tm/invalid_name and USize ent.def_idx < dids.len.
-            when dst_db.pool.lookupNewtypeByOrigin om ent.orig_ord is val nt_id.
-                si_ptr.registerNewtypeMember nt_id mn dids[USize ent.def_idx]
-        i <- i + 1
-
-    ifs = m.if_members.slice ()
-    i <- 0
-    while i < ifs.len.
-        ent = ifs[i]
-        om = mapName ent.orig_mod_str
-        mn = mapName ent.member_name_str
-        when om != tm/invalid_name and mn != tm/invalid_name and USize ent.def_idx < dids.len.
-            when dst_db.pool.lookupIfaceByOrigin om ent.orig_ord is val if_id.
-                si_ptr.registerIfaceMember if_id mn dids[USize ent.def_idx]
-        i <- i + 1
-
-    tfs = m.tbl_fields.slice ()
-    i <- 0
-    while i < tfs.len.
-        ent = tfs[i]
-        fnm = mapName ent.field_name_str
-        tbl_tid = resolveRef ent.tbl_ref
-        when tbl_tid.isValid () and fnm != tm/invalid_name and USize ent.def_idx < dids.len.
-            si_ptr.registerTableField tbl_tid fnm dids[USize ent.def_idx]
-        i <- i + 1
-
-    unless dst_db.setModuleSidx mod_path_id si_ptr.
-        return false
-    si_owned <- false
-    true
+ids = ~/core/ids
+sp = ~/core/span
+db = ~/core/db
+iop = ~/ir/op
+tm = ~/ir/term
+mser = ~/ir/mod_ser
+sidx = ~/sema/semantic_index

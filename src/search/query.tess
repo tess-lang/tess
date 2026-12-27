@@ -1,7 +1,5 @@
 ;;; Hoogle-style Tess type, capability-region, effect-row, and filter query parser.
 
-sch = ~/search/schema
-
 ;;; High-level interpretation of a user search query.
 public QueryMode = enum [/attr/backing U8] {
     .empty = 0
@@ -36,6 +34,215 @@ public ParsedQuery = fun R: Region -> Type.
         strOf = fun self: ptr $R2 Self, sp: sch/StrSpan -> str R
             with [/mem/Read R2].
                 self.arena.strOf sp
+
+;;; Parse a user query string into a normalized `ParsedQuery R`.
+public parseQuery = fun R: Region, raw_query: str $Rs -> ParsedQuery R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        pq = local (ParsedQuery R).empty
+        unwind defer pq.deinit ()
+
+        pq.raw_text <- pq.arena.internStr (/str/trim raw_query)
+
+        pkg_buf = local (/mem/ArrayList R U8).empty
+        defer pkg_buf.deinit ()
+
+        mod_buf = local (/mem/ArrayList R U8).empty
+        defer mod_buf.deinit ()
+
+        eff_buf = local (/mem/ArrayList R U8).empty
+        defer eff_buf.deinit ()
+
+        rest_buf = local (/mem/ArrayList R U8).empty
+        defer rest_buf.deinit ()
+
+        extractFilters R raw_query @pkg_buf @mod_buf @pq.kind_filter @eff_buf @rest_buf
+        pq.pkg_filter <- pq.arena.internStr (pkg_buf.slice ())
+        pq.mod_filter <- pq.arena.internStr (mod_buf.slice ())
+
+        ;; If `effect:...` directives were given, merge them into an explicit `with [...]` clause if needed
+        body_buf = local (/mem/ArrayList R U8).empty
+        defer body_buf.deinit ()
+
+        body_buf.appendSlice (/str/trim (rest_buf.slice ()))
+
+        when eff_buf.len () > 0.
+            when body_buf.len () > 0. body_buf.append (U8 ' ')
+
+            body_buf.appendSlice "with ["
+            body_buf.appendSlice (eff_buf.slice ())
+            body_buf.append (U8 ']')
+
+        body = /str/trim (body_buf.slice ())
+
+        when body.len == 0.
+            pq.mode <- .empty
+
+            return pq
+
+        ;; Detect hybrid `name : signature` (e.g. `parse : str $R -> U64`)
+        name_part = local (str R) (/mem/emptySlice R U8)
+        sig_part = local body
+
+        when /str/indexOf body " : " is val cpos, cpos > 0, not /str/startsWith body "fun ".
+            lhs = /str/trim body[0 ..< cpos]
+            rhs = /str/trim body[(cpos + 3) ..< body.len]
+
+            when lhs.len > 0 and rhs.len > 0 and not /str/contains lhs " ".
+                name_part <- lhs
+                sig_part <- rhs
+
+        when
+            name_part.len == 0
+            /str/indexOf body " with [" is val wpos
+            wpos > 0
+            not /str/contains body[0 ..< wpos] "->"
+            not looksLikeTypeQuery body[0 ..< wpos]
+        .
+            ;; Hybrid `name with [Eff]` (e.g. `sort with [/mem/ReadWrite _]`)
+            name_part <- /str/trim body[0 ..< wpos]
+            sig_part <- /str/trim body[(wpos + 1) ..< body.len]
+
+        ;; Pure name / fuzzy text query
+        when name_part.len == 0 and not looksLikeTypeQuery sig_part.
+            pq.mode <- .name_only
+            pq.name_query <- pq.arena.internStr sig_part
+
+            return pq
+
+        when name_part.len > 0.
+            pq.name_query <- pq.arena.internStr name_part
+
+        ;; Pure effect-only clause (`with [...]` or `[...]`)
+        when /str/startsWith sig_part "with " or /str/startsWith sig_part "[".
+            toks = local tokenize R sig_part
+            defer toks.deinit ()
+
+            p = local (Parser R _ R){
+                .src = sig_part
+                .toks = toks.slice ()
+                .arena = @pq.arena
+            }
+            defer p.deinit ()
+
+            effs = local (/mem/ArrayList R sch/EffectInfo).empty
+            defer effs.deinit ()
+
+            _ = parseEffectClause @p @effs 0
+            pq.effects <- pq.arena.pushEffs (effs.slice ())
+            pq.has_effects <- effs.len () > 0
+            pq.var_count <- /instr/castWrap U16 (p.vars.len ())
+
+            pq.mode <- if name_part.len > 0. .hybrid else .effect_only
+            return pq
+
+        ;; Parse type or function signature query
+        toks = local tokenize R sig_part
+        defer toks.deinit ()
+
+        p = local (Parser R _ R){
+            .src = sig_part
+            .toks = toks.slice ()
+            .arena = @pq.arena
+        }
+        defer p.deinit ()
+
+        has_arrow = /str/contains sig_part "->"
+        has_fun = /str/startsWith sig_part "fun "
+        has_with = /str/contains sig_part "with [" or /str/contains sig_part "with "
+
+        if has_arrow or has_fun or has_with.
+            ;; Check leading `-> Ret` (open parameter list)
+            when p.peek().kind == .arrow.
+                pq.open_params <- true
+
+            when p.isKw "fun". _ = p.advance ()
+
+            params = local (/mem/ArrayList R sch/ParamInfo).empty
+            defer params.deinit ()
+
+            allow_extra = local false
+
+            unless pq.open_params or p.peek().kind == .arrow or p.isKw "with".
+                parseSingleParam @p @params @allow_extra 0
+
+                while p.peek().kind == .comma.
+                    _ = p.advance ()
+
+                    when p.peek().kind == .arrow or p.peek().kind == .eof. break
+
+                    parseSingleParam @p @params @allow_extra 0
+
+            ret = local pq.arena.addNode .ellipsis
+
+            when p.peek().kind == .arrow.
+                _ = p.advance ()
+                first_ret = parseType @p .ty 0
+
+                if p.peek().kind == .arrow.
+                    params.append sch/ParamInfo{ .ty = first_ret }
+                    cur = local first_ret
+
+                    while p.peek().kind == .arrow.
+                        _ = p.advance ()
+                        nxt = parseType @p .ty 0
+
+                        if p.peek().kind == .arrow.
+                            params.append sch/ParamInfo{ .ty = nxt }
+                        else
+                            cur <- nxt
+
+                    ret <- cur
+                else
+                    ret <- first_ret
+
+            effs = local (/mem/ArrayList R sch/EffectInfo).empty
+            defer effs.deinit ()
+
+            has_open_eff = local false
+
+            when p.isKw "with".
+                has_open_eff <- parseEffectClause @p @effs 0
+
+            vars_buf = local (/mem/ArrayList R sch/VarInfo).empty
+            defer vars_buf.deinit ()
+
+            pvs = p.vars.slice ()
+            vi = local USize 0
+
+            while vi < pvs.len.
+                vars_buf.append sch/VarInfo{ .id = pvs[vi].id, .kind = pvs[vi].kind, .name = pvs[vi].name }
+                vi <- vi + 1
+
+            eff_rng = pq.arena.pushEffs (effs.slice ())
+            pq.effects <- eff_rng
+            pq.has_effects <- effs.len () > 0
+            pq.allow_extra_params <- allow_extra
+            pq.var_count <- /instr/castWrap U16 (p.vars.len ())
+
+            pq.type_root <- pq.arena.addNode. .fn_ty {
+                .vars = pq.arena.pushVars (vars_buf.slice ())
+                .params = pq.arena.pushParams (params.slice ())
+                .ret = ret
+                .effs = eff_rng
+                .has_row_tail = has_open_eff
+                .row_tail_var = 0xFFFF
+            }
+
+            pq.mode <- if name_part.len > 0. .hybrid else .type_sig
+        else
+            ;; Standalone type query (`opt $T`, `ptr $R slice U8`, `UiContext $R`)
+            root_id = parseType @p .ty 0
+            pq.type_root <- root_id
+            pq.var_count <- /instr/castWrap U16 (p.vars.len ())
+
+            pq.mode <- if name_part.len > 0. .hybrid else .type_sig
+
+        ;; Graceful fallback to fuzzy text search if tokenization/parsing failed completely
+        when p.had_error and not pq.has_effects and not pq.type_root.isValid ().
+            pq.mode <- .name_only
+            pq.name_query <- pq.arena.internStr sig_part
+
+        pq
 
 private TokKind = enum [/attr/backing U8] {
     .eof = 0
@@ -77,12 +284,17 @@ private tokenize = fun R: Region, src: str $Rs -> /mem/ArrayList R Tok
     with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         out = local (/mem/ArrayList R Tok).empty
         unwind defer out.deinit ()
+
         i = local USize 0
+
         while i < src.len.
             c = src[i]
+
             when /str/isWhitespace c.
                 i <- i + 1
+
                 continue
+
             if c == '-' and i + 1 < src.len and src[i + 1] == '>'.
                 out.append Tok{ .kind = .arrow, .start = /instr/castWrap U32 i, .len = 2 }
                 i <- i + 2
@@ -92,29 +304,39 @@ private tokenize = fun R: Region, src: str $Rs -> /mem/ArrayList R Tok
             else if c == '.' and i + 1 < src.len and isIdentStart src[i + 1].
                 st : USize = i
                 i <- i + 2
+
                 while i < src.len and isIdentCont src[i]. i <- i + 1
+
                 out.append Tok{ .kind = .sym_lit, .start = /instr/castWrap U32 st, .len = /instr/castWrap U32 (i - st) }
             else if c == '\'' and i + 1 < src.len and isIdentStart src[i + 1].
                 st : USize = i
                 i <- i + 2
+
                 while i < src.len and isIdentCont src[i]. i <- i + 1
+
                 out.append Tok{ .kind = .region_const, .start = /instr/castWrap U32 st, .len = /instr/castWrap U32 (i - st) }
             else if c == '$' and i + 1 < src.len and isIdentStart src[i + 1].
                 st : USize = i
                 i <- i + 2
+
                 while i < src.len and isIdentCont src[i]. i <- i + 1
+
                 out.append Tok{ .kind = .dollar_ident, .start = /instr/castWrap U32 st, .len = /instr/castWrap U32 (i - st) }
             else if c == '/' and i + 1 < src.len and isIdentStart src[i + 1].
                 st : USize = i
                 i <- i + 1
+
                 while i < src.len and (isIdentCont src[i] or src[i] == '/').
                     i <- i + 1
+
                 out.append Tok{ .kind = .path, .start = /instr/castWrap U32 st, .len = /instr/castWrap U32 (i - st) }
             else if /str/isDigit c.
                 st : USize = i
                 i <- i + 1
+
                 while i < src.len and (/str/isDigit src[i] or src[i] == '_').
                     i <- i + 1
+
                 out.append Tok{ .kind = .int_lit, .start = /instr/castWrap U32 st, .len = /instr/castWrap U32 (i - st) }
             else if c == '_' and (i + 1 >= src.len or not isIdentCont src[i + 1]).
                 out.append Tok{ .kind = .underscore, .start = /instr/castWrap U32 i, .len = 1 }
@@ -122,11 +344,14 @@ private tokenize = fun R: Region, src: str $Rs -> /mem/ArrayList R Tok
             else if isIdentStart c.
                 st : USize = i
                 i <- i + 1
+
                 while i < src.len and isIdentCont src[i]. i <- i + 1
+
                 ;; Allow qualified path like `mod/Item`
                 if i + 1 < src.len and src[i] == '/' and isIdentStart src[i + 1].
                     while i < src.len and (isIdentCont src[i] or src[i] == '/').
                         i <- i + 1
+
                     out.append Tok{ .kind = .path, .start = /instr/castWrap U32 st, .len = /instr/castWrap U32 (i - st) }
                 else
                     out.append Tok{ .kind = .ident, .start = /instr/castWrap U32 st, .len = /instr/castWrap U32 (i - st) }
@@ -144,9 +369,12 @@ private tokenize = fun R: Region, src: str $Rs -> /mem/ArrayList R Tok
                     '&' => .amp
                     '=' => .eq
                     _ => null
+
                 when k is val tk.
                     out.append Tok{ .kind = tk, .start = /instr/castWrap U32 i, .len = 1 }
+
                 i <- i + 1
+
         out.append Tok{ .kind = .eof, .start = /instr/castWrap U32 src.len, .len = 0 }
         out
 
@@ -173,16 +401,20 @@ private Parser = fun R: Region, Ra: Region, Rs: Region -> Type.
 
         peekAt = fun self: ptr $R2 Self, off: USize -> Tok with [/mem/Read R2, /mem/Read R].
             idx = self.pos + off
+
             if idx < self.toks.len. self.toks[idx] else Tok{ .kind = .eof }
 
         advance = fun self: ptr $R2 Self -> Tok with [/mem/ReadWrite R2, /mem/Read R].
             t = self.peek ()
+
             when self.pos + 1 < self.toks.len. self.pos <- self.pos + 1
+
             t
 
         tokText = fun self: ptr $R2 Self, t: Tok -> str Rs with [/mem/Read R2].
             lo = USize t.start
             hi = lo + USize t.len
+
             if hi <= self.src.len. self.src[lo ..< hi] else self.src[0 ..< 0]
 
         isKw = fun self: ptr $R2 Self, kw: str 'Constant -> Bool
@@ -194,9 +426,12 @@ private Parser = fun R: Region, Ra: Region, Rs: Region -> Type.
             with [/mem/Read R2, /mem/Read R, /mem/Read Ra, /mem/Read Rn].
                 vs = self.vars.slice ()
                 i = local USize 0
+
                 while i < vs.len.
                     when /str/eql (self.arena.strOf vs[i].name) name. return vs[i]
+
                     i <- i + 1
+
                 null
 
         internVar = fun self: ptr $R2 Self, name: str $Rn, kind: sch/VarKind -> QVarEntry
@@ -209,6 +444,7 @@ private Parser = fun R: Region, Ra: Region, Rs: Region -> Type.
                 /ctrl/Err
             ].
                 when self.lookupVar name is val ex. return ex
+
                 id = /instr/castWrap U16 (self.vars.len ())
                 sp = self.arena.internStr name
                 ent = QVarEntry{ .id = id, .kind = kind, .name = sp }
@@ -225,11 +461,15 @@ private Parser = fun R: Region, Ra: Region, Rs: Region -> Type.
 private parseIntLiteral = fun s: str $Rs -> I64 with [/mem/Read Rs].
     v = local I64 0
     i = local USize 0
+
     while i < s.len.
         c = s[i]
+
         when /str/isDigit c.
             v <- v * 10 + I64 (c - '0')
+
         i <- i + 1
+
     v
 
 private isKindName = fun name: str $Rn -> Bool with [/mem/Read Rn].
@@ -271,22 +511,28 @@ private tryBuiltinPrimitive = fun
     else if /str/eql name "Float". return arena.addNode. .float_ty { .bits = 0 }
     else when isKindName name.
         return arena.addNode. .kind (arena.internStr name)
+
     null
 
 private isTypeStopTok = fun p: ptr $Rp (Parser $R $Ra $Rs) -> Bool
     with [/mem/Read Rp, /mem/Read R, /mem/Read Rs].
         t = p.peek ()
+
         match t.kind.
             .eof | .arrow | .comma | .rparen | .rbrack | .rbrace | .pipe | .amp | .eq | .colon => true
+
             .ident => do
                 txt = p.tokText t
                 /str/eql txt "with"
+
             _ => false
 
 private canStartAtom = fun p: ptr $Rp (Parser $R $Ra $Rs) -> Bool
     with [/mem/Read Rp, /mem/Read R, /mem/Read Rs].
         when isTypeStopTok p. return false
+
         t = p.peek ()
+
         match t.kind.
             .ident | .path | .dollar_ident | .region_const | .sym_lit | .int_lit | .underscore | .dots | .lparen => true
             _ => false
@@ -302,49 +548,67 @@ private parseAtom = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarKind
     ].
         when depth > 24.
             p.had_error <- true
+
             return p.arena.addNode .wildcard
+
         t = p.peek ()
+
         match t.kind.
             .underscore => do
                 _ = p.advance ()
                 p.arena.addNode .wildcard
+
             .dots => do
                 _ = p.advance ()
                 p.arena.addNode .ellipsis
+
             .region_const => do
                 _ = p.advance ()
                 p.arena.addNode. .region_const (p.arena.internStr (p.tokText t))
+
             .sym_lit => do
                 _ = p.advance ()
                 p.arena.addNode. .lit_sym (p.arena.internStr (p.tokText t))
+
             .int_lit => do
                 _ = p.advance ()
                 p.arena.addNode. .lit_int (parseIntLiteral (p.tokText t))
+
             .dollar_ident => do
                 _ = p.advance ()
                 raw = p.tokText t
                 nm = raw[1 ..< raw.len]
                 v = p.internVar nm expect_kind
                 p.arena.addNode. .var { .id = v.id, .kind = v.kind, .name = v.name }
+
             .lparen => do
                 _ = p.advance ()
                 when p.peek().kind == .rparen.
                     _ = p.advance ()
+
                     return p.arena.addNode .unit
                 first = parseType p expect_kind (depth + 1)
                 if p.peek().kind == .comma.
                     elems = local (/mem/ArrayList R sch/NodeId).empty
                     defer elems.deinit ()
+
                     elems.append first
+
                     while p.peek().kind == .comma.
                         _ = p.advance ()
+
                         when p.peek().kind == .rparen. break
+
                         elems.append (parseType p .ty (depth + 1))
+
                     when p.peek().kind == .rparen. _ = p.advance ()
+
                     return p.arena.addNode. .tuple_ty (p.arena.pushArgs (elems.slice ()))
                 else
                     when p.peek().kind == .rparen. _ = p.advance ()
+
                     return first
+
             .path => do
                 _ = p.advance ()
                 raw = p.tokText t
@@ -354,6 +618,7 @@ private parseAtom = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarKind
                     .full_path = p.arena.internStr raw
                     .args = sch/SpanRange{}
                 }
+
             .ident => do
                 txt = p.tokText t
                 ;; Skip optional `[attrs]` after keywords if encountered
@@ -363,13 +628,17 @@ private parseAtom = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarKind
                     _ = p.advance ()
                     in_t = parseType p .ty (depth + 1)
                     out_t = local p.arena.addNode .wildcard
+
                     when p.peek().kind == .arrow.
                         _ = p.advance ()
                         out_t <- parseType p .ty (depth + 1)
+
                     effs_buf = local (/mem/ArrayList R sch/EffectInfo).empty
                     defer effs_buf.deinit ()
+
                     when p.isKw "with".
                         _ = parseEffectClause p @effs_buf (depth + 1)
+
                     return p.arena.addNode. .patt_ty {
                         .in_ty = in_t
                         .out_ty = out_t
@@ -378,47 +647,66 @@ private parseAtom = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarKind
                 else if /str/eql txt "ptr".
                     _ = p.advance ()
                     reg = parseAtom p .region (depth + 1)
+
                     ;; Skip optional `[attrs]`
                     when p.peek().kind == .lbrack. skipBracketed p
+
                     pt = parseAppType p .ty (depth + 1)
+
                     return p.arena.addNode. .ptr_ty { .region = reg, .pointee = pt }
                 else if /str/eql txt "str".
                     _ = p.advance ()
+
                     reg = if canStartAtom p. parseAtom p .region (depth + 1) else p.arena.addNode .wildcard
                     return p.arena.makeStrNode reg
                 else if /str/eql txt "Place".
                     _ = p.advance ()
                     reg = parseAtom p .region (depth + 1)
                     inn = parseAppType p .ty (depth + 1)
+
                     return p.arena.addNode. .place_ty { .region = reg, .inner = inn }
                 else if /str/eql txt "slice".
                     _ = p.advance ()
+
                     when p.peek().kind == .lbrack. skipBracketed p
+
                     el = parseAppType p .ty (depth + 1)
+
                     return p.arena.addNode. .slice_ty el
                 else if /str/eql txt "buffer".
                     _ = p.advance ()
+
                     when p.peek().kind == .lbrack. skipBracketed p
+
                     el = parseAppType p .ty (depth + 1)
+
                     return p.arena.addNode. .buffer_ty el
                 else if /str/eql txt "opt".
                     _ = p.advance ()
                     inn = parseAppType p .ty (depth + 1)
+
                     return p.arena.addNode. .opt_ty inn
                 else if /str/eql txt "array".
                     _ = p.advance ()
                     ln = parseAtom p .nat (depth + 1)
+
                     when p.peek().kind == .lbrack. skipBracketed p
+
                     el = parseAppType p .ty (depth + 1)
+
                     return p.arena.addNode. .array_ty { .len = ln, .elem = el }
                 else if /str/eql txt "vec".
                     _ = p.advance ()
                     ln = parseAtom p .nat (depth + 1)
+
                     when p.peek().kind == .lbrack. skipBracketed p
+
                     el = parseAppType p .ty (depth + 1)
+
                     return p.arena.addNode. .vec_ty { .len = ln, .elem = el }
                 else when /str/eql txt "impl".
                     _ = p.advance ()
+
                     return parseAppType p .ty (depth + 1)
 
                 _ = p.advance ()
@@ -431,12 +719,14 @@ private parseAtom = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarKind
                 is_hoogle_var = (/str/isLower txt[0] or (txt.len == 1 and /str/isUpper txt[0]))
                 when is_hoogle_var.
                     v = p.internVar txt expect_kind
+
                     return p.arena.addNode. .var { .id = v.id, .kind = v.kind, .name = v.name }
                 p.arena.addNode. .named {
                     .name = p.arena.internStr txt
                     .full_path = sch/StrSpan{}
                     .args = sch/SpanRange{}
                 }
+
             _ => do
                 p.had_error <- true
                 p.arena.addNode .wildcard
@@ -444,12 +734,16 @@ private parseAtom = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarKind
 private skipBracketed = fun p: ptr $Rp (Parser $R $Ra $Rs) -> ()
     with [/mem/ReadWrite Rp, /mem/Read R].
         when p.peek().kind != .lbrack. return
+
         depth = local I32 0
+
         while p.peek().kind != .eof.
             tk = p.advance().kind
+
             if tk == .lbrack. depth <- depth + 1
             else when tk == .rbrack.
                 depth <- depth - 1
+
                 when depth <= 0. break
 
 private parseAppType = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarKind, depth: U32 -> sch/NodeId
@@ -462,6 +756,7 @@ private parseAppType = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarK
         /ctrl/Err
     ].
         head = parseAtom p expect_kind (depth + 1)
+
         ;; Collect arguments for named type constructors (e.g. `ArrayList $R $T`, `/ctrl/Cont A R`)
         match p.arena.getNode head.
             .named nm => do
@@ -475,6 +770,7 @@ private parseAppType = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarK
                         p.peek().kind == .dollar_ident
                     .
                         .any else .ty
+
                     args.append (parseAtom p ak (depth + 1))
                 when args.len () == 0. return head
                 ;; Recognize `/ctrl/Cont A R`
@@ -482,12 +778,14 @@ private parseAppType = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarK
                 sn = p.arena.strOf nm.name
                 when (/str/eql fp "/ctrl/Cont" or /str/eql sn "Cont") and args.len () == 2.
                     as_sl = args.slice ()
+
                     return p.arena.addNode. .cont_ty { .reply = as_sl[0], .result = as_sl[1] }
                 return p.arena.addNode. .named {
                     .name = nm.name
                     .full_path = nm.full_path
                     .args = p.arena.pushArgs (args.slice ())
                 }
+
             _ => head
 
 private parseType = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarKind, depth: U32 -> sch/NodeId
@@ -500,22 +798,30 @@ private parseType = fun p: ptr $Rp (Parser $R $Ra $Rs), expect_kind: sch/VarKind
         /ctrl/Err
     ].
         first = parseAppType p expect_kind (depth + 1)
+
         if p.peek().kind == .pipe.
             els = local (/mem/ArrayList R sch/NodeId).empty
             defer els.deinit ()
+
             els.append first
+
             while p.peek().kind == .pipe.
                 _ = p.advance ()
                 els.append (parseAppType p expect_kind (depth + 1))
+
             return p.arena.addNode. .type_union (p.arena.pushArgs (els.slice ()))
         else when p.peek().kind == .amp.
             els = local (/mem/ArrayList R sch/NodeId).empty
             defer els.deinit ()
+
             els.append first
+
             while p.peek().kind == .amp.
                 _ = p.advance ()
                 els.append (parseAppType p expect_kind (depth + 1))
+
             return p.arena.addNode. .type_inter (p.arena.pushArgs (els.slice ()))
+
         first
 
 ;;; Expand canonical effect shorthands (`ReadWrite`, `Err`, `Reject`, `Failure`) into normalized `EffectInfo` items.
@@ -538,60 +844,75 @@ private appendNormalizedEffect = fun
 ].
     ;; Resolve full path from explicit slash-path or canonical short alias
     fp_lit = local (opt str 'Constant) null
+
     when raw_path.len == 0.
         fp_lit <- sch/canonicalShortEffectPath raw_name
 
     is_rw = /str/eql raw_path "/mem/ReadWrite" or (fp_lit is val fl and /str/eql fl "/mem/ReadWrite")
+
     when is_rw.
         reg_arg = if args.len > 0. args[0] else arena.addNode .wildcard
+
         a1 = local [reg_arg]
+
         out.append sch/EffectInfo{
             .kind = .effect
             .name = arena.internStr "Read"
             .full_path = arena.internStr "/mem/Read"
             .args = arena.pushArgs a1[0 ..< 1]
         }
+
         out.append sch/EffectInfo{
             .kind = .effect
             .name = arena.internStr "Write"
             .full_path = arena.internStr "/mem/Write"
             .args = arena.pushArgs a1[0 ..< 1]
         }
+
         return
 
     is_err = /str/eql raw_path "/ctrl/Err" or (fp_lit is val fl and /str/eql fl "/ctrl/Err")
+
     when is_err.
         err_ty = arena.addNode. .named {
             .name = arena.internStr "Error"
             .full_path = arena.internStr "/ctrl/Error"
             .args = sch/SpanRange{}
         }
+
         a1 = local [err_ty]
+
         out.append sch/EffectInfo{
             .kind = .effect
             .name = arena.internStr "Unwind"
             .full_path = arena.internStr "/ctrl/Unwind"
             .args = arena.pushArgs a1[0 ..< 1]
         }
+
         return
 
     is_rej = /str/eql raw_path "/ctrl/Reject" or (fp_lit is val fl and /str/eql fl "/ctrl/Reject")
+
     when is_rej.
         u_ty = arena.addNode .unit
         a1 = local [u_ty]
+
         out.append sch/EffectInfo{
             .kind = .effect
             .name = arena.internStr "Unwind"
             .full_path = arena.internStr "/ctrl/Unwind"
             .args = arena.pushArgs a1[0 ..< 1]
         }
+
         return
 
     is_fail = /str/eql raw_path "/ctrl/Failure" or (fp_lit is val fl and /str/eql fl "/ctrl/Failure")
+
     when is_fail.
         empty_a = /mem/emptySlice R sch/NodeId
         appendNormalizedEffect R arena "Err" "/ctrl/Err" empty_a out
         appendNormalizedEffect R arena "Reject" "/ctrl/Reject" empty_a out
+
         return
 
     fp_span = if raw_path.len > 0.
@@ -599,7 +920,9 @@ private appendNormalizedEffect = fun
     else match fp_lit.
         val fl => arena.internStr fl
         null => sch/StrSpan{}
+
     sn_span = if raw_path.len > 0. arena.internStr (sch/shortNameOfPath raw_path) else arena.internStr raw_name
+
     out.append sch/EffectInfo{
         .kind = .effect
         .name = sn_span
@@ -621,8 +944,10 @@ private parseEffectItem = fun
     /ctrl/Err
 ].
     t = p.peek ()
+
     when t.kind == .dots.
         _ = p.advance ()
+
         if p.peek().kind == .dollar_ident.
             dt = p.advance ()
             raw = p.tokText dt
@@ -634,33 +959,48 @@ private parseEffectItem = fun
             out.append sch/EffectInfo{ .kind = .row_var, .var_id = v.id }
         else
             out.append sch/EffectInfo{ .kind = .ellipsis }
+
         return true
+
     when t.kind == .underscore.
         _ = p.advance ()
         out.append sch/EffectInfo{ .kind = .wildcard }
+
         return false
+
     when t.kind == .lparen.
         _ = p.advance ()
         has_open = parseEffectItem p out (depth + 1)
+
         when p.peek().kind == .rparen. _ = p.advance ()
+
         return has_open
+
     when t.kind == .path or t.kind == .ident.
         _ = p.advance ()
         raw = p.tokText t
+
         raw_path = if t.kind == .path. raw else raw[0 ..< 0]
         raw_name = if t.kind == .path. sch/shortNameOfPath raw else raw
+
         ;; Determine if first arg is region-typed (Read/Write/Alloc/ReadWrite/EndRegion/FsRead/FsWrite)
         first_is_reg = (/str/eql raw_name "Read" or /str/eql raw_name "Write"
             or /str/eql raw_name "Alloc" or /str/eql raw_name "ReadWrite"
             or /str/eql raw_name "EndRegion" or /str/eql raw_name "FsRead"
             or /str/eql raw_name "FsWrite" or /str/eql raw_name "Process")
+
         args = local (/mem/ArrayList R sch/NodeId).empty
         defer args.deinit ()
+
         while canStartAtom p.
             ak : sch/VarKind = if args.len () == 0 and first_is_reg. .region else .ty
+
             args.append (parseAtom p ak (depth + 1))
+
         appendNormalizedEffect R p.arena raw_name raw_path (args.slice ()) out
+
         return false
+
     false
 
 private parseEffectClause = fun
@@ -677,15 +1017,20 @@ private parseEffectClause = fun
     /ctrl/Err
 ].
     when p.isKw "with". _ = p.advance ()
+
     has_open = local false
+
     if p.peek().kind == .lbrack.
         _ = p.advance ()
+
         while p.peek().kind != .eof and p.peek().kind != .rbrack.
             when parseEffectItem p out (depth + 1). has_open <- true
             when p.peek().kind == .comma. _ = p.advance ()
+
         when p.peek().kind == .rbrack. _ = p.advance ()
     else
         when parseEffectItem p out (depth + 1). has_open <- true
+
     has_open
 
 private parseSingleParam = fun
@@ -706,13 +1051,16 @@ private parseSingleParam = fun
     when p.peek().kind == .dots.
         _ = p.advance ()
         allow_extra.* <- true
+
         return
 
     is_imp = local false
     is_ct = local false
+
     when p.isKw "erase".
         _ = p.advance ()
         is_ct <- true
+
     when p.isKw "infer".
         _ = p.advance ()
         is_imp <- true
@@ -720,13 +1068,18 @@ private parseSingleParam = fun
     ;; Named parameter: `name: Type` or `$Name: Kind`
     t0 = p.peek ()
     t1 = p.peekAt 1
+
     when (t0.kind == .ident or t0.kind == .dollar_ident) and t1.kind == .colon.
         _ = p.advance ()
         _ = p.advance ()
         raw_n = p.tokText t0
+
         pnm = if t0.kind == .dollar_ident. raw_n[1 ..< raw_n.len] else raw_n
+
         when t0.kind == .dollar_ident. is_imp <- true
+
         pty = parseType p .ty (depth + 1)
+
         ;; Register binder variable if parameter has kind `Region` / `Type` / `Row`
         match p.arena.getNode pty.
             .kind kn => do
@@ -736,16 +1089,20 @@ private parseSingleParam = fun
                     else .ty
                 _ = p.internVar pnm vk
                 is_ct <- true
+
             _ => ()
+
         params_out.append sch/ParamInfo{
             .name = p.arena.internStr pnm
             .ty = pty
             .is_implicit = is_imp
             .is_comptime = is_ct
         }
+
         return
 
     pty = parseType p .ty (depth + 1)
+
     params_out.append sch/ParamInfo{
         .ty = pty
         .is_implicit = is_imp
@@ -762,46 +1119,60 @@ private parseFnType = fun p: ptr $Rp (Parser $R $Ra $Rs), depth: U32 -> sch/Node
         /ctrl/Err
     ].
         when p.isKw "fun". _ = p.advance ()
+
         params = local (/mem/ArrayList R sch/ParamInfo).empty
         defer params.deinit ()
+
         allow_extra = local false
 
         when p.peek().kind != .arrow and p.peek().kind != .eof and not p.isKw "with".
             parseSingleParam p @params @allow_extra (depth + 1)
+
             while p.peek().kind == .comma.
                 _ = p.advance ()
+
                 when p.peek().kind == .arrow or p.peek().kind == .eof. break
+
                 parseSingleParam p @params @allow_extra (depth + 1)
 
         ret = local p.arena.addNode .ellipsis
+
         when p.peek().kind == .arrow.
             _ = p.advance ()
             ;; Support curried Hoogle arrows `A -> B -> C`
             first_ret = parseType p .ty (depth + 1)
+
             if p.peek().kind == .arrow.
                 params.append sch/ParamInfo{ .ty = first_ret }
                 cur = local first_ret
+
                 while p.peek().kind == .arrow.
                     _ = p.advance ()
                     nxt = parseType p .ty (depth + 1)
+
                     if p.peek().kind == .arrow.
                         params.append sch/ParamInfo{ .ty = nxt }
                     else
                         cur <- nxt
+
                 ret <- cur
             else
                 ret <- first_ret
 
         effs = local (/mem/ArrayList R sch/EffectInfo).empty
         defer effs.deinit ()
+
         has_open = local false
+
         when p.isKw "with".
             has_open <- parseEffectClause p @effs (depth + 1)
 
         vars_buf = local (/mem/ArrayList R sch/VarInfo).empty
         defer vars_buf.deinit ()
+
         pvs = p.vars.slice ()
         vi = local USize 0
+
         while vi < pvs.len.
             vars_buf.append sch/VarInfo{ .id = pvs[vi].id, .kind = pvs[vi].kind, .name = pvs[vi].name }
             vi <- vi + 1
@@ -818,6 +1189,7 @@ private parseFnType = fun p: ptr $Rp (Parser $R $Ra $Rs), depth: U32 -> sch/Node
 ;;; Check whether the cleaned query body should be parsed as a type/effect signature rather than plain text.
 private looksLikeTypeQuery = fun s: str $Rs -> Bool with [/mem/Read Rs].
     t = /str/trim s
+
     when t.len == 0. return false
     when /str/contains t "->". return true
     when /str/contains t "with [". return true
@@ -827,10 +1199,13 @@ private looksLikeTypeQuery = fun s: str $Rs -> Bool with [/mem/Read Rs].
     when /str/startsWith t "patt ". return true
     when /str/contains t "$". return true
     when /str/contains t "'". return true
+
     has_ctor_prefix = (/str/startsWith t "ptr " or /str/startsWith t "str " or /str/startsWith t "slice "
         or /str/startsWith t "opt " or /str/startsWith t "array " or /str/startsWith t "vec "
         or /str/startsWith t "buffer " or /str/startsWith t "Place ")
+
     when has_ctor_prefix. return true
+
     false
 
 ;;; Extract `pkg:`, `mod:`, `kind:`, and `effect:` filter directives from the raw query string.
@@ -855,18 +1230,25 @@ private extractFilters = fun
 ].
     i = local USize 0
     bracket_depth = local I32 0
+
     while i < raw.len.
         while i < raw.len and /str/isWhitespace raw[i]. i <- i + 1
+
         when i >= raw.len. break
         ;; Never strip directives inside `[...]` effect rows
         when raw[i] == '['. bracket_depth <- bracket_depth + 1
+
         start : USize = i
+
         while i < raw.len and not /str/isWhitespace raw[i].
             when raw[i] == '['. bracket_depth <- bracket_depth + 1
             when raw[i] == ']' and bracket_depth > 0. bracket_depth <- bracket_depth - 1
+
             i <- i + 1
+
         tok = raw[start ..< i]
         matched = local false
+
         when bracket_depth == 0.
             if /str/startsWith tok "pkg:" and tok.len > 4.
                 out_pkg.clear ()
@@ -890,181 +1272,13 @@ private extractFilters = fun
                     matched <- true
             else when /str/startsWith tok "effect:" and tok.len > 7.
                 when out_eff_filters.len () > 0. out_eff_filters.appendSlice ", "
+
                 out_eff_filters.appendSlice tok[7 ..< tok.len]
                 matched <- true
+
         unless matched.
             when out_rest.len () > 0. out_rest.append (U8 ' ')
+
             out_rest.appendSlice tok
 
-;;; Parse a user query string into a normalized `ParsedQuery R`.
-public parseQuery = fun R: Region, raw_query: str $Rs -> ParsedQuery R
-    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        pq = local (ParsedQuery R).empty
-        unwind defer pq.deinit ()
-        pq.raw_text <- pq.arena.internStr (/str/trim raw_query)
-
-        pkg_buf = local (/mem/ArrayList R U8).empty
-        defer pkg_buf.deinit ()
-        mod_buf = local (/mem/ArrayList R U8).empty
-        defer mod_buf.deinit ()
-        eff_buf = local (/mem/ArrayList R U8).empty
-        defer eff_buf.deinit ()
-        rest_buf = local (/mem/ArrayList R U8).empty
-        defer rest_buf.deinit ()
-
-        extractFilters R raw_query @pkg_buf @mod_buf @pq.kind_filter @eff_buf @rest_buf
-        pq.pkg_filter <- pq.arena.internStr (pkg_buf.slice ())
-        pq.mod_filter <- pq.arena.internStr (mod_buf.slice ())
-
-        ;; If `effect:...` directives were given, merge them into an explicit `with [...]` clause if needed
-        body_buf = local (/mem/ArrayList R U8).empty
-        defer body_buf.deinit ()
-        body_buf.appendSlice (/str/trim (rest_buf.slice ()))
-        when eff_buf.len () > 0.
-            when body_buf.len () > 0. body_buf.append (U8 ' ')
-            body_buf.appendSlice "with ["
-            body_buf.appendSlice (eff_buf.slice ())
-            body_buf.append (U8 ']')
-
-        body = /str/trim (body_buf.slice ())
-        when body.len == 0.
-            pq.mode <- .empty
-            return pq
-
-        ;; Detect hybrid `name : signature` (e.g. `parse : str $R -> U64`)
-        name_part = local (str R) (/mem/emptySlice R U8)
-        sig_part = local body
-        when /str/indexOf body " : " is val cpos, cpos > 0, not /str/startsWith body "fun ".
-            lhs = /str/trim body[0 ..< cpos]
-            rhs = /str/trim body[(cpos + 3) ..< body.len]
-            when lhs.len > 0 and rhs.len > 0 and not /str/contains lhs " ".
-                name_part <- lhs
-                sig_part <- rhs
-        when
-            name_part.len == 0
-            /str/indexOf body " with [" is val wpos
-            wpos > 0
-            not /str/contains body[0 ..< wpos] "->"
-            not looksLikeTypeQuery body[0 ..< wpos]
-        .
-            ;; Hybrid `name with [Eff]` (e.g. `sort with [/mem/ReadWrite _]`)
-            name_part <- /str/trim body[0 ..< wpos]
-            sig_part <- /str/trim body[(wpos + 1) ..< body.len]
-
-        ;; Pure name / fuzzy text query
-        when name_part.len == 0 and not looksLikeTypeQuery sig_part.
-            pq.mode <- .name_only
-            pq.name_query <- pq.arena.internStr sig_part
-            return pq
-
-        when name_part.len > 0.
-            pq.name_query <- pq.arena.internStr name_part
-
-        ;; Pure effect-only clause (`with [...]` or `[...]`)
-        when /str/startsWith sig_part "with " or /str/startsWith sig_part "[".
-            toks = local tokenize R sig_part
-            defer toks.deinit ()
-            p = local (Parser R _ R){
-                .src = sig_part
-                .toks = toks.slice ()
-                .arena = @pq.arena
-            }
-            defer p.deinit ()
-            effs = local (/mem/ArrayList R sch/EffectInfo).empty
-            defer effs.deinit ()
-            _ = parseEffectClause @p @effs 0
-            pq.effects <- pq.arena.pushEffs (effs.slice ())
-            pq.has_effects <- effs.len () > 0
-            pq.var_count <- /instr/castWrap U16 (p.vars.len ())
-            pq.mode <- if name_part.len > 0. .hybrid else .effect_only
-            return pq
-
-        ;; Parse type or function signature query
-        toks = local tokenize R sig_part
-        defer toks.deinit ()
-        p = local (Parser R _ R){
-            .src = sig_part
-            .toks = toks.slice ()
-            .arena = @pq.arena
-        }
-        defer p.deinit ()
-
-        has_arrow = /str/contains sig_part "->"
-        has_fun = /str/startsWith sig_part "fun "
-        has_with = /str/contains sig_part "with [" or /str/contains sig_part "with "
-
-        if has_arrow or has_fun or has_with.
-            ;; Check leading `-> Ret` (open parameter list)
-            when p.peek().kind == .arrow.
-                pq.open_params <- true
-            when p.isKw "fun". _ = p.advance ()
-
-            params = local (/mem/ArrayList R sch/ParamInfo).empty
-            defer params.deinit ()
-            allow_extra = local false
-
-            unless pq.open_params or p.peek().kind == .arrow or p.isKw "with".
-                parseSingleParam @p @params @allow_extra 0
-                while p.peek().kind == .comma.
-                    _ = p.advance ()
-                    when p.peek().kind == .arrow or p.peek().kind == .eof. break
-                    parseSingleParam @p @params @allow_extra 0
-
-            ret = local pq.arena.addNode .ellipsis
-            when p.peek().kind == .arrow.
-                _ = p.advance ()
-                first_ret = parseType @p .ty 0
-                if p.peek().kind == .arrow.
-                    params.append sch/ParamInfo{ .ty = first_ret }
-                    cur = local first_ret
-                    while p.peek().kind == .arrow.
-                        _ = p.advance ()
-                        nxt = parseType @p .ty 0
-                        if p.peek().kind == .arrow.
-                            params.append sch/ParamInfo{ .ty = nxt }
-                        else
-                            cur <- nxt
-                    ret <- cur
-                else
-                    ret <- first_ret
-
-            effs = local (/mem/ArrayList R sch/EffectInfo).empty
-            defer effs.deinit ()
-            has_open_eff = local false
-            when p.isKw "with".
-                has_open_eff <- parseEffectClause @p @effs 0
-
-            vars_buf = local (/mem/ArrayList R sch/VarInfo).empty
-            defer vars_buf.deinit ()
-            pvs = p.vars.slice ()
-            vi = local USize 0
-            while vi < pvs.len.
-                vars_buf.append sch/VarInfo{ .id = pvs[vi].id, .kind = pvs[vi].kind, .name = pvs[vi].name }
-                vi <- vi + 1
-
-            eff_rng = pq.arena.pushEffs (effs.slice ())
-            pq.effects <- eff_rng
-            pq.has_effects <- effs.len () > 0
-            pq.allow_extra_params <- allow_extra
-            pq.var_count <- /instr/castWrap U16 (p.vars.len ())
-            pq.type_root <- pq.arena.addNode. .fn_ty {
-                .vars = pq.arena.pushVars (vars_buf.slice ())
-                .params = pq.arena.pushParams (params.slice ())
-                .ret = ret
-                .effs = eff_rng
-                .has_row_tail = has_open_eff
-                .row_tail_var = 0xFFFF
-            }
-            pq.mode <- if name_part.len > 0. .hybrid else .type_sig
-        else
-            ;; Standalone type query (`opt $T`, `ptr $R slice U8`, `UiContext $R`)
-            root_id = parseType @p .ty 0
-            pq.type_root <- root_id
-            pq.var_count <- /instr/castWrap U16 (p.vars.len ())
-            pq.mode <- if name_part.len > 0. .hybrid else .type_sig
-
-        ;; Graceful fallback to fuzzy text search if tokenization/parsing failed completely
-        when p.had_error and not pq.has_effects and not pq.type_root.isValid ().
-            pq.mode <- .name_only
-            pq.name_query <- pq.arena.internStr sig_part
-        pq
+sch = ~/search/schema

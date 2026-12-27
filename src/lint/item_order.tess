@@ -1,0 +1,757 @@
+;;; Section ordering lint rule (`item_order`) and safe auto-reordering for Tess modules
+;;; and `with` namespaces.
+;;;
+;;; Canonical section order:
+;;; 1. Main documentation (`;;;` module doc block at top of file)
+;;; 2. Public exports (`public ...`, and public/unprefixed items + `instance`/`use` in `with`)
+;;; 3. Protected exports (`protected ...`, if present)
+;;; 4. Private definitions (`private ...`, top-level `use ...`, unprefixed non-aliases)
+;;; 5. Local import aliases (`alias = ~/...`, `/...`, `../...`)
+;;; 6. Local tests (`test ...`, if present)
+
+;;; Runs the `item_order` lint pass over top-level module declarations and all nested
+;;; `with` namespaces (`newtype ... with`, `interface ... with`, `effect ... with`).
+public runItemOrderPass = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    sidx_opt: opt ptr $Rsi (sidx/SemanticIndex Rd)
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    rc = tree.rootCount ()
+
+    when rc > 0.
+        roots = local (/mem/ArrayList R ids/AstId).empty
+        defer roots.deinit ()
+
+        roots.ensureCapacity rc
+
+        ri = local USize 0
+
+        while ri < rc.
+            roots.append (tree.rootAt ri)
+            ri <- ri + 1
+
+        ;; Skip declarative data files (`package.tess`, `*.data.tess`, `*.asset.tess`) or
+        ;; expression-only scripts whose last root is not a top-level declaration.
+        when isModuleDeclarationRoot tree (roots[rc - 1]).
+            checkScopeOrder R cdb sid sf tree sidx_opt (roots.slice ()) true out
+
+    ;; Walk AST for all nested `newtype ... with`, `interface ... with`, and `effect ... with` scopes.
+    wi = local USize 0
+
+    while wi < rc.
+        walkForWithScopes R cdb sid sf tree sidx_opt (tree.rootAt wi) out
+        wi <- wi + 1
+
+private ItemBucket = enum [/attr/backing U8] {
+    .public_export = 0
+    .protected_export = 1
+    .private_def = 2
+    .local_import = 3
+    .local_test = 4
+}
+
+private ScopeItem = struct {
+    .aid: ids/AstId = ids/AstId.invalid
+    .bucket: ItemBucket = .public_export
+    .ast_span: sp/Span = sp/span_sentinel
+    .start_line: USize = 0
+    .end_line: USize = 0
+    .owned_start_line: USize = 0
+    .is_single_line: Bool = false
+}
+
+private bucketName = fun b: ItemBucket -> str 'Constant.
+    match b.
+        .public_export => "public exports"
+        .protected_export => "protected exports"
+        .private_def => "private definitions"
+        .local_import => "local import aliases"
+        .local_test => "local tests"
+
+private trimWs = fun s: str $Rs -> str Rs with [/mem/Read Rs].
+    a = local USize 0
+    b = local s.len
+
+    while a < b and (s[a] == U8 ' ' or s[a] == U8 '\t' or s[a] == U8 '\r' or s[a] == U8 '\n').
+        a <- a + 1
+
+    while
+        b > a
+        s[b - 1] == U8 ' ' or s[b - 1] == U8 '\t' or s[b - 1] == U8 '\r' or s[b - 1] == U8 '\n'
+    .
+        b <- b - 1
+
+    s[a ..< b]
+
+private isTypeModule = fun pool: ptr $Rp (tir/TermPool $Rd), ty: ids/TermId -> Bool
+    with [/mem/Read Rp, /mem/Read Rd].
+        ty.isValid () and ty == pool.builtinTerm .module_kind
+
+private isModuleDeclarationRoot = fun tree: ptr $Ra (ast/AstTree $Rt), aid: ids/AstId -> Bool
+    with [/mem/Read Ra, /mem/Read Rt].
+        cur = local aid
+        nd = tree.nodeAt cur
+
+        match nd.kind.
+            .public_vis inner | .private_vis inner | .protected_vis inner | .test_vis inner => do
+                cur <- inner
+
+            _ => ()
+
+        when (tree.nodeAt cur).kind is .erase inner_e.
+            cur <- inner_e
+
+        match (tree.nodeAt cur).kind.
+            .def _ | .decl _ | .use_expr _ => true
+            _ => false
+
+private isRootedPathNode = fun tree: ptr $Ra (ast/AstTree $Rt), aid: ids/AstId -> Bool
+    with [/mem/Read Ra, /mem/Read Rt].
+        nd = tree.nodeAt aid
+
+        match nd.kind.
+            .root_scope | .package_scope | .parent_scope => true
+            .path_select pp => isRootedPathNode tree pp.lhs
+            _ => false
+
+private isLowerStartByte = fun b: U8 -> Bool.
+    b >= U8 'a' and b <= U8 'z'
+
+private isSyntacticModuleAliasRhs = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    tree: ptr $Ra (ast/AstTree $Rt)
+    aid: ids/AstId
+-> Bool with [/mem/Read Rsf, /mem/Read Rs, /mem/Read Ra, /mem/Read Rt].
+    nd = tree.nodeAt aid
+
+    match nd.kind.
+        .root_scope | .package_scope | .parent_scope => true
+
+        .path_select pp => do
+            unless isRootedPathNode tree pp.lhs. return false
+            rnd = tree.nodeAt pp.rhs
+            when rnd.kind is .name.
+                txt = sp/sliceSpan (sf.contentSlice ()) rnd.span
+
+                return txt.len > 0 and isLowerStartByte txt[0]
+            false
+
+        _ => false
+
+private defNameSpan = fun tree: ptr $Ra (ast/AstTree $Rt), def_aid: ids/AstId -> opt sp/Span
+    with [/mem/Read Ra, /mem/Read Rt].
+        nd = tree.nodeAt def_aid
+
+        match nd.kind.
+            .def dp => do
+                lnd = tree.nodeAt dp.lhs
+                match lnd.kind.
+                    .name => lnd.span
+
+                    .decl d2 => do
+                        dn = tree.nodeAt d2.lhs
+                        if dn.kind is .name. dn.span else null
+
+                    _ => null
+
+            _ => null
+
+private isModuleAliasBySidx = fun
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    sidx_opt: opt ptr $Rsi (sidx/SemanticIndex Rd)
+    def_aid: ids/AstId
+    is_top_level: Bool
+-> Bool with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+].
+    dnd = tree.nodeAt def_aid
+
+    dp = match dnd.kind.
+        .def x => x
+        _ => return false
+
+    when sidx_opt is val si, defNameSpan tree def_aid is val nsp.
+        defs = si.defs.slice ()
+        i = local USize 0
+
+        while i < defs.len.
+            d = defs[i]
+
+            src = if d.selection_origin.source.isValid (). d.selection_origin.source else d.origin.source
+
+            scope_ok = not is_top_level or sp/isSentinelSpan d.scope_range
+
+            when
+                not d.is_builtin
+                src == sid
+                scope_ok
+                d.selection_origin.span.start == nsp.start
+                d.selection_origin.span.end == nsp.end
+            .
+                return d.kind == .module or isTypeModule @cdb.pool d.ty
+
+            i <- i + 1
+
+    isSyntacticModuleAliasRhs sf tree dp.rhs
+
+private classifyItem = fun
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    sidx_opt: opt ptr $Rsi (sidx/SemanticIndex Rd)
+    aid: ids/AstId
+    is_module: Bool
+-> ItemBucket with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+].
+    cur = local aid
+    has_vis = local false
+    vis = local ItemBucket .public_export
+
+    nd = tree.nodeAt cur
+
+    match nd.kind.
+        .public_vis inner => do
+            has_vis <- true
+            vis <- .public_export
+            cur <- inner
+
+        .protected_vis inner => do
+            has_vis <- true
+            vis <- .protected_export
+            cur <- inner
+
+        .private_vis inner => do
+            has_vis <- true
+            vis <- .private_def
+            cur <- inner
+
+        .test_vis _ => return .local_test
+        _ => ()
+
+    when (tree.nodeAt cur).kind is .erase inner_e.
+        cur <- inner_e
+
+    when has_vis.
+        when vis == .public_export or vis == .protected_export.
+            return vis
+
+        ;; Explicit `private alias = ~/mod` is still a local import alias.
+        when isModuleAliasBySidx cdb sid sf tree sidx_opt cur is_module.
+            return .local_import
+
+        return .private_def
+
+    ;; Unprefixed items:
+    ;; - In modules: module aliases -> `.local_import`, everything else (`use`, unprefixed helpers) -> `.private_def`.
+    ;; - In `with` namespaces: default visibility is public (methods, constants, `instance`, `use`);
+    ;;   only module aliases belong in `.local_import`.
+    when isModuleAliasBySidx cdb sid sf tree sidx_opt cur is_module.
+        return .local_import
+
+    if is_module. .private_def else .public_export
+
+private findModuleHeaderFloorLine = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    first_item_line: USize
+-> USize with [/mem/Read Rsf, /mem/Read Rs].
+    n = sf.lineCount ()
+    lim = /math/min first_item_line n
+    line = local USize 0
+
+    ;; Skip optional `#!` shebang on line 0.
+    when line < lim and /str/startsWith (sf.lineSlice line) "#!".
+        line <- line + 1
+
+    ;; Skip leading blank lines and `;;! tess-lint:` file-level directives.
+    while line < lim.
+        t = trimWs (sf.lineSlice line)
+
+        if t.len == 0 or /str/startsWith t ";;!".
+            line <- line + 1
+        else
+            break
+
+    ;; Preserve a leading module `;;;` documentation block when separated from the first item
+    ;; by at least one blank line (matching `tess doc`'s `extractModuleDoc` convention).
+    doc_start = line
+    doc_end = local doc_start
+
+    while doc_end < lim and /str/startsWith (trimWs (sf.lineSlice doc_end)) ";;;".
+        doc_end <- doc_end + 1
+
+    when doc_end > doc_start and doc_end < lim.
+        ;; Check whether a blank line separates this doc block from `first_item_line`.
+        after_t = trimWs (sf.lineSlice doc_end)
+
+        when after_t.len == 0 or /str/startsWith after_t ";;!".
+            line <- doc_end
+
+            while line < lim.
+                t = trimWs (sf.lineSlice line)
+
+                if t.len == 0 or /str/startsWith t ";;!".
+                    line <- line + 1
+                else
+                    break
+
+    line
+
+private checkDetachedDocComments = fun
+    R: Region
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    start_line: USize
+    end_line: USize
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rsf
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    n = sf.lineCount ()
+    lim = /math/min end_line n
+    ln = local start_line
+
+    while ln < lim.
+        raw_l = sf.lineSlice ln
+
+        ;; Only inspect column-0 `;;;` lines in top-level gaps (never indented `with` docs or multiline strings).
+        when /str/startsWith raw_l ";;;".
+            doc_start = ln
+
+            while ln < lim and /str/startsWith (sf.lineSlice ln) ";;;".
+                ln <- ln + 1
+
+            ;; If followed by a blank line, this `;;;` block is detached from any declaration.
+            when ln < lim and (trimWs (sf.lineSlice ln)).len == 0.
+                li = sf.lineAt doc_start
+                spn = sp/Span{ .start = li.start, .end = li.end }
+                f = (rules/LintFinding R).make .item_order spn "detached module `;;;` documentation block should appear at the top of the file before declarations"
+                out.append f
+
+            continue
+
+        ln <- ln + 1
+
+private sliceContainsFileDirective = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    lo_line: USize
+    hi_line: USize
+-> Bool with [/mem/Read Rsf, /mem/Read Rs].
+    ln = local lo_line
+
+    while ln <= hi_line and ln < sf.lineCount ().
+        when /str/startsWith (trimWs (sf.lineSlice ln)) ";;!".
+            return true
+
+        ln <- ln + 1
+
+    false
+
+private itemOwnedText = fun
+    sf: ptr $Rsf (sp/SourceFile $Rs)
+    it: ScopeItem
+-> str Rs with [/mem/Read Rsf, /mem/Read Rs].
+    text = sf.contentSlice ()
+    s_info = sf.lineAt it.owned_start_line
+    e_info = sf.lineAt it.end_line
+    s_off = USize s_info.start
+    e_off = local /math/min (USize e_info.end) text.len
+
+    while e_off > s_off and (text[e_off - 1] == U8 '\n' or text[e_off - 1] == U8 '\r').
+        e_off <- e_off - 1
+
+    text[s_off ..< e_off]
+
+private checkScopeOrder = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    sidx_opt: opt ptr $Rsi (sidx/SemanticIndex Rd)
+    aids: ptr $Rl slice ids/AstId
+    is_module: Bool
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/Read Rl
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when aids.len == 0. return
+
+    items = local (/mem/ArrayList R ScopeItem).empty
+    defer items.deinit ()
+
+    items.ensureCapacity aids.len
+
+    i = local USize 0
+
+    while i < aids.len.
+        aid = aids[i]
+        nd = tree.nodeAt aid
+
+        when sp/isSentinelSpan nd.span. return
+
+        spos = sf.lookupPos nd.span.start
+
+        end_byte = if nd.span.end > nd.span.start. nd.span.end - 1 else nd.span.start
+
+        epos = sf.lookupPos end_byte
+        b = classifyItem cdb sid sf tree sidx_opt aid is_module
+
+        items.append ScopeItem{
+            .aid = aid
+            .bucket = b
+            .ast_span = nd.span
+            .start_line = USize spos.line
+            .end_line = USize epos.line
+            .owned_start_line = USize spos.line
+            .is_single_line = spos.line == epos.line
+        }
+
+        i <- i + 1
+
+    isl = items.slice ()
+
+    ;; Flag detached column-0 `;;;` module documentation blocks in gaps after top-level declarations.
+    when is_module and isl.len > 0.
+        gi = local USize 0
+
+        while gi + 1 < isl.len.
+            checkDetachedDocComments R sf (isl[gi].end_line + 1) isl[gi + 1].start_line out
+            gi <- gi + 1
+
+        checkDetachedDocComments R sf (isl[isl.len - 1].end_line + 1) (sf.lineCount ()) out
+
+    when isl.len < 2. return
+
+    ;; Find first out-of-order item (non-decreasing bucket invariant).
+    max_b = local isl[0].bucket
+    first_bad = local (opt USize) null
+    ci = local USize 1
+
+    while ci < isl.len.
+        if U8 isl[ci].bucket < U8 max_b.
+            first_bad <- ci
+
+            break
+        else
+            max_b <- isl[ci].bucket
+
+        ci <- ci + 1
+
+    bad_idx = first_bad orelse return
+
+    msg = local (/mem/ArrayList R U8).empty
+    defer msg.deinit ()
+
+    msg.appendSlice (bucketName isl[bad_idx].bucket)
+    msg.appendSlice " must appear before "
+    msg.appendSlice (bucketName max_b)
+
+    if is_module.
+        msg.appendSlice " (expected order: main doc -> public -> protected -> private -> local import aliases -> tests)"
+    else
+        msg.appendSlice " inside `with` namespace (expected order: public -> protected -> private -> local import aliases)"
+
+    finding = local (rules/LintFinding R).make .item_order isl[bad_idx].ast_span (msg.slice ())
+    unwind defer finding.deinit ()
+
+    ;; Verify items occupy distinct lines before constructing a safe line-based reorder fix.
+    can_fix = local true
+    li = local USize 0
+
+    while li + 1 < isl.len.
+        when isl[li].end_line >= isl[li + 1].start_line.
+            can_fix <- false
+
+            break
+
+        li <- li + 1
+
+    when can_fix.
+        ;; Assign each item's owned leading lines so zero comments or directives are ever dropped.
+        floor0 = if is_module.
+            findModuleHeaderFloorLine sf isl[0].start_line
+        else
+            do
+                ;; Walk backwards from item 0 for contiguous leading comments at this scope.
+                fl = local isl[0].start_line
+                while fl > 0.
+                    pt = trimWs (sf.lineSlice (fl - 1))
+
+                    if /str/startsWith pt ";;" and not /str/startsWith pt ";;!".
+                        fl <- fl - 1
+                    else
+                        break
+                fl
+
+        ;; Skip leading blank lines between `floor0` and item 0 so module header blank line stays outside edit span.
+        s0 = local floor0
+
+        while s0 < isl[0].start_line and (trimWs (sf.lineSlice s0)).len == 0.
+            s0 <- s0 + 1
+
+        isl[0].owned_start_line <- s0
+
+        k = local USize 1
+
+        while k < isl.len.
+            gap_s = local isl[k - 1].end_line + 1
+
+            while gap_s < isl[k].start_line and (trimWs (sf.lineSlice gap_s)).len == 0.
+                gap_s <- gap_s + 1
+
+            isl[k].owned_start_line <- gap_s
+            k <- k + 1
+
+        ;; Do not auto-reorder across embedded file-level `;;! tess-lint:` directives.
+        when sliceContainsFileDirective sf isl[0].owned_start_line isl[isl.len - 1].end_line.
+            can_fix <- false
+
+    when can_fix.
+        ;; Build stably partitioned output grouped by canonical bucket order.
+        rewritten = local (/mem/ArrayList R U8).empty
+        defer rewritten.deinit ()
+
+        prev_emitted = local (opt USize) null
+        b_ord = local U8 0
+
+        while b_ord <= 4.
+            idx = local USize 0
+
+            while idx < isl.len.
+                when U8 isl[idx].bucket == b_ord.
+                    when prev_emitted is val p_idx.
+                        same_bucket = isl[p_idx].bucket == isl[idx].bucket
+                        prev_compact = isl[p_idx].owned_start_line == isl[p_idx].end_line
+                        cur_compact = isl[idx].owned_start_line == isl[idx].end_line
+
+                        if same_bucket and prev_compact and cur_compact.
+                            rewritten.append (U8 '\n')
+                        else
+                            rewritten.appendSlice "\n\n"
+
+                    rewritten.appendSlice (itemOwnedText sf isl[idx])
+                    prev_emitted <- idx
+
+                idx <- idx + 1
+
+            b_ord <- b_ord + 1
+
+        ;; Compute exact replacement span from `isl[0].owned_start_line` start to `isl[last].end_line` end (sans `\n`).
+        text = sf.contentSlice ()
+        repl_start = (sf.lineAt isl[0].owned_start_line).start
+        last_line_info = sf.lineAt isl[isl.len - 1].end_line
+        repl_end_u = local /math/min (USize last_line_info.end) text.len
+
+        while
+            repl_end_u > USize repl_start
+            text[repl_end_u - 1] == U8 '\n' or text[repl_end_u - 1] == U8 '\r'
+        .
+            repl_end_u <- repl_end_u - 1
+
+        repl_span = sp/Span{ .start = repl_start, .end = /instr/castWrap U32 repl_end_u }
+
+        fix = local (rules/LintFix R).initTitle "Reorder declarations into canonical section order" true
+        unwind defer fix.deinit ()
+
+        fix.addEdit repl_span (rewritten.slice ())
+        finding.addFix fix
+
+    out.append finding
+
+private checkWithBody = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    sidx_opt: opt ptr $Rsi (sidx/SemanticIndex Rd)
+    body_aid: ids/AstId
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    bnd = tree.nodeAt body_aid
+
+    when bnd.kind is .block r.
+        cs = tree.childSlice r
+        checkScopeOrder R cdb sid sf tree sidx_opt cs false out
+
+    walkForWithScopes R cdb sid sf tree sidx_opt body_aid out
+
+private walkForWithScopes = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    sidx_opt: opt ptr $Rsi (sidx/SemanticIndex Rd)
+    aid: ids/AstId
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    nd = tree.nodeAt aid
+
+    match nd.kind.
+        .newtype_expr nt => do
+            walkForWithScopes R cdb sid sf tree sidx_opt nt.underlying out
+            when nt.with_decls is val wd.
+                checkWithBody R cdb sid sf tree sidx_opt wd out
+
+        .iface_like il => do
+            walkForWithScopes R cdb sid sf tree sidx_opt il.header_args out
+            when il.header_attrs is val ha. walkForWithScopes R cdb sid sf tree sidx_opt ha out
+            walkForWithScopes R cdb sid sf tree sidx_opt il.header_with out
+            walkForWithScopes R cdb sid sf tree sidx_opt il.body out
+            when il.trailing_with is val tw.
+                checkWithBody R cdb sid sf tree sidx_opt tw out
+
+        .callable cp => do
+            walkForWithScopes R cdb sid sf tree sidx_opt cp.params out
+            when cp.ret_ty is val rt. walkForWithScopes R cdb sid sf tree sidx_opt rt out
+            when cp.eff_row is val er. walkForWithScopes R cdb sid sf tree sidx_opt er out
+            when cp.body is val b. walkForWithScopes R cdb sid sf tree sidx_opt b out
+
+        .if_expr ip => do
+            walkForWithScopes R cdb sid sf tree sidx_opt ip.cond out
+            walkForWithScopes R cdb sid sf tree sidx_opt ip.then_body out
+            walkForWithScopes R cdb sid sf tree sidx_opt ip.else_body out
+
+        .guard_expr gp => do
+            walkForWithScopes R cdb sid sf tree sidx_opt gp.cond out
+            walkForWithScopes R cdb sid sf tree sidx_opt gp.body out
+
+        .while_expr wp => do
+            walkForWithScopes R cdb sid sf tree sidx_opt wp.cond out
+            walkForWithScopes R cdb sid sf tree sidx_opt wp.body out
+            when wp.else_body is val eb. walkForWithScopes R cdb sid sf tree sidx_opt eb out
+
+        .loop_expr lp => do
+            walkForWithScopes R cdb sid sf tree sidx_opt lp.body out
+            when lp.until_cond is val uc. walkForWithScopes R cdb sid sf tree sidx_opt uc out
+            when lp.else_body is val eb. walkForWithScopes R cdb sid sf tree sidx_opt eb out
+
+        .match_expr mp => do
+            walkForWithScopes R cdb sid sf tree sidx_opt mp.scrutinee out
+            walkForWithScopes R cdb sid sf tree sidx_opt mp.body out
+
+        .where_expr wp => do
+            walkForWithScopes R cdb sid sf tree sidx_opt wp.body out
+            walkRangeWithScopes R cdb sid sf tree sidx_opt wp.arms out
+
+        .defer_expr df => do
+            when df.filter is val flt. walkForWithScopes R cdb sid sf tree sidx_opt flt out
+            walkForWithScopes R cdb sid sf tree sidx_opt df.body out
+
+        .label_expr lp => do
+            when lp.body is val b. walkForWithScopes R cdb sid sf tree sidx_opt b out
+
+        .jump_expr jp => walkRangeWithScopes R cdb sid sf tree sidx_opt jp.args out
+
+        .shader_expr sh => do
+            when sh.body.isValid (). walkForWithScopes R cdb sid sf tree sidx_opt sh.body out
+
+        .symbol x | .enumerant x | .infer x | .erase x | .use_expr x | .public_vis x | .private_vis x | .protected_vis x | .test_vis x | .local_expr x | .shared_expr x | .impl_expr x | .val_expr x | .unwrap_expr x | .deref_expr x | .addr_expr x | .select_expr x | .struct_ty x | .union_ty x | .enum_ty x | .opt_ty x | .ptr_ty x | .vec_ty x | .array_ty x | .slice_ty x | .buffer_ty x | .str_ty x | .splat_prefix x | .splat_postfix x =>
+            walkForWithScopes R cdb sid sf tree sidx_opt x out
+
+        .unary_op up => walkForWithScopes R cdb sid sf tree sidx_opt up.operand out
+
+        .decl pp | .def pp | .assign pp | .arm pp | .pat_or pp | .type_inter pp | .is_expr pp | .in_expr pp | .catch_expr pp | .orelse_expr pp | .path_select pp | .member_select pp | .sub_select pp => do
+            walkForWithScopes R cdb sid sf tree sidx_opt pp.lhs out
+            walkForWithScopes R cdb sid sf tree sidx_opt pp.rhs out
+
+        .het_list r | .hom_list r | .table r | .app r | .block r | .external r | .return_expr r | .unwind_expr r =>
+            walkRangeWithScopes R cdb sid sf tree sidx_opt r out
+
+        _ => ()
+
+private walkRangeWithScopes = fun
+    R: Region
+    cdb: ptr $Rdb (db/CompilerDb $Rd)
+    sid: ids/SourceId
+    sf: ptr $Rsf (sp/SourceFile Rd)
+    tree: ptr $Ra (ast/AstTree Rd)
+    sidx_opt: opt ptr $Rsi (sidx/SemanticIndex Rd)
+    r: ids/IdRange
+    out: ptr $Ro (/mem/ArrayList R (rules/LintFinding R))
+-> () with [
+    /mem/Read Rdb
+    /mem/Read Rd
+    /mem/Read Rsf
+    /mem/Read Ra
+    /mem/Read Rsi
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    cs = tree.childSlice r
+    i = local USize 0
+
+    while i < cs.len.
+        walkForWithScopes R cdb sid sf tree sidx_opt cs[i] out
+        i <- i + 1
+
+ids = ~/core/ids
+sp = ~/core/span
+db = ~/core/db
+ast = ~/text/ast
+tir = ~/ir/intern
+sidx = ~/sema/semantic_index
+rules = ~/lint/rules

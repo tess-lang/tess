@@ -1,21 +1,607 @@
 ;;; Pattern matching, `is`, `pat_branch`, `pat_while`, `pat_or`, `patt_apply` & comptime match folding
 
-ids = ~/core/ids
-sp = ~/core/span
-iop = ~/ir/op
-tm = ~/ir/term
-sem = ~/sema/tc/sem
-tc = ~/sema/tc/tc
-mids = ../ids
-mty = ../types
-minst = ../inst
-mmod = ../module
-lctx = ~/mir/lower/ctx
-lty = ~/mir/lower/types
-lcl = ~/mir/lower/closure
-lpl = ~/mir/lower/place
-lcall = ~/mir/lower/call
-lexpr = ~/mir/lower/expr
+public lowerMatchIs = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    args_rng: ids/IdRange
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    args = lo.term_lists.getSlice args_rng
+
+    when tryEvalComptimeMatchIsMir lo fc args[0] args[1] is val ct_bool.
+        return fc.fb.emit lo.mb.bool_ty span (.const_bool ct_bool)
+
+    scrut = lexpr/lowerExpr lo fc args[0] null span
+    dummy = local (/mem/ArrayList Re mids/LocalId).empty
+    defer dummy.deinit ()
+
+    lowerPatternTestAndBind lo fc scrut args[1] @dummy span
+
+public lowerPatBranch = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    args_rng: ids/IdRange
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    args = lo.term_lists.getSlice args_rng
+    wrapper_val = args[0]
+    else_term = args[1]
+    res_ty_val = args[2]
+    res_ty = expected_ty orelse lty/lowerType lo fc.sem_env fc.depth res_ty_val span
+
+    wf = match p.getNode wrapper_val. .func f => f; _ => lctx/fail lo span "malformed pat_branch wrapper"
+    wpi = match p.getNode wf.ty. .pi pd => pd; _ => lctx/fail lo span "malformed pat_branch Pi"
+
+    chain_args = match p.getNode wf.body.
+        .app ap => if
+            ap.callee == p.opTerm .pat_chain
+            ap.args.len == 2
+        .
+            p.getArgs ap.args else lctx/fail lo span "malformed pat_branch pat_chain"
+
+        _ => lctx/fail lo span "malformed pat_branch chain"
+
+    steps_arr = lctx/asArray p chain_args[0] orelse lctx/fail lo span "malformed pat_chain steps"
+    then_body = chain_args[1]
+
+    itys = p.getArgs wpi.input_types
+    n = USize wpi.inputs.len
+
+    ;; Comptime folding for statically known `pat_branch` chains
+    do
+        ct_binds = local (/mem/ArrayList Re ids/SemId).empty
+        defer ct_binds.deinit ()
+        pb_stat = local ComptimePatResult .matched
+        si = local USize 0
+        while si < steps_arr.len.
+            step_env = if n > 0. lo.tc.sem_pool.pushFrame fc.sem_env (ct_binds.slice ()) else fc.sem_env
+            step_depth = if n > 0. fc.depth + 1 else fc.depth
+
+            st_term = steps_arr[si]
+
+            if p.asOpApp st_term is val moa and moa.op == .match_is and moa.args.len == 2.
+                scrut_s = tc/eval lo.tc step_env step_depth (lo.tc.deepZonk moa.args[0])
+                ep = evalPatIr lo step_env step_depth moa.args[1]
+                r = tryEvalComptimePat lo step_env step_depth scrut_s ep (@ct_binds)
+
+                when r != .matched.
+                    pb_stat <- r
+
+                    break
+            else
+                sv = tc/whnf lo.tc step_env step_depth (lo.tc.deepZonk st_term)
+
+                match p.asBool sv.
+                    val true => ()
+
+                    val false => do
+                        pb_stat <- .mismatched
+                        break
+
+                    null => do
+                        pb_stat <- .stuck
+                        break
+
+            si <- si + 1
+        match pb_stat.
+            .mismatched => return lexpr/lowerExpr lo fc else_term res_ty span
+
+            .matched => do
+                when n == 0. return lexpr/lowerExpr lo fc then_body res_ty span
+                when ct_binds.len () == n.
+                    ct_frame = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
+                    defer ct_frame.deinit ()
+
+                    ct_tctx = local (/mem/ArrayList Re ids/TermId).empty
+                    defer ct_tctx.deinit ()
+
+                    bi = local USize 0
+
+                    while bi < n.
+                        ct_q = tc/quote lo.tc fc.sem_env fc.depth ct_binds[bi]
+                        ct_frame.append (.comptime_val ct_q)
+                        ct_tctx.append itys[bi]
+                        bi <- bi + 1
+
+                    saved_sem = fc.sem_env
+                    fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env (ct_binds.slice ())
+                    fc.type_ctx.pushFrame (ct_tctx.slice ())
+                    fc.pushFrame (ct_frame.slice ())
+                    fc.depth <- fc.depth + 1
+
+                    defer do
+                        fc.popFrame ()
+                        fc.type_ctx.popFrame ()
+                        fc.sem_env <- saved_sem
+                        fc.depth <- fc.depth - 1
+
+                    return lexpr/lowerExpr lo fc then_body res_ty span
+
+            _ => ()
+
+    slot_locals = local (/mem/ArrayList Re mids/LocalId).empty
+    defer slot_locals.deinit ()
+
+    frame = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
+    defer frame.deinit ()
+
+    sem_frame = local (/mem/ArrayList Re ids/SemId).empty
+    defer sem_frame.deinit ()
+
+    tctx_frame = local (/mem/ArrayList Re ids/TermId).empty
+    defer tctx_frame.deinit ()
+
+    i = local USize 0
+
+    while i < n.
+        param_depth = if i == 0. fc.depth else fc.depth + 1
+
+        partial_env = lo.tc.sem_pool.pushFrame fc.sem_env (sem_frame.slice ())
+        core_ty = tc/whnf lo.tc partial_env param_depth (lo.tc.deepZonk itys[i])
+        loc_ty = lty/lowerType lo partial_env param_depth core_ty span
+        p_nm = lctx/getDebugName p wf.debug_names i orelse tm/invalid_name
+        loc = fc.fb.addLocalWithSpan p_nm loc_ty true span
+        slot_locals.append loc
+        frame.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = loc_ty, .core_ty = core_ty })
+        sem_frame.append (lo.tc.sem_pool.makeRigid fc.depth (/instr/castWrap U32 i))
+        tctx_frame.append core_ty
+        i <- i + 1
+
+    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+
+    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+
+    then_reg = fc.fb.createRegion ()
+    else_reg = fc.fb.createRegion ()
+
+    cond_inst = do
+        saved_sem = fc.sem_env
+        fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env (sem_frame.slice ())
+        fc.type_ctx.pushFrame (tctx_frame.slice ())
+        fc.pushFrame (frame.slice ())
+        fc.depth <- fc.depth + 1
+        defer do
+            fc.popFrame ()
+            fc.type_ctx.popFrame ()
+            fc.sem_env <- saved_sem
+            fc.depth <- fc.depth - 1
+
+        ci = lowerPatChainSteps lo fc steps_arr (slot_locals.slice ()) span
+        saved_reg = fc.fb.setRegion then_reg
+        then_val = lexpr/lowerExpr lo fc then_body res_ty span
+        when res_local is val rl.
+            when fc.fb.insts[then_val.toUSize ()].ty != lo.mb.never_ty.
+                c = lpl/coerceInst lo fc then_val res_ty span
+                _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
+        fc.fb.setRegion saved_reg
+        ci
+
+    saved_reg2 = fc.fb.setRegion else_reg
+    else_val = lexpr/lowerExpr lo fc else_term res_ty span
+
+    when res_local is val rl.
+        when fc.fb.insts[else_val.toUSize ()].ty != lo.mb.never_ty.
+            c = lpl/coerceInst lo fc else_val res_ty span
+            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
+
+    fc.fb.setRegion saved_reg2
+
+    fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = cond_inst, .then_region = then_reg, .else_region = else_reg, .hint = .none })
+
+    when res_local is val rl. return fc.fb.emit res_ty span (.local_get rl)
+    when res_ty == lo.mb.never_ty. return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+
+    fc.fb.emit lo.mb.unit_ty span .const_unit
+
+public lowerPatWhile = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    args_rng: ids/IdRange
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    args = lo.term_lists.getSlice args_rng
+    wrapper_val = args[0]
+    else_term = args[1]
+    res_ty_val = args[2]
+    label = lexpr/extractSymbolName p args[3]
+    dyn_prev = lcl/emitEnterScopedRegion lo fc label span
+    defer when dyn_prev is val pl. fc.dyn_reg_ctxs.truncate pl
+
+    res_ty = lty/lowerType lo fc.sem_env fc.depth res_ty_val span
+    has_else = else_term != p.builtinTerm .unit
+    wrap_opt = not has_else and (match (lo.mb.getType res_ty).kind. .optional_ty _ => true; _ => false)
+
+    wf = match p.getNode wrapper_val. .func f => f; _ => lctx/fail lo span "malformed pat_while wrapper"
+    wpi = match p.getNode wf.ty. .pi pd => pd; _ => lctx/fail lo span "malformed pat_while Pi"
+
+    chain_args = match p.getNode wf.body.
+        .app ap => if
+            ap.callee == p.opTerm .pat_chain
+            ap.args.len == 2
+        .
+            p.getArgs ap.args else lctx/fail lo span "malformed pat_while pat_chain"
+
+        _ => lctx/fail lo span "malformed pat_while chain"
+
+    steps_arr = lctx/asArray p chain_args[0] orelse lctx/fail lo span "malformed pat_chain steps"
+    loop_body = chain_args[1]
+
+    itys = p.getArgs wpi.input_types
+    n = USize wpi.inputs.len
+
+    ;; Comptime folding when a `pat_while` chain statically fails on entry
+    do
+        ct_binds = local (/mem/ArrayList Re ids/SemId).empty
+        defer ct_binds.deinit ()
+        pb_stat = local ComptimePatResult .matched
+        si = local USize 0
+        while si < steps_arr.len.
+            step_env = if n > 0. lo.tc.sem_pool.pushFrame fc.sem_env (ct_binds.slice ()) else fc.sem_env
+            step_depth = if n > 0. fc.depth + 1 else fc.depth
+
+            st_term = steps_arr[si]
+
+            if p.asOpApp st_term is val moa and moa.op == .match_is and moa.args.len == 2.
+                scrut_s = tc/eval lo.tc step_env step_depth (lo.tc.deepZonk moa.args[0])
+                ep = evalPatIr lo step_env step_depth moa.args[1]
+                r = tryEvalComptimePat lo step_env step_depth scrut_s ep (@ct_binds)
+
+                when r != .matched.
+                    pb_stat <- r
+
+                    break
+            else
+                sv = tc/whnf lo.tc step_env step_depth (lo.tc.deepZonk st_term)
+
+                match p.asBool sv.
+                    val true => ()
+
+                    val false => do
+                        pb_stat <- .mismatched
+                        break
+
+                    null => do
+                        pb_stat <- .stuck
+                        break
+
+            si <- si + 1
+        when pb_stat == .mismatched.
+            ev = if has_else.
+                lexpr/lowerExpr lo fc else_term res_ty span
+            else if wrap_opt.
+                fc.fb.emit res_ty span .opt_none
+            else
+                fc.fb.emit lo.mb.unit_ty span .const_unit
+
+            when expected_ty is val et.
+                when
+                    et != fc.fb.insts[ev.toUSize ()].ty
+                    fc.fb.insts[ev.toUSize ()].ty != lo.mb.never_ty
+                .
+                    return lpl/coerceInst lo fc ev et span
+
+            return ev
+
+    slot_locals = local (/mem/ArrayList Re mids/LocalId).empty
+    defer slot_locals.deinit ()
+
+    frame = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
+    defer frame.deinit ()
+
+    sem_frame = local (/mem/ArrayList Re ids/SemId).empty
+    defer sem_frame.deinit ()
+
+    tctx_frame = local (/mem/ArrayList Re ids/TermId).empty
+    defer tctx_frame.deinit ()
+
+    i = local USize 0
+
+    while i < n.
+        param_depth = if i == 0. fc.depth else fc.depth + 1
+
+        partial_env = lo.tc.sem_pool.pushFrame fc.sem_env (sem_frame.slice ())
+        core_ty = tc/whnf lo.tc partial_env param_depth (lo.tc.deepZonk itys[i])
+        loc_ty = lty/lowerType lo partial_env param_depth core_ty span
+        p_nm = lctx/getDebugName p wf.debug_names i orelse tm/invalid_name
+        loc = fc.fb.addLocalWithSpan p_nm loc_ty true span
+        slot_locals.append loc
+        frame.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = loc_ty, .core_ty = core_ty })
+        sem_frame.append (lo.tc.sem_pool.makeRigid fc.depth (/instr/castWrap U32 i))
+        tctx_frame.append core_ty
+        i <- i + 1
+
+    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+
+    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+
+    break_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
+    cont_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .loop_lbl, .payload_ty = lo.mb.unit_ty }
+    outer_reg = fc.fb.createRegion ()
+    loop_reg = fc.fb.createRegion ()
+    exit_reg = fc.fb.createRegion ()
+
+    fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = break_lbl, .body = outer_reg })
+
+    saved_reg = fc.fb.setRegion outer_reg
+    fc.fb.emit lo.mb.unit_ty span (.loop_expr minst/BlockData{ .label = cont_lbl, .body = loop_reg })
+
+    fc.fb.setRegion loop_reg
+
+    do
+        saved_sem = fc.sem_env
+        fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env (sem_frame.slice ())
+        fc.type_ctx.pushFrame (tctx_frame.slice ())
+        fc.pushFrame (frame.slice ())
+        fc.depth <- fc.depth + 1
+        defer do
+            fc.popFrame ()
+            fc.type_ctx.popFrame ()
+            fc.sem_env <- saved_sem
+            fc.depth <- fc.depth - 1
+
+        cond_val = lowerPatChainSteps lo fc steps_arr (slot_locals.slice ()) span
+        not_cond = fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = cond_val })
+        fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = not_cond, .then_region = exit_reg, .else_region = null, .hint = .none })
+
+        fc.loop_stack.append lctx/LoopTarget{
+            .name = label orelse tm/invalid_name
+            .is_loop = true
+            .break_label = break_lbl
+            .break_ty = res_ty
+            .continue_label = cont_lbl
+            .res_local = res_local
+            .wraps_opt = wrap_opt
+            .defer_depth = /instr/castWrap U32 (fc.defer_stack.len ())
+        }
+        do
+            defer _ = fc.loop_stack.pop ()
+            _ = lexpr/lowerExpr lo fc loop_body null span
+        _ = fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = cont_lbl, .val = null })
+
+    fc.fb.setRegion exit_reg
+
+    if res_local is val rl.
+        ev = if wrap_opt.
+            fc.fb.emit res_ty span .opt_none
+        else
+            lpl/coerceInst lo fc (lexpr/lowerExpr lo fc else_term res_ty span) res_ty span
+
+        _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = ev })
+    else when has_else.
+        _ = lexpr/lowerExpr lo fc else_term lo.mb.unit_ty span
+
+    fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = break_lbl, .val = null })
+
+    fc.fb.setRegion saved_reg
+
+    loop_val = if res_local is val rl.
+        fc.fb.emit res_ty span (.local_get rl)
+    else if res_ty == lo.mb.never_ty.
+        return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+    else
+        fc.fb.emit lo.mb.unit_ty span .const_unit
+
+    when expected_ty is val et.
+        when et != res_ty. return lpl/coerceInst lo fc loop_val et span
+
+    loop_val
+
+public lowerMatchExpr = fun
+    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
+    fc: ptr Re (lctx/FnCtx Rm Re)
+    args_rng: ids/IdRange
+    expected_ty: opt mids/MirTypeId
+    span: sp/Span
+-> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
+    p = lctx/poolPtr lo
+    args = lo.term_lists.getSlice args_rng
+    scrut_term = args[0]
+    arms_val = args[1]
+    res_ty_val = args[2]
+
+    res_ty = expected_ty orelse lty/lowerType lo fc.sem_env fc.depth res_ty_val span
+    arms_arr = lctx/asArray p arms_val orelse lctx/fail lo span "match_expr arms is not an array"
+
+    ;; comptime scrutinee fast path (`Symbol` / `Region`)
+    scrut_core_ty = tc/typeofInCtx lo.tc fc.sem_env @fc.type_ctx fc.depth scrut_term
+
+    when scrut_core_ty == p.builtinTerm .symbol or scrut_core_ty == p.builtinTerm .region.
+        scrut_sem = tc/eval lo.tc fc.sem_env fc.depth (lo.tc.deepZonk scrut_term)
+        scrut_q = tc/quote lo.tc fc.sem_env fc.depth scrut_sem
+        ci = local USize 0
+
+        while ci < arms_arr.len.
+            pair = lctx/asArray p arms_arr[ci] orelse do
+                ci <- ci + 1
+                continue
+
+            when pair.len < 2.
+                ci <- ci + 1
+
+                continue
+
+            arm_body = pair[1]
+
+            is_fn = match p.getNode arm_body. .func _ => true; _ => false
+            has_binds = if pair.len >= 3. (p.asBool pair[2] orelse false) else is_fn
+
+            unless matchComptimeSymbolPat lo fc scrut_q pair[0].
+                ci <- ci + 1
+
+                continue
+
+            when has_binds and is_fn.
+                arm_fd = match p.getNode arm_body. .func f => f; _ => unreachable
+
+                ct_f = local (array _ lctx/RuntimeBinding) [.comptime_val scrut_q]
+                sem_f = local (array _ ids/SemId) [scrut_sem]
+                tctx_f = local (array _ ids/TermId) [scrut_core_ty]
+                saved_sem = fc.sem_env
+                fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env sem_f[0 ..< 1]
+                fc.type_ctx.pushFrame tctx_f[0 ..< 1]
+                fc.pushFrame ct_f[0 ..< 1]
+                fc.depth <- fc.depth + 1
+
+                defer do
+                    fc.popFrame ()
+                    fc.type_ctx.popFrame ()
+                    fc.sem_env <- saved_sem
+                    fc.depth <- fc.depth - 1
+
+                return lexpr/lowerExpr lo fc arm_fd.body res_ty span
+
+            return lexpr/lowerExpr lo fc arm_body res_ty span
+
+        return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+
+    ;; comptime NbE folding (lowers only the matched arm directly, avoiding dead dependent arms)
+    do
+        scrut_sem = tc/eval lo.tc fc.sem_env fc.depth (lo.tc.deepZonk scrut_term)
+        ct_binds = local (/mem/ArrayList Re ids/SemId).empty
+        defer ct_binds.deinit ()
+        fi = local USize 0
+        while fi < arms_arr.len.
+            pair = lctx/asArray p arms_arr[fi] orelse break
+
+            when pair.len < 2. break
+
+            ep = evalPatIr lo fc.sem_env fc.depth pair[0]
+            arm_body = pair[1]
+
+            is_fn = match p.getNode arm_body. .func _ => true; _ => false
+            has_binds = if pair.len >= 3. (p.asBool pair[2] orelse false) else is_fn
+
+            ct_binds.clear ()
+
+            match tryEvalComptimePat lo fc.sem_env fc.depth scrut_sem ep (@ct_binds).
+                .matched => do
+                    unless has_binds.
+                        return lexpr/lowerExpr lo fc arm_body res_ty span
+                    when p.getNode arm_body is .func afd.
+                        when p.getNode afd.ty is .pi api.
+                            when ct_binds.len () == USize api.inputs.len.
+                                api_tys = p.getArgs api.input_types
+                                ct_f = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
+                                defer ct_f.deinit ()
+
+                                tctx_f = local (/mem/ArrayList Re ids/TermId).empty
+                                defer tctx_f.deinit ()
+
+                                arm_env = lo.tc.sem_pool.pushFrame fc.sem_env (ct_binds.slice ())
+                                bi = local USize 0
+
+                                while bi < ct_binds.len ().
+                                    q_b = tc/quote lo.tc fc.sem_env fc.depth ct_binds[bi]
+                                    ct_f.append (.comptime_val q_b)
+                                    tctx_f.append (tc/quote lo.tc arm_env (fc.depth + 1) (tc/eval lo.tc arm_env (fc.depth + 1) api_tys[bi]))
+                                    bi <- bi + 1
+
+                                saved_sem = fc.sem_env
+                                fc.sem_env <- arm_env
+                                fc.type_ctx.pushFrame (tctx_f.slice ())
+                                fc.pushFrame (ct_f.slice ())
+                                fc.depth <- fc.depth + 1
+
+                                defer do
+                                    fc.popFrame ()
+                                    fc.type_ctx.popFrame ()
+                                    fc.sem_env <- saved_sem
+                                    fc.depth <- fc.depth - 1
+
+                                return lexpr/lowerExpr lo fc afd.body res_ty span
+                    break
+
+                .mismatched => ()
+                .stuck => break
+
+            fi <- fi + 1
+
+    scrut_inst = lexpr/lowerExpr lo fc scrut_term null span
+    scrut_ty = fc.fb.insts[scrut_inst.toUSize ()].ty
+    scrut_local = fc.fb.addLocal tm/invalid_name scrut_ty false
+    fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = scrut_local, .val = scrut_inst })
+
+    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
+
+    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
+
+    done_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
+    done_reg = fc.fb.createRegion ()
+    fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = done_lbl, .body = done_reg })
+
+    saved_reg = fc.fb.setRegion done_reg
+
+    bound_locals = local (/mem/ArrayList Re mids/LocalId).empty
+    defer bound_locals.deinit ()
+
+    ai = local USize 0
+
+    while ai < arms_arr.len.
+        pair = lctx/asArray p arms_arr[ai] orelse do
+            ai <- ai + 1
+            continue
+
+        when pair.len < 2.
+            ai <- ai + 1
+
+            continue
+
+        pat_ir = pair[0]
+        arm_body = pair[1]
+
+        is_fn = match p.getNode arm_body. .func _ => true; _ => false
+        has_binds = if pair.len >= 3. (p.asBool pair[2] orelse false) else is_fn
+
+        bound_locals.clear ()
+
+        scrut_get = fc.fb.emit scrut_ty span (.local_get scrut_local)
+        cond = lowerPatternTestAndBind lo fc scrut_get pat_ir @bound_locals span
+
+        arm_reg = fc.fb.createRegion ()
+        saved_arm = fc.fb.setRegion arm_reg
+
+        arm_val = if has_binds and is_fn.
+            lowerPatternArmBodyWithLocals lo fc (bound_locals.slice ()) arm_body res_ty span
+        else
+            lexpr/lowerExpr lo fc arm_body res_ty span
+
+        when fc.fb.insts[arm_val.toUSize ()].ty != lo.mb.never_ty.
+            when res_local is val rl.
+                c = lpl/coerceInst lo fc arm_val res_ty span
+                _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
+
+            _ = fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = done_lbl, .val = null })
+
+        fc.fb.setRegion saved_arm
+
+        fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = cond, .then_region = arm_reg, .else_region = null, .hint = .none })
+        ai <- ai + 1
+
+    ;; enums with explicit `/attr/backing` whose variants do not cover all `2^bits`
+    ;; bit patterns must trap on invalid runtime values even in `.unchecked` mode.
+    must_trap = local lo.opts.safety == .safe
+
+    unless must_trap.
+        when (lo.mb.getType scrut_ty).kind is .enum_ty et.
+            when et.backing_int is val bi.
+                when (lo.mb.getType bi).kind is .int_ty ii.
+                    nvars = lo.mb.types.getEnumVariants et.variants
+
+                    when ii.bits >= 64 or U64 nvars.len < U64 1 bshl /instr/castWrap U64 ii.bits.
+                        must_trap <- true
+
+    fc.fb.emit lo.mb.never_ty span (if must_trap. .trap else .unreachable_hint)
+
+    fc.fb.setRegion saved_reg
+
+    when res_local is val rl. return fc.fb.emit res_ty span (.local_get rl)
+    when res_ty == lo.mb.never_ty. return fc.fb.emit lo.mb.never_ty span .unreachable_hint
+
+    fc.fb.emit lo.mb.unit_ty span .const_unit
 
 private isWildcardNoBind = fun pool: ptr $Rp (~/ir/intern/TermPool $Rd), pat_ir: ids/TermId -> Bool
     with [/mem/Read Rp, /mem/Read Rd].
@@ -25,6 +611,7 @@ private patIrHasBindings = fun pool: ptr $Rp (~/ir/intern/TermPool $Rd), pat_ir:
     with [/mem/Read Rp, /mem/Read Rd].
         match pool.getNode pat_ir.
             .ident _ => true
+
             .app ap => do
                 args = pool.getArgs ap.args
                 when
@@ -48,20 +635,25 @@ private patIrHasBindings = fun pool: ptr $Rp (~/ir/intern/TermPool $Rd), pat_ir:
                 .
                     return patIrHasBindings pool args[0]
                 false
+
             .array rng => do
                 es = pool.getArgs rng
                 i = local USize 0
                 while i < es.len.
                     when patIrHasBindings pool es[i]. return true
+
                     i <- i + 1
                 false
+
             .table td => do
                 vs = pool.getArgs td.vals
                 i = local USize 0
                 while i < vs.len.
                     when patIrHasBindings pool vs[i]. return true
+
                     i <- i + 1
                 false
+
             _ => false
 
 private matchComptimeSymbolPat = fun
@@ -72,15 +664,21 @@ private matchComptimeSymbolPat = fun
 -> Bool with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
     p = lctx/poolPtr lo
     pat_q = tc/whnf lo.tc fc.sem_env fc.depth (lo.tc.deepZonk pat_in)
+
     when pat_q == p.opTerm .pat_wildcard. return true
+
     match p.getNode pat_q.
         .ident _ => return true
+
         .app ap => do
             args = p.getArgs ap.args
             when ap.callee == p.opTerm .pat_or and args.len == 4.
                 when matchComptimeSymbolPat lo fc scrut_q args[0]. return true
+
                 return matchComptimeSymbolPat lo fc scrut_q args[1]
+
         _ => ()
+
     scrut_q == pat_q
 
 private ComptimePatResult = enum [/attr/backing U8] {
@@ -93,40 +691,50 @@ private isPureGroundVal = fun pool: ptr $Rp (~/ir/intern/TermPool $Rd), v: ids/T
     with [/mem/Read Rp, /mem/Read Rd].
         match pool.getNode v.
             .undef | .alignment _ | .visibility _ | .layout _ | .int_val _ | .float_val _ | .bool_val _ | .str_val _ | .ident _ | .builtin _ | .pi _ | .func _ | .variable _ | .iface _ | .inst _ | .newtype_val _ | .row _ | .set _ => true
+
             .pack pd => do
                 when pd.splice_count != 0. return false
                 es = pool.getArgs pd.elems
                 i = local USize 0
                 while i < es.len.
                     unless isPureGroundVal pool es[i]. return false
+
                     i <- i + 1
                 true
+
             .array rng => do
                 es = pool.getArgs rng
                 i = local USize 0
                 while i < es.len.
                     unless isPureGroundVal pool es[i]. return false
+
                     i <- i + 1
                 true
+
             .table td => do
                 ks = pool.getArgs td.keys
                 vs = pool.getArgs td.vals
                 i = local USize 0
                 while i < ks.len.
                     when not isPureGroundVal pool ks[i] or not isPureGroundVal pool vs[i]. return false
+
                     i <- i + 1
                 true
+
             .app ap => do
                 args = pool.getArgs ap.args
                 match pool.getNode ap.callee.
                     .builtin _ => true
+
                     .op o => match o.
                         .variant => args.len == 3 and isPureGroundVal pool args[2]
                         .construct => args.len == 2 and isPureGroundVal pool args[1]
                         .convert => args.len == 2 and isPureGroundVal pool args[1]
                         .opt_some => args.len == 2 and isPureGroundVal pool args[1]
                         _ => false
+
                     _ => false
+
             _ => false
 
 private isPureGroundSem = fun
@@ -135,18 +743,24 @@ private isPureGroundSem = fun
 -> Bool with [/mem/Read Rl, /mem/Read Rdb, /mem/Read Rd, /mem/Read Re].
     p = lctx/poolPtr lo
     sp_ref = @lo.tc.sem_pool
+
     match sp_ref.get sid.
         .val v => isPureGroundVal p v
+
         .builtin_app ba => do
             sargs = sp_ref.getArgs ba.args
             i = local USize 0
             while i < sargs.len.
                 unless isPureGroundSem lo sargs[i]. return false
+
                 i <- i + 1
             true
+
         .closure _ => true
+
         .neutral nd => match nd.head.
             .rigid _ => nd.spine.len == 0
+
             .op o => match o.
                 .variant | .construct | .convert | .opt_some => do
                     els = sp_ref.getElims nd.spine
@@ -157,11 +771,16 @@ private isPureGroundSem = fun
                             i = local USize 0
                             while i < sargs.len.
                                 unless isPureGroundSem lo sargs[i]. return false
+
                                 i <- i + 1
                             true
+
                         _ => false
+
                 _ => false
+
             _ => false
+
         _ => false
 
 private unwrapConvertSem = fun
@@ -171,23 +790,32 @@ private unwrapConvertSem = fun
     sp_ref = @lo.tc.sem_pool
     cur = local sid
     guard = local USize 0
+
     while guard < 8.
         guard <- guard + 1
+
         match sp_ref.get cur.
             .neutral nd => match nd.head.
                 .op o => do
                     when o == .convert and nd.spine.len == 1.
                         els = sp_ref.getElims nd.spine
+
                         match els[0].
                             .app arng => do
                                 sargs = sp_ref.getArgs arng
                                 when sargs.len == 2.
                                     cur <- sargs[1]
+
                                     continue
+
                             _ => ()
+
                 _ => ()
+
             _ => ()
+
         break
+
     cur
 
 private isConcreteNonNullSem = fun
@@ -196,18 +824,24 @@ private isConcreteNonNullSem = fun
 -> Bool with [/mem/Read Rl, /mem/Read Rdb, /mem/Read Rd, /mem/Read Re].
     p = lctx/poolPtr lo
     u = unwrapConvertSem lo sid
+
     match lo.tc.sem_pool.get u.
         .builtin_app sb => sb.builtin == .symbol
+
         .val v => match p.getNode v.
             .int_val _ | .float_val _ | .bool_val _ | .str_val _ | .array _ | .pack _ | .table _ => true
+
             .app ap => match p.getNode ap.callee.
                 .builtin b => b == .symbol
                 .op o => o == .variant or o == .construct or o == .opt_some
                 _ => false
+
             _ => false
+
         .neutral nd => match nd.head.
             .op o => (o == .variant or o == .construct or o == .opt_some) and nd.spine.len == 1
             _ => false
+
         _ => false
 
 private evalPatIr = fun
@@ -217,6 +851,7 @@ private evalPatIr = fun
     pat_ir: ids/TermId
 -> ids/TermId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
     p = lctx/poolPtr lo
+
     match p.getNode pat_ir.
         .app ap => do
             args = p.getArgs ap.args
@@ -226,23 +861,28 @@ private evalPatIr = fun
                 e2 = evalPatIr lo env depth args[2]
                 e3 = tc/quote lo.tc env depth (tc/eval lo.tc env depth args[3])
                 xs = local (array _ ids/TermId) [e0, e1, e2, e3]
+
                 return p.makeApp (p.opTerm .patt_apply) xs[0 ..< 4]
             when ap.callee == p.opTerm .unwrap and args.len == 1.
                 e0 = evalPatIr lo env depth args[0]
                 xs = local (array _ ids/TermId) [e0]
+
                 return p.makeApp (p.opTerm .unwrap) xs[0 ..< 1]
             when ap.callee == p.opTerm .patt_inst and args.len == 3.
                 e0 = tc/quote lo.tc env depth (tc/eval lo.tc env depth args[0])
                 e1 = tc/quote lo.tc env depth (tc/eval lo.tc env depth args[1])
                 e2 = tc/quote lo.tc env depth (tc/eval lo.tc env depth args[2])
                 xs = local (array _ ids/TermId) [e0, e1, e2]
+
                 return p.makeApp (p.opTerm .patt_inst) xs[0 ..< 3]
             when ap.callee == p.opTerm .variant and args.len == 3.
                 e0 = tc/quote lo.tc env depth (tc/eval lo.tc env depth args[0])
                 e2 = evalPatIr lo env depth args[2]
                 xs = local (array _ ids/TermId) [e0, args[1], e2]
+
                 return p.makeApp (p.opTerm .variant) xs[0 ..< 3]
             pat_ir
+
         .table td => do
             ks = p.getArgs td.keys
             vs = p.getArgs td.vals
@@ -253,6 +893,7 @@ private evalPatIr = fun
                 nvs.append (evalPatIr lo env depth vs[i])
                 i <- i + 1
             p.makeTable ks (nvs.slice ()) catch pat_ir
+
         _ => pat_ir
 
 private tryEvalComptimePat = fun
@@ -275,12 +916,14 @@ private tryEvalComptimePat = fun
             unless isPureGroundSem lo scrut. return .stuck
             binds.append scrut
             return .matched
+
         _ => ()
 
     when pat_ir == p.builtinTerm .unit.
         match lo.tc.sem_pool.get scrut.
             .val v => when v == p.builtinTerm .unit. return .matched
             _ => ()
+
         return .stuck
 
     match p.getNode pat_ir.
@@ -294,19 +937,24 @@ private tryEvalComptimePat = fun
                                 r.slot == pv.slot
                             .
                                 return .matched
+
                             _ => ()
+
                     .builtin_app sb => when
                         sb.builtin == .symbol
                         sb.args.len == 1
                     .
                         return .mismatched
+
                     _ => ()
             return .stuck
+
         .bool_val pbv => do
             match lo.tc.sem_pool.get scrut.
                 .val sv => when p.asBool sv is val sbv. return if sbv == pbv. .matched else .mismatched
                 _ => ()
             return .stuck
+
         .int_val _ => do
             piv = p.asInt pat_ir orelse return .stuck
             u = unwrapConvertSem lo scrut
@@ -314,13 +962,16 @@ private tryEvalComptimePat = fun
                 .val sv => when p.asInt sv is val siv. return if siv == piv. .matched else .mismatched
                 _ => ()
             return .stuck
+
         .str_val ps => do
             match lo.tc.sem_pool.get scrut.
                 .val sv => match p.getNode sv.
                     .str_val ss => return if /str/eql (intn.get ps) (intn.get ss). .matched else .mismatched
                     _ => ()
+
                 _ => ()
             return .stuck
+
         _ => ()
 
     when p.asBuiltinApp pat_ir is val pb.
@@ -329,31 +980,44 @@ private tryEvalComptimePat = fun
                 .builtin_app sb => when sb.builtin == .symbol and sb.args.len == 1.
                     sargs = lo.tc.sem_pool.getArgs sb.args
                     sq = tc/quote lo.tc env depth sargs[0]
+
                     return if sq == pb.args[0]. .matched else .mismatched
+
                 .val sv => when p.asBuiltinApp sv is val sb.
                     when sb.builtin == .symbol and sb.args.len == 1.
                         return if sb.args[0] == pb.args[0]. .matched else .mismatched
+
                 _ => ()
+
             return .stuck
+
         when pb.builtin == .enumerant and pb.args.len == 1.
             ename = p.asIdent pb.args[0] orelse return .stuck
             u_scrut = unwrapConvertSem lo scrut
+
             match lo.tc.sem_pool.get u_scrut.
                 .builtin_app sb => when sb.builtin == .enumerant and sb.args.len == 1.
                     sargs = lo.tc.sem_pool.getArgs sb.args
                     sq = tc/quote lo.tc env depth sargs[0]
+
                     return if sq == pb.args[0]. .matched else .mismatched
+
                 .neutral nd => match nd.head.
                     .op o => when o == .variant and nd.spine.len == 1.
                         els = lo.tc.sem_pool.getElims nd.spine
+
                         match els[0].
                             .app arng => do
                                 vargs = lo.tc.sem_pool.getArgs arng
                                 when vargs.len == 3.
                                     stag = tc/quote lo.tc env depth vargs[1]
+
                                     return if stag == pb.args[0]. .matched else .mismatched
+
                             _ => ()
+
                     _ => ()
+
                 .val sv => do
                     when p.asBuiltinApp sv is val sb.
                         when sb.builtin == .enumerant and sb.args.len == 1.
@@ -369,11 +1033,16 @@ private tryEvalComptimePat = fun
                                         ks = p.getArgs td.keys
                                         when ks.len == 1 and ks[0] != p.term_undef.
                                             return if ks[0] == pb.args[0]. .matched else .mismatched
+
                                     _ => ()
+
                         _ => ()
+
                 _ => ()
+
             when /str/eql (intn.get ename) "null" and isConcreteNonNullSem lo scrut.
                 return .mismatched
+
             return .stuck
 
     match p.getNode pat_ir.
@@ -382,51 +1051,68 @@ private tryEvalComptimePat = fun
             when ap.callee == p.opTerm .pat_or and args.len == 4.
                 lhs_binds = local (/mem/ArrayList Re ids/SemId).empty
                 defer lhs_binds.deinit ()
+
                 match tryEvalComptimePat lo env depth scrut args[0] (@lhs_binds).
                     .matched => do
                         binds.appendSlice (lhs_binds.slice ())
                         return .matched
+
                     .stuck => return .stuck
                     .mismatched => ()
+
                 rhs_binds = local (/mem/ArrayList Re ids/SemId).empty
                 defer rhs_binds.deinit ()
+
                 match tryEvalComptimePat lo env depth scrut args[1] (@rhs_binds).
                     .matched => do
                         if lctx/asArray p args[2] is val pa.
                             pi = local USize 0
+
                             while pi < pa.len.
                                 ridx_i = p.asInt pa[pi] orelse return .stuck
                                 ridx = /instr/castWrap USize ridx_i
+
                                 when ridx >= rhs_binds.len (). return .stuck
+
                                 binds.append rhs_binds[ridx]
                                 pi <- pi + 1
                         else
                             binds.appendSlice (rhs_binds.slice ())
                         return .matched
+
                     .stuck => return .stuck
                     .mismatched => return .mismatched
             when ap.callee == p.opTerm .variant and args.len == 3.
                 ptag = args[1]
                 inner = args[2]
+
                 match lo.tc.sem_pool.get scrut.
                     .neutral nd => match nd.head.
                         .op o => when o == .variant and nd.spine.len == 1.
                             els = lo.tc.sem_pool.getElims nd.spine
+
                             match els[0].
                                 .app arng => do
                                     vargs = lo.tc.sem_pool.getArgs arng
                                     when vargs.len == 3.
                                         stag = tc/quote lo.tc env depth vargs[1]
+
                                         when stag != ptag. return .mismatched
+
                                         return tryEvalComptimePat lo env depth vargs[2] inner binds
+
                                 _ => ()
+
                         _ => ()
+
                     .val sv => match p.getNode sv.
                         .app sa => do
                             sargs = p.getArgs sa.args
                             when sa.callee == p.opTerm .variant and sargs.len == 3.
                                 when sargs[1] != ptag. return .mismatched
+
                                 pl_sem = tc/eval lo.tc env depth sargs[2]
+
                                 return tryEvalComptimePat lo env depth pl_sem inner binds
                             when sa.callee == p.opTerm .construct and sargs.len == 2.
                                 match p.getNode sargs[1].
@@ -435,47 +1121,73 @@ private tryEvalComptimePat = fun
                                         vs = p.getArgs td.vals
                                         when ks.len == 1 and ks[0] != p.term_undef.
                                             when ks[0] != ptag. return .mismatched
+
                                             pl_sem = tc/eval lo.tc env depth vs[0]
+
                                             return tryEvalComptimePat lo env depth pl_sem inner binds
+
                                     _ => ()
+
                         _ => ()
+
                     _ => ()
+
                 return .stuck
             when ap.callee == p.opTerm .unwrap and args.len == 1.
                 u_s = unwrapConvertSem lo scrut
+
                 match lo.tc.sem_pool.get u_s.
                     .neutral nd => match nd.head.
                         .op o => when o == .opt_some and nd.spine.len == 1.
                             els = lo.tc.sem_pool.getElims nd.spine
+
                             match els[0].
                                 .app arng => do
                                     oargs = lo.tc.sem_pool.getArgs arng
                                     when oargs.len == 2.
                                         return tryEvalComptimePat lo env depth oargs[1] args[0] binds
+
                                 _ => ()
+
                         _ => ()
+
                     .val sv => match p.getNode sv.
                         .app sa => do
                             sargs = p.getArgs sa.args
                             when sa.callee == p.opTerm .opt_some and sargs.len == 2.
                                 inner_sem = tc/eval lo.tc env depth sargs[1]
+
                                 return tryEvalComptimePat lo env depth inner_sem args[0] binds
+
                         _ => ()
+
                     _ => ()
+
                 is_null_s = match lo.tc.sem_pool.get u_s.
-                    .builtin_app sb => sb.builtin == .enumerant and sb.args.len == 1 and (do
-                        sargs = lo.tc.sem_pool.getArgs sb.args
-                        sq = tc/quote lo.tc env depth sargs[0]
-                        match p.asIdent sq. val nm => /str/eql (intn.get nm) "null"; null => false)
+                    .builtin_app sb =>
+                        if sb.builtin == .enumerant and sb.args.len == 1.
+                            sargs = lo.tc.sem_pool.getArgs sb.args
+                            sq = tc/quote lo.tc env depth sargs[0]
+
+                            match p.asIdent sq.
+                                val nm => /str/eql (intn.get nm) "null"
+                                null => false
+                        else false
+
                     .val sv => match p.asBuiltinApp sv.
                         val sb => sb.builtin == .enumerant and sb.args.len == 1 and (match p.asIdent sb.args[0]. val nm => /str/eql (intn.get nm) "null"; null => false)
                         null => false
+
                     _ => false
+
                 when is_null_s. return .mismatched
+
                 when isConcreteNonNullSem lo scrut.
                     return tryEvalComptimePat lo env depth u_s args[0] binds
+
                 return .stuck
             return .stuck
+
         .table ptbl => do
             match lo.tc.sem_pool.get scrut.
                 .val sv => match p.getNode sv.
@@ -491,21 +1203,31 @@ private tryEvalComptimePat = fun
                                     while i < pks.len.
                                         when pks[i] == p.term_undef.
                                             i <- i + 1
+
                                             continue
+
                                         fv = p.tableGet sargs[1] pks[i] orelse do
                                             binds.truncate saved_len
                                             return .stuck
+
                                         fv_sem = tc/eval lo.tc env depth fv
                                         sub = tryEvalComptimePat lo env depth fv_sem pvs[i] binds
+
                                         when sub != .matched.
                                             binds.truncate saved_len
+
                                             return sub
+
                                         i <- i + 1
                                     return .matched
+
                                 _ => ()
+
                     _ => ()
+
                 _ => ()
             return .stuck
+
         _ => .stuck
 
 private tryEvalComptimeMatchIsMir = fun
@@ -527,6 +1249,7 @@ private tryEvalComptimeMatchIsMir = fun
     ep = evalPatIr lo fc.sem_env fc.depth pat_ir
     dummy = local (/mem/ArrayList Re ids/SemId).empty
     defer dummy.deinit ()
+
     match tryEvalComptimePat lo fc.sem_env fc.depth scrut_sem ep (@dummy).
         .matched => true
         .mismatched => false
@@ -575,19 +1298,24 @@ private lowerPattInvokeAndUnwrap = fun
 
         fc.fb.setRegion rej_reg
         clauses = local (array _ minst/CatchClause) [.catch_tag minst/CatchTagData{ .tag = lo.mb.reject_tag, .target = rej_lbl }]
+
         _ = fc.fb.emit lo.mb.unit_ty span (.try_table minst/TryTableData{
             .body = try_reg
             .catches = fc.fb.appendCatchClauses clauses[0 ..< 1]
         })
+
         fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = done_lbl, .val = null })
 
         fc.fb.setRegion try_reg
         args_rng = fc.fb.inst_args.appendSlice call_args
+
         call_res = match call_kind.
             .direct fid => fc.fb.emit ret_tid span (.call_direct minst/CallDirectData{ .func = fid, .args = args_rng })
             .closure cl => fc.fb.emit ret_tid span (.call_closure minst/CallClosureData{ .closure = cl, .args = args_rng })
+
         when raw_val_local is val rvl.
             _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rvl, .val = call_res })
+
         t_b = fc.fb.emit lo.mb.bool_ty span (.const_bool true)
         fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = ok_l, .val = t_b })
 
@@ -595,6 +1323,7 @@ private lowerPattInvokeAndUnwrap = fun
         ok_from_call <- fc.fb.emit lo.mb.bool_ty span (.local_get ok_l)
     else
         args_rng = fc.fb.inst_args.appendSlice call_args
+
         raw_val_opt <- match call_kind.
             .direct fid => fc.fb.emit ret_tid span (.call_direct minst/CallDirectData{ .func = fid, .args = args_rng })
             .closure cl => fc.fb.emit ret_tid span (.call_closure minst/CallClosureData{ .closure = cl, .args = args_rng })
@@ -617,6 +1346,7 @@ private lowerPattInvokeAndUnwrap = fun
                 val ot => lpl/coerceInst lo fc raw_v ot span
                 null => raw_v
             lowerPatternTestAndBind lo fc coerced_v inner_pat bound_locals span
+
         fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = res_l, .val = sub_ok })
 
         fc.fb.setRegion e_reg
@@ -625,9 +1355,11 @@ private lowerPattInvokeAndUnwrap = fun
 
         fc.fb.setRegion saved
         fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = ok_c, .then_region = t_reg, .else_region = e_reg, .hint = .none })
+
         return fc.fb.emit lo.mb.bool_ty span (.local_get res_l)
 
     raw_v = raw_val_opt orelse unreachable
+
     if returns_opt.
         lowerOptExtractAndBind lo fc raw_v out_tid_opt inner_pat bound_locals span
     else do
@@ -655,97 +1387,129 @@ private lowerPattApplyTest = fun
         cl_sig = match (lo.mb.getType pc.closure_ty).kind.
             .closure cl => cl.sig
             _ => lctx/fail lo span "malformed pattern closure type"
+
         cl_params = lo.mb.types.type_lists.getSlice cl_sig.params
+
         when cl_params.len < 1. lctx/fail lo span "malformed pattern closure type"
+
         coerced_scrut = lpl/coerceInst lo fc scrut cl_params[0] span
         ret_tid = cl_sig.result
 
         has_reject = local false
+
         returns_opt = local (match (lo.mb.getType ret_tid).kind.
             .optional_ty _ => match lty/tryLowerType lo fc.sem_env fc.depth out_ty_val span.
                 val otid => ret_tid != otid
                 null => true
+
             _ => false)
 
         call_args = local (/mem/ArrayList Re mids/InstId).empty
         defer call_args.deinit ()
+
         call_args.append coerced_scrut
 
         when lcall/resolvePattExtractor lo fc pc.comptime_patt imp_args_val is val res_meta.
             pfn_fd = match p.getNode res_meta.func_term. .func f => f; _ => lctx/fail lo span "malformed patt function"
             pi = match p.getNode pfn_fd.ty. .pi pd => pd; _ => lctx/fail lo span "malformed patt Pi"
+
             returns_opt <- lcl/pattReturnsOpt lo fc.sem_env fc.depth res_meta.func_term
             ct_s = lo.term_lists.getSlice res_meta.ct_args
             eval_all = local (/mem/ArrayList Re ids/SemId).empty
             defer eval_all.deinit ()
+
             i = local USize 0
+
             while i < USize pi.inputs.len.
                 if i < ct_s.len.
                     eval_all.append (tc/eval lo.tc fc.sem_env fc.depth (lo.tc.deepZonk ct_s[i]))
                 else
                     eval_all.append (lo.tc.sem_pool.makeRigid fc.depth (/instr/castWrap U32 i))
+
                 i <- i + 1
+
             meta_env = lo.tc.sem_pool.pushFrame fc.sem_env (eval_all.slice ())
             throws_rng = lty/lowerEffects lo meta_env (fc.depth + 1) pi.context span
             throws_s = lo.tag_lists.getSlice throws_rng
             ti = local USize 0
+
             while ti < throws_s.len.
                 if throws_s[ti] == lo.mb.reject_tag.
                     has_reject <- true
                 else
                     fc.recordThrow throws_s[ti]
+
                 ti <- ti + 1
 
         out_tid_opt = lty/tryLowerType lo fc.sem_env fc.depth out_ty_val span
+
         return lowerPattInvokeAndUnwrap lo fc (.closure pc.closure_inst) (call_args.slice ()) ret_tid has_reject returns_opt out_tid_opt inner_pat bound_locals span
 
     resolved = lcall/resolvePattExtractor lo fc extractor imp_args_val orelse lctx/fail lo span "pattern extractor could not be specialized at compile time"
+
     pfn_fd = match p.getNode resolved.func_term. .func f => f; _ => lctx/fail lo span "malformed patt function"
     pi = match p.getNode pfn_fd.ty. .pi pd => pd; _ => lctx/fail lo span "malformed patt Pi"
+
     ct_s = lo.term_lists.getSlice resolved.ct_args
+
     when ct_s.len + 1 != USize pi.inputs.len. lctx/fail lo span "pattern extractor arity mismatch"
 
     ;; case 2: inline or polymorphic local `patt` capturing outer runtime variables
     unless resolved.rec_fix.isValid ().
         free_caps = local (/mem/ArrayList Re lctx/Capture).empty
         defer free_caps.deinit ()
+
         lcl/collectFreeRuntimeCaptures lo fc pfn_fd.body 1 @free_caps
+
         when free_caps.len () > 0.
             scrut_actual_ty = fc.fb.insts[scrut.toUSize ()].ty
             cl_res = lcl/lowerPattAsClosure lo fc resolved.func_term ct_s scrut_actual_ty span
+
             cl_sig = match (lo.mb.getType cl_res.closure_ty).kind. .closure cl => cl.sig; _ => unreachable
+
             cl_params = lo.mb.types.type_lists.getSlice cl_sig.params
             coerced_scrut = lpl/coerceInst lo fc scrut cl_params[0] span
             call_args = local (/mem/ArrayList Re mids/InstId).empty
             defer call_args.deinit ()
+
             call_args.append coerced_scrut
             nr_s = lo.tag_lists.getSlice cl_res.non_reject_throws
             ni = local USize 0
+
             while ni < nr_s.len.
                 fc.recordThrow nr_s[ni]
                 ni <- ni + 1
+
             out_tid_opt = lty/tryLowerType lo fc.sem_env fc.depth out_ty_val span
+
             return lowerPattInvokeAndUnwrap lo fc (.closure cl_res.closure_inst) (call_args.slice ()) cl_res.ret_tid cl_res.has_reject cl_res.returns_opt out_tid_opt inner_pat bound_locals span
 
     ;; case 3: pure comptime-closed `patt` -> zero-overhead direct specialization
     comptime_args = local (/mem/ArrayList Re ids/TermId).empty
     defer comptime_args.deinit ()
+
     rt_indices = local (/mem/ArrayList Re U32).empty
     defer rt_indices.deinit ()
+
     rt_tys = local (/mem/ArrayList Re mids/MirTypeId).empty
     defer rt_tys.deinit ()
+
     rt_core_tys = local (/mem/ArrayList Re ids/TermId).empty
     defer rt_core_tys.deinit ()
+
     param_slots = local (/mem/ArrayList Re lctx/ParamSlot).empty
     defer param_slots.deinit ()
+
     eval_all = local (/mem/ArrayList Re ids/SemId).empty
     defer eval_all.deinit ()
 
     spec_base_env = local sem/Env{ .frames = ids/empty_range, .active_instances = fc.sem_env.active_instances }
+
     when resolved.rec_fix.isValid ().
         spec_base_env <- lo.tc.unfoldFixEnv spec_base_env resolved.rec_fix
 
     i = local USize 0
+
     while i < ct_s.len.
         arg_sem = tc/eval lo.tc fc.sem_env fc.depth (lo.tc.deepZonk ct_s[i])
         arg_q = tc/quote lo.tc fc.sem_env fc.depth arg_sem
@@ -781,84 +1545,115 @@ private lowerPattApplyTest = fun
 
     when lo.dynamic_frames.len () > 0 and fc.dyn_reg_ctxs.len () > 0.
         callee_root = if p_rec_fix.isValid (). p_rec_fix else p_func_term
+
         bound_in_callee = local (/mem/ArrayList Re ids/TermId).empty
         defer bound_in_callee.deinit ()
+
         lctx/collectBoundFrameSyms lo callee_root @bound_in_callee
         callee_free_dyn = local (/mem/ArrayList Re ids/TermId).empty
         defer callee_free_dyn.deinit ()
+
         lctx/collectFreeDynamicFrameSyms lo callee_root (bound_in_callee.slice ()) @callee_free_dyn
 
         raw_src = local (/mem/ArrayList Re ids/TermId).empty
         defer raw_src.deinit ()
+
         cfd = callee_free_dyn.slice ()
         ci_d = local USize 0
+
         while ci_d < cfd.len.
             raw_src.append cfd[ci_d]
             ci_d <- ci_d + 1
+
         cts_mut = comptime_args.slice ()
         ci_d <- 0
+
         while ci_d < cts_mut.len.
             lctx/collectDynamicFrameSymsInTerm lo cts_mut[ci_d] @raw_src
             ci_d <- ci_d + 1
+
         rts_mut = rt_core_tys.slice ()
         ci_d <- 0
+
         while ci_d < rts_mut.len.
             lctx/collectDynamicFrameSymsInTerm lo rts_mut[ci_d] @raw_src
             ci_d <- ci_d + 1
 
         src_syms = local (/mem/ArrayList Re ids/TermId).empty
         defer src_syms.deinit ()
+
         si_d = local USize 0
+
         while si_d < raw_src.len ().
             when fc.lookupDynRegCtx raw_src[si_d] != null.
                 src_syms.append raw_src[si_d]
+
             si_d <- si_d + 1
+
         when src_syms.len () > 0.
             dst_syms = local (/mem/ArrayList Re ids/TermId).empty
             defer dst_syms.deinit ()
+
             lctx/buildAlphaNormDynSyms lo (src_syms.slice ()) @dst_syms
             src_s = src_syms.slice ()
             dst_s = dst_syms.slice ()
             cal_src = local (/mem/ArrayList Re ids/TermId).empty
             defer cal_src.deinit ()
+
             cal_dst = local (/mem/ArrayList Re ids/TermId).empty
             defer cal_dst.deinit ()
+
             si_d <- 0
+
             while si_d < src_s.len.
                 when lctx/termSliceContains cfd src_s[si_d].
                     cal_src.append src_s[si_d]
                     cal_dst.append dst_s[si_d]
+
                 si_d <- si_d + 1
+
             when cal_src.len () > 0.
                 if p_rec_fix.isValid ().
                     p_rec_fix <- lctx/replaceTermSyms lo p_rec_fix (cal_src.slice ()) (cal_dst.slice ())
+
                     when p.getNode p_rec_fix is .fix fx.
                         when p.getNode fx.group is .rec_group rg.
                             p_func_term <- (p.getArgs rg.bodies)[USize fx.index]
                 else
                     p_func_term <- lctx/replaceTermSyms lo p_func_term (cal_src.slice ()) (cal_dst.slice ())
+
             ci_d <- 0
+
             while ci_d < cts_mut.len.
                 cts_mut[ci_d] <- lctx/replaceTermSyms lo cts_mut[ci_d] src_s dst_s
                 ci_d <- ci_d + 1
+
             ci_d <- 0
+
             while ci_d < rts_mut.len.
                 rts_mut[ci_d] <- lctx/replaceTermSyms lo rts_mut[ci_d] src_s dst_s
                 ci_d <- ci_d + 1
+
             ret_core_final <- lctx/replaceTermSyms lo ret_core_final src_s dst_s
             spec_base_env2 = local sem/Env{ .frames = ids/empty_range, .active_instances = fc.sem_env.active_instances }
+
             when spec_base_env2.active_instances != p.term_empty_array.
                 spec_base_env2 <- sem/Env{ .frames = ids/empty_range, .active_instances = lctx/replaceTermSyms lo spec_base_env2.active_instances src_s dst_s }
+
             when p_rec_fix.isValid ().
                 spec_base_env2 <- lo.tc.unfoldFixEnv spec_base_env2 p_rec_fix
+
             ev_s = eval_all.slice ()
             ci_d <- 0
+
             while ci_d < cts_mut.len.
                 ev_s[ci_d] <- tc/eval lo.tc fc.sem_env fc.depth cts_mut[ci_d]
                 ci_d <- ci_d + 1
+
             full_spec_env <- lo.tc.sem_pool.pushFrame spec_base_env2 ev_s
             dyn_reg_syms_rng <- lo.term_lists.appendSlice dst_s
             si_d <- 0
+
             while si_d < src_s.len.
                 ctx_loc = fc.lookupDynRegCtx src_s[si_d] orelse unreachable
                 dyn_call_args.append (fc.fb.emit lo.mb.ev_ptr_ty span (.local_get ctx_loc))
@@ -885,15 +1680,18 @@ private lowerPattApplyTest = fun
     sthrows = lo.mb.fn_throws.getSlice spec_f.throws
     has_reject = local false
     ti = local USize 0
+
     while ti < sthrows.len.
         if sthrows[ti] == lo.mb.reject_tag.
             has_reject <- true
         else
             fc.recordThrow sthrows[ti]
+
         ti <- ti + 1
 
     call_args = local (/mem/ArrayList Re mids/InstId).empty
     defer call_args.deinit ()
+
     call_args.append coerced_scrut
     call_args.appendSlice (dyn_call_args.slice ())
 
@@ -912,8 +1710,11 @@ private lowerOptExtractAndBind = fun
 -> mids/InstId with [/mem/ReadWrite Rb, ...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
     p = lctx/poolPtr lo
     opt_entry = lo.mb.getType fc.fb.insts[opt_val.toUSize ()].ty
+
     pl_ty = match opt_entry.kind. .optional_ty o => o.payload; _ => lctx/fail lo span "expected optional type for val pattern"
+
     is_some = fc.fb.emit lo.mb.bool_ty span (.opt_is_some opt_val)
+
     when isWildcardNoBind p inner_pat. return is_some
 
     res_l = fc.fb.addLocal tm/invalid_name lo.mb.bool_ty true
@@ -921,9 +1722,11 @@ private lowerOptExtractAndBind = fun
     e_reg = fc.fb.createRegion ()
     saved = fc.fb.setRegion t_reg
     unwrapped = fc.fb.emit pl_ty span (.opt_unwrap_unchecked opt_val)
+
     coerced_unwrapped = match out_tid_opt.
         val ot => lpl/coerceInst lo fc unwrapped ot span
         null => unwrapped
+
     sub_ok = lowerPatternTestAndBind lo fc coerced_unwrapped inner_pat bound_locals span
     fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = res_l, .val = sub_ok })
     fc.fb.setRegion e_reg
@@ -1019,6 +1822,7 @@ private lowerStringPatternCompare = fun
             fc.fb.setRegion saved
             fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = len_eq, .then_region = cmp_reg, .else_region = null, .hint = .none })
             fc.fb.emit lo.mb.bool_ty span (.local_get res_l)
+
         .ptr_ty pt => do
             pe = lo.mb.getType pt.pointee
             match pe.kind.
@@ -1031,7 +1835,9 @@ private lowerStringPatternCompare = fun
                     n_val = lpl/emitIntConst lo fc (I256 arr.len) lo.mb.usize_ty span
                     scr_sl = fc.fb.emit scr_sl_ty span (.make_slice minst/MakeSliceData{ .ptr_val = scr_bp, .len = n_val })
                     lowerStringPatternCompare lo fc scr_sl lit_bytes span
+
                 _ => lctx/fail lo span "string pattern requires byte slice or byte array"
+
         .array_ty arr => do
             when arr.len != U64 lit_bytes.len. return fc.fb.emit lo.mb.bool_ty span (.const_bool false)
             when lit_bytes.len == 0. return fc.fb.emit lo.mb.bool_ty span (.const_bool true)
@@ -1045,6 +1851,7 @@ private lowerStringPatternCompare = fun
                 .alignment = scrut_entry.layout.align
             })
             lowerStringPatternCompare lo fc arr_ptr lit_bytes span
+
         _ => lctx/fail lo span "string pattern requires byte slice or byte array"
 
 private lowerPatternTestAndBind = fun
@@ -1069,23 +1876,30 @@ private lowerPatternTestAndBind = fun
             fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = loc, .val = scrut })
             bound_locals.append loc
             return fc.fb.emit lo.mb.bool_ty span (.const_bool true)
+
         .str_val sid => return lowerStringPatternCompare lo fc scrut (intn.get sid) span
+
         .bool_val bv => do
             c = fc.fb.emit lo.mb.bool_ty span (.const_bool bv)
             return fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .eq, .lhs = scrut, .rhs = c })
+
         .int_val _ => do
             iv = p.asInt pat_ir orelse unreachable
             c = lpl/emitIntConst lo fc iv scrut_ty span
             return fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .eq, .lhs = scrut, .rhs = c })
+
         _ => ()
 
     when p.asBuiltinApp pat_ir is val b.
         when b.builtin == .enumerant and b.args.len == 1.
             ename = p.asIdent b.args[0] orelse return fc.fb.emit lo.mb.bool_ty span (.const_bool false)
+
             match scrut_entry.kind.
                 .optional_ty _ => when /str/eql (intn.get ename) "null".
                     is_some = fc.fb.emit lo.mb.bool_ty span (.opt_is_some scrut)
+
                     return fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = is_some })
+
                 .enum_ty en => do
                     vs = lo.mb.types.enum_variants.getSlice en.variants
                     i = local USize 0
@@ -1093,9 +1907,13 @@ private lowerPatternTestAndBind = fun
                         when vs[i].name != tm/invalid_name and vs[i].name == ename.
                             when en.backing_int == null.
                                 return fc.fb.emit lo.mb.bool_ty span (.const_bool true)
+
                             c = lpl/emitIntConst lo fc vs[i].value scrut_ty span
+
                             return fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .eq, .lhs = scrut, .rhs = c })
+
                         i <- i + 1
+
                 .union_ty ut => do
                     tt = ut.tag_ty orelse lctx/fail lo span "cannot match tag on untagged union"
                     vs = lo.mb.types.union_variants.getSlice ut.variants
@@ -1104,9 +1922,13 @@ private lowerPatternTestAndBind = fun
                         when vs[i].name != tm/invalid_name and vs[i].name == ename.
                             actual_tag = fc.fb.emit tt span (.union_tag scrut)
                             exp_tag = lpl/emitIntConst lo fc (if vs[i].has_tag_value. vs[i].tag_value else I256 i) tt span
+
                             return fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .eq, .lhs = actual_tag, .rhs = exp_tag })
+
                         i <- i + 1
+
                 _ => ()
+
             return fc.fb.emit lo.mb.bool_ty span (.const_bool false)
 
     match p.getNode pat_ir.
@@ -1121,9 +1943,12 @@ private lowerPatternTestAndBind = fun
 
                 out_locals = local (/mem/ArrayList Re mids/LocalId).empty
                 defer out_locals.deinit ()
+
                 out_tys = local (/mem/ArrayList Re mids/MirTypeId).empty
                 defer out_tys.deinit ()
+
                 bi = local USize 0
+
                 while bi < num_binds.
                     mt = lty/lowerType lo fc.sem_env fc.depth peer_tys_arr[bi] span
                     out_tys.append mt
@@ -1133,29 +1958,35 @@ private lowerPatternTestAndBind = fun
                 matched_loc = fc.fb.addLocal tm/invalid_name lo.mb.bool_ty true
                 lhs_locals = local (/mem/ArrayList Re mids/LocalId).empty
                 defer lhs_locals.deinit ()
+
                 lhs_ok = lowerPatternTestAndBind lo fc scrut lhs_pat @lhs_locals span
 
                 then_reg = fc.fb.createRegion ()
                 else_reg = fc.fb.createRegion ()
                 saved = fc.fb.setRegion then_reg
                 bi2 = local USize 0
+
                 while bi2 < num_binds.
                     l_id = lhs_locals[bi2]
                     lv = fc.fb.emit fc.fb.locals[l_id.toUSize ()].ty span (.local_get l_id)
                     cv = lpl/coerceInst lo fc lv out_tys[bi2] span
                     fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = out_locals[bi2], .val = cv })
                     bi2 <- bi2 + 1
+
                 t_val = fc.fb.emit lo.mb.bool_ty span (.const_bool true)
                 fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = matched_loc, .val = t_val })
 
                 fc.fb.setRegion else_reg
                 rhs_locals = local (/mem/ArrayList Re mids/LocalId).empty
                 defer rhs_locals.deinit ()
+
                 rhs_ok = lowerPatternTestAndBind lo fc scrut rhs_pat @rhs_locals span
+
                 when num_binds > 0.
                     rhs_copy_reg = fc.fb.createRegion ()
                     saved_inner = fc.fb.setRegion rhs_copy_reg
                     bi3 = local USize 0
+
                     while bi3 < num_binds.
                         ridx_i = p.asInt perm_arr[bi3] orelse lctx/fail lo span "malformed pat_or permutation index"
                         r_id = rhs_locals[/instr/castWrap USize ridx_i]
@@ -1163,13 +1994,16 @@ private lowerPatternTestAndBind = fun
                         cv = lpl/coerceInst lo fc rv out_tys[bi3] span
                         fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = out_locals[bi3], .val = cv })
                         bi3 <- bi3 + 1
+
                     fc.fb.setRegion saved_inner
                     _ = fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = rhs_ok, .then_region = rhs_copy_reg, .else_region = null, .hint = .none })
+
                 fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = matched_loc, .val = rhs_ok })
 
                 fc.fb.setRegion saved
                 fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = lhs_ok, .then_region = then_reg, .else_region = else_reg, .hint = .none })
                 bound_locals.appendSlice (out_locals.slice ())
+
                 return fc.fb.emit lo.mb.bool_ty span (.local_get matched_loc)
 
             when ap.callee == p.opTerm .patt_apply and args.len == 4.
@@ -1181,15 +2015,19 @@ private lowerPatternTestAndBind = fun
             when ap.callee == p.opTerm .variant and args.len == 3.
                 tag_name = p.asIdent args[1] orelse lctx/fail lo span "malformed variant pattern"
                 inner_pat = args[2]
+
                 ut = match scrut_entry.kind. .union_ty u => u; _ => lctx/fail lo span "variant pattern on non-union"
+
                 tt = ut.tag_ty orelse lctx/fail lo span "cannot match tag on untagged union"
                 vs = lo.mb.types.union_variants.getSlice ut.variants
                 vi = local USize 0
+
                 while vi < vs.len.
                     when vs[vi].name != tm/invalid_name and vs[vi].name == tag_name.
                         actual_tag = fc.fb.emit tt span (.union_tag scrut)
                         exp_tag = lpl/emitIntConst lo fc (if vs[vi].has_tag_value. vs[vi].tag_value else I256 vi) tt span
                         tag_eq = fc.fb.emit lo.mb.bool_ty span (.binary minst/BinaryData{ .kind = .eq, .lhs = actual_tag, .rhs = exp_tag })
+
                         when isWildcardNoBind p inner_pat. return tag_eq
 
                         res_l = fc.fb.addLocal tm/invalid_name lo.mb.bool_ty true
@@ -1204,8 +2042,11 @@ private lowerPatternTestAndBind = fun
                         fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = res_l, .val = f_val })
                         fc.fb.setRegion saved
                         fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = tag_eq, .then_region = t_reg, .else_region = e_reg, .hint = .none })
+
                         return fc.fb.emit lo.mb.bool_ty span (.local_get res_l)
+
                     vi <- vi + 1
+
         .table ptbl => do
             acc = local fc.fb.emit lo.mb.bool_ty span (.const_bool true)
             match scrut_entry.kind.
@@ -1216,7 +2057,9 @@ private lowerPatternTestAndBind = fun
                     while i < ks.len.
                         when ks[i] == p.term_undef.
                             i <- i + 1
+
                             continue
+
                         when lpl/findStructField lo st ks[i] is val found.
                             unless isWildcardNoBind p vs[i].
                                 and_l = fc.fb.addLocal tm/invalid_name lo.mb.bool_ty true
@@ -1232,9 +2075,12 @@ private lowerPatternTestAndBind = fun
                                 fc.fb.setRegion sv
                                 fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = acc, .then_region = tr, .else_region = er, .hint = .none })
                                 acc <- fc.fb.emit lo.mb.bool_ty span (.local_get and_l)
+
                         i <- i + 1
+
                 _ => ()
             return acc
+
         _ => ()
 
     lctx/fail lo span "unhandled pattern form in MIR lowering"
@@ -1248,29 +2094,38 @@ private lowerPatternArmBodyWithLocals = fun
     span: sp/Span
 -> mids/InstId with [/mem/Read Rb, ...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
     p = lctx/poolPtr lo
+
     arm_fd = match p.getNode arm_fn_term. .func f => f; _ => lctx/fail lo span "expected function for pattern arm"
     arm_pi = match p.getNode arm_fd.ty. .pi pd => pd; _ => lctx/fail lo span "malformed pattern arm Pi"
+
     itys = p.getArgs arm_pi.input_types
     n = USize arm_pi.inputs.len
 
     frame = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
     defer frame.deinit ()
+
     sem_frame = local (/mem/ArrayList Re ids/SemId).empty
     defer sem_frame.deinit ()
+
     tctx_frame = local (/mem/ArrayList Re ids/TermId).empty
     defer tctx_frame.deinit ()
 
     arm_span = lctx/pickChildSpan fc arm_fd.body_span span
     i = local USize 0
+
     while i < n.
         param_depth = if i == 0. fc.depth else fc.depth + 1
+
         partial_env = lo.tc.sem_pool.pushFrame fc.sem_env (sem_frame.slice ())
         core_ty = tc/whnf lo.tc partial_env param_depth (lo.tc.deepZonk itys[i])
         b_nm = lctx/getDebugName p arm_fd.debug_names i orelse tm/invalid_name
+
         if i < bound_locals.len.
             loc = bound_locals[i]
+
             when b_nm != tm/invalid_name.
                 fc.fb.setLocalDebugMeta loc b_nm arm_span
+
             v_ty = fc.fb.locals[loc.toUSize ()].ty
             frame.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = v_ty, .core_ty = core_ty })
         else
@@ -1278,6 +2133,7 @@ private lowerPatternArmBodyWithLocals = fun
             loc = fc.fb.addLocalWithSpan b_nm lo.mb.unit_ty false arm_span
             fc.fb.emit lo.mb.unit_ty arm_span (.local_set minst/LocalSetData{ .local_id = loc, .val = u })
             frame.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = lo.mb.unit_ty, .core_ty = core_ty })
+
         sem_frame.append (lo.tc.sem_pool.makeRigid fc.depth (/instr/castWrap U32 i))
         tctx_frame.append core_ty
         i <- i + 1
@@ -1287,6 +2143,7 @@ private lowerPatternArmBodyWithLocals = fun
     fc.type_ctx.pushFrame (tctx_frame.slice ())
     fc.pushFrame (frame.slice ())
     fc.depth <- fc.depth + 1
+
     defer do
         fc.popFrame ()
         fc.type_ctx.popFrame ()
@@ -1307,6 +2164,7 @@ private lowerPatChainSteps = fun
     slot_cursor = local USize 0
 
     si = local USize 0
+
     while si < steps_arr.len.
         step = steps_arr[si]
         and_l = fc.fb.addLocal tm/invalid_name lo.mb.bool_ty true
@@ -1315,12 +2173,16 @@ private lowerPatChainSteps = fun
         sv = fc.fb.setRegion tr
 
         step_ok = local mids/InstId.invalid
+
         is_mi = match p.getNode step.
             .app sa => sa.callee == p.opTerm .match_is and sa.args.len == 2
             _ => false
+
         if is_mi.
             sargs = match p.getNode step. .app sa => p.getArgs sa.args; _ => unreachable
+
             pat_arg = sargs[1]
+
             if not patIrHasBindings p pat_arg.
                 if tryEvalComptimeMatchIsMir lo fc sargs[0] pat_arg is val ct_b.
                     step_ok <- fc.fb.emit lo.mb.bool_ty span (.const_bool ct_b)
@@ -1328,6 +2190,7 @@ private lowerPatChainSteps = fun
                     scrut_inst = lexpr/lowerExpr lo fc sargs[0] null span
                     dummy_locals = local (/mem/ArrayList Re mids/LocalId).empty
                     defer dummy_locals.deinit ()
+
                     step_ok <- lowerPatternTestAndBind lo fc scrut_inst pat_arg @dummy_locals span
             else
                 scrut_inst = lexpr/lowerExpr lo fc sargs[0] null span
@@ -1338,9 +2201,11 @@ private lowerPatChainSteps = fun
 
                 step_locals = local (/mem/ArrayList Re mids/LocalId).empty
                 defer step_locals.deinit ()
+
                 step_ok <- lowerPatternTestAndBind lo fc scrut_get pat_arg @step_locals span
                 sls = step_locals.slice ()
                 li = local USize 0
+
                 while li < sls.len.
                     when slot_cursor < slot_locals.len.
                         src_loc = sls[li]
@@ -1350,6 +2215,7 @@ private lowerPatChainSteps = fun
                         lv = fc.fb.emit src_ty span (.local_get src_loc)
                         cv = lpl/coerceInst lo fc lv dst_ty span
                         _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = dst_loc, .val = cv })
+
                     slot_cursor <- slot_cursor + 1
                     li <- li + 1
         else
@@ -1363,506 +2229,22 @@ private lowerPatChainSteps = fun
         fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = acc, .then_region = tr, .else_region = er, .hint = .none })
         acc <- fc.fb.emit lo.mb.bool_ty span (.local_get and_l)
         si <- si + 1
+
     acc
 
-public lowerMatchIs = fun
-    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
-    fc: ptr Re (lctx/FnCtx Rm Re)
-    args_rng: ids/IdRange
-    span: sp/Span
--> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
-    args = lo.term_lists.getSlice args_rng
-    when tryEvalComptimeMatchIsMir lo fc args[0] args[1] is val ct_bool.
-        return fc.fb.emit lo.mb.bool_ty span (.const_bool ct_bool)
-    scrut = lexpr/lowerExpr lo fc args[0] null span
-    dummy = local (/mem/ArrayList Re mids/LocalId).empty
-    defer dummy.deinit ()
-    lowerPatternTestAndBind lo fc scrut args[1] @dummy span
-
-public lowerPatBranch = fun
-    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
-    fc: ptr Re (lctx/FnCtx Rm Re)
-    args_rng: ids/IdRange
-    expected_ty: opt mids/MirTypeId
-    span: sp/Span
--> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
-    p = lctx/poolPtr lo
-    args = lo.term_lists.getSlice args_rng
-    wrapper_val = args[0]
-    else_term = args[1]
-    res_ty_val = args[2]
-    res_ty = expected_ty orelse lty/lowerType lo fc.sem_env fc.depth res_ty_val span
-
-    wf = match p.getNode wrapper_val. .func f => f; _ => lctx/fail lo span "malformed pat_branch wrapper"
-    wpi = match p.getNode wf.ty. .pi pd => pd; _ => lctx/fail lo span "malformed pat_branch Pi"
-    chain_args = match p.getNode wf.body.
-        .app ap => if
-            ap.callee == p.opTerm .pat_chain
-            ap.args.len == 2
-        .
-            p.getArgs ap.args else lctx/fail lo span "malformed pat_branch pat_chain"
-        _ => lctx/fail lo span "malformed pat_branch chain"
-    steps_arr = lctx/asArray p chain_args[0] orelse lctx/fail lo span "malformed pat_chain steps"
-    then_body = chain_args[1]
-
-    itys = p.getArgs wpi.input_types
-    n = USize wpi.inputs.len
-
-    ;; Comptime folding for statically known `pat_branch` chains
-    do
-        ct_binds = local (/mem/ArrayList Re ids/SemId).empty
-        defer ct_binds.deinit ()
-        pb_stat = local ComptimePatResult .matched
-        si = local USize 0
-        while si < steps_arr.len.
-            step_env = if n > 0. lo.tc.sem_pool.pushFrame fc.sem_env (ct_binds.slice ()) else fc.sem_env
-            step_depth = if n > 0. fc.depth + 1 else fc.depth
-            st_term = steps_arr[si]
-            if p.asOpApp st_term is val moa and moa.op == .match_is and moa.args.len == 2.
-                scrut_s = tc/eval lo.tc step_env step_depth (lo.tc.deepZonk moa.args[0])
-                ep = evalPatIr lo step_env step_depth moa.args[1]
-                r = tryEvalComptimePat lo step_env step_depth scrut_s ep (@ct_binds)
-                when r != .matched.
-                    pb_stat <- r
-                    break
-            else
-                sv = tc/whnf lo.tc step_env step_depth (lo.tc.deepZonk st_term)
-                match p.asBool sv.
-                    val true => ()
-                    val false => do
-                        pb_stat <- .mismatched
-                        break
-                    null => do
-                        pb_stat <- .stuck
-                        break
-            si <- si + 1
-        match pb_stat.
-            .mismatched => return lexpr/lowerExpr lo fc else_term res_ty span
-            .matched => do
-                when n == 0. return lexpr/lowerExpr lo fc then_body res_ty span
-                when ct_binds.len () == n.
-                    ct_frame = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
-                    defer ct_frame.deinit ()
-                    ct_tctx = local (/mem/ArrayList Re ids/TermId).empty
-                    defer ct_tctx.deinit ()
-                    bi = local USize 0
-                    while bi < n.
-                        ct_q = tc/quote lo.tc fc.sem_env fc.depth ct_binds[bi]
-                        ct_frame.append (.comptime_val ct_q)
-                        ct_tctx.append itys[bi]
-                        bi <- bi + 1
-                    saved_sem = fc.sem_env
-                    fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env (ct_binds.slice ())
-                    fc.type_ctx.pushFrame (ct_tctx.slice ())
-                    fc.pushFrame (ct_frame.slice ())
-                    fc.depth <- fc.depth + 1
-                    defer do
-                        fc.popFrame ()
-                        fc.type_ctx.popFrame ()
-                        fc.sem_env <- saved_sem
-                        fc.depth <- fc.depth - 1
-                    return lexpr/lowerExpr lo fc then_body res_ty span
-            _ => ()
-    slot_locals = local (/mem/ArrayList Re mids/LocalId).empty
-    defer slot_locals.deinit ()
-    frame = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
-    defer frame.deinit ()
-    sem_frame = local (/mem/ArrayList Re ids/SemId).empty
-    defer sem_frame.deinit ()
-    tctx_frame = local (/mem/ArrayList Re ids/TermId).empty
-    defer tctx_frame.deinit ()
-
-    i = local USize 0
-    while i < n.
-        param_depth = if i == 0. fc.depth else fc.depth + 1
-        partial_env = lo.tc.sem_pool.pushFrame fc.sem_env (sem_frame.slice ())
-        core_ty = tc/whnf lo.tc partial_env param_depth (lo.tc.deepZonk itys[i])
-        loc_ty = lty/lowerType lo partial_env param_depth core_ty span
-        p_nm = lctx/getDebugName p wf.debug_names i orelse tm/invalid_name
-        loc = fc.fb.addLocalWithSpan p_nm loc_ty true span
-        slot_locals.append loc
-        frame.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = loc_ty, .core_ty = core_ty })
-        sem_frame.append (lo.tc.sem_pool.makeRigid fc.depth (/instr/castWrap U32 i))
-        tctx_frame.append core_ty
-        i <- i + 1
-
-    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
-    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
-
-    then_reg = fc.fb.createRegion ()
-    else_reg = fc.fb.createRegion ()
-
-    cond_inst = do
-        saved_sem = fc.sem_env
-        fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env (sem_frame.slice ())
-        fc.type_ctx.pushFrame (tctx_frame.slice ())
-        fc.pushFrame (frame.slice ())
-        fc.depth <- fc.depth + 1
-        defer do
-            fc.popFrame ()
-            fc.type_ctx.popFrame ()
-            fc.sem_env <- saved_sem
-            fc.depth <- fc.depth - 1
-
-        ci = lowerPatChainSteps lo fc steps_arr (slot_locals.slice ()) span
-        saved_reg = fc.fb.setRegion then_reg
-        then_val = lexpr/lowerExpr lo fc then_body res_ty span
-        when res_local is val rl.
-            when fc.fb.insts[then_val.toUSize ()].ty != lo.mb.never_ty.
-                c = lpl/coerceInst lo fc then_val res_ty span
-                _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
-        fc.fb.setRegion saved_reg
-        ci
-
-    saved_reg2 = fc.fb.setRegion else_reg
-    else_val = lexpr/lowerExpr lo fc else_term res_ty span
-    when res_local is val rl.
-        when fc.fb.insts[else_val.toUSize ()].ty != lo.mb.never_ty.
-            c = lpl/coerceInst lo fc else_val res_ty span
-            _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
-    fc.fb.setRegion saved_reg2
-
-    fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = cond_inst, .then_region = then_reg, .else_region = else_reg, .hint = .none })
-
-    when res_local is val rl. return fc.fb.emit res_ty span (.local_get rl)
-    when res_ty == lo.mb.never_ty. return fc.fb.emit lo.mb.never_ty span .unreachable_hint
-    fc.fb.emit lo.mb.unit_ty span .const_unit
-
-public lowerPatWhile = fun
-    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
-    fc: ptr Re (lctx/FnCtx Rm Re)
-    args_rng: ids/IdRange
-    expected_ty: opt mids/MirTypeId
-    span: sp/Span
--> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
-    p = lctx/poolPtr lo
-    args = lo.term_lists.getSlice args_rng
-    wrapper_val = args[0]
-    else_term = args[1]
-    res_ty_val = args[2]
-    label = lexpr/extractSymbolName p args[3]
-    dyn_prev = lcl/emitEnterScopedRegion lo fc label span
-    defer when dyn_prev is val pl. fc.dyn_reg_ctxs.truncate pl
-
-    res_ty = lty/lowerType lo fc.sem_env fc.depth res_ty_val span
-    has_else = else_term != p.builtinTerm .unit
-    wrap_opt = not has_else and (match (lo.mb.getType res_ty).kind. .optional_ty _ => true; _ => false)
-
-    wf = match p.getNode wrapper_val. .func f => f; _ => lctx/fail lo span "malformed pat_while wrapper"
-    wpi = match p.getNode wf.ty. .pi pd => pd; _ => lctx/fail lo span "malformed pat_while Pi"
-    chain_args = match p.getNode wf.body.
-        .app ap => if
-            ap.callee == p.opTerm .pat_chain
-            ap.args.len == 2
-        .
-            p.getArgs ap.args else lctx/fail lo span "malformed pat_while pat_chain"
-        _ => lctx/fail lo span "malformed pat_while chain"
-    steps_arr = lctx/asArray p chain_args[0] orelse lctx/fail lo span "malformed pat_chain steps"
-    loop_body = chain_args[1]
-
-    itys = p.getArgs wpi.input_types
-    n = USize wpi.inputs.len
-
-    ;; Comptime folding when a `pat_while` chain statically fails on entry
-    do
-        ct_binds = local (/mem/ArrayList Re ids/SemId).empty
-        defer ct_binds.deinit ()
-        pb_stat = local ComptimePatResult .matched
-        si = local USize 0
-        while si < steps_arr.len.
-            step_env = if n > 0. lo.tc.sem_pool.pushFrame fc.sem_env (ct_binds.slice ()) else fc.sem_env
-            step_depth = if n > 0. fc.depth + 1 else fc.depth
-            st_term = steps_arr[si]
-            if p.asOpApp st_term is val moa and moa.op == .match_is and moa.args.len == 2.
-                scrut_s = tc/eval lo.tc step_env step_depth (lo.tc.deepZonk moa.args[0])
-                ep = evalPatIr lo step_env step_depth moa.args[1]
-                r = tryEvalComptimePat lo step_env step_depth scrut_s ep (@ct_binds)
-                when r != .matched.
-                    pb_stat <- r
-                    break
-            else
-                sv = tc/whnf lo.tc step_env step_depth (lo.tc.deepZonk st_term)
-                match p.asBool sv.
-                    val true => ()
-                    val false => do
-                        pb_stat <- .mismatched
-                        break
-                    null => do
-                        pb_stat <- .stuck
-                        break
-            si <- si + 1
-        when pb_stat == .mismatched.
-            ev = if has_else.
-                lexpr/lowerExpr lo fc else_term res_ty span
-            else if wrap_opt.
-                fc.fb.emit res_ty span .opt_none
-            else
-                fc.fb.emit lo.mb.unit_ty span .const_unit
-            when expected_ty is val et.
-                when
-                    et != fc.fb.insts[ev.toUSize ()].ty
-                    fc.fb.insts[ev.toUSize ()].ty != lo.mb.never_ty
-                .
-                    return lpl/coerceInst lo fc ev et span
-            return ev
-    slot_locals = local (/mem/ArrayList Re mids/LocalId).empty
-    defer slot_locals.deinit ()
-    frame = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
-    defer frame.deinit ()
-    sem_frame = local (/mem/ArrayList Re ids/SemId).empty
-    defer sem_frame.deinit ()
-    tctx_frame = local (/mem/ArrayList Re ids/TermId).empty
-    defer tctx_frame.deinit ()
-
-    i = local USize 0
-    while i < n.
-        param_depth = if i == 0. fc.depth else fc.depth + 1
-        partial_env = lo.tc.sem_pool.pushFrame fc.sem_env (sem_frame.slice ())
-        core_ty = tc/whnf lo.tc partial_env param_depth (lo.tc.deepZonk itys[i])
-        loc_ty = lty/lowerType lo partial_env param_depth core_ty span
-        p_nm = lctx/getDebugName p wf.debug_names i orelse tm/invalid_name
-        loc = fc.fb.addLocalWithSpan p_nm loc_ty true span
-        slot_locals.append loc
-        frame.append (.local_val lctx/LocalValBind{ .local_id = loc, .ty = loc_ty, .core_ty = core_ty })
-        sem_frame.append (lo.tc.sem_pool.makeRigid fc.depth (/instr/castWrap U32 i))
-        tctx_frame.append core_ty
-        i <- i + 1
-
-    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
-    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
-
-    break_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
-    cont_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .loop_lbl, .payload_ty = lo.mb.unit_ty }
-    outer_reg = fc.fb.createRegion ()
-    loop_reg = fc.fb.createRegion ()
-    exit_reg = fc.fb.createRegion ()
-
-    fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = break_lbl, .body = outer_reg })
-
-    saved_reg = fc.fb.setRegion outer_reg
-    fc.fb.emit lo.mb.unit_ty span (.loop_expr minst/BlockData{ .label = cont_lbl, .body = loop_reg })
-
-    fc.fb.setRegion loop_reg
-    do
-        saved_sem = fc.sem_env
-        fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env (sem_frame.slice ())
-        fc.type_ctx.pushFrame (tctx_frame.slice ())
-        fc.pushFrame (frame.slice ())
-        fc.depth <- fc.depth + 1
-        defer do
-            fc.popFrame ()
-            fc.type_ctx.popFrame ()
-            fc.sem_env <- saved_sem
-            fc.depth <- fc.depth - 1
-
-        cond_val = lowerPatChainSteps lo fc steps_arr (slot_locals.slice ()) span
-        not_cond = fc.fb.emit lo.mb.bool_ty span (.unary minst/UnaryData{ .kind = .bool_not, .operand = cond_val })
-        fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = not_cond, .then_region = exit_reg, .else_region = null, .hint = .none })
-
-        fc.loop_stack.append lctx/LoopTarget{
-            .name = label orelse tm/invalid_name
-            .is_loop = true
-            .break_label = break_lbl
-            .break_ty = res_ty
-            .continue_label = cont_lbl
-            .res_local = res_local
-            .wraps_opt = wrap_opt
-            .defer_depth = /instr/castWrap U32 (fc.defer_stack.len ())
-        }
-        do
-            defer _ = fc.loop_stack.pop ()
-            _ = lexpr/lowerExpr lo fc loop_body null span
-        _ = fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = cont_lbl, .val = null })
-
-    fc.fb.setRegion exit_reg
-    if res_local is val rl.
-        ev = if wrap_opt.
-            fc.fb.emit res_ty span .opt_none
-        else
-            lpl/coerceInst lo fc (lexpr/lowerExpr lo fc else_term res_ty span) res_ty span
-        _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = ev })
-    else when has_else.
-        _ = lexpr/lowerExpr lo fc else_term lo.mb.unit_ty span
-    fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = break_lbl, .val = null })
-
-    fc.fb.setRegion saved_reg
-    loop_val = if res_local is val rl.
-        fc.fb.emit res_ty span (.local_get rl)
-    else if res_ty == lo.mb.never_ty.
-        return fc.fb.emit lo.mb.never_ty span .unreachable_hint
-    else
-        fc.fb.emit lo.mb.unit_ty span .const_unit
-    when expected_ty is val et.
-        when et != res_ty. return lpl/coerceInst lo fc loop_val et span
-    loop_val
-
-public lowerMatchExpr = fun
-    lo: ptr $Rl (lctx/Lowerer $Rd $Rdb $Re $Rm Rl)
-    fc: ptr Re (lctx/FnCtx Rm Re)
-    args_rng: ids/IdRange
-    expected_ty: opt mids/MirTypeId
-    span: sp/Span
--> mids/InstId with [...(lctx/LowerEffects Rd Rdb Re Rm Rl)].
-    p = lctx/poolPtr lo
-    args = lo.term_lists.getSlice args_rng
-    scrut_term = args[0]
-    arms_val = args[1]
-    res_ty_val = args[2]
-
-    res_ty = expected_ty orelse lty/lowerType lo fc.sem_env fc.depth res_ty_val span
-    arms_arr = lctx/asArray p arms_val orelse lctx/fail lo span "match_expr arms is not an array"
-
-    ;; comptime scrutinee fast path (`Symbol` / `Region`)
-    scrut_core_ty = tc/typeofInCtx lo.tc fc.sem_env @fc.type_ctx fc.depth scrut_term
-    when scrut_core_ty == p.builtinTerm .symbol or scrut_core_ty == p.builtinTerm .region.
-        scrut_sem = tc/eval lo.tc fc.sem_env fc.depth (lo.tc.deepZonk scrut_term)
-        scrut_q = tc/quote lo.tc fc.sem_env fc.depth scrut_sem
-        ci = local USize 0
-        while ci < arms_arr.len.
-            pair = lctx/asArray p arms_arr[ci] orelse do
-                ci <- ci + 1
-                continue
-            when pair.len < 2.
-                ci <- ci + 1
-                continue
-            arm_body = pair[1]
-            is_fn = match p.getNode arm_body. .func _ => true; _ => false
-            has_binds = if pair.len >= 3. (p.asBool pair[2] orelse false) else is_fn
-            unless matchComptimeSymbolPat lo fc scrut_q pair[0].
-                ci <- ci + 1
-                continue
-            when has_binds and is_fn.
-                arm_fd = match p.getNode arm_body. .func f => f; _ => unreachable
-                ct_f = local (array _ lctx/RuntimeBinding) [.comptime_val scrut_q]
-                sem_f = local (array _ ids/SemId) [scrut_sem]
-                tctx_f = local (array _ ids/TermId) [scrut_core_ty]
-                saved_sem = fc.sem_env
-                fc.sem_env <- lo.tc.sem_pool.pushFrame fc.sem_env sem_f[0 ..< 1]
-                fc.type_ctx.pushFrame tctx_f[0 ..< 1]
-                fc.pushFrame ct_f[0 ..< 1]
-                fc.depth <- fc.depth + 1
-                defer do
-                    fc.popFrame ()
-                    fc.type_ctx.popFrame ()
-                    fc.sem_env <- saved_sem
-                    fc.depth <- fc.depth - 1
-                return lexpr/lowerExpr lo fc arm_fd.body res_ty span
-            return lexpr/lowerExpr lo fc arm_body res_ty span
-        return fc.fb.emit lo.mb.never_ty span .unreachable_hint
-
-    ;; comptime NbE folding (lowers only the matched arm directly, avoiding dead dependent arms)
-    do
-        scrut_sem = tc/eval lo.tc fc.sem_env fc.depth (lo.tc.deepZonk scrut_term)
-        ct_binds = local (/mem/ArrayList Re ids/SemId).empty
-        defer ct_binds.deinit ()
-        fi = local USize 0
-        while fi < arms_arr.len.
-            pair = lctx/asArray p arms_arr[fi] orelse break
-            when pair.len < 2. break
-            ep = evalPatIr lo fc.sem_env fc.depth pair[0]
-            arm_body = pair[1]
-            is_fn = match p.getNode arm_body. .func _ => true; _ => false
-            has_binds = if pair.len >= 3. (p.asBool pair[2] orelse false) else is_fn
-            ct_binds.clear ()
-            match tryEvalComptimePat lo fc.sem_env fc.depth scrut_sem ep (@ct_binds).
-                .matched => do
-                    unless has_binds.
-                        return lexpr/lowerExpr lo fc arm_body res_ty span
-                    when p.getNode arm_body is .func afd.
-                        when p.getNode afd.ty is .pi api.
-                            when ct_binds.len () == USize api.inputs.len.
-                                api_tys = p.getArgs api.input_types
-                                ct_f = local (/mem/ArrayList Re lctx/RuntimeBinding).empty
-                                defer ct_f.deinit ()
-                                tctx_f = local (/mem/ArrayList Re ids/TermId).empty
-                                defer tctx_f.deinit ()
-                                arm_env = lo.tc.sem_pool.pushFrame fc.sem_env (ct_binds.slice ())
-                                bi = local USize 0
-                                while bi < ct_binds.len ().
-                                    q_b = tc/quote lo.tc fc.sem_env fc.depth ct_binds[bi]
-                                    ct_f.append (.comptime_val q_b)
-                                    tctx_f.append (tc/quote lo.tc arm_env (fc.depth + 1) (tc/eval lo.tc arm_env (fc.depth + 1) api_tys[bi]))
-                                    bi <- bi + 1
-                                saved_sem = fc.sem_env
-                                fc.sem_env <- arm_env
-                                fc.type_ctx.pushFrame (tctx_f.slice ())
-                                fc.pushFrame (ct_f.slice ())
-                                fc.depth <- fc.depth + 1
-                                defer do
-                                    fc.popFrame ()
-                                    fc.type_ctx.popFrame ()
-                                    fc.sem_env <- saved_sem
-                                    fc.depth <- fc.depth - 1
-                                return lexpr/lowerExpr lo fc afd.body res_ty span
-                    break
-                .mismatched => ()
-                .stuck => break
-            fi <- fi + 1
-
-    scrut_inst = lexpr/lowerExpr lo fc scrut_term null span
-    scrut_ty = fc.fb.insts[scrut_inst.toUSize ()].ty
-    scrut_local = fc.fb.addLocal tm/invalid_name scrut_ty false
-    fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = scrut_local, .val = scrut_inst })
-
-    need_res_local = res_ty != lo.mb.unit_ty and res_ty != lo.mb.never_ty
-    res_local : opt mids/LocalId = if need_res_local. fc.fb.addLocal tm/invalid_name res_ty true else null
-
-    done_lbl = fc.fb.addLabel mmod/MirLabel{ .kind = .block, .payload_ty = lo.mb.unit_ty }
-    done_reg = fc.fb.createRegion ()
-    fc.fb.emit lo.mb.unit_ty span (.block minst/BlockData{ .label = done_lbl, .body = done_reg })
-
-    saved_reg = fc.fb.setRegion done_reg
-
-    bound_locals = local (/mem/ArrayList Re mids/LocalId).empty
-    defer bound_locals.deinit ()
-    ai = local USize 0
-    while ai < arms_arr.len.
-        pair = lctx/asArray p arms_arr[ai] orelse do
-            ai <- ai + 1
-            continue
-        when pair.len < 2.
-            ai <- ai + 1
-            continue
-        pat_ir = pair[0]
-        arm_body = pair[1]
-        is_fn = match p.getNode arm_body. .func _ => true; _ => false
-        has_binds = if pair.len >= 3. (p.asBool pair[2] orelse false) else is_fn
-
-        bound_locals.clear ()
-
-        scrut_get = fc.fb.emit scrut_ty span (.local_get scrut_local)
-        cond = lowerPatternTestAndBind lo fc scrut_get pat_ir @bound_locals span
-
-        arm_reg = fc.fb.createRegion ()
-        saved_arm = fc.fb.setRegion arm_reg
-        arm_val = if has_binds and is_fn.
-            lowerPatternArmBodyWithLocals lo fc (bound_locals.slice ()) arm_body res_ty span
-        else
-            lexpr/lowerExpr lo fc arm_body res_ty span
-
-        when fc.fb.insts[arm_val.toUSize ()].ty != lo.mb.never_ty.
-            when res_local is val rl.
-                c = lpl/coerceInst lo fc arm_val res_ty span
-                _ = fc.fb.emit lo.mb.unit_ty span (.local_set minst/LocalSetData{ .local_id = rl, .val = c })
-            _ = fc.fb.emit lo.mb.never_ty span (.br minst/BrData{ .target = done_lbl, .val = null })
-        fc.fb.setRegion saved_arm
-
-        fc.fb.emit lo.mb.unit_ty span (.if_expr minst/IfExprData{ .cond = cond, .then_region = arm_reg, .else_region = null, .hint = .none })
-        ai <- ai + 1
-
-    ;; enums with explicit `/attr/backing` whose variants do not cover all `2^bits`
-    ;; bit patterns must trap on invalid runtime values even in `.unchecked` mode.
-    must_trap = local lo.opts.safety == .safe
-    unless must_trap.
-        when (lo.mb.getType scrut_ty).kind is .enum_ty et.
-            when et.backing_int is val bi.
-                when (lo.mb.getType bi).kind is .int_ty ii.
-                    nvars = lo.mb.types.getEnumVariants et.variants
-                    when ii.bits >= 64 or U64 nvars.len < U64 1 bshl /instr/castWrap U64 ii.bits.
-                        must_trap <- true
-    fc.fb.emit lo.mb.never_ty span (if must_trap. .trap else .unreachable_hint)
-
-    fc.fb.setRegion saved_reg
-    when res_local is val rl. return fc.fb.emit res_ty span (.local_get rl)
-    when res_ty == lo.mb.never_ty. return fc.fb.emit lo.mb.never_ty span .unreachable_hint
-    fc.fb.emit lo.mb.unit_ty span .const_unit
+ids = ~/core/ids
+sp = ~/core/span
+iop = ~/ir/op
+tm = ~/ir/term
+sem = ~/sema/tc/sem
+tc = ~/sema/tc/tc
+mids = ../ids
+mty = ../types
+minst = ../inst
+mmod = ../module
+lctx = ~/mir/lower/ctx
+lty = ~/mir/lower/types
+lcl = ~/mir/lower/closure
+lpl = ~/mir/lower/place
+lcall = ~/mir/lower/call
+lexpr = ~/mir/lower/expr
